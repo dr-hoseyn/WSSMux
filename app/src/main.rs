@@ -7,6 +7,7 @@ mod ops;
 mod relay;
 mod server;
 mod settings;
+mod stripe;
 use settings::{Config, Security};
 use std::{
     error::Error,

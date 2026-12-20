@@ -1,11 +1,16 @@
 """Measure verified concurrent downloads in an isolated network namespace."""
 import asyncio as a
+import hashlib
 import json
+import os
 import sys
 import time
 
 import lab
 import wan
+
+# Detect swapped stripes even when lengths agree.
+wan.PAYLOAD = hashlib.shake_256(b"WSSMux throughput").digest(512 * 1024)
 
 
 async def batch(users, blocks):
@@ -21,15 +26,16 @@ async def batch(users, blocks):
 
 async def main(binary, users, blocks, rounds):
     lab.BIN = binary
+    pool = int(os.getenv("WSSMUX_POOL", "1"))
     async with await a.start_server(wan.serve, lab.HOST, lab.TARGET):
-        server = lab.start("server", hub=wan.HUB, version="2", sessions=4)
+        server = lab.start("server", hub=wan.HUB, version="2", sessions=max(4, pool))
         try:
             await a.sleep(.2)
-            client = lab.start("client", hub=wan.HUB, version="2", sessions=4, pool=1)
+            client = lab.start("client", hub=wan.HUB, version="2", sessions=max(4, pool), pool=pool)
             try:
                 for _ in range(120):
                     status = lab.ROOT / "server.json"
-                    if status.exists() and json.loads(status.read_text())["carriers"]:
+                    if status.exists() and json.loads(status.read_text())["carriers"] >= pool:
                         break
                     await a.sleep(.25)
                 else:

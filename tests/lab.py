@@ -63,6 +63,8 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
     env["W7_WORKERS"]=str(workers)
     opts = dict(role=role, version=version, workers=workers, hub=hub, token_file=str(KEY), limit=16384,
                 per=1024, sessions=sessions, dial=3, status_file=str(status))
+    if os.getenv("WSSMUX_STRIPE") == "1":
+        opts["stripe"] = True
     if role == "server":
         rule = f"{HOST}:{USER}={TARGET_ADDR}"
         env.update(W7_CERT=str(ROOT/"valid.der"), W7_KEY=str(ROOT/"valid-key.der"), W7_MAP=rule)

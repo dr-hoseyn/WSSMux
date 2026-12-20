@@ -12,7 +12,9 @@ run() {
     cp -r fixtures/pki "trials/$name/fixtures/"
     (
         cd "trials/$name" || exit 1
-        sudo bash tests/speed.sh "../../pair/$tag" "$delay" "$loss" "$i" \
+        local stripe=0
+        if [[ $tag == after ]]; then stripe=1; fi
+        sudo WSSMUX_STRIPE="$stripe" WSSMUX_POOL="$((users * 2))" bash tests/speed.sh "../../pair/$tag" "$delay" "$loss" "$i" \
             "$users" "$blocks" "$rounds"
     ) > "trials/$name.log" 2>&1 || {
         tail "trials/$name.log"
