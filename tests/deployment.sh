@@ -4,6 +4,7 @@ sh -n scripts/install.sh
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 sed "s|/usr/local/bin/wssmux|$PWD/target/debug/wssmux|g" scripts/wssmux@.service > "$tmp/wssmux@.service"
+grep -qx 'LimitNOFILE=262144' "$tmp/wssmux@.service"
 systemd-analyze verify "$tmp/wssmux@.service"
 umask 077
 openssl rand -hex 32 > "$tmp/token"
