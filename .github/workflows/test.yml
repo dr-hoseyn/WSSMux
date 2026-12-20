@@ -9,6 +9,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: python3 -B tests/package.py
+      - run: python3 -B tests/test_frame_loss.py
+      - run: python3 -B tests/test_wait_pool.py
       - run: cargo fmt --all -- --check
       - run: sh fixtures/generate.sh
       - run: cargo test --workspace --locked -- --test-threads=1
@@ -16,6 +18,7 @@ jobs:
       - run: bash tests/installer.sh
       - run: bash tests/deployment.sh
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B tests/readiness.py
+      - run: WSSMUX_BIN=target/debug/wssmux python3 -B tests/pool.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/recovery.py
       - run: SILENT=1 WSSMUX_BIN=target/debug/wssmux python3 -u tests/lab.py
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings

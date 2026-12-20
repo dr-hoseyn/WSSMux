@@ -92,3 +92,45 @@ The following separate outage used the normal pool. Both sides reported down
 before forwarding resumed after 12.101 seconds, with 43 frames discarded during
 the cut. Each side recorded one control reconnection and no remaining user streams.
 The server verified 2097152 bytes both before and after the interruption.
+
+## Consecutive frame loss
+
+Use `--loss 3 --burst 4 --seed 2026` to compare independent loss with loss
+in groups of four in the same run. The first four trials use independent
+frame loss as above. The next four use pools 4, 1, 1, 4 and the next seed.
+The host resets the loss process between these phases. Each direction
+tracks its own remaining burst length. Frames in the other direction
+cannot consume this count. Bursts may be adjacent. For a target loss
+fraction p and block size n, a new block starts with probability
+p / (n - (n - 1) p) on each eligible frame. This accounts for the fact
+that a block consumes n frames. The observed proportions can vary.
+
+`RANDOM_PASS` records frames and drops by direction for the independent
+phase. `LOSS_PASS` reports the burst phase with directional counts in
+server-to-client then client-to-server order. The final complete outage
+runs after both comparisons. A burst can include setup packets, control
+messages, acknowledgements and retries. The model does not emulate
+intermittent loss of a fixed duration.
+
+### RC2 comparison at 3% target loss
+
+Same RC2 executable, Ubuntu 24.04.5, QEMU 9.0.93, 15 ms forwarding delay
+per direction, seed 2026 for independent loss and 2027 for bursts. Independent
+loss discarded 1045 of 34116 frames (3.06%). Bursts discarded 976 of 34204
+frames (2.85%). Each row below summarizes two runs of 1024 verified echoes
+each. The two p95 values are listed separately in run order.
+
+|Loss pattern|Initial pool|Mean ms|p95 ms by trial|Over 200 ms|
+|---|---:|---:|---|---:|
+|Independent|1|578.96|1227.78, 1191.37|1670 / 2048|
+|Independent|4|187.64|407.18, 372.85|719 / 2048|
+|Four consecutive frames|1|224.12|592.64, 481.12|813 / 2048|
+|Four consecutive frames|4|137.92|233.00, 291.96|241 / 2048|
+
+All 8192 measured replies matched. No control reconnection occurred inside
+these eight trials. Starting with four carriers reduced mean latency by 67.6%
+under independent loss and 38.5% under grouped loss in this test. The realized
+drop fractions and timing differ between phases. The results do not imply that
+burst loss is generally less disruptive. The experiment used 32 parallel streams,
+a single emulation host and only two trials per setting. See
+`results/packet-loss-3pct.csv` in the source archive for individual trials.

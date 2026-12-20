@@ -74,6 +74,7 @@ def package(arch, binary, dest):
     files = {"wssmux": binary, "REVISION": (commit + "\n").encode()}
     with zipfile.ZipFile(io.BytesIO(source)) as repo:
         for name in ("LICENSE", "README.md", "scripts/install.sh", "scripts/wssmux@.service",
+                     "scripts/wait_pool.py",
                      "configs/server.toml", "configs/client.toml", "configs/client-loss.toml",
                      "docs/cargo-audit.json"):
             files[name] = repo.read("WSSMux/" + name)

@@ -4,7 +4,6 @@ from contextlib import ExitStack
 import heapq
 import io
 from itertools import count
-import random
 from pathlib import Path
 import secrets
 import select
@@ -15,11 +14,13 @@ import time
 
 import pycdlib
 
+from frame_loss import FrameLoss
+
 ROOT = Path(__file__).resolve().parents[1]
 ROLES = ("server", "client")
 
 
-def seed(path, role, index, mac, token, binary, loss):
+def seed(path, role, index, mac, token, binary, loss, burst):
     cd = pycdlib.PyCdlib()
     cd.new(interchange_level=3, vol_ident="cidata", rock_ridge="1.09", joliet=3)
 
@@ -48,7 +49,7 @@ cp /mnt/*.der /mnt/token /mnt/guest.py /mnt/wssmux .
 chmod 0600 *.der token
 chmod 0755 wssmux
 chown -R nobody:nogroup "$lab"
-runuser -u nobody -- python3 -Bu guest.py {role} {"--loss" if loss else ""}
+runuser -u nobody -- python3 -Bu guest.py {role} {"--loss" if loss else ""} {"--burst" if burst > 1 else ""}
 """)
     add("guest.py", (ROOT / "tests/guest.py").read_bytes())
     add("wssmux", binary.read_bytes())
@@ -77,7 +78,7 @@ def run(args, tmp, stack):
     for index, role in enumerate(ROLES, 1):
         mac = f"52:54:00:00:55:0{index}"
         iso = tmp / f"{role}.iso"
-        seed(iso, role, index, mac, token, args.binary, args.loss)
+        seed(iso, role, index, mac, token, args.binary, args.loss, args.burst)
         log = args.output.resolve() / f"{role}.log"
         logs.append(log)
         bridge = endpoint(stack)
@@ -98,8 +99,7 @@ def run(args, tmp, stack):
 
     start = check = time.perf_counter()
     sequence = count()
-    rng = random.Random(args.seed)
-    frames = 0
+    model = FrameLoss(args.loss, 1, args.seed)
     queue = []
     phase = "loss" if args.loss else "before"
     dropped = 0
@@ -113,10 +113,18 @@ def run(args, tmp, stack):
                     raise RuntimeError("guest kernel panic, inspect serial logs")
                 if proc.poll() is not None and (proc.returncode or b"TEST_RESULT=0" not in log):
                     raise RuntimeError("guest failed, inspect serial logs")
-            if phase == "loss" and all(b"LOSS_COMPLETE" in l for l in text):
-                if text[0].count(b"LOSS_RESULT ") != 4 or not dropped:
+            if phase == "loss" and all(b"RANDOM_COMPLETE" in l for l in text):
+                if text[0].count(b"LOSS_RESULT ") != 4 or not all(model.drops):
+                    raise RuntimeError("random loss test incomplete")
+                print("RANDOM_PASS", model.frames, model.drops, flush=True)
+                model = FrameLoss(args.loss, args.burst, args.seed + 1)
+                phase = "burst"
+            if phase in ("loss", "burst") and all(b"LOSS_COMPLETE" in l for l in text):
+                expected = 8 if args.burst > 1 else 4
+                if text[0].count(b"LOSS_RESULT ") != expected or not all(model.drops):
                     raise RuntimeError("loss test incomplete")
-                print("LOSS_PASS", frames, "frames,", dropped, "discarded", flush=True)
+                print("LOSS_PASS", sum(model.frames), "frames,", sum(model.drops), "discarded",
+                      "burst", model.burst, "directional", model.frames, model.drops, flush=True)
                 phase = "before"
                 dropped = 0
             if phase == "before" and b"BATCH before" in text[0] and all(b"LINK_READY" in l for l in text):
@@ -145,8 +153,9 @@ def run(args, tmp, stack):
                 frame = port.recv(65535)
             except ConnectionResetError:
                 continue
-            frames += 1
-            if phase == "cut" or (phase == "loss" and rng.random() < args.loss / 100):
+            if phase in ("loss", "burst") and model.discard(int(port is ports[1])):
+                continue
+            if phase == "cut":
                 dropped += 1
             else:
                 target = ports[1] if port is ports[0] else ports[0]
@@ -161,10 +170,13 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--qemu", default="qemu-system-x86_64")
     parser.add_argument("--loss", type=float, default=0, help="percent random frame loss, 0 runs outage test")
+    parser.add_argument("--burst", type=int, default=1, help="also drop consecutive frames per direction")
     parser.add_argument("--seed", type=int, default=2026)
     options = parser.parse_args()
     if not 0 <= options.loss <= 100:
         parser.error("loss must be a percentage")
+    if options.burst < 1 or (options.burst > 1 and not options.loss):
+        parser.error("use a positive burst length and specify --loss for burst tests")
     options.output.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory() as directory, ExitStack() as cleanup:
         run(options, Path(directory), cleanup)

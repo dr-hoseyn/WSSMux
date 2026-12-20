@@ -37,6 +37,7 @@ jobs:
           cargo test --workspace --locked --target "$target" -- --test-threads=1
           cargo build --locked --release -p wssmux --target "$target"
           WSSMUX_BIN="$PWD/target/$target/release/wssmux" python3 -B tests/readiness.py
+          WSSMUX_BIN="$PWD/target/$target/release/wssmux" python3 -B tests/pool.py
       - name: Package and verify installation
         run: |
           python3 scripts/package.py "$ARCH" "target/$ARCH-unknown-linux-musl/release/wssmux" dist

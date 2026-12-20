@@ -171,8 +171,16 @@ async def main():
     if "--loss" in sys.argv:
         for trial, pool in enumerate((1, 4, 4, 1)):
             await run(pool, trial)
+        next_trial = 4
+        if "--burst" in sys.argv:
+            print("RANDOM_COMPLETE")
+            await asyncio.sleep(2)
+            for trial, pool in enumerate((4, 1, 1, 4), start=4):
+                await run(pool, trial)
+            next_trial = 8
         print("LOSS_COMPLETE")
-        await run(trial=4)
+        await asyncio.sleep(2)
+        await run(trial=next_trial)
     else:
         await run()
 

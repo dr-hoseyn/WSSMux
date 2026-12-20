@@ -102,6 +102,24 @@ The installer leaves this sample in the archive and keeps the normal default.
 Extra carriers cost sockets, memory, handshakes and heartbeat traffic. Compare
 tail latency under your traffic and restore the old pool if it regresses.
 
+For a pre-traffic check, use the optional Python 3.9+ helper in the extracted
+archive. Run it as the service user on each host with the matching role file.
+The example reads the script on standard input so that the service account
+does not need access to the release directory.
+
+```sh
+sudo -u wssmux python3 - --config /etc/wssmux/client.toml --minimum 4 --timeout 30 < scripts/wait_pool.py
+```
+
+It requires a successful `wssmux ready` check on two different snapshot
+timestamps with the same PID and reconnect count, each showing at least the
+requested carrier count. Exit 0 confirms the pool, 1 means the deadline
+expired, and 2 means invalid arguments or failure to run the binary.
+Override `--binary` for a nonstandard installation. The helper does not change
+admission, restart services, check backend reachability or move existing streams.
+Use this once before sending a burst. Keep normal live-service checks separate
+so a temporary loss of one carrier does not take a working tunnel out of service.
+
 ### Additional validation
 
 The [two-guest outage test](docs/TWO-GUESTS.md) runs separate Linux guests over a delayed, isolated Ethernet link. It checks both endpoints lose and recover readiness and verifies fresh transfers after a complete interruption.
