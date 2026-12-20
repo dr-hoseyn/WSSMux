@@ -13,5 +13,6 @@ jobs:
       - run: cargo test --workspace --locked -- --test-threads=1
       - run: cargo build --locked
       - run: bash tests/deployment.sh
+      - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/recovery.py
       - run: SILENT=1 WSSMUX_BIN=target/debug/wssmux python3 -u tests/lab.py
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings

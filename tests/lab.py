@@ -35,7 +35,7 @@ async def echo(r, w):
         w.close()
 
 
-def start(role, legacy=False, hub="127.0.0.1:33180", backups=(), health=False, workers=2):
+def start(role, legacy=False, hub="127.0.0.1:33180", backups=(), health=False, workers=2, interval=1):
     cfg = ROOT / (role + ".toml")
     status = ROOT / (role + ".json")
     status.unlink(missing_ok=True)
@@ -51,7 +51,7 @@ def start(role, legacy=False, hub="127.0.0.1:33180", backups=(), health=False, w
     else:
         env.update(W7_CA=str(ROOT/"root.der"), W7_ALLOW=TARGET_ADDR)
         opts.update(ca=env["W7_CA"], allow=[TARGET_ADDR], backups=backups,
-                    name="test.local", health=health, interval=1, probe_timeout=1,
+                    name="test.local", health=health, interval=interval, probe_timeout=1,
                     leaf_sha256=hashlib.sha256((ROOT/"valid.der").read_bytes()).hexdigest())
     if legacy:
         return subprocess.Popen([BASE, role], env={**os.environ, **env})
