@@ -1,0 +1,56 @@
+name: Release packages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build a static Linux binary
+        env:
+          CC: musl-gcc
+          RUSTFLAGS: -C linker=musl-gcc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          target="$ARCH-unknown-linux-musl"
+          rustup target add "$target"
+          cargo build --locked --release -p wssmux --target "$target"
+      - name: Package and verify installation
+        run: |
+          mkdir package dist
+          install -m 0755 "target/$ARCH-unknown-linux-musl/release/wssmux" package/wssmux
+          cp --parents LICENSE scripts/install.sh scripts/wssmux@.service configs/{client,server}.toml package/
+          archive="wssmux-linux-$ARCH.tar.gz"
+          tar -czf "dist/$archive" -C package wssmux LICENSE scripts configs
+          (cd dist && sha256sum "$archive" > "$archive.sha256" && sha256sum -c "$archive.sha256")
+          unpacked=$(mktemp -d)
+          tar -xzf "dist/$archive" -C "$unpacked"
+          sudo sh "$unpacked/scripts/install.sh" "$unpacked/wssmux"
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "wssmux") | .version')
+          test "$(/usr/local/bin/wssmux version)" = "wssmux $version"
+          test -f /etc/systemd/system/wssmux@.service
+          test -f /etc/wssmux/client.toml
+          test -f /etc/wssmux/server.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wssmux-linux-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
