@@ -734,11 +734,11 @@ impl Stream {
     }
     /// One cancel-safe admission. Once accepted the bytes belong to the carrier.
     pub async fn admit(&self, src: &[u8]) -> Result<usize> {
-        self.admit_tagged(src).await.map(|(n, _)| n)
+        self.admit_tagged(src).await.map(|(n, _, _)| n)
     }
-    async fn admit_tagged(&self, src: &[u8]) -> Result<(usize, u64)> {
+    async fn admit_tagged(&self, src: &[u8]) -> Result<(usize, u64, bool)> {
         if src.is_empty() {
-            return Ok((0, 0));
+            return Ok((0, 0, false));
         }
         let cfg = self.core.cfg;
         loop {
@@ -806,7 +806,7 @@ impl Stream {
                     }
                     h.payloads += 1;
                     h.enqueue(self.id, &self.core);
-                    return Ok((n, serial));
+                    return Ok((n, serial, h.slots.len() == 1));
                 }
                 #[cfg(feature = "diagnostics")]
                 {
@@ -880,23 +880,25 @@ impl Stream {
     /// Release the caller's scratch space immediately after copying the
     /// last byte. The original ACK remains the completion boundary.
     pub async fn write_buffer(&self, buffer: impl AsRef<[u8]>) -> Result<()> {
-        self.write_buffer_then(buffer, || {}).await
+        self.write_buffer_solo(buffer, || {}).await
     }
 
-    /// The callback may stage one more read after admission. The writer
+    /// Stage another read only if alone at final admission. The writer
     /// still owns the only in-flight packet and must acknowledge it.
-    pub async fn write_buffer_then(
+    pub async fn write_buffer_solo(
         &self,
         buffer: impl AsRef<[u8]>,
         staged: impl FnOnce(),
     ) -> Result<()> {
         let mut src = buffer.as_ref();
         while !src.is_empty() {
-            let (n, serial) = self.admit_tagged(src).await?;
+            let (n, serial, solo) = self.admit_tagged(src).await?;
             src = &src[n..];
             if src.is_empty() {
                 drop(buffer);
-                staged();
+                if solo {
+                    staged();
+                }
                 return self
                     .wait_for(|s| s.ack.load(Ordering::Acquire) >= serial)
                     .await;

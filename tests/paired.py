@@ -11,7 +11,7 @@ def analyze(folder, output):
     rng = random.Random(134)
     writer = csv.writer(output, lineterminator="\n")
     writer.writerow(["rtt_ms", "loss_pct", "users", "trial", "variant", "batch",
-                     "MiB_each", "seconds", "Mbps", "carriers", "trial_drops"])
+                     "MiB_each", "seconds", "Mbps", "carriers", "trial_drops", "netem_seed"])
     for loss in (0, 3, 5):
         times = {"before": [], "after": []}
         users, delay, blocks, rounds = (1, 80, 2, 3) if loss else (4, 10, 64, 4)
@@ -24,6 +24,7 @@ def analyze(folder, output):
                 batches = [json.loads(x) for x in text.splitlines() if x.startswith('{"users"')]
                 carriers = re.findall(r"^carriers (\d+)", text, re.M)
                 drops = int(re.findall(r"dropped (\d+)", text)[-1])
+                seed = re.search(r"^qdisc netem .*? seed (\d+)", text, re.M)
                 assert len(batches) - 1 == len(carriers) == rounds
                 for i, batch in enumerate(batches):
                     assert len(batch["latency_ms"]) == batch["users"] == users
@@ -31,7 +32,8 @@ def analyze(folder, output):
                     assert batch["seconds"] > 0
                     writer.writerow([delay * 2, loss, users, trial, variant, i,
                                      batch["blocks"] / 2, batch["seconds"], batch["mbps"],
-                                     carriers[i-1] if i else "", drops])
+                                     carriers[i-1] if i else "", drops,
+                                     seed.group(1) if seed else ""])
                 elapsed.append(sum(b["seconds"] for b in batches[1:]))
         before, after = times.values()
         bits = 524288 * blocks * users * 8 * rounds * len(before)

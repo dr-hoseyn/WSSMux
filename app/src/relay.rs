@@ -469,7 +469,7 @@ pub(super) async fn bridge(
                 // Reuse the released grant while the writer drains this packet.
                 // Never wait on the source or admit another packet before ACK.
                 stream
-                    .write_buffer_then(b, || staged = Some(read(true)))
+                    .write_buffer_solo(b, || staged = Some(read(true)))
                     .await?;
             } else {
                 stream.write_buffer(b).await?;

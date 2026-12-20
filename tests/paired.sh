@@ -10,7 +10,14 @@ run() {
     mkdir -p "trials/$name/fixtures"
     cp -r tests "trials/$name/"
     cp -r fixtures/pki "trials/$name/fixtures/"
-    (cd "trials/$name" && sudo bash tests/speed.sh "../../pair/$tag" "$delay" "$loss" "$i" "$users" "$blocks" "$rounds") > "trials/$name.log" 2>&1 || { tail "trials/$name.log"; return 1; }
+    (
+        cd "trials/$name" || exit 1
+        sudo bash tests/speed.sh "../../pair/$tag" "$delay" "$loss" "$i" \
+            "$users" "$blocks" "$rounds"
+    ) > "trials/$name.log" 2>&1 || {
+        tail "trials/$name.log"
+        return 1
+    }
     echo "$name complete"
 }
 for i in {81..92}; do
