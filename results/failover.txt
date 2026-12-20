@@ -1,0 +1,32 @@
+RECOVERY primary 0.0085
+NEGATIVE token pin name root and reload passed
+RECOVERY data-only 0.0012
+DATA_RECOVERY_S 0.08158900699999094
+RECOVERY control-v4-v6 0.001
+CONTROL_RECOVERY_UPPER_S 0.4849474979999968
+RECOVERY control-v6-v4 0.0011
+SIMULTANEOUS_RECOVERY_UPPER_S 3.0127449240000033
+RECOVERY health 0.4685
+HEALTH_CLIENT_CPU_S 0.01 ELAPSED 3.8030370449999964
+RECOVERY cold-backup 0.0081
+qdisc netem 8001: root refcnt 2 limit 1000 delay 5ms  2ms loss 1% seed 8617262327018298166
+RECOVERY primary 0.1626
+NEGATIVE token pin name root and reload passed
+RECOVERY data-only 0.0754
+DATA_RECOVERY_S 1.1193308369999926
+RECOVERY control-v4-v6 0.1378
+CONTROL_RECOVERY_UPPER_S 2.6330443599999995
+RECOVERY control-v6-v4 0.0671
+SIMULTANEOUS_RECOVERY_UPPER_S 2.9185370269999993
+RECOVERY health 0.5608
+HEALTH_CLIENT_CPU_S 0.03 ELAPSED 13.538140067
+RECOVERY cold-backup 0.1799
+RECOVERY new-old 0.007
+RECOVERY old-new 0.0076
+RECOVERY old-old 0.0075
+CHURN old-old 500
+RECOVERY new-new 0.0075
+CHURN new-new 500
+SOAK {'allocations': None, 'attempts': {'127.0.0.1:33180': {'failed': 0, 'success': 11}}, 'carriers': 2, 'connections': 1, 'cpu_ticks': 949, 'data_fallbacks': 0, 'health': None, 'peer': '127.0.0.1:33180', 'pid': 3786, 'policy': {'improvement': 15, 'interval': 1, 'probe_timeout': 1, 'streak': 3}, 'preferred': '127.0.0.1:33180', 'received': 863468410, 'reconnects': 0, 'role': 'client', 'rss_kib': 256184, 'sent': 863468410, 'state': 'running', 'streams': 1, 'switches': 0, 'unix': 1797754330, 'wssmux': True}
+RECOVERY allocations 0.0075
+ALLOCATIONS_1000 36532

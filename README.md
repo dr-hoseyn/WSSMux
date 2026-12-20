@@ -1,0 +1,68 @@
+# WSSMux
+
+[Persian setup guide](docs/FA.md)
+
+Standalone reverse TCP over authenticated WebSocket, TLS and smux. A single Rust executable runs either endpoint. One client owns each server control generation. There is no Go process, management daemon or runtime dependency on BackPack.
+
+**Validation build.** Read [test evidence and remaining gates](docs/VALIDATION.md) before considering migration. This project is derived from [BackPack](https://github.com/dr-hoseyn/BackPack/tree/76fa9611fe4fedd8b5ce4f5575cb9008f9440ba9/experimental/wssmux) under [AGPLv3](LICENSE). See [audit](docs/AUDIT.md), [compatibility](docs/COMPATIBILITY.md), [failover](docs/FAILOVER.md) and [security](docs/SECURITY.md).
+
+## Linux setup
+
+Build with rustup, a C toolchain and the toolchain pinned in rust-toolchain.toml. The runtime needs no OpenSSL command or Python. Use the same binary on both machines.
+
+```sh
+cargo build --locked --release -p wssmux
+target/release/wssmux version
+sudo sh scripts/install.sh
+```
+
+The installer creates the service account and installs the binary, systemd template and missing configuration examples. It does not start a service. To use a supplied Linux executable instead, pass its absolute path to the script. Existing binary and unit are replaced. Preserve a known-good copy for rollback.
+
+1. Choose a DNS identity in the server certificate SAN, such as tunnel.example.org. On the server, install a PEM certificate chain (leaf first) at /etc/wssmux/fullchain.pem and its private key at /etc/wssmux/private.key. On the client, install the issuing CA at /etc/wssmux/ca.pem. Use a securely provisioned CA or a public CA bundle. Never deploy fixtures/pki.
+2. Generate one high-entropy token on a trusted host with `(umask 077 && openssl rand -hex 32 > token)`. Transfer the identical file privately to both machines. On each, use `sudo install -o wssmux -g wssmux -m 0400 token /etc/wssmux/token`. Apply the same owner and mode to the server private key. Certificates must be readable by the service. Keep the configuration and trust store under administrator control.
+3. Edit [server.toml](configs/server.toml) on the ingress machine and [client.toml](configs/client.toml) near the backend. Replace all example addresses and names. The example listens on TCP 8443 for WSS and exposes TCP 8080 only on server loopback. Traffic exits at client loopback TCP 9000. The backend must already be listening. Only open the intended ports in the host firewall. For IPv6, configure a listener or forwarding path that actually reaches the same server. An IPv4 wildcard alone cannot receive IPv6.
+4. Start the server first, then the client. On each host set ROLE to the appropriate value.
+
+```sh
+ROLE=server
+sudo -u wssmux wssmux check --config /etc/wssmux/$ROLE.toml
+sudo systemctl enable --now wssmux@$ROLE
+sudo -u wssmux wssmux status --config /etc/wssmux/$ROLE.toml
+sudo journalctl -u wssmux@$ROLE -n 30
+```
+
+On the client, `sudo -u wssmux wssmux probe --config /etc/wssmux/client.toml` tests an authenticated upgrade. Test the actual backend through the server mapping too. For a foreground process, run `wssmux client --config client.toml` or `wssmux server --config server.toml` with writable status directories, or omit status_file. Relative paths resolve from the working directory. Running a second client can displace the first.
+
+## Configuration reference
+
+Unknown keys fail validation. Times are seconds. Server map entries use listener=target. The client must allow the exact target string. A target can be a local port, host:port, [IPv6]:port or up to 32 ordered alternatives joined with |. Only enable proxy on the server when the backend expects PROXY v2.
+
+|Key|Default and meaning|
+|---|---|
+|role, hub, token_file|Required role, literal IP:port and shared secret file|
+|cert, key, map|Required server chain, key and 1 to 256 reverse TCP rules|
+|ca, name, allow|Client trust roots, TLS name (defaults to primary IP) and required exact targets|
+|leaf_sha256|Optional client leaf DER SHA-256, 64 hex digits, in addition to CA and name|
+|tls, version|Strings both / 12 / 13 and auto / 1 / 2|
+|sessions, pool, per, limit|4 carriers, floor 1, 4096 streams per carrier on server, 4096 concurrent users. Match limits at both ends.|
+|workers, frame, receive, stream|2 Tokio workers, 32768 configured frame, 32 MiB receive, 16 MiB stream windows in bytes|
+|dial, half|10 total dial budget, 0 disables the half-close idle limit|
+|backups, health|Empty list and false. See [policy](docs/FAILOVER.md).|
+|log, status_file|Lifecycle events on by default. Optional private JSON file refreshed each second. Use a separate path per process.|
+
+The status command reads the last snapshot. Check state, timestamp and PID for staleness. Linux CPU ticks are cumulative user plus system, memory is RSS in KiB. Traffic counts successful relay writes in each direction and excludes framing. Optional GNU build `--features profile-alloc` enables allocation counters. SIGINT and SIGTERM close admissions and allow up to five seconds for draining before cancellation and task cleanup.
+
+Only interval, probe_timeout, improvement and streak can reload via SIGHUP or `systemctl reload wssmux@client`. Check the reload event and reported policy. Unsupported changes reject the whole update. Credential file contents, listener changes, health enablement and all other settings require validated restart. Keep the previous configuration, key pair and binary together for rollback. Restart interrupts streams.
+
+## Development
+
+```sh
+sh fixtures/generate.sh
+cargo fmt --all -- --check
+cargo test --locked --workspace -- --test-threads=1
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo build --locked --release -p wssmux
+python3 tests/lab.py
+```
+
+Use a dedicated Linux runner. Test certificates are short-lived. The optional [Lab workflow](.github/workflows/lab.yml) fetches only a pinned stock Rust workspace for comparison. [Original benchmark notes](BENCHMARKS.md), patches and CSVs are archived evidence. Paths and Go commands in those notes refer to the upstream lab.
