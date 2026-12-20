@@ -60,8 +60,11 @@ Unknown keys fail validation. Times are seconds. Server map entries use listener
 |sessions, pool, per, limit|4 carriers, floor 1, 4096 streams per carrier on server, 4096 concurrent users. Match limits at both ends.|
 |workers, frame, receive, stream|2 Tokio workers, 32768 configured frame, 32 MiB receive, 16 MiB stream windows in bytes|
 |dial, half|10 total dial budget, 0 disables the half-close idle limit|
+|primary_first|Client only. False by default. True starts each control reconnect at the configured hub.|
 |backups, health|Empty list and false. See [policy](docs/FAILOVER.md).|
 |log, status_file|Lifecycle events on by default. Optional private JSON file refreshed each second. Use a separate path per process.|
+
+Mapped connections hold an effective user slot until the relay finishes, including while half-closed. At most 128 admitted connections across all mappings can wait for a carrier, within the effective user limit. Route setup has a 12-second deadline, followed by up to 3 seconds for the forwarding prelude. The status snapshot reports capacity refusals in `capacity_rejected` (also `rejected_users`), excess waiters in `queue_full`, and expired waits in `control_timeout` or `data_timeout`. A prelude that may have delivered bytes is never replayed.
 
 For high RTT or packet loss, see the [WAN settings and reproducible comparison](docs/WAN.md). See also [download rates with automatic carrier growth](docs/SPEED.md). The early response window requires smux v2. Auto negotiation still prefers v1.
 
