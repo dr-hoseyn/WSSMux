@@ -1,0 +1,88 @@
+# Download throughput
+
+[Release pair](https://github.com/dr-hoseyn/WSSMux/actions/runs/50663486856)
+compares the previous PR revision 6dda748 with abba7e3. These runs predate the separate descriptor admission guard. See [measurements](../results/speed.csv).
+
+## Changes
+
+- At the default secure frame setting, the relay now reads up to 32,752
+  bytes or four times that amount. Four full smux payloads plus their headers
+  and the WebSocket header fit the existing 128 KiB write buffer. A full
+  128 KiB application read previously created a fifth 64-byte payload.
+- When a fragmented smux payload has at least 16 KiB left, the reader can
+  fill its destination directly. Short tails retain read-ahead. Interleaved
+  WebSocket control frames are handled separately.
+- When an active carrier took at least 80 ms to complete TLS and
+  authenticated WebSocket admission, a burst can request more than one
+  spare while the first request is outstanding. This time includes local
+  scheduling and peer delays. It is a heuristic, not an RTT measurement.
+  Faster setups continue requesting one spare at a time. The initial burst
+  targets up to four carriers including those already connected. Peers must negotiate
+  heartbeat and idle retirement. The existing session ceiling, retry cooldown
+  and later expansion policy still apply. The opening users stay on their
+  original carriers. Subsequent requests can use the spares. A burst can
+  now cost more parallel handshakes, sockets and memory.
+
+## Method
+
+One Linux VPS ran both endpoints in an isolated network namespace per trial
+with CUBIC, smux v2, two workers per endpoint, client pool 1, session limit
+4 and the default frame setting. No BBR or host network changes. Each batch
+opens fresh application connections, downloads in parallel, verifies every
+byte and checks EOF. The rate is total verified application bits divided
+by summed wall time of measured batches, in decimal Mbps. Each batch
+ends when its slowest user finishes. The rate includes setup of application
+streams and excludes the initial 512 KiB per user warm-up and 1.5 s pause.
+The CSV retains these warm-ups as batch 0. Carrier counts are periodic
+status snapshots. The last column repeats the whole trial's netem drops,
+including setup and warm-up. N is the number of measured batches per build.
+
+| Added RTT ms | Target loss each way | Users | MiB each | N | Before Mbps | After Mbps | Change |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 0% | 1 | 32 | 16 | 1081.652 | 1050.898 | -2.8% |
+| 0 | 0% | 4 | 32 | 16 | 2255.940 | 2300.553 | +2.0% |
+| 20 | 0% | 1 | 32 | 16 | 580.419 | 587.785 | +1.3% |
+| 20 | 0% | 4 | 32 | 16 | 618.586 | 560.982 | -9.3% |
+| 160 | 0% | 1 | 1 | 9 | 17.487 | 16.911 | -3.3% |
+| 160 | 0% | 1 | 16 | 16 | 112.810 | 114.203 | +1.2% |
+| 160 | 0% | 4 | 1 | 9 | 26.194 | 43.164 | +64.8% |
+| 160 | 1% | 1 | 1 | 27 | 1.623 | 1.667 | +2.7% |
+| 160 | 1% | 4 | 1 | 9 | 2.812 | 4.412 | +56.9% |
+| 160 | 3% | 1 | 1 | 27 | 0.612 | 0.576 | -5.8% |
+| 160 | 3% | 4 | 1 | 9 | 1.397 | 2.020 | +44.7% |
+| 160 | 5% | 1 | 1 | 27 | 0.408 | 0.392 | -3.8% |
+| 160 | 5% | 4 | 1 | 9 | 0.885 | 1.424 | +60.9% |
+
+Four-user throughput rose at 160 ms across the tested loss settings.
+For four users the new snapshots showed four carriers in all 36 measured
+160 ms batches. The earlier build grew from two to four. This benefits
+subsequent batches. The first burst cannot migrate once streams are open.
+Single-user transfers at 3% and 5% loss slowed by 5.8% and 3.8%.
+
+The [initial experiment](../results/speed-initial.csv) used 7835c08 without
+the setup-time condition. At 20 ms with four users its aggregate rate fell
+30.9% relative to its paired baseline. The repeat with the condition
+still measured a 9.3% decline. Baselines varied between runs, so these
+measurements do not isolate the effect of the condition.
+
+## Reproduce
+
+Use the [WAN lab prerequisites](WAN.md#reproduce). The arguments are the
+executable, one-way delay in milliseconds, loss percentage, seed, users,
+512 KiB blocks per user and measured batches. For example, run each build with
+
+```sh
+sudo bash tests/speed.sh /path/to/binary 10 0 43 4 64 4
+sudo bash tests/speed.sh /path/to/binary 80 3 43 4 2 3
+```
+
+Zero delay and zero loss use plain loopback. Shaped trials set MTU 1500
+and disable segmentation and receive offload on the private loopback.
+Only the hub port gets delay and loss. For 0 and 20 ms RTT the lab used
+seeds 43–46 with the two versions alternating first place. For 160 ms
+and 1 MiB it used seeds 43–45, with 51–56 added for single-user loss
+trials. The 16 MiB test used seeds 47–50. The 160 ms trials ran in
+parallel, with independent fixture directories. Initial baseline runs
+started first. Runs shared a host, and TCP timing and observed drops
+varied even with the same seed. These are short transfer benchmarks,
+not a real Iran–Germany route or an upload test.

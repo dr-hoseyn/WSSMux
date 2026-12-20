@@ -43,6 +43,11 @@ On the client, `sudo -u wssmux wssmux probe --config /etc/wssmux/client.toml` te
 
 ## Configuration reference
 
+The service template sets LimitNOFILE to 262144. On Linux, admission
+reserves descriptors for control, carriers and listeners. See
+[descriptor limits and diagnostics](docs/DESCRIPTORS.md) before increasing
+the user limit.
+
 Unknown keys fail validation. Times are seconds. Server map entries use listener=target. The client must allow the exact target string. A target can be a local port, host:port, [IPv6]:port or up to 32 ordered alternatives joined with |. Only enable proxy on the server when the backend expects PROXY v2.
 
 |Key|Default and meaning|
@@ -58,7 +63,7 @@ Unknown keys fail validation. Times are seconds. Server map entries use listener
 |backups, health|Empty list and false. See [policy](docs/FAILOVER.md).|
 |log, status_file|Lifecycle events on by default. Optional private JSON file refreshed each second. Use a separate path per process.|
 
-For high RTT or packet loss, see the [WAN settings and reproducible comparison](docs/WAN.md). The early response window requires smux v2. Auto negotiation still prefers v1.
+For high RTT or packet loss, see the [WAN settings and reproducible comparison](docs/WAN.md). See also [download rates with automatic carrier growth](docs/SPEED.md). The early response window requires smux v2. Auto negotiation still prefers v1.
 
 For small hosts, workers=1 runs the service on one Tokio thread. The two-worker default kept memory and tail latency lower at 10,000 streams in the [worker comparison](docs/PERFORMANCE.md). The default connection limit is 4096. The stress lab sets limit=16384, per=1024 and sessions=16 at both ends.
 

@@ -12,6 +12,12 @@ Independent carriers allow other users to make progress while TCP repairs
 a loss on one carrier. A single stream stays on its original carrier.
 Keep the smaller floor if traffic is mostly sequential.
 
+The [throughput comparison](SPEED.md) starts with one ready carrier and
+allows up to four. When a data handshake takes at least 80 ms, the server can
+request several spares during a burst while its first request is outstanding. Keep `pool = 1` for this
+on-demand behavior. A larger floor also gives the first burst more
+carriers to choose from.
+
 ## What changes
 
 A secure v2 opener using the negotiated data heartbeat can send a 16-byte
