@@ -197,7 +197,8 @@ impl Pool {
                             // warm another for subsequent users without making
                             // this one wait for a handshake. Only peers with
                             // idle retirement may grow speculatively.
-                            if can_spread && load != 0 && entry.can_expand && !(paired && load == 1) {
+                            if can_spread && load != 0 && entry.can_expand && !(paired && load == 1)
+                            {
                                 let now = Instant::now();
                                 if warm_retry.is_none_or(|due| now >= due)
                                     && epoch.capacity.available_permits() != 0
