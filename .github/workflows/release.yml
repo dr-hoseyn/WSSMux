@@ -50,7 +50,7 @@ jobs:
           test -f /etc/systemd/system/wssmux@.service
           sudo test -f /etc/wssmux/client.toml
           sudo test -f /etc/wssmux/server.toml
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: wssmux-linux-${{ matrix.arch }}
           path: dist/
