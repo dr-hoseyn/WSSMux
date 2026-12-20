@@ -388,6 +388,7 @@ async fn forward(
                 });
                 if let Some((_, lane)) = &side {
                     stripe::prefix(&st, lane).await?;
+                    app.metrics.striped.fetch_add(1, Relaxed);
                 }
                 // Never replay an uncertain target or user bytes.
                 let early =

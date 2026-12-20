@@ -5,17 +5,20 @@ use tokio::sync::{OwnedSemaphorePermit, oneshot};
 
 type Key = [u8; 16];
 type Lane = (Stream, OwnedSemaphorePermit, u8);
-type Waiters = HashMap<Key, oneshot::Sender<Lane>>;
+type Waiters = HashMap<Key, Option<oneshot::Sender<Lane>>>;
 
 // Shared only by authenticated carriers of one control generation.
 #[derive(Default)]
 pub(super) struct Pairs(Mutex<Waiters>);
 
-struct Pending<'a>(&'a Pairs, Key);
+struct Pending<'a> {
+    pairs: &'a Pairs,
+    key: Key,
+}
 
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
-        self.0.0.lock().unwrap().remove(&self.1);
+        self.pairs.0.lock().unwrap().remove(&self.key);
     }
 }
 
@@ -59,18 +62,18 @@ pub(super) async fn serve(
     let key: Key = header[1..].try_into()?;
     let rx = {
         let mut map = pairs.0.lock().unwrap();
-        if let Some(tx) = map.remove(&key) {
+        if let Some(slot) = map.get_mut(&key) {
+            let tx = slot.take().ok_or("stripe already joined")?;
             return tx
                 .send((stream, permit, role))
                 .map_err(|_| "stripe expired".into());
         }
         let (tx, rx) = oneshot::channel();
-        map.insert(key, tx);
+        map.insert(key, Some(tx));
         rx
     };
-    let pending = Pending(pairs, key);
+    let _pending = Pending { pairs, key };
     let (other, _other_permit, other_role) = timeout(limit, rx).await??;
-    drop(pending);
     if role == other_role {
         return Err("duplicate stripe lane".into());
     }
