@@ -31,14 +31,13 @@ pub async fn channel(
     demand: mpsc::Sender<()>,
 ) -> Result<()> {
     let server = matches!(peer, Peer::Client { .. });
-    let (interval, bound) = peer.timing(false);
+    let (interval, bound) = peer.timing(true);
     let (mut read, mut writer) = socket.split();
     let (tx, mut rx) = mpsc::channel(16);
     let watch = async {
         let mut buf = [0; 1024];
-        let mut gap = Duration::from_secs(bound);
+        let gap = Duration::from_secs(bound);
         let mut last = tokio::time::Instant::now();
-        let mut gaps = std::collections::VecDeque::with_capacity(4);
         loop {
             let mut deadline = scope(session.token(), bound);
             let mut size = 0;
@@ -64,18 +63,6 @@ pub async fn channel(
                 size += part.len;
                 if part.message_end {
                     break;
-                }
-            }
-            if !server && bound == 30 {
-                if gaps.len() == 4 {
-                    gaps.pop_front();
-                }
-                gaps.push_back(last.elapsed());
-                if gaps.len() >= 3 {
-                    gap = (*gaps.iter().max().unwrap() * 3)
-                        .clamp(Duration::from_secs(15), Duration::from_secs(30))
-                } else if gaps.len() == 1 && last.elapsed() < Duration::from_millis(700) {
-                    gap = Duration::from_secs(15)
                 }
             }
             last = tokio::time::Instant::now();

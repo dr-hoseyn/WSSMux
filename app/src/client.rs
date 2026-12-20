@@ -2,7 +2,12 @@ use super::*;
 use ring::rand::{SecureRandom, SystemRandom};
 // Keep each data dial within a single deadline, reserving time for later
 // routes even when the first IP silently drops packets (BackPack #325).
-pub async fn dial(app: &App, path: &str, stop: Stop, first: usize) -> Result<(ws::Upgraded, usize)> {
+pub async fn dial(
+    app: &App,
+    path: &str,
+    stop: Stop,
+    first: usize,
+) -> Result<(ws::Upgraded, usize)> {
     let hubs = &app.cfg.hubs;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(app.cfg.dial);
     for offset in 0..hubs.len() {
@@ -20,7 +25,12 @@ pub async fn dial(app: &App, path: &str, stop: Stop, first: usize) -> Result<(ws
     Err("no available WSSMux route".into())
 }
 
-async fn dial_peer(app: &App, path: &str, stop: Stop, hub: std::net::SocketAddr) -> Result<ws::Upgraded> {
+async fn dial_peer(
+    app: &App,
+    path: &str,
+    stop: Stop,
+    hub: std::net::SocketAddr,
+) -> Result<ws::Upgraded> {
     let mut ctx = scope(stop, app.cfg.dial);
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
