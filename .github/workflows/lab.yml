@@ -1,0 +1,32 @@
+name: Lab
+on: [workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh fixtures/generate.sh
+      - run: cargo build --locked --release -p wssmux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wssmux-linux-x86_64
+          path: target/release/wssmux
+      - run: python3 -u tests/lab.py
+        id: faults
+        continue-on-error: true
+      - uses: actions/checkout@v4
+        with:
+          repository: dr-hoseyn/BackPack
+          ref: 76fa9611fe4fedd8b5ce4f5575cb9008f9440ba9
+          path: stock
+          sparse-checkout: experimental/wssmux
+          persist-credentials: false
+      - run: cargo build --manifest-path stock/experimental/wssmux/Cargo.toml --release -p wssmux --locked
+      - run: |
+          ulimit -n 65536
+          BASELINE=stock/experimental/wssmux/target/release/wssmux python3 -u tests/lab.py
+      - if: steps.faults.outcome == 'failure'
+        run: exit 1
