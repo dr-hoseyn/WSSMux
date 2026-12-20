@@ -18,6 +18,8 @@ target/release/wssmux version
 sudo sh scripts/install.sh
 ```
 
+To prepare local release archives, run `python3 -B tests/package.py` in a Git checkout. Build and test the static musl executable from the same clean revision, then run `python3 scripts/package.py x86_64 target/x86_64-unknown-linux-musl/release/wssmux dist` (substitute `aarch64` for ARM64). Use a fresh directory per revision and package architectures sequentially. The script checks ELF layout and package consistency. It cannot prove which sources produced a supplied executable. Verify all manifests after any interruption because the individual files are replaced separately.
+
 The installer creates the service account and installs the binary, systemd template and missing configuration examples. It does not start a service. To use a supplied Linux executable instead, pass its absolute path to the script. The installer stages both files before replacing the binary and unit with individual renames. A failure between renames or during daemon reload requires checking both files before restart. Preserve a known-good copy for rollback.
 
 1. Choose a DNS identity in the server certificate SAN, such as tunnel.example.org. On the server, install a PEM certificate chain (leaf first) at /etc/wssmux/fullchain.pem and its private key at /etc/wssmux/private.key. On the client, install the issuing CA at /etc/wssmux/ca.pem. Use a securely provisioned CA or a public CA bundle. Never deploy fixtures/pki.

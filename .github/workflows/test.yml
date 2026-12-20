@@ -8,6 +8,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+      - run: python3 -B tests/package.py
       - run: cargo fmt --all -- --check
       - run: sh fixtures/generate.sh
       - run: cargo test --workspace --locked -- --test-threads=1
