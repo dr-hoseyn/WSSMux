@@ -18,7 +18,28 @@ pub async fn dial(
         let budget = deadline.saturating_duration_since(tokio::time::Instant::now())
             / (hubs.len() - offset) as u32;
         let attempt = dial_peer(app, path, stop.clone(), hubs[index]);
-        if let Ok(Ok(up)) = timeout(budget, attempt).await {
+        let result = timeout(budget, attempt).await;
+        if !stop.requested() {
+            let mut routes = app.metrics.routes.lock().unwrap();
+            let counts = routes.entry(hubs[index]).or_default();
+            if matches!(result, Ok(Ok(_))) {
+                counts.success += 1;
+            } else {
+                counts.failed += 1;
+            }
+        }
+        if let Ok(Ok(up)) = result {
+            if path.starts_with("/tunnel") && index != first {
+                app.metrics
+                    .data_fallbacks
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if app.cfg.log {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({"event":"data_fallback","addr":hubs[index]})
+                    );
+                }
+            }
             return Ok((up, index));
         }
     }
@@ -40,7 +61,19 @@ pub(super) async fn dial_peer(
     let link = match &app.cfg.security {
         Security::Dial(tls) => {
             let name = app.cfg.name.clone().try_into()?;
-            ws::Link::secure(tls.connect(tcp, name, &mut ctx).await?, true)?
+            let tls = tls.connect(tcp, name, &mut ctx).await?;
+            // Optional pin is additive to full chain and identity validation.
+            if let Some(pin) = app.cfg.pin {
+                let leaf = tls
+                    .state()
+                    .peer_certificates()
+                    .and_then(|chain| chain.first())
+                    .ok_or("missing TLS leaf")?;
+                if ring::digest::digest(&ring::digest::SHA256, leaf.as_ref()).as_ref() != pin {
+                    return Err("server certificate pin mismatch".into());
+                }
+            }
+            ws::Link::secure(tls, true)?
         }
         _ => unreachable!(),
     };

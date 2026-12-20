@@ -6,8 +6,15 @@ use std::{
     sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
 };
 
+#[derive(Default, serde::Serialize)]
+pub struct Attempts {
+    pub success: u64,
+    pub failed: u64,
+}
 #[derive(Default)]
 pub struct Metrics {
+    pub routes: Mutex<std::collections::BTreeMap<SocketAddr, Attempts>>,
+    pub data_fallbacks: AtomicU64,
     pub sent: AtomicU64,
     pub received: AtomicU64,
     pub preferred: AtomicUsize,
@@ -64,9 +71,10 @@ impl Metrics {
         json!({"wssmux":true,"state":state,"pid":std::process::id(),"role":app.cfg.role,
           "unix":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
           "peer":*self.peer.lock().unwrap(),"preferred":app.cfg.hubs[self.preferred.load(Relaxed)],
-          "cpu_ticks":cpu,"rss_kib":rss,"carriers":carriers,"streams":streams,
+          "policy":*app.cfg.policy.lock().unwrap(),"cpu_ticks":cpu,"rss_kib":rss,"carriers":carriers,"streams":streams,
           "connections":app.cfg.max-app.users.available_permits(),"sent":self.sent.load(Relaxed),
           "received":self.received.load(Relaxed),"reconnects":self.established.load(Relaxed).saturating_sub(1),
+          "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),
           "switches":self.switches.load(Relaxed),"health":*self.health.lock().unwrap()})
     }
 }
@@ -91,20 +99,38 @@ fn publish(app: &App, state: &str) -> Result<()> {
     }
     Ok(())
 }
-async fn signal() -> Result<()> {
+async fn signal(_app: &App, _path: &str, _file: &settings::File) -> Result<()> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         let mut term = signal(SignalKind::terminate())?;
-        if let Side::Second(result) = either(term.recv(), tokio::signal::ctrl_c()).await {
-            result?
+        let mut hup = signal(SignalKind::hangup())?;
+        loop {
+            match either(term.recv(), either(tokio::signal::ctrl_c(), hup.recv())).await {
+                Side::First(_) => break,
+                Side::Second(Side::First(r)) => {
+                    r?;
+                    break;
+                }
+                Side::Second(Side::Second(None)) => break,
+                Side::Second(Side::Second(Some(_))) => {
+                    let accepted = match _file.reload(_path) {
+                        Ok(policy) => {
+                            *_app.cfg.policy.lock().unwrap() = policy;
+                            true
+                        }
+                        Err(_) => false,
+                    };
+                    eprintln!("{}", json!({"event":"reload","accepted":accepted}));
+                }
+            }
         }
     }
     #[cfg(not(unix))]
     tokio::signal::ctrl_c().await?;
     Ok(())
 }
-pub async fn serve(app: Arc<App>) -> Result<()> {
+pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<()> {
     publish(&app, "starting")?;
     let monitor = async {
         loop {
@@ -115,7 +141,7 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
         }
     };
     let mut service = pin!(run(app.clone()));
-    let result = match either(&mut service, either(signal(), monitor)).await {
+    let result = match either(&mut service, either(signal(&app, path, file), monitor)).await {
         Side::First(r) => r,
         Side::Second(event) => {
             app.users.close();

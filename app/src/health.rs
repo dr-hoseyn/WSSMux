@@ -99,14 +99,20 @@ pub async fn monitor(app: &Arc<App>, stop: Stop) {
     }
     let mut history: Vec<_> = cfg.hubs.iter().map(|_| History::default()).collect();
     let mut choice = Choice::default();
+    let mut policy = *cfg.policy.lock().unwrap();
     loop {
+        let updated = *cfg.policy.lock().unwrap();
+        if policy != updated {
+            choice = Choice::default();
+            policy = updated;
+        }
         let mut probes = JoinSet::new();
         for (i, &addr) in cfg.hubs.iter().enumerate() {
             let (app, stop) = (app.clone(), stop.clone());
             probes.spawn(async move {
                 let start = tokio::time::Instant::now();
                 let result = timeout(
-                    Duration::from_secs(app.cfg.probe_timeout),
+                    Duration::from_secs(policy.probe_timeout),
                     client::dial_peer(&app, "/probe", stop, addr),
                 )
                 .await;
@@ -128,7 +134,7 @@ pub async fn monitor(app: &Arc<App>, stop: Stop) {
             .map(|(h, t)| h.record(t))
             .collect();
         let current = app.metrics.preferred.load(Relaxed);
-        let next = choice.choose(&scores, current, cfg.improvement, cfg.streak);
+        let next = choice.choose(&scores, current, policy.improvement, policy.streak);
         prefer(app, next, "health");
         *app.metrics.health.lock().unwrap() = json!(
             cfg.hubs
@@ -137,7 +143,7 @@ pub async fn monitor(app: &Arc<App>, stop: Stop) {
                 .map(|(ip, s)| json!({"addr":ip,"sample":s}))
                 .collect::<Vec<_>>()
         );
-        sleep(Duration::from_secs(cfg.interval)).await;
+        sleep(Duration::from_secs(policy.interval)).await;
     }
 }
 

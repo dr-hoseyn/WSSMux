@@ -6,7 +6,7 @@ use rustls::{
 use std::{fs, net::SocketAddr};
 use wssmux_transport::tls::{Client, Server, Versions};
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct File {
     pub role: String,
@@ -18,6 +18,7 @@ pub struct File {
     cert: Option<String>,
     key: Option<String>,
     ca: Option<String>,
+    leaf_sha256: Option<String>,
     tls: Option<String>,
     version: Option<String>,
     sessions: Option<usize>,
@@ -44,6 +45,47 @@ pub struct File {
     log: Option<bool>,
 }
 
+#[derive(Clone, Copy, PartialEq, serde::Serialize)]
+pub struct Policy {
+    pub interval: u64,
+    pub probe_timeout: u64,
+    pub improvement: u32,
+    pub streak: usize,
+}
+impl File {
+    pub fn policy(&self) -> Result<Policy> {
+        let interval = self.interval.unwrap_or(5);
+        let probe_timeout = self.probe_timeout.unwrap_or(3);
+        let improvement = self.improvement.unwrap_or(15);
+        let streak = self.streak.unwrap_or(3);
+        if !(1..=3600).contains(&interval)
+            || !(1..=60).contains(&probe_timeout)
+            || !(1..=99).contains(&improvement)
+            || !(1..=100).contains(&streak)
+        {
+            return Err("invalid health policy".into());
+        }
+        Ok(Policy {
+            interval,
+            probe_timeout,
+            improvement,
+            streak,
+        })
+    }
+    #[cfg(unix)]
+    pub fn reload(&self, path: &str) -> Result<Policy> {
+        let mut next = read(path)?;
+        let policy = next.policy()?;
+        next.interval = self.interval;
+        next.probe_timeout = self.probe_timeout;
+        next.improvement = self.improvement;
+        next.streak = self.streak;
+        if &next != self {
+            return Err("restart required for other settings".into());
+        }
+        Ok(policy)
+    }
+}
 pub fn read(path: &str) -> Result<File> {
     let source = fs::read_to_string(path)?;
     if source.len() > 1048576 {
@@ -109,15 +151,13 @@ pub struct Config {
     pub hub: SocketAddr,
     pub role: String,
     pub health: bool,
-    pub interval: u64,
-    pub probe_timeout: u64,
-    pub improvement: u32,
-    pub streak: usize,
+    pub policy: Mutex<Policy>,
     pub status_file: Option<String>,
     pub log: bool,
     pub name: String,
     pub token: String,
     pub security: Security,
+    pub pin: Option<[u8; 32]>,
     pub hubs: Vec<SocketAddr>,
     pub opts: ws::Options,
     pub maps: Vec<(SocketAddr, String)>,
@@ -136,6 +176,7 @@ pub struct Config {
 }
 impl Config {
     pub fn parse(f: File) -> Result<Self> {
+        let policy = Mutex::new(f.policy()?);
         let role = f.role;
         if !matches!(role.as_str(), "server" | "client") {
             return Err("expected server or client role".into());
@@ -158,6 +199,7 @@ impl Config {
                 || health
                 || !f.allow.is_empty()
                 || f.ca.is_some()
+                || f.leaf_sha256.is_some()
                 || f.name.is_some())
         {
             return Err("client-only option on server".into());
@@ -169,6 +211,7 @@ impl Config {
         }
         let name = f.name.unwrap_or_else(|| hub.ip().to_string());
         rustls::pki_types::ServerName::try_from(name.clone())?;
+        let pin = f.leaf_sha256.as_deref().map(parse_pin).transpose()?;
         let token =
             String::from_utf8(secret(&f.token_file)?).map_err(|_| "invalid token encoding")?;
         let token = token.trim_end_matches(['\r', '\n']).to_string();
@@ -267,18 +310,8 @@ impl Config {
         };
         let dial = f.dial.unwrap_or(10);
         let half = f.half.unwrap_or(0);
-        let interval = f.interval.unwrap_or(5);
-        let probe_timeout = f.probe_timeout.unwrap_or(3);
-        let improvement = f.improvement.unwrap_or(15);
-        let streak = f.streak.unwrap_or(3);
-        if !(1..=86400).contains(&dial)
-            || half > 86400
-            || !(1..=3600).contains(&interval)
-            || !(1..=60).contains(&probe_timeout)
-            || !(1..=99).contains(&improvement)
-            || !(1..=100).contains(&streak)
-        {
-            return Err("invalid timeout or health threshold".into());
+        if !(1..=86400).contains(&dial) || half > 86400 {
+            return Err("invalid dial or half-close timeout".into());
         }
         if let Some(ref path) = f.status_file
             && !path.ends_with(".json")
@@ -290,14 +323,12 @@ impl Config {
             hub,
             name,
             health,
-            interval,
-            probe_timeout,
-            improvement,
-            streak,
+            policy,
             status_file: f.status_file,
             log: f.log.unwrap_or(true),
             token,
             security,
+            pin,
             hubs,
             opts,
             maps,
@@ -315,6 +346,17 @@ impl Config {
             workers,
         })
     }
+}
+
+fn parse_pin(s: &str) -> Result<[u8; 32]> {
+    if s.len() != 64 || !s.is_ascii() {
+        return Err("leaf_sha256 must be 64 hex digits".into());
+    }
+    let mut pin = [0; 32];
+    for (i, b) in pin.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)?;
+    }
+    Ok(pin)
 }
 
 fn addresses(primary: SocketAddr, backups: &str) -> Result<Vec<SocketAddr>> {
@@ -345,6 +387,15 @@ fn addresses(primary: SocketAddr, backups: &str) -> Result<Vec<SocketAddr>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reject_invalid_inputs() {
+        assert_eq!(parse_pin(&"aa".repeat(32)).unwrap(), [170; 32]);
+        assert!(parse_pin(&"zz".repeat(32)).is_err());
+        assert!(!valid_target("example.org:0"));
+        assert!(!valid_target("udp://127.0.0.1:53"));
+        assert!(!valid_target("localhost:80|"));
+        assert!(valid_target("localhost:80|[::1]:80"));
+    }
     #[test]
     fn backup_order_ports_and_validation() {
         let hub = "192.0.2.1:443".parse().unwrap();

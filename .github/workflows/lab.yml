@@ -27,6 +27,6 @@ jobs:
       - run: cargo build --manifest-path stock/experimental/wssmux/Cargo.toml --release -p wssmux --locked
       - run: |
           ulimit -n 65536
-          BASELINE=stock/experimental/wssmux/target/release/wssmux python3 -u tests/lab.py
+          LEVELS=1,100,1024,10000 SOAK=120 BASELINE=stock/experimental/wssmux/target/release/wssmux python3 -u tests/lab.py
       - if: steps.faults.outcome == 'failure'
         run: exit 1

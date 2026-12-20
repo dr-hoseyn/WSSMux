@@ -133,7 +133,7 @@ fn main() -> Result<()> {
         println!("{data}");
         return Ok(());
     }
-    let cfg = Config::parse(f)?;
+    let cfg = Config::parse(f.clone())?;
     if cmd == "check" {
         println!("valid {}", cfg.role);
         return Ok(());
@@ -159,6 +159,6 @@ fn main() -> Result<()> {
             println!("verified {}", app.cfg.hubs[index]);
             return Ok(());
         }
-        ops::serve(app).await
+        ops::serve(app, path, &f).await
     })
 }

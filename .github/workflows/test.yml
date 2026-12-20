@@ -8,7 +8,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - run: cargo fmt --all -- --check
       - run: sh fixtures/generate.sh
       - run: cargo test --workspace --locked -- --test-threads=1
       - run: cargo build --locked
+      - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/lab.py
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings

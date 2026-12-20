@@ -1,6 +1,7 @@
 """Linux loopback lab. Use only in an isolated CI runner."""
 import asyncio as a
-import contextlib
+import signal
+import hashlib
 import json
 import os
 import secrets
@@ -10,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-BIN = "target/release/wssmux"
+BIN = os.getenv("WSSMUX_BIN", "target/release/wssmux")
 BASE = os.getenv("BASELINE")
 ROOT = Path("fixtures/pki")
 NOW = time.monotonic
@@ -49,7 +50,8 @@ def start(role, legacy=False, hub="127.0.0.1:33180", backups=(), health=False):
     else:
         env.update(W7_CA=str(ROOT/"root.der"), W7_ALLOW=TARGET_ADDR)
         opts.update(ca=env["W7_CA"], allow=[TARGET_ADDR], backups=backups,
-                    name="test.local", health=health, interval=1, probe_timeout=1)
+                    name="test.local", health=health, interval=1, probe_timeout=1,
+                    leaf_sha256=hashlib.sha256((ROOT/"valid.der").read_bytes()).hexdigest())
     if legacy:
         return subprocess.Popen([BASE, role], env={**os.environ, **env})
     cfg.write_text("".join(f"{k} = {json.dumps(v)}\n" for k, v in opts.items()))
@@ -136,6 +138,33 @@ def status():
     return json.loads((ROOT/"client.json").read_text())
 
 
+async def rejection_tests(client):
+    path = ROOT/"client.toml"
+    original = path.read_text()
+    bad = ROOT/"bad-token"
+    bad.write_text(secrets.token_hex(32))
+    bad.chmod(0o600)
+    pin = hashlib.sha256((ROOT/"valid.der").read_bytes()).hexdigest()
+    for before, after in [(str(KEY), str(bad)), (pin, "00"*32),
+                          ("test.local","wrong.local"), ("root.der","wrong.der")]:
+        cfg = ROOT/"negative.toml"
+        assert before in original
+        cfg.write_text(original.replace(before,after))
+        probe = await a.create_subprocess_exec(BIN,"probe","--config",str(cfg),
+            stdout=a.subprocess.PIPE,stderr=a.subprocess.PIPE)
+        out,err = await probe.communicate()
+        assert probe.returncode and TOKEN.encode() not in out+err
+    path.write_text(original + "streak = 4\n")
+    client.send_signal(signal.SIGHUP)
+    await wait_for(lambda: status()["policy"]["streak"] == 4)
+    path.write_text(original + "streak = 0\n")
+    client.send_signal(signal.SIGHUP)
+    await a.sleep(1.2)
+    assert status()["policy"]["streak"] == 4
+    path.write_text(original)
+    print("NEGATIVE token pin name root and reload passed")
+
+
 async def faults():
     primary, spare = Route(), Route()
     v4, v6 = "127.0.0.1:33183", "[::1]:33184"
@@ -148,20 +177,28 @@ async def faults():
             try:
                 await ready("primary")
                 await wait_for(lambda: len(primary.links) >= 2)
+                await rejection_tests(client)
+                await a.sleep(.2)
+                began = NOW()
                 primary.open = False
                 for w in primary.links[1:]:
                     w.close()
                 await wait_for(lambda: len(spare.links) >= 1)
                 await ready("data-only")
+                print("DATA_RECOVERY_S",NOW()-began)
                 assert len(primary.links) == 1
+                began = NOW()
                 primary.cut()
                 await wait_for(lambda: status()["peer"] == v6)
                 await ready("control-v4-v6")
+                print("CONTROL_RECOVERY_UPPER_S",NOW()-began)
+                began = NOW()
                 spare.cut()
                 await a.sleep(1)
                 primary.open = True
                 await wait_for(lambda: status()["peer"] == v4)
                 await ready("control-v6-v4")
+                print("SIMULTANEOUS_RECOVERY_UPPER_S",NOW()-began)
                 assert status()["reconnects"] >= 2
             finally:
                 await stop(client)
@@ -170,6 +207,8 @@ async def faults():
             client = start("client", False, v4, [v6], True)
             try:
                 await ready("health")
+                idle_start = NOW()
+                idle_cpu = sample(client)[0]
                 r,w = await a.open_connection(HOST, USER)
                 w.write(b"before")
                 assert await r.readexactly(6) == b"before"
@@ -181,6 +220,7 @@ async def faults():
                 spare.cut()
                 await wait_for(lambda: status()["preferred"] == v4)
                 print("HEALTH",status(),flush=True)
+                print("HEALTH_CLIENT_CPU_S",sample(client)[0]-idle_cpu,"ELAPSED",NOW()-idle_start)
             finally:
                 await stop(client)
             primary.cut()
@@ -213,7 +253,9 @@ async def bench(label, pair, count):
         w.write(b"x")
         assert await r.readexactly(1) == b"x"
         return r,w,NOW()-then
-    links = await a.gather(*(connect() for _ in range(count)))
+    links = []
+    for i in range(0,count,1024):
+        links.extend(await a.gather(*(connect() for _ in range(min(count-i,1024)))))
     setup = NOW()-start_time
     rounds = max(4, 4096//count)
     payload = os.urandom(16384)
