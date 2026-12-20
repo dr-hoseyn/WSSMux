@@ -9,6 +9,7 @@ permissions:
 jobs:
   package:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - arch: x86_64
@@ -47,8 +48,8 @@ jobs:
           version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "wssmux") | .version')
           test "$(/usr/local/bin/wssmux version)" = "wssmux $version"
           test -f /etc/systemd/system/wssmux@.service
-          test -f /etc/wssmux/client.toml
-          test -f /etc/wssmux/server.toml
+          sudo test -f /etc/wssmux/client.toml
+          sudo test -f /etc/wssmux/server.toml
       - uses: actions/upload-artifact@v4
         with:
           name: wssmux-linux-${{ matrix.arch }}
