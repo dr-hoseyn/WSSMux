@@ -18,6 +18,14 @@ run() {
         tail "trials/$name.log"
         return 1
     }
+    # Check what the kernel applied, not just the requested arguments.
+    local expected="delay ${delay}ms"
+    if ((loss)); then expected+=" loss ${loss}%"; fi
+    if ! grep -Eq "^qdisc netem .* ${expected} seed ${i}([[:space:]]|$)" "trials/$name.log"; then
+        echo "Unexpected netem configuration for $name" >&2
+        tail -n 6 "trials/$name.log" >&2
+        return 1
+    fi
     echo "$name complete"
 }
 for i in {81..92}; do

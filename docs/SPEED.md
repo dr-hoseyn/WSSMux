@@ -1,9 +1,50 @@
 # Download throughput
 
-## Paired CI retests
+## Restore the 9907fde release behavior
 
-On fast links with two carriers, the third concurrent user still uses
-the pair. A fourth can request up to two more carriers for subsequent
+The previous PR revision ec12280 delayed fast-pair expansion until the
+fourth user and could request two carriers at once. The server again
+requests one spare when the third user reaches a busy fast pair. A fourth
+user arriving while that request is pending does not trigger a second
+request. The existing slow-setup policy and descriptor limits remain in
+place. The new regression test is `fast_pair_requests_one_spare_on_third_user`.
+
+The [comparison with ec12280](https://github.com/dr-hoseyn/WSSMux/actions/runs/50670640358)
+uses different release binaries. The [timing control](https://github.com/dr-hoseyn/WSSMux/actions/runs/50670637252)
+independently built 9907fde and c5e499f and required byte equality with
+`cmp` before measuring. Both Linux binaries and the restored binary in
+the first run had SHA-256
+`c0c59ee7bbc5333ecae560a7c9ed35fa24a2477b5cccf136b18a75dde0322e6d`.
+
+| Baseline | RTT | Loss | Users | Before Mbps | Restored Mbps | Change | 95% interval |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| ec12280 | 20 ms | 0% | 4 | 1319.41771 | 1062.94137 | -19.44% | [-52.41%, +56.62%] |
+| ec12280 | 160 ms | 3% | 1 | 0.65107 | 0.63499 | -2.47% | [-9.95%, +6.49%] |
+| ec12280 | 160 ms | 5% | 1 | 0.42189 | 0.41923 | -0.63% | [-6.61%, +5.23%] |
+| 9907fde control | 20 ms | 0% | 4 | 911.14804 | 866.33867 | -4.92% | [-39.64%, +65.12%] |
+| 9907fde control | 160 ms | 3% | 1 | 0.63555 | 0.63378 | -0.28% | [-6.41%, +7.12%] |
+| 9907fde control | 160 ms | 5% | 1 | 0.40734 | 0.41119 | +0.94% | [-4.87%, +6.67%] |
+
+The control rows measure run-to-run variation with identical code.
+The earlier -23.34% and -3.31% were point estimates from a different
+comparison. Restoring the exact release removes any code difference
+relative to that baseline. It cannot guarantee equal measured rates.
+The previous scheduling change did not alter the single-stream data
+path. This rollback introduces no new loss recovery algorithm.
+
+Each row uses twelve paired trials (netem seeds 81–92), with 48 measured
+four-user batches or 36 measured solo downloads per build. Rates use
+total verified bits divided by total measured seconds, excluding warm-up.
+Intervals use a paired bootstrap over whole trials. See the [method](#method-for-all-ci-comparisons)
+and raw CSVs for the [rollback](../results/paired-rollback.csv) and
+[control](../results/paired-control.csv). For the control select both
+retest and require_identical in WAN builds. Ordinary comparisons still
+reject identical binaries.
+
+## Superseded four-user experiment (188d84f)
+
+In 188d84f on fast links with two carriers, the third concurrent user used
+the pair. A fourth could request up to two more carriers for subsequent
 streams. Both requests check the session ceiling and pending demand.
 Current streams stay on their original carrier. This can consume two
 extra sockets and TLS handshakes per endpoint. Slow setup behavior and
@@ -102,7 +143,7 @@ The latest policy supersedes this fifth-user threshold.
 | 20 ms, 0%, 4 with concurrent WAN tests | 24 | 543.944 | 705.998 | 557.663 | +2.52% | -21.01% |
 | 160 ms, 3%, 1 | 54 | 0.62682 | 0.61703 | 0.59648 | -4.84% | -3.33% |
 | 160 ms, 5%, 1 | 54 | 0.42263 | 0.41431 | 0.42093 | -0.40% | +1.60% |
-| 20 ms, 0%, 4 without concurrent WAN tests | 48 | � | 584.663 | 619.813 | � | +6.01% |
+| 20 ms, 0%, 4 without concurrent WAN tests | 48 | — | 584.663 | 619.813 | — | +6.01% |
 
 [Raw trials](../results/speed-retest.csv) include warm-ups. Run
 `python3 tests/speed_retest.py` from the repository root to verify the
@@ -112,8 +153,8 @@ The prior PR (`old`, 9907fde) and updated code (`final`, 89b7ff2) were
 [built together](https://github.com/dr-hoseyn/WSSMux/actions/runs/50665736497).
 The method and commands below apply, including loss in both directions.
 
-The 20 ms trials ran serially with seeds 43–48. The 160 ms trials ran
-concurrently in two groups of nine seeds (51–59 and 60–68) on the same
+The 20 ms trials ran serially with seeds 43â€“48. The 160 ms trials ran
+concurrently in two groups of nine seeds (51â€“59 and 60â€“68) on the same
 host, overlapping the 20 ms tests. The starting version rotated across
 seeds. Each loss setting has 18 trials per build and three measured
 downloads per trial. Each clean trial has four measured batches.
@@ -123,7 +164,7 @@ trials together. They cannot account for shared host load. A common seed
 does not guarantee identical packet drops.
 
 The last row is a separate follow-up with 12 paired trials (seeds
-69�80), alternating which build ran first, without other benchmark
+69–80), alternating which build ran first, without other benchmark
 traffic. Against the prior PR the 20 ms intervals were [-35.29%, +1.96%]
 with concurrent tests and [-11.61%, +28.24%] without them. Pooling
 both workloads gives 597.612 vs 620.192 Mbps (-3.64%). All 72 updated
@@ -227,10 +268,10 @@ sudo bash tests/speed.sh /path/to/binary 80 3 43 4 2 3
 Zero delay and zero loss use plain loopback. Shaped trials set MTU 1500
 and disable segmentation and receive offload on the private loopback.
 Only the hub port gets delay and loss. For 0 and 20 ms RTT the lab used
-seeds 43–46 with the two versions alternating first place. For 160 ms
-and 1 MiB it used seeds 43–45, with 51–56 added for single-user loss
-trials. The 16 MiB test used seeds 47–50. The 160 ms trials ran in
+seeds 43â€“46 with the two versions alternating first place. For 160 ms
+and 1 MiB it used seeds 43â€“45, with 51â€“56 added for single-user loss
+trials. The 16 MiB test used seeds 47â€“50. The 160 ms trials ran in
 parallel, with independent fixture directories. Initial baseline runs
 started first. Runs shared a host, and TCP timing and observed drops
 varied even with the same seed. These are short transfer benchmarks,
-not a real Iran–Germany route or an upload test.
+not a real Iranâ€“Germany route or an upload test.
