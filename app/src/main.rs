@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 mod client;
 mod control;
+mod health;
 mod ops;
 mod relay;
 mod server;

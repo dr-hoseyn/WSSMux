@@ -25,7 +25,7 @@ pub async fn dial(
     Err("no available WSSMux route".into())
 }
 
-async fn dial_peer(
+pub(super) async fn dial_peer(
     app: &App,
     path: &str,
     stop: Stop,
@@ -133,6 +133,7 @@ async fn generation(app: Arc<App>, first: &mut usize) -> Result<()> {
         heartbeat_3s: up.info.heartbeat_3s,
     };
     let socket = up.framed()?;
+    health::prefer(&app, active, "control");
     app.report_peer(Some(app.cfg.hubs[active]));
     let (demand, mut rx) = mpsc::channel(app.cfg.sessions);
     let mut tasks = JoinSet::new();
@@ -144,7 +145,11 @@ async fn generation(app: Arc<App>, first: &mut usize) -> Result<()> {
                 let (app, stop) = (app.clone(), epoch.token());
                 tasks.spawn(async move {
                     let when = tokio::time::Instant::now();
-                    if let Err(_e) = data(app, stop.clone(), active).await {
+                    let first = app
+                        .metrics
+                        .preferred
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    if let Err(_e) = data(app, stop.clone(), first).await {
                         #[cfg(feature = "diagnostics")]
                         eprintln!("carrier ended {_e}");
                     }
@@ -167,7 +172,8 @@ async fn generation(app: Arc<App>, first: &mut usize) -> Result<()> {
         }
     };
     let work = control::channel(&app, socket, &epoch, peer, mpsc::channel(1).1, demand);
-    let result = match either(work, pool).await {
+    // Dropping the monitor cancels its pending probes with this epoch.
+    let result = match either(work, either(pool, health::monitor(&app, epoch.token()))).await {
         Side::First(r) => r,
         _ => Ok(()),
     };
