@@ -35,13 +35,14 @@ async def echo(r, w):
         w.close()
 
 
-def start(role, legacy=False, hub="127.0.0.1:33180", backups=(), health=False):
+def start(role, legacy=False, hub="127.0.0.1:33180", backups=(), health=False, workers=2):
     cfg = ROOT / (role + ".toml")
     status = ROOT / (role + ".json")
     status.unlink(missing_ok=True)
     env = dict(W7_HUB=hub, W7_TOKEN=TOKEN, W7_NAME="test.local", W7_LIMIT="16384",
                W7_PER="1024", W7_SESSIONS="16", W7_DIAL="3")
-    opts = dict(role=role, hub=hub, token_file=str(KEY), limit=16384,
+    env["W7_WORKERS"]=str(workers)
+    opts = dict(role=role, workers=workers, hub=hub, token_file=str(KEY), limit=16384,
                 per=1024, sessions=16, dial=3, status_file=str(status))
     if role == "server":
         rule = f"{HOST}:{USER}={TARGET_ADDR}"

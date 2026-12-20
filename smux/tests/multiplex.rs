@@ -1052,3 +1052,63 @@ fn exact_compact_limit_and_large_head_on_wire() {
         .unwrap();
     });
 }
+
+#[test]
+fn lazy_destination_cancel_short_read_and_fin() {
+    run(async {
+        let (a, b) = pair(config()).await;
+        let x = a.open().await.unwrap();
+        let y = b.accept().await.unwrap();
+        let no_buffer = || -> Vec<u8> { panic!("idle or FIN should not acquire a destination") };
+        assert!(
+            timeout(Duration::from_millis(10), y.read_when_ready(no_buffer))
+                .await
+                .is_err()
+        );
+        let bytes: Vec<u8> = (0..100_001).map(|i| (i % 251) as u8).collect();
+        x.write_buffer(bytes.clone()).await.unwrap();
+        x.close_write().await.unwrap();
+        // An empty destination must fail without consuming the prefix.
+        assert_eq!(y.read_when_ready(Vec::<u8>::new).await, Err(Error::Config));
+        let mut read = 0;
+        while read < bytes.len() {
+            let (block, n) = y.read_when_ready(|| vec![0; 717]).await.unwrap().unwrap();
+            assert!(n > 0);
+            assert_eq!(block[..n], bytes[read..read + n]);
+            read += n;
+        }
+        assert!(y.read_when_ready(no_buffer).await.unwrap().is_none());
+        y.close_write().await.unwrap();
+        assert_eq!(x.read(&mut [0]).await, Ok(0));
+        clean(&a, &b).await
+    })
+}
+
+#[test]
+fn owned_buffer_is_released_before_writer_ack() {
+    // On one executor the writer cannot advance before the first yield.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (a, b) = pair(config()).await;
+        let x = a.open().await.unwrap();
+        let y = b.accept().await.unwrap();
+        let payload = Arc::<[u8]>::from([9; 32]);
+        let mut write = std::pin::pin!(x.write_buffer(payload.clone()));
+        std::future::poll_fn(|cx| {
+            assert!(write.as_mut().poll(cx).is_pending());
+            assert_eq!(Arc::strong_count(&payload), 1);
+            std::task::Poll::Ready(())
+        })
+        .await;
+        timeout(SEC, write).await.unwrap().unwrap();
+        let mut out = [0; 32];
+        assert_eq!(y.read(&mut out).await.unwrap(), 32);
+        assert_eq!(&out[..], payload.as_ref());
+        x.close_write().await.unwrap();
+        y.close_write().await.unwrap();
+        clean(&a, &b).await
+    })
+}

@@ -18,11 +18,6 @@ jobs:
           path: stock
           sparse-checkout: experimental/wssmux
           persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          ref: 8e9ef8cc20218c188fe49e50bfca8ba36c659379
-          path: before
-          persist-credentials: false
       - run: |
           sh fixtures/generate.sh
           cargo build --locked --release -p wssmux
@@ -31,7 +26,6 @@ jobs:
           name: release
           path: target/release/wssmux
       - run: |
-          cargo build --locked --release -p wssmux --manifest-path before/Cargo.toml
           cargo build --locked --release -p wssmux --manifest-path stock/experimental/wssmux/Cargo.toml
       - run: |
           ulimit -n 65536

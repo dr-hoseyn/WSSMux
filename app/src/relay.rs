@@ -281,7 +281,9 @@ const SMALL: usize = 2048;
 const NORMAL: usize = 32768;
 const BULK: usize = 131072;
 thread_local! {
-    static CACHE:std::cell::RefCell<[Vec<u8>;3]>=const{std::cell::RefCell::new([Vec::new(),Vec::new(),Vec::new()])};
+    static CACHE: std::cell::RefCell<[Vec<u8>; 3]> = const {
+        std::cell::RefCell::new([Vec::new(), Vec::new(), Vec::new()])
+    };
 }
 pub(super) struct Grants {
     normal: Semaphore,

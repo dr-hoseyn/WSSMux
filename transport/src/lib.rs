@@ -15,8 +15,16 @@ pub use wssmux_engine::{
 
 /// Stage 3's timer-only runtime stays useful for offline consumers.
 pub fn runtime(cfg: RuntimeConfig) -> io::Result<Runtime> {
-    Builder::new_multi_thread()
-        .worker_threads(cfg.workers())
+    // With one worker drive IO on the service thread. No cross-thread
+    // notification is required for a round trip on a lightly loaded hub.
+    let mut builder = if cfg.workers() == 1 {
+        Builder::new_current_thread()
+    } else {
+        let mut builder = Builder::new_multi_thread();
+        builder.worker_threads(cfg.workers());
+        builder
+    };
+    builder
         .thread_name("wssmux-net")
         .enable_io()
         .enable_time()
