@@ -1,0 +1,176 @@
+{
+  "exchanges": {
+    "framed1": {
+      "client_frames": [
+        {
+          "body_hex": "7265706c79",
+          "command": "PSH",
+          "id": 3,
+          "length": 5
+        },
+        {
+          "command": "FIN",
+          "id": 3,
+          "length": 0
+        }
+      ],
+      "client_hex": "01020500030000007265706c790101000003000000",
+      "fixture": "S2Trace",
+      "sequence": [
+        "server SYN",
+        "server target",
+        "server abc",
+        "server FIN",
+        "client reply",
+        "client FIN",
+        "both registries empty"
+      ],
+      "server_frames": [
+        {
+          "command": "SYN",
+          "id": 3,
+          "length": 0
+        },
+        {
+          "body_hex": "000438303830",
+          "command": "PSH",
+          "id": 3,
+          "length": 6
+        },
+        {
+          "body_hex": "616263",
+          "command": "PSH",
+          "id": 3,
+          "length": 3
+        },
+        {
+          "command": "FIN",
+          "id": 3,
+          "length": 0
+        }
+      ],
+      "server_hex": "0100000003000000010206000300000000043830383001020300030000006162630101000003000000",
+      "version": 1
+    },
+    "framed2": {
+      "client_frames": [
+        {
+          "command": "UPD",
+          "consumed": 257,
+          "id": 3,
+          "length": 8,
+          "window": 262144
+        },
+        {
+          "body_hex": "7265706c79",
+          "command": "PSH",
+          "id": 3,
+          "length": 5
+        },
+        {
+          "command": "FIN",
+          "id": 3,
+          "length": 0
+        }
+      ],
+      "client_hex": "0204080003000000010100000000040002020500030000007265706c790201000003000000",
+      "fixture": "S2Trace",
+      "sequence": [
+        "server SYN",
+        "server target",
+        "server abc",
+        "server 248 x 5a",
+        "client consumes byte 257, UPD",
+        "server FIN",
+        "client reply",
+        "client FIN",
+        "both registries empty"
+      ],
+      "server_frames": [
+        {
+          "command": "SYN",
+          "id": 3,
+          "length": 0
+        },
+        {
+          "body_hex": "000438303830",
+          "command": "PSH",
+          "id": 3,
+          "length": 6
+        },
+        {
+          "body_hex": "616263",
+          "command": "PSH",
+          "id": 3,
+          "length": 3
+        },
+        {
+          "body_hex": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+          "command": "PSH",
+          "id": 3,
+          "length": 248
+        },
+        {
+          "command": "FIN",
+          "id": 3,
+          "length": 0
+        }
+      ],
+      "server_hex": "0200000003000000020206000300000000043830383002020300030000006162630202f800030000005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a0201000003000000",
+      "version": 2
+    },
+    "raw1": {
+      "client_frames": [
+        {
+          "body_hex": "7265706c79",
+          "command": "PSH",
+          "id": 3,
+          "length": 5
+        },
+        {
+          "command": "FIN",
+          "id": 3,
+          "length": 0
+        }
+      ],
+      "client_hex": "01020500030000007265706c790101000003000000",
+      "fixture": "S2Trace",
+      "sequence": [
+        "server SYN",
+        "server target",
+        "server abc",
+        "server FIN",
+        "client reply",
+        "client FIN",
+        "both registries empty"
+      ],
+      "server_frames": [
+        {
+          "command": "SYN",
+          "id": 3,
+          "length": 0
+        },
+        {
+          "body_hex": "000438303830",
+          "command": "PSH",
+          "id": 3,
+          "length": 6
+        },
+        {
+          "body_hex": "616263",
+          "command": "PSH",
+          "id": 3,
+          "length": 3
+        },
+        {
+          "command": "FIN",
+          "id": 3,
+          "length": 0
+        }
+      ],
+      "server_hex": "0100000003000000010206000300000000043830383001020300030000006162630101000003000000",
+      "version": 1
+    }
+  },
+  "schema": 1
+}

@@ -1,0 +1,453 @@
+{
+  "negotiation": [
+    {
+      "floor": 4,
+      "id": "N01",
+      "offer": "1,2",
+      "outcome": "accept",
+      "pin": 0,
+      "pool": "4",
+      "version": 1
+    },
+    {
+      "floor": 4,
+      "id": "N02",
+      "offer": "1",
+      "outcome": "accept",
+      "pin": 0,
+      "pool": "4",
+      "version": 1
+    },
+    {
+      "floor": 4,
+      "id": "N03",
+      "offer": "2",
+      "outcome": "accept",
+      "pin": 0,
+      "pool": "4",
+      "version": 2
+    },
+    {
+      "floor": 0,
+      "id": "N04",
+      "offer": "absent",
+      "outcome": "accept",
+      "pin": 0,
+      "pool": "4",
+      "version": 1
+    },
+    {
+      "floor": 0,
+      "id": "N05",
+      "offer": "",
+      "outcome": "accept",
+      "pin": 0,
+      "pool": "4",
+      "version": 1
+    },
+    {
+      "floor": 4,
+      "id": "N06",
+      "offer": "1,2",
+      "outcome": "accept",
+      "pin": 1,
+      "pool": "4",
+      "version": 1
+    },
+    {
+      "floor": 4,
+      "id": "N07",
+      "offer": "1",
+      "outcome": "accept",
+      "pin": 1,
+      "pool": "4",
+      "version": 1
+    },
+    {
+      "floor": 0,
+      "id": "N08",
+      "offer": "2",
+      "outcome": "reject",
+      "pin": 1,
+      "pool": "4",
+      "version": 0
+    },
+    {
+      "floor": 0,
+      "id": "N09",
+      "offer": "absent",
+      "outcome": "accept",
+      "pin": 1,
+      "pool": "4",
+      "version": 1
+    },
+    {
+      "floor": 0,
+      "id": "N10",
+      "offer": "",
+      "outcome": "accept",
+      "pin": 1,
+      "pool": "4",
+      "version": 1
+    },
+    {
+      "floor": 4,
+      "id": "N11",
+      "offer": "1,2",
+      "outcome": "accept",
+      "pin": 2,
+      "pool": "4",
+      "version": 2
+    },
+    {
+      "floor": 0,
+      "id": "N12",
+      "offer": "1",
+      "outcome": "reject",
+      "pin": 2,
+      "pool": "4",
+      "version": 0
+    },
+    {
+      "floor": 4,
+      "id": "N13",
+      "offer": "2",
+      "outcome": "accept",
+      "pin": 2,
+      "pool": "4",
+      "version": 2
+    },
+    {
+      "floor": 0,
+      "id": "N14",
+      "offer": "absent",
+      "outcome": "accept",
+      "pin": 2,
+      "pool": "4",
+      "version": 2
+    },
+    {
+      "floor": 0,
+      "id": "N15",
+      "offer": "",
+      "outcome": "accept",
+      "pin": 2,
+      "pool": "4",
+      "version": 2
+    },
+    {
+      "floor": 4,
+      "id": "N16",
+      "offer": " 1, 2,1 ",
+      "outcome": "accept",
+      "pin": 0,
+      "pool": "0004",
+      "version": 1
+    },
+    {
+      "floor": 65536,
+      "id": "N17",
+      "offer": "2,2",
+      "outcome": "accept",
+      "pin": 0,
+      "pool": "65536",
+      "version": 2
+    },
+    {
+      "floor": 0,
+      "id": "N18",
+      "offer": "1",
+      "outcome": "accept",
+      "pin": 0,
+      "pool": "absent",
+      "version": 1
+    },
+    {
+      "floor": 4,
+      "id": "N19",
+      "offer": "2",
+      "outcome": "accept",
+      "pin": 0,
+      "pool": "+4",
+      "version": 2
+    },
+    {
+      "floor": 0,
+      "id": "N20",
+      "offer": "absent",
+      "outcome": "accept",
+      "pin": 0,
+      "pool": "-1",
+      "version": 1
+    },
+    {
+      "floor": 0,
+      "id": "N21",
+      "offer": "1,2",
+      "outcome": "accept",
+      "pin": 0,
+      "pool": "",
+      "version": 1
+    },
+    {
+      "floor": 0,
+      "id": "N22",
+      "offer": "",
+      "outcome": "accept",
+      "pin": 0,
+      "pool": "0",
+      "version": 1
+    },
+    {
+      "floor": 0,
+      "id": "N23",
+      "offer": "1,",
+      "outcome": "reject",
+      "pin": 0,
+      "pool": "4",
+      "version": 0
+    },
+    {
+      "floor": 0,
+      "id": "N24",
+      "offer": "1,,2",
+      "outcome": "reject",
+      "pin": 0,
+      "pool": "4",
+      "version": 0
+    },
+    {
+      "floor": 0,
+      "id": "N25",
+      "offer": "3",
+      "outcome": "reject",
+      "pin": 0,
+      "pool": "4",
+      "version": 0
+    },
+    {
+      "floor": 0,
+      "id": "N26",
+      "offer": "01",
+      "outcome": "reject",
+      "pin": 0,
+      "pool": "4",
+      "version": 0
+    },
+    {
+      "floor": 0,
+      "id": "N27",
+      "offer": "  ",
+      "outcome": "reject",
+      "pin": 0,
+      "pool": "4",
+      "version": 0
+    },
+    {
+      "floor": 0,
+      "id": "N28",
+      "offer": "x",
+      "outcome": "reject",
+      "pin": 0,
+      "pool": "4",
+      "version": 0
+    },
+    {
+      "floor": 0,
+      "id": "N29",
+      "offer": "0",
+      "outcome": "reject",
+      "pin": 0,
+      "pool": "4",
+      "version": 0
+    },
+    {
+      "floor": 0,
+      "id": "N30",
+      "offer": "-1",
+      "outcome": "reject",
+      "pin": 0,
+      "pool": "4",
+      "version": 0
+    },
+    {
+      "floor": 0,
+      "id": "N31",
+      "offer": "1,2",
+      "outcome": "reject",
+      "pin": 0,
+      "pool": "0",
+      "version": 0
+    },
+    {
+      "floor": 0,
+      "id": "N32",
+      "offer": "1,2",
+      "outcome": "reject",
+      "pin": 0,
+      "pool": "65537",
+      "version": 0
+    },
+    {
+      "floor": 0,
+      "id": "N33",
+      "offer": "1,2",
+      "outcome": "reject",
+      "pin": 0,
+      "pool": "-1",
+      "version": 0
+    },
+    {
+      "floor": 0,
+      "id": "N34",
+      "offer": "1,2",
+      "outcome": "reject",
+      "pin": 0,
+      "pool": "1x",
+      "version": 0
+    },
+    {
+      "floor": 0,
+      "id": "N35",
+      "offer": "1,2",
+      "outcome": "reject",
+      "pin": 0,
+      "pool": " 2",
+      "version": 0
+    },
+    {
+      "floor": 0,
+      "id": "N36",
+      "offer": "1,2",
+      "outcome": "reject",
+      "pin": 0,
+      "pool": "999999999999999999999",
+      "version": 0
+    }
+  ],
+  "negotiation_fixture": "S2Negotiate",
+  "parser": [
+    {
+      "hex": "0100000003000000",
+      "id": "P01_wrong_version",
+      "outcome": "protocol",
+      "version": 2
+    },
+    {
+      "hex": "0200010003000000",
+      "id": "P02_control_0",
+      "outcome": "protocol",
+      "version": 2
+    },
+    {
+      "hex": "0201010003000000",
+      "id": "P03_control_1",
+      "outcome": "protocol",
+      "version": 2
+    },
+    {
+      "hex": "0203010003000000",
+      "id": "P04_control_3",
+      "outcome": "protocol",
+      "version": 2
+    },
+    {
+      "hex": "0205000003000000",
+      "id": "P05_opcode_5",
+      "outcome": "protocol",
+      "version": 2
+    },
+    {
+      "hex": "02ff000003000000",
+      "id": "P06_opcode_255",
+      "outcome": "protocol",
+      "version": 2
+    },
+    {
+      "hex": "0204000003000000",
+      "id": "P07_upd_0",
+      "outcome": "protocol",
+      "version": 2
+    },
+    {
+      "hex": "0204070003000000",
+      "id": "P08_upd_7",
+      "outcome": "protocol",
+      "version": 2
+    },
+    {
+      "hex": "0204090003000000",
+      "id": "P09_upd_9",
+      "outcome": "protocol",
+      "version": 2
+    },
+    {
+      "hex": "0204ffff03000000",
+      "id": "P10_upd_65535",
+      "outcome": "protocol",
+      "version": 2
+    },
+    {
+      "hex": "0104080003000000",
+      "id": "P11_v1_update",
+      "outcome": "protocol",
+      "version": 1
+    },
+    {
+      "hex": "02",
+      "id": "P12_header_1",
+      "outcome": "truncated",
+      "version": 2
+    },
+    {
+      "hex": "0202",
+      "id": "P13_header_2",
+      "outcome": "truncated",
+      "version": 2
+    },
+    {
+      "hex": "020200",
+      "id": "P14_header_3",
+      "outcome": "truncated",
+      "version": 2
+    },
+    {
+      "hex": "02020000",
+      "id": "P15_header_4",
+      "outcome": "truncated",
+      "version": 2
+    },
+    {
+      "hex": "0202000003",
+      "id": "P16_header_5",
+      "outcome": "truncated",
+      "version": 2
+    },
+    {
+      "hex": "020200000300",
+      "id": "P17_header_6",
+      "outcome": "truncated",
+      "version": 2
+    },
+    {
+      "hex": "02020000030000",
+      "id": "P18_header_7",
+      "outcome": "truncated",
+      "version": 2
+    },
+    {
+      "hex": "0202ffff030000006162",
+      "id": "P19_psh_short",
+      "outcome": "truncated",
+      "version": 2
+    },
+    {
+      "hex": "02040800030000006162",
+      "id": "P20_upd_short",
+      "outcome": "truncated",
+      "version": 2
+    }
+  ],
+  "parser_fixture": "S2Parser",
+  "schema": 1
+}

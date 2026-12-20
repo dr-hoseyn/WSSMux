@@ -1,0 +1,441 @@
+--- a/experimental/wssmux/app/src/relay.rs
++++ b/experimental/wssmux/app/src/relay.rs
+@@ -130,13 +130,12 @@
+ }
+ pub async fn prelude(st: &Stream, tcp: &Tcp, target: &str, with_proxy: bool) -> Result<()> {
+     let len = u16::try_from(target.len())?;
+-    let mut bytes = Vec::with_capacity(2 + target.len() + if with_proxy { 52 } else { 0 });
+-    bytes.extend_from_slice(&len.to_be_bytes());
++    let mut bytes = len.to_be_bytes().to_vec();
+     bytes.extend_from_slice(target.as_bytes());
+     if with_proxy {
+         bytes.extend(proxy(tcp.peer_addr()?, tcp.local_addr()?)?)
+     }
+-    st.write_relay(&bytes).await?;
++    st.write_all(&bytes).await?;
+     Ok(())
+ }
+ // A full 2 KiB read qualifies for 8 KiB. Only a full 8 KiB read
+@@ -352,46 +352,27 @@
+     }
+ }
+ 
+-// Arm before waiting for a carrier. A rejected or cancelled connection
+-// must not look like a successful empty response. Only a remote FIN
+-// followed by a successful TCP half-close disarms the guard.
+ pub(super) struct Endpoint {
+     pub(super) tcp: Tcp,
+-    incomplete: bool,
+ }
+ impl Endpoint {
+-    pub(super) fn new(tcp: Tcp, managed: bool) -> Self {
+-        Self {
+-            tcp,
+-            incomplete: managed,
+-        }
+-    }
+-}
+-impl Drop for Endpoint {
+-    fn drop(&mut self) {
+-        if self.incomplete {
+-            let _ = self.tcp.relay_halves().1.as_ref().set_zero_linger();
+-        }
++    pub(super) fn new(tcp: Tcp, _managed: bool) -> Self {
++        Self { tcp }
+     }
+ }
+ 
+ /// Poll both directions independently. EOF seals only that half.
+ /// Drop on error cancels the opposite future and the owner resets this stream.
+ pub(super) async fn bridge(
+-    mut endpoint: Endpoint,
++    endpoint: Endpoint,
+     stream: &Stream,
+     stop: Stop,
+     app: &App,
+ ) -> Result<()> {
+     let half = app.cfg.half;
+-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+-    let (mut r, mut writer) = endpoint.tcp.relay_halves();
+-    let check = || -> Result<()> {
+-        if stop.requested() {
+-            return Err("relay stopped".into());
+-        }
+-        Ok(())
+-    };
++    let (mut r, mut w) = endpoint.tcp.split();
++    let mut input = scope(stop.clone(), 31536000);
++    let mut output = scope(stop, 31536000);
+     let start = Instant::now();
+     let last = AtomicU64::new(0);
+     let progress = || {
+@@ -275,13 +249,12 @@
+         let mut b = vec![0; BASE];
+         let mut lease = None;
+         loop {
+-            check()?;
+-            let n = r.read(&mut b).await?;
++            let n = r.read_relay(&mut b, &mut input).await?;
+             if n == 0 {
+                 stream.close_write().await?;
+                 return Result::Ok(());
+             }
+-            stream.write_relay(&b[..n]).await?;
++            stream.write_all(&b[..n]).await?;
+             if n == b.len() && n <= STEP {
+                 app.grants.grow(&mut b, &mut lease);
+             }
+@@ -294,19 +267,12 @@
+         loop {
+             let n = stream.read(&mut b).await?;
+             if n == 0 {
+-                check()?;
+-                writer.shutdown().await?;
+-                endpoint.incomplete = false;
++                w.finish(&mut output).await?;
+                 return Result::Ok(());
+             }
+             let mut off = 0;
+             while off < n {
+-                check()?;
+-                let sent = writer.write(&b[off..n]).await?;
+-                if sent == 0 {
+-                    return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
+-                }
+-                off += sent;
++                off += w.write_relay(&b[off..n], &mut output).await?;
+                 progress()
+             }
+             if n == b.len() && n <= STEP {
+@@ -469,27 +469,6 @@
+ }
+ #[cfg(test)]
+ mod tests {
+-    #[cfg(any(target_os = "linux", windows))]
+-    #[test]
+-    fn rejected_managed_user_observes_reset_even_before_a_carrier_is_assigned() {
+-        use super::*;
+-        use tokio::io::AsyncReadExt;
+-        runtime(RuntimeConfig::new(1, 2).unwrap())
+-            .unwrap()
+-            .block_on(async {
+-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+-                let mut user = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+-                    .await
+-                    .unwrap();
+-                let (socket, _) = listener.accept().await.unwrap();
+-                drop(Endpoint::new(Tcp::adopt(socket).unwrap(), true));
+-                let error = timeout(Duration::from_secs(2), user.read(&mut [0]))
+-                    .await
+-                    .unwrap()
+-                    .unwrap_err();
+-                assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+-            });
+-    }
+     #[test]
+     fn dual_stack_dial_uses_first_success_and_cancels_the_loser() {
+         use super::*;
+--- a/experimental/wssmux/smux/src/lib.rs
++++ b/experimental/wssmux/smux/src/lib.rs
+@@ -381,9 +381,9 @@
+                 h.stats.failures += 1
+             }
+         }
+-        // Publish terminal state and detach all slots atomically. Woken
+-        // readers can observe failure without queuing behind the whole map.
+-        let retired = std::mem::take(&mut h.slots);
++        for (_, slot) in h.slots.drain() {
++            slot.sig.wake()
++        }
+         h.accept.clear();
+         h.ready.clear();
+         h.pool.clear();
+@@ -394,9 +394,6 @@
+         h.peer_close = None;
+         h.budget = Bucket::new(self.cfg.receive).unwrap();
+         drop(h);
+-        for slot in retired.into_values() {
+-            slot.sig.wake()
+-        }
+         self.stop.request_stop();
+         self.incoming.notify_waiters();
+         self.space.notify_waiters();
+@@ -633,11 +630,8 @@
+     }
+     /// One cancel-safe admission. Once accepted the bytes belong to the carrier.
+     pub async fn admit(&self, src: &[u8]) -> Result<usize> {
+-        self.admit_tagged(src).await.map(|(n, _)| n)
+-    }
+-    async fn admit_tagged(&self, src: &[u8]) -> Result<(usize, u64)> {
+         if src.is_empty() {
+-            return Ok((0, 0));
++            return Ok(0);
+         }
+         let cfg = self.core.cfg;
+         loop {
+@@ -693,7 +687,6 @@
+                     }
+                     st.busy = true;
+                     st.serial += 1;
+-                    let serial = st.serial;
+                     st.packet = Some(buf);
+                     #[cfg(feature = "diagnostics")]
+                     {
+@@ -705,7 +698,7 @@
+                     }
+                     h.payloads += 1;
+                     h.enqueue(self.id, &self.core);
+-                    return Ok((n, serial));
++                    return Ok(n);
+                 }
+                 #[cfg(feature = "diagnostics")]
+                 {
+@@ -768,21 +761,6 @@
+             .await
+             .unwrap_or(Err(Error::Timeout))
+             .map_err(|cause| WriteError { admitted, cause })
+-    }
+-    /// The bridge has exactly one producer per stream. Wait for the
+-    /// serial reserved by its last admission, without a second hub lookup.
+-    /// General writers retain write_all's shared flush semantics.
+-    pub async fn write_relay(&self, mut src: &[u8]) -> Result<()> {
+-        while !src.is_empty() {
+-            let (n, serial) = self.admit_tagged(src).await?;
+-            src = &src[n..];
+-            if src.is_empty() {
+-                return self
+-                    .wait_for(|s| s.ack.load(Ordering::Acquire) >= serial)
+-                    .await;
+-            }
+-        }
+-        Ok(())
+     }
+     pub async fn write_all(&self, mut src: &[u8]) -> Result<()> {
+         if src.is_empty() {
+--- a/experimental/wssmux/smux/src/wire.rs
++++ b/experimental/wssmux/smux/src/wire.rs
+@@ -348,15 +348,6 @@
+     }
+ }
+ impl Hub {
+-    // Only the ready head may join. If it has pending data, bound that
+-    // packet too, even if an update would normally be sent first. A small
+-    // head never triggers choose's large-head bypass.
+-    fn compact_head(&self) -> bool {
+-        self.ready.front().is_some_and(|id| {
+-            let slot = &self.slots[id];
+-            slot.has_turn() && slot.packet.as_ref().is_none_or(|p| p.len() <= 520)
+-        })
+-    }
+     fn choose(&mut self, cfg: Config) -> Option<u32> {
+         let id = *self.ready.front()?;
+         if cfg.policy == Policy::Short && !self.promoted && self.slots[&id].large() {
+@@ -461,7 +452,7 @@
+     }
+ }
+ async fn send(c: Arc<Core>, mut writer: Writer) -> Result<()> {
+-    let mut batch = Vec::with_capacity(16);
++    let mut batch = Vec::with_capacity(8);
+     let mut scratch = Vec::new();
+     let mut give_data = false;
+     loop {
+@@ -474,20 +465,7 @@
+                 give_data = matches!(first, Item::Pong(_) | Item::Control(_, Command::Nop, _));
+                 let mut size = first.data().len();
+                 batch.push(first);
+-                if c.cfg.policy == Policy::Short
+-                    && !give_data
+-                    && !matches!(batch[0], Item::Close(_))
+-                    && size <= 520
+-                {
+-                    // Drain ready setup, credit, FIN and small data turns
+-                    // without a timer. 16 * 520 fits in one TLS record.
+-                    while batch.len() < 16 && h.compact_head() {
+-                        let Some(x) = h.take(&c, false) else { break };
+-                        size += x.data().len();
+-                        batch.push(x);
+-                    }
+-                    debug_assert!(size <= 8320);
+-                } else if c.cfg.policy == Policy::Batch
++                if c.cfg.policy == Policy::Batch
+                     && !give_data
+                     && !matches!(batch[0], Item::Close(_))
+                 {
+@@ -548,24 +526,6 @@
+ mod tests {
+     use super::*;
+     #[test]
+-    fn compact_turn_is_bounded_even_with_pending_control() {
+-        let mut h = super::super::tests::hub(1);
+-        assert!(!h.compact_head());
+-        h.register(2, Config::new(Version::V2, true), true).unwrap();
+-        h.ready.push_back(2);
+-        assert!(h.compact_head());
+-        h.slots.get_mut(&2).unwrap().packet = Some(vec![0; 521]);
+-        assert!(!h.compact_head());
+-        let slot = h.slots.get_mut(&2).unwrap();
+-        slot.syn = false;
+-        slot.packet = Some(vec![0; 520]);
+-        assert!(h.compact_head());
+-        h.slots.get_mut(&2).unwrap().packet = None;
+-        assert!(!h.compact_head());
+-        h.slots.get_mut(&2).unwrap().fin_pending = true;
+-        assert!(h.compact_head());
+-    }
+-    #[test]
+     fn continual_arrivals_cannot_overtake_a_displaced_bulk_head() {
+         let mut cfg = Config::new(Version::V2, true);
+         for policy in [Policy::Short, Policy::RoundRobin, Policy::Batch] {
+--- a/experimental/wssmux/smux/tests/multiplex.rs
++++ b/experimental/wssmux/smux/tests/multiplex.rs
+@@ -604,135 +604,3 @@
+         clean(&a, &b).await;
+     })
+ }
+-
+-#[test]
+-fn relay_producer_acknowledges_full_prefix_before_fin() {
+-    run(async {
+-        let (a, b) = pair(config()).await;
+-        let x = a.open().await.unwrap();
+-        let y = b.accept().await.unwrap();
+-        let data = (0..400003usize)
+-            .map(|i| (i % 251) as u8)
+-            .collect::<Vec<_>>();
+-        let send = async {
+-            assert_eq!(x.write_relay(&[]).await, Ok(()));
+-            x.write_relay(&data).await.unwrap();
+-            x.close_write().await.unwrap();
+-            assert!(x.write_relay(&[3]).await.is_err());
+-            assert_eq!(x.read(&mut [0]).await.unwrap(), 0);
+-        };
+-        let handle = tokio::spawn(async move {
+-            let mut got = Vec::new();
+-            let mut chunk = [0; 3019];
+-            loop {
+-                let n = y.read(&mut chunk).await.unwrap();
+-                if n == 0 {
+-                    break;
+-                }
+-                got.extend_from_slice(&chunk[..n]);
+-            }
+-            y.close_write().await.unwrap();
+-            got
+-        });
+-        send.await;
+-        let got = handle.await.unwrap();
+-        assert_eq!(data, got);
+-        clean(&a, &b).await;
+-    })
+-}
+-
+-#[test]
+-fn detached_slots_wake_pending_readers_and_writers() {
+-    run(async {
+-        let (a, b) = pair(config()).await;
+-        let mut workers = tokio::task::JoinSet::new();
+-        let mut peers = Vec::new();
+-        for i in 0..96 {
+-            let x = a.open().await.unwrap();
+-            peers.push(b.accept().await.unwrap());
+-            workers.spawn(async move {
+-                if i % 2 == 0 {
+-                    assert!(x.read(&mut [0]).await.is_err());
+-                } else {
+-                    assert!(x.write_relay(&vec![1; 400003]).await.is_err());
+-                }
+-            });
+-        }
+-        until(|| b.status().buffered > 0).await;
+-        a.shutdown().await.unwrap();
+-        while let Some(done) = workers.join_next().await {
+-            done.unwrap();
+-        }
+-        assert_eq!(a.status().active, 0);
+-        assert_eq!(a.status().buffered, 0);
+-        b.shutdown().await.unwrap();
+-        drop(peers);
+-    })
+-}
+-
+-#[test]
+-fn exact_compact_limit_and_large_head_on_wire() {
+-    // All admits run on one executor without a yield. The writer sees the
+-    // complete ready queue before its first turn, independent of OS timing.
+-    let rt = tokio::runtime::Builder::new_current_thread()
+-        .enable_io()
+-        .enable_time()
+-        .build()
+-        .unwrap();
+-    rt.block_on(async {
+-        timeout(SEC * 5, async {
+-            let mut cfg = config();
+-            cfg.policy = Policy::Short;
+-            let (mut socket, session) = raw(cfg).await;
+-            let g = Supervisor::new(runtime_config());
+-            let mut ctx = scope(&g, 12000);
+-            let mut users = Vec::new();
+-            let mut buf = [0; 193];
+-            for i in 1..=35u8 {
+-                let x = session.open().await.unwrap();
+-                assert_eq!(x.id(), u32::from(i) * 2);
+-                let mut syn = Vec::new();
+-                loop {
+-                    let part = socket.next(&mut buf, &mut ctx).await.unwrap();
+-                    assert_eq!(part.kind, Kind::Binary);
+-                    syn.extend_from_slice(&buf[..part.len]);
+-                    if part.message_end {
+-                        break;
+-                    }
+-                }
+-                assert_eq!(syn, [2, 0, 0, 0, i * 2, 0, 0, 0]);
+-                users.push(x);
+-            }
+-            let mut expected = Vec::new();
+-            for (i, x) in users.iter().enumerate() {
+-                let n: usize = if i == 33 { 513 } else { 512 };
+-                let bytes = vec![i as u8; n];
+-                assert_eq!(x.admit(&bytes).await, Ok(n));
+-                expected.extend([2, 2, n as u8, 2, (2 * i + 2) as u8, 0, 0, 0]);
+-                expected.extend(bytes);
+-            }
+-            assert_eq!(session.status().ready, 35);
+-            let mut received = Vec::new();
+-            for len in [8320, 8320, 520, 521, 520] {
+-                let start = received.len();
+-                loop {
+-                    let part = socket.next(&mut buf, &mut ctx).await.unwrap();
+-                    assert_eq!(part.kind, Kind::Binary);
+-                    received.extend_from_slice(&buf[..part.len]);
+-                    if part.message_end {
+-                        break;
+-                    }
+-                }
+-                assert_eq!(received.len() - start, len);
+-            }
+-            assert_eq!(received, expected);
+-            for x in &users {
+-                x.flush().await.unwrap();
+-            }
+-            assert_eq!(session.status().payloads, 0);
+-            session.shutdown().await.unwrap();
+-        })
+-        .await
+-        .unwrap();
+-    });
+-}
+--- a/experimental/wssmux/transport/src/lib.rs
++++ b/experimental/wssmux/transport/src/lib.rs
+@@ -77,12 +77,6 @@
+     pub fn local_addr(&self) -> io::Result<SocketAddr> {
+         self.0.local_addr()
+     }
+-    /// Plain application sockets stay inside their relay task. Borrowing
+-    /// both halves avoids a per-connection Arc and an implicit shutdown
+-    /// syscall when abandoning a failed carrier. Normal EOF still seals TX.
+-    pub fn relay_halves(&mut self) -> (tcp::ReadHalf<'_>, tcp::WriteHalf<'_>) {
+-        self.0.split()
+-    }
+     pub fn split(self) -> (Rx, Tx) {
+         let (r, w) = self.0.into_split();
+         (Rx(Input::Plain(r)), Tx::new(Output::Plain(w)))

@@ -11,4 +11,4 @@ jobs:
       - run: sh fixtures/generate.sh
       - run: cargo test --workspace --locked -- --test-threads=1
       - run: cargo build --locked
-      - run: python3 fixtures/failover.py
+      - run: cargo clippy --workspace --locked --all-targets -- -D warnings

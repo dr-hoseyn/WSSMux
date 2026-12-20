@@ -1,0 +1,147 @@
+--- a/experimental/wssmux/smux/src/wire.rs
++++ b/experimental/wssmux/smux/src/wire.rs
+@@ -348,15 +348,6 @@
+     }
+ }
+ impl Hub {
+-    // Only the ready head may join. If it has pending data, bound that
+-    // packet too, even if an update would normally be sent first. A small
+-    // head never triggers choose's large-head bypass.
+-    fn compact_head(&self) -> bool {
+-        self.ready.front().is_some_and(|id| {
+-            let slot = &self.slots[id];
+-            slot.has_turn() && slot.packet.as_ref().is_none_or(|p| p.len() <= 520)
+-        })
+-    }
+     fn choose(&mut self, cfg: Config) -> Option<u32> {
+         let id = *self.ready.front()?;
+         if cfg.policy == Policy::Short && !self.promoted && self.slots[&id].large() {
+@@ -461,7 +452,7 @@
+     }
+ }
+ async fn send(c: Arc<Core>, mut writer: Writer) -> Result<()> {
+-    let mut batch = Vec::with_capacity(16);
++    let mut batch = Vec::with_capacity(8);
+     let mut scratch = Vec::new();
+     let mut give_data = false;
+     loop {
+@@ -474,20 +465,7 @@
+                 give_data = matches!(first, Item::Pong(_) | Item::Control(_, Command::Nop, _));
+                 let mut size = first.data().len();
+                 batch.push(first);
+-                if c.cfg.policy == Policy::Short
+-                    && !give_data
+-                    && !matches!(batch[0], Item::Close(_))
+-                    && size <= 520
+-                {
+-                    // Drain ready setup, credit, FIN and small data turns
+-                    // without a timer. 16 * 520 fits in one TLS record.
+-                    while batch.len() < 16 && h.compact_head() {
+-                        let Some(x) = h.take(&c, false) else { break };
+-                        size += x.data().len();
+-                        batch.push(x);
+-                    }
+-                    debug_assert!(size <= 8320);
+-                } else if c.cfg.policy == Policy::Batch
++                if c.cfg.policy == Policy::Batch
+                     && !give_data
+                     && !matches!(batch[0], Item::Close(_))
+                 {
+@@ -548,24 +526,6 @@
+ mod tests {
+     use super::*;
+     #[test]
+-    fn compact_turn_is_bounded_even_with_pending_control() {
+-        let mut h = super::super::tests::hub(1);
+-        assert!(!h.compact_head());
+-        h.register(2, Config::new(Version::V2, true), true).unwrap();
+-        h.ready.push_back(2);
+-        assert!(h.compact_head());
+-        h.slots.get_mut(&2).unwrap().packet = Some(vec![0; 521]);
+-        assert!(!h.compact_head());
+-        let slot = h.slots.get_mut(&2).unwrap();
+-        slot.syn = false;
+-        slot.packet = Some(vec![0; 520]);
+-        assert!(h.compact_head());
+-        h.slots.get_mut(&2).unwrap().packet = None;
+-        assert!(!h.compact_head());
+-        h.slots.get_mut(&2).unwrap().fin_pending = true;
+-        assert!(h.compact_head());
+-    }
+-    #[test]
+     fn continual_arrivals_cannot_overtake_a_displaced_bulk_head() {
+         let mut cfg = Config::new(Version::V2, true);
+         for policy in [Policy::Short, Policy::RoundRobin, Policy::Batch] {
+--- a/experimental/wssmux/smux/tests/multiplex.rs
++++ b/experimental/wssmux/smux/tests/multiplex.rs
+@@ -669,70 +669,3 @@
+         drop(peers);
+     })
+ }
+-
+-#[test]
+-fn exact_compact_limit_and_large_head_on_wire() {
+-    // All admits run on one executor without a yield. The writer sees the
+-    // complete ready queue before its first turn, independent of OS timing.
+-    let rt = tokio::runtime::Builder::new_current_thread()
+-        .enable_io()
+-        .enable_time()
+-        .build()
+-        .unwrap();
+-    rt.block_on(async {
+-        timeout(SEC * 5, async {
+-            let mut cfg = config();
+-            cfg.policy = Policy::Short;
+-            let (mut socket, session) = raw(cfg).await;
+-            let g = Supervisor::new(runtime_config());
+-            let mut ctx = scope(&g, 12000);
+-            let mut users = Vec::new();
+-            let mut buf = [0; 193];
+-            for i in 1..=35u8 {
+-                let x = session.open().await.unwrap();
+-                assert_eq!(x.id(), u32::from(i) * 2);
+-                let mut syn = Vec::new();
+-                loop {
+-                    let part = socket.next(&mut buf, &mut ctx).await.unwrap();
+-                    assert_eq!(part.kind, Kind::Binary);
+-                    syn.extend_from_slice(&buf[..part.len]);
+-                    if part.message_end {
+-                        break;
+-                    }
+-                }
+-                assert_eq!(syn, [2, 0, 0, 0, i * 2, 0, 0, 0]);
+-                users.push(x);
+-            }
+-            let mut expected = Vec::new();
+-            for (i, x) in users.iter().enumerate() {
+-                let n: usize = if i == 33 { 513 } else { 512 };
+-                let bytes = vec![i as u8; n];
+-                assert_eq!(x.admit(&bytes).await, Ok(n));
+-                expected.extend([2, 2, n as u8, 2, (2 * i + 2) as u8, 0, 0, 0]);
+-                expected.extend(bytes);
+-            }
+-            assert_eq!(session.status().ready, 35);
+-            let mut received = Vec::new();
+-            for len in [8320, 8320, 520, 521, 520] {
+-                let start = received.len();
+-                loop {
+-                    let part = socket.next(&mut buf, &mut ctx).await.unwrap();
+-                    assert_eq!(part.kind, Kind::Binary);
+-                    received.extend_from_slice(&buf[..part.len]);
+-                    if part.message_end {
+-                        break;
+-                    }
+-                }
+-                assert_eq!(received.len() - start, len);
+-            }
+-            assert_eq!(received, expected);
+-            for x in &users {
+-                x.flush().await.unwrap();
+-            }
+-            assert_eq!(session.status().payloads, 0);
+-            session.shutdown().await.unwrap();
+-        })
+-        .await
+-        .unwrap();
+-    });
+-}
