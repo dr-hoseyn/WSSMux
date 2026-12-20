@@ -48,7 +48,14 @@ impl Budget {
         } else {
             0
         };
-        Self::plan(limit, open, listeners, cfg.sessions, cfg.hubs.len(), cfg.max)
+        Self::plan(
+            limit,
+            open,
+            listeners,
+            cfg.sessions,
+            cfg.hubs.len(),
+            cfg.max,
+        )
     }
 
     fn plan(
