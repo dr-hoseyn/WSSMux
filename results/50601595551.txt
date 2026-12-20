@@ -1,0 +1,40 @@
+RECOVERY primary 0.008
+NEGATIVE token pin name root and reload passed
+RECOVERY data-only 0.001
+DATA_RECOVERY_S 0.0813395929999956
+RECOVERY control-v4-v6 0.001
+CONTROL_RECOVERY_UPPER_S 0.48403000499999393
+RECOVERY control-v6-v4 0.001
+SIMULTANEOUS_RECOVERY_UPPER_S 3.01140989000001
+RECOVERY health 0.4673
+HEALTH_CLIENT_CPU_S 0.01 ELAPSED 3.561246424999979
+RECOVERY cold-backup 0.0081
+qdisc netem 8001: root refcnt 2 limit 1000 delay 5ms  2ms loss 1% seed 5043312510852695504
+RECOVERY primary 0.1674
+NEGATIVE token pin name root and reload passed
+RECOVERY data-only 0.0622
+DATA_RECOVERY_S 0.14280741700000021
+RECOVERY control-v4-v6 0.1222
+CONTROL_RECOVERY_UPPER_S 1.5725696400000118
+RECOVERY control-v6-v4 0.0675
+SIMULTANEOUS_RECOVERY_UPPER_S 3.079506940000016
+RECOVERY health 0.711
+HEALTH_CLIENT_CPU_S 0.01 ELAPSED 4.43661748400001
+RECOVERY cold-backup 0.1837
+RECOVERY new-old 0.0082
+RECOVERY old-new 0.0073
+RECOVERY old-old 0.0065
+BENCH {"pair": "old-old", "n": 1, "setup_s": 0.0, "setup_p95_ms": 0.384, "idle_mib": 11.29, "mbps": 745.66, "p50_ms": 0.167, "p95_ms": 0.216, "p99_ms": 0.232, "cpu_s": 0.48, "rss_mib": 11.75, "fds": 22, "threads": 6}
+BENCH {"pair": "old-old", "n": 100, "setup_s": 0.017, "setup_p95_ms": 15.907, "idle_mib": 13.11, "mbps": 2945.24, "p50_ms": 4.213, "p95_ms": 5.598, "p99_ms": 12.814, "cpu_s": 0.42, "rss_mib": 31.52, "fds": 220, "threads": 6}
+BENCH {"pair": "old-old", "n": 1024, "setup_s": 1.937, "setup_p95_ms": 1477.771, "idle_mib": 35.89, "mbps": 1649.52, "p50_ms": 68.936, "p95_ms": 130.454, "p99_ms": 144.138, "cpu_s": 0.71, "rss_mib": 132.47, "fds": 2068, "threads": 6}
+BENCH {"pair": "old-old", "n": 10000, "setup_s": 18.589, "setup_p95_ms": 1922.565, "idle_mib": 231.37, "mbps": 1088.7, "p50_ms": 1063.13, "p95_ms": 1652.84, "p99_ms": 1963.081, "cpu_s": 14.13, "rss_mib": 473.34, "fds": 20036, "threads": 6}
+CHURN old-old 500
+RECOVERY new-new 0.0074
+BENCH {"pair": "new-new", "n": 1, "setup_s": 0.0, "setup_p95_ms": 0.397, "idle_mib": 12.41, "mbps": 724.48, "p50_ms": 0.171, "p95_ms": 0.214, "p99_ms": 0.225, "cpu_s": 0.51, "rss_mib": 12.56, "fds": 29, "threads": 6}
+BENCH {"pair": "new-new", "n": 100, "setup_s": 0.016, "setup_p95_ms": 15.103, "idle_mib": 14.16, "mbps": 3177.75, "p50_ms": 4.035, "p95_ms": 5.009, "p99_ms": 6.208, "cpu_s": 0.39, "rss_mib": 18.38, "fds": 232, "threads": 6}
+BENCH {"pair": "new-new", "n": 1024, "setup_s": 1.896, "setup_p95_ms": 1870.501, "idle_mib": 31.05, "mbps": 2036.56, "p50_ms": 61.258, "p95_ms": 77.597, "p99_ms": 79.612, "cpu_s": 0.45, "rss_mib": 38.99, "fds": 2086, "threads": 6}
+BENCH {"pair": "new-new", "n": 10000, "setup_s": 19.672, "setup_p95_ms": 1894.134, "idle_mib": 161.73, "mbps": 1636.09, "p50_ms": 775.788, "p95_ms": 817.956, "p99_ms": 845.822, "cpu_s": 5.14, "rss_mib": 187.98, "fds": 20042, "threads": 6}
+CHURN new-new 500
+SOAK {'allocations': None, 'attempts': {'127.0.0.1:33180': {'failed': 0, 'success': 11}}, 'carriers': 2, 'connections': 1, 'cpu_ticks': 504, 'data_fallbacks': 0, 'health': None, 'peer': '127.0.0.1:33180', 'pid': 3710, 'policy': {'improvement': 15, 'interval': 1, 'probe_timeout': 1, 'streak': 3}, 'preferred': '127.0.0.1:33180', 'received': 863468410, 'reconnects': 0, 'role': 'client', 'rss_kib': 92016, 'sent': 863468410, 'state': 'running', 'streams': 1, 'switches': 0, 'unix': 1797755348, 'wssmux': True}
+RECOVERY allocations 0.0079
+ALLOCATIONS_1000 27707

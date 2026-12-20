@@ -1,6 +1,6 @@
 # Protocol compatibility
 
-Baseline is dr-hoseyn/BackPack at 76fa9611fe4fedd8b5ce4f5575cb9008f9440ba9. All 22 Rust source files under protocol, engine, transport, websocket and smux match the pinned workspace after newline normalization. Application changes leave their encoders, parsers, scheduling, allocator policies in default builds and frame formats in place.
+Baseline is dr-hoseyn/BackPack at 76fa9611fe4fedd8b5ce4f5575cb9008f9440ba9. At initial extraction all 22 library source files matched after newline normalization. The relay optimization changes smux/src/lib.rs to acquire and return scratch buffers on demand, and transport/src/lib.rs to configure backlog and worker scheduling. The protocol, engine and websocket sources, smux wire driver and TLS implementation remain unchanged. Application changes leave their encoders, parsers, scheduling, allocator policies in default builds and frame formats in place.
 
 ## Preserved
 

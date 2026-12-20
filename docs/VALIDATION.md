@@ -1,6 +1,8 @@
-# Release assessment · Linux x86-64
+# Historical release assessment · Linux x86-64
 
-**Staging candidate. Production replacement is not recommended yet.** The binary from [release lab 50599978865](https://github.com/dr-hoseyn/WSSMux/actions/runs/50599978865) was built at 2205895. Later deployment and test changes leave the compiled Rust sources and lock unchanged. No production service was replaced.
+For the later relay changes see [performance report](PERFORMANCE.md).
+
+**Staging candidate. Production replacement is not recommended yet.** The binary from [release lab 50599978865](https://github.com/dr-hoseyn/WSSMux/actions/runs/50599978865) was built at 2205895. These measurements predate the relay optimization. No production service was replaced.
 
 ## Checks
 
