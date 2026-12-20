@@ -1139,9 +1139,14 @@ fn owned_buffer_is_released_before_writer_ack() {
         let x = a.open().await.unwrap();
         let y = b.accept().await.unwrap();
         let payload = Arc::<[u8]>::from([9; 32]);
-        let mut write = std::pin::pin!(x.write_buffer(payload.clone()));
+        let staged = std::cell::Cell::new(false);
+        let mut write = std::pin::pin!(x.write_buffer_then(payload.clone(), || {
+            assert_eq!(Arc::strong_count(&payload), 1);
+            assert!(!staged.replace(true));
+        }));
         std::future::poll_fn(|cx| {
             assert!(write.as_mut().poll(cx).is_pending());
+            assert!(staged.get());
             assert_eq!(Arc::strong_count(&payload), 1);
             std::task::Poll::Ready(())
         })

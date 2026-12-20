@@ -6,6 +6,10 @@ on:
         description: Full baseline commit SHA
         required: true
         type: string
+      retest:
+        description: Run paired 20 ms and lossy download tests
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -35,6 +39,7 @@ jobs:
           name: wan-pair
           path: pair/
   retest:
+    if: inputs.retest
     needs: builds
     runs-on: ubuntu-latest
     timeout-minutes: 22

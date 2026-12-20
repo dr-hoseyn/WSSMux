@@ -3,10 +3,7 @@ set -euo pipefail
 loss=$1
 mkdir trials
 tc -V
-if ! tc qdisc add dev lo root netem help 2>&1 | grep -qw seed; then
-    echo "No netem seed support in this iproute2"
-    sed -i 's/ seed "$4"$//' tests/speed.sh
-fi
+pids=()
 run() {
     local tag=$1 i=$2 delay=$3 users=$4 blocks=$5 rounds=$6
     local name="$tag-$i"
