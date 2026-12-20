@@ -82,18 +82,68 @@ impl Metrics {
           "switches":self.switches.load(Relaxed),"health":*self.health.lock().unwrap()})
     }
 }
+// The lock belongs to a stable sidecar inode. The JSON file itself is
+// replaced on every snapshot, so locking that inode would not suffice.
+fn open_private(path: &str, exclusive: bool) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options
+        .write(true)
+        .create(true)
+        .create_new(exclusive)
+        .truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+pub fn check_status_path(path: &str, role: &str) -> Result<()> {
+    if !path.ends_with(".json") {
+        return Err("status_file must end in .json".into());
+    }
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+        Ok(meta) => {
+            if !meta.is_file() || meta.len() > 1024 * 1024 {
+                return Err("status_file must be a regular WSSMux snapshot".into());
+            }
+            let old = serde_json::from_slice::<Value>(&fs::read(path)?).ok();
+            if !old.is_some_and(|v| v["wssmux"] == true && v["role"] == role) {
+                return Err("refusing to overwrite an unrelated status_file".into());
+            }
+            Ok(())
+        }
+    }
+}
+
+fn claim_status(path: &str, role: &str) -> Result<fs::File> {
+    let lock = open_private(&format!("{path}.lock"), false)?;
+    lock.try_lock()
+        .map_err(|e| format!("cannot lock status_file: {e}"))?;
+    check_status_path(path, role)?;
+    Ok(lock)
+}
+
+fn snapshot_file(path: &str) -> std::io::Result<(String, fs::File)> {
+    // Do not truncate or remove an old temporary file after PID reuse.
+    for index in 0..32 {
+        let tmp = format!("{path}.{}.{index}.tmp", std::process::id());
+        match open_private(&tmp, true) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
 fn publish(app: &App, state: &str) -> Result<()> {
     use std::io::Write;
     if let Some(path) = &app.cfg.status_file {
-        let tmp = format!("{path}.{}.tmp", std::process::id());
-        let mut options = fs::OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp)?;
+        let (tmp, mut file) = snapshot_file(path)?;
         let result = writeln!(file, "{}", app.metrics.snapshot(app, state))
             .and_then(|_| fs::rename(&tmp, path));
         if result.is_err() {
@@ -139,6 +189,12 @@ async fn signal(_app: &App, _path: &str, _file: &settings::File) -> Result<()> {
     Ok(())
 }
 pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<()> {
+    let _status_lock = app
+        .cfg
+        .status_file
+        .as_deref()
+        .map(|path| claim_status(path, &app.cfg.role))
+        .transpose()?;
     publish(&app, "starting")?;
     let monitor = async {
         loop {
@@ -173,4 +229,40 @@ pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<(
     };
     publish(&app, "stopped")?;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exclusive_snapshot_and_stale_temporary_file() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "wssmux-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        fs::create_dir(&dir)?;
+        let path = dir.join("status.json").to_string_lossy().into_owned();
+        let lock = claim_status(&path, "client")?;
+        assert!(claim_status(&path, "client").is_err());
+        let stale = format!("{path}.{}.0.tmp", std::process::id());
+        fs::write(&stale, "prior")?;
+        let (tmp, file) = snapshot_file(&path)?;
+        drop(file);
+        assert_ne!(tmp, stale);
+        assert_eq!(fs::read_to_string(&stale)?, "prior");
+        drop(lock);
+        fs::write(&path, r#"{"wssmux":true,"role":"client"}"#)?;
+        assert!(claim_status(&path, "client").is_ok());
+        assert!(claim_status(&path, "server").is_err());
+        fs::write(&path, "{}")?;
+        assert!(claim_status(&path, "client").is_err());
+        for name in [tmp, stale, format!("{path}.lock"), path] {
+            fs::remove_file(name)?;
+        }
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
 }

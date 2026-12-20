@@ -28,6 +28,16 @@ async def verify(primary, backup):
         backup.cut()
         cfg = lab.ROOT / "client.toml"
         cfg.write_text(cfg.read_text().replace("interval = 3600", "interval = 1"))
+        # A duplicate process must fail before it replaces the live control.
+        duplicate = await a.create_subprocess_exec(lab.BIN, "client", "--config", cfg,
+                                                    stderr=a.subprocess.PIPE)
+        try:
+            _, err = await a.wait_for(duplicate.communicate(), 3)
+            assert duplicate.returncode and b"cannot lock status_file" in err
+        finally:
+            if duplicate.returncode is None:
+                duplicate.kill()
+                await duplicate.wait()
         client.send_signal(signal.SIGHUP)
         await lab.wait_for(lambda: lab.status()["policy"]["interval"] == 1)
         await a.sleep(2.2)

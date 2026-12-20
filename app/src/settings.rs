@@ -316,10 +316,8 @@ impl Config {
         if !(1..=86400).contains(&dial) || half > 86400 {
             return Err("invalid dial or half-close timeout".into());
         }
-        if let Some(ref path) = f.status_file
-            && !path.ends_with(".json")
-        {
-            return Err("status_file must end in .json".into());
+        if let Some(ref path) = f.status_file {
+            ops::check_status_path(path, &role)?;
         }
         Ok(Self {
             role,
