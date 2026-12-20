@@ -150,6 +150,18 @@ impl Pool {
                 } = &mut *state;
                 if let Some(epoch) = current {
                     let can_spread = entries.len() < 8;
+                    // Match a burst to at most four independent TCP queues.
+                    // Only scan small pools and never count an older epoch.
+                    let burst = if entries.len() < 4 {
+                        let users: usize = entries
+                            .iter()
+                            .filter(|e| Arc::ptr_eq(&e.link.epoch, epoch))
+                            .map(|e| e.link.assigned.load(Relaxed))
+                            .sum();
+                        (users + 1).min(4).saturating_sub(entries.len())
+                    } else {
+                        0
+                    };
                     if let Some((load, entry)) = entries
                         .iter_mut()
                         .filter(|e| Arc::ptr_eq(&e.link.epoch, epoch))
@@ -186,9 +198,14 @@ impl Pool {
                                 if warm_retry.is_none_or(|due| now >= due)
                                     && epoch.capacity.available_permits() != 0
                                 {
-                                    demand.request(now, 1, per, epoch);
+                                    demand.request(now, burst.max(1), 1, epoch);
                                     // The client may have a lower session cap.
                                     *warm_retry = Some(now + Duration::from_secs(10));
+                                } else if burst > 1 && demand.0.front().is_some_and(|due| now < *due)
+                                {
+                                    // Grow only a still-outstanding burst. The cooldown
+                                    // remains anchored to the first request.
+                                    demand.request(now, burst, 1, epoch);
                                 }
                             }
                             return self.assign(entry);

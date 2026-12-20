@@ -171,14 +171,26 @@ impl Input {
         let mut next = 0;
         while next < out.len() {
             if self.lo == self.hi {
+                // Read full chunks straight into a fragmented PSH body.
+                // Keep small tails buffered so the next header can ride along.
+                let direct = out.len() - next >= self.buf.len();
+                let dst = if direct {
+                    &mut out[next..]
+                } else {
+                    &mut self.buf[..]
+                };
                 let part = self
                     .reader
-                    .receive(&mut self.buf, s)
+                    .receive(dst, s)
                     .await
                     .map_err(|_| Error::Carrier)?;
                 self.lo = 0;
                 self.hi = 0;
                 match part.kind {
+                    Kind::Binary if direct => {
+                        next += part.len;
+                        continue;
+                    }
                     Kind::Binary => self.hi = part.len,
                     Kind::Pong => continue,
                     Kind::Ping => {
@@ -188,7 +200,7 @@ impl Input {
                                 let mut h = c.lock();
                                 h.check()?;
                                 if h.pong.is_none() {
-                                    h.pong = Some(self.buf[..part.len].to_vec());
+                                    h.pong = Some(dst[..part.len].to_vec());
                                     c.writer.notify_one();
                                     break;
                                 }
@@ -201,7 +213,7 @@ impl Input {
                         {
                             let mut h = c.lock();
                             h.check()?;
-                            h.peer_close = Some(self.buf[..part.len].to_vec());
+                            h.peer_close = Some(dst[..part.len].to_vec());
                             c.writer.notify_one();
                         }
                         c.stop.token().cancelled().await;

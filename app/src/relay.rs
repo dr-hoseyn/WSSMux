@@ -280,6 +280,16 @@ pub async fn prelude(
 const SMALL: usize = 2048;
 const NORMAL: usize = 32768;
 const BULK: usize = 131072;
+
+// A 32 KiB configured frame is aligned down to 32752 for TLS.
+// Avoid a fifth PSH and an extra TLS write for the last 64 bytes.
+fn relay_limit(capacity: usize, frame: u16) -> usize {
+    if usize::from(frame) == NORMAL - 16 && capacity >= NORMAL {
+        capacity / NORMAL * usize::from(frame)
+    } else {
+        capacity
+    }
+}
 thread_local! {
     static CACHE: std::cell::RefCell<[Vec<u8>; 3]> = const {
         std::cell::RefCell::new([Vec::new(), Vec::new(), Vec::new()])
@@ -424,6 +434,7 @@ pub(super) async fn bridge(
             check()?;
             r.readable().await?;
             let mut b = app.grants.take(bulk);
+            b.len = relay_limit(b.len, app.cfg.frame);
             let n = match r.try_read(b.as_mut()) {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                 other => other?,
@@ -432,7 +443,7 @@ pub(super) async fn bridge(
                 stream.close_write().await?;
                 return Result::Ok(());
             }
-            bulk = n >= NORMAL;
+            bulk = n >= relay_limit(NORMAL, app.cfg.frame);
             b.len = n;
             stream.write_buffer(b).await?;
             app.metrics.sent.fetch_add(n as u64, Relaxed);
@@ -448,7 +459,7 @@ pub(super) async fn bridge(
                 endpoint.incomplete = false;
                 return Result::Ok(());
             };
-            bulk = n >= NORMAL;
+            bulk = n >= relay_limit(NORMAL, app.cfg.frame);
             let mut off = 0;
             while off < n {
                 check()?;
