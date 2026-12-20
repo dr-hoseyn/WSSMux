@@ -1,6 +1,6 @@
 # راهنمای کوتاه WSSMux
 
-[Performance benchmarks (FA)](FA-performance.md)
+[Performance benchmarks (FA)](FA-performance.md) | [Recovery changes (FA)](RECOVERY.md)
 
 این برنامه یک فایل اجرایی Rust برای هر دو نقش دارد. سرور پورت ورودی را باز می‌کند و کلاینت به آن وصل می‌شود. در مثال این پروژه، اتصال به پورت 8080 روی لوپ‌بک سرور از تونل عبور می‌کند و به پورت 9000 روی لوپ‌بک کلاینت می‌رسد.
 

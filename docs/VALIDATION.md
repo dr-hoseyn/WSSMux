@@ -44,6 +44,6 @@ Both pairs handled 500 additional short connections. The extracted pair then kep
 
 ## Reproduction and remaining gates
 
-Run the manual Lab workflow for an isolated comparison. Set soak for a longer mixed idle case. The tests use temporary certificates, ephemeral processes and fixed loopback ports 33180 through 33185. The loss script requires a disposable Linux environment supporting unshare and tc. The default CI needs no BackPack checkout.
+Run the manual Lab workflow for an isolated comparison. Set soak for a longer mixed idle case. The tests use temporary certificates, ephemeral processes and loopback ports. Earlier runs used ports 33180 through 33185. The current lab checks a free block below the usual ephemeral port range before startup. The loss script requires a disposable Linux environment supporting unshare and tc. The default CI needs no BackPack checkout.
 
 Outstanding work before migration includes multi-hour and multi-day soak, sustained bulk traffic, real WAN and deployed-peer trials, repeated randomized paired benchmarks, matched allocation and Tokio task counts, syscall and context-switch profiling, memory pressure after repeated peaks, and operational rollback drills. No public endpoint, customer VPS or production credential was used. Historical benchmark data remain separate from this report.

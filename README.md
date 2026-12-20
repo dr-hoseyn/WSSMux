@@ -4,7 +4,7 @@
 
 Standalone reverse TCP over authenticated WebSocket, TLS and smux. A single Rust executable runs either endpoint. One client owns each server control generation. There is no Go process, management daemon or runtime dependency on BackPack.
 
-**Validation build.** Read [current performance and limitations](docs/PERFORMANCE.md) and [initial test evidence](docs/VALIDATION.md) before considering migration. This project is derived from [BackPack](https://github.com/dr-hoseyn/BackPack/tree/76fa9611fe4fedd8b5ce4f5575cb9008f9440ba9/experimental/wssmux) under [AGPLv3](LICENSE). See [audit](docs/AUDIT.md), [compatibility](docs/COMPATIBILITY.md), [failover](docs/FAILOVER.md) and [security](docs/SECURITY.md).
+**Validation build.** See the [recovery fixes and checks](docs/RECOVERY.md). Read [current performance and limitations](docs/PERFORMANCE.md) and [initial test evidence](docs/VALIDATION.md) before considering migration. This project is derived from [BackPack](https://github.com/dr-hoseyn/BackPack/tree/76fa9611fe4fedd8b5ce4f5575cb9008f9440ba9/experimental/wssmux) under [AGPLv3](LICENSE). See [audit](docs/AUDIT.md), [compatibility](docs/COMPATIBILITY.md), [failover](docs/FAILOVER.md) and [security](docs/SECURITY.md).
 
 ## Linux setup
 
@@ -52,9 +52,11 @@ Unknown keys fail validation. Times are seconds. Server map entries use listener
 
 For small hosts, workers=1 runs the service on one Tokio thread. The two-worker default kept memory and tail latency lower at 10,000 streams in the [worker comparison](docs/PERFORMANCE.md). The default connection limit is 4096. The stress lab sets limit=16384, per=1024 and sessions=16 at both ends.
 
+When status_file is configured, the process keeps one extra file descriptor open for a lock beside the snapshot. Do not remove the .lock file while the service is running. An existing snapshot must belong to WSSMux and match the role. A second process using the same status path fails before it can connect or bind. This does not prevent replacement by a client with a different status path.
+
 The status command reads the last snapshot. Check state, timestamp and PID for staleness. Linux CPU ticks are cumulative user plus system, memory is RSS in KiB. Traffic counts successful relay writes in each direction and excludes framing. Optional GNU build `--features profile-alloc` enables allocation counters. SIGINT and SIGTERM close admissions and allow up to five seconds for draining before cancellation and task cleanup.
 
-Only interval, probe_timeout, improvement and streak can reload via SIGHUP or `systemctl reload wssmux@client`. Check the reload event and reported policy. Unsupported changes reject the whole update. Credential file contents, listener changes, health enablement and all other settings require validated restart. Keep the previous configuration, key pair and binary together for rollback. Restart interrupts streams.
+Only interval, probe_timeout, improvement and streak can reload via SIGHUP or `systemctl reload wssmux@client`. Check the reload event and reported policy. Changed policy settings interrupt the old probe interval immediately. Unsupported changes reject the whole update. Credential file contents, listener changes, health enablement and all other settings require validated restart. Keep the previous configuration, key pair and binary together for rollback. Restart interrupts streams.
 
 ## Development
 
