@@ -33,7 +33,10 @@ jobs:
           sudo apt-get install -y musl-tools
           target="$ARCH-unknown-linux-musl"
           rustup target add "$target"
+          sh fixtures/generate.sh
+          cargo test --workspace --locked --target "$target" -- --test-threads=1
           cargo build --locked --release -p wssmux --target "$target"
+          WSSMUX_BIN="$PWD/target/$target/release/wssmux" python3 -B tests/readiness.py
       - name: Package and verify installation
         run: |
           mkdir package dist
@@ -50,6 +53,12 @@ jobs:
           test -f /etc/systemd/system/wssmux@.service
           sudo test -f /etc/wssmux/client.toml
           sudo test -f /etc/wssmux/server.toml
+          printf '%s\n' '# preserve this local edit' | sudo tee -a /etc/wssmux/client.toml >/dev/null
+          sudo sh "$unpacked/scripts/install.sh" "$unpacked/wssmux"
+          sudo grep -qx '# preserve this local edit' /etc/wssmux/client.toml
+          sudo cmp "$unpacked/wssmux" /usr/local/bin/wssmux
+          sudo cmp "$unpacked/scripts/wssmux@.service" /etc/systemd/system/wssmux@.service
+          sudo systemd-analyze verify /etc/systemd/system/wssmux@.service
       - uses: actions/upload-artifact@v7
         with:
           name: wssmux-linux-${{ matrix.arch }}

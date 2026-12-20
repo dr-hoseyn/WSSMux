@@ -21,6 +21,7 @@ jobs:
         with:
           name: wssmux-linux-x86_64
           path: target/release/wssmux
+      - run: python3 -B -u tests/soak.py --connections 128 --seconds 90
       - run: python3 -u tests/lab.py
         id: faults
         continue-on-error: true

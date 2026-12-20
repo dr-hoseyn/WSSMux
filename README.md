@@ -8,13 +8,7 @@ Standalone reverse TCP over authenticated WebSocket, TLS and smux. A single Rust
 
 ## Linux setup
 
-Install [WSSMux v0.1.0](https://github.com/dr-hoseyn/WSSMux/releases/tag/v0.1.0) from Bash on Linux with systemd (x86_64 or ARM64).
-
-```sh
-bash <(curl -fsSL https://raw.githubusercontent.com/dr-hoseyn/WSSMux/main/install.sh)
-```
-
-The command downloads and checks the prebuilt binary before calling the installer with `sudo`. Install the same version on both endpoints.
+This branch builds **0.1.1-rc.1** for staging. The upstream download script defaults to [0.1.0](https://github.com/dr-hoseyn/WSSMux/releases/tag/v0.1.0) and will not install these changes. Install matching builds on both endpoints. For a local Linux package, verify its checksum against the supplied manifest, extract it to a new directory, confirm `./wssmux version` and run `sudo sh scripts/install.sh ./wssmux` there.
 
 To build from source, use rustup, a C toolchain and the toolchain pinned in rust-toolchain.toml. The runtime needs no OpenSSL command or Python.
 
@@ -24,7 +18,7 @@ target/release/wssmux version
 sudo sh scripts/install.sh
 ```
 
-The installer creates the service account and installs the binary, systemd template and missing configuration examples. It does not start a service. To use a supplied Linux executable instead, pass its absolute path to the script. Existing binary and unit are replaced. Preserve a known-good copy for rollback.
+The installer creates the service account and installs the binary, systemd template and missing configuration examples. It does not start a service. To use a supplied Linux executable instead, pass its absolute path to the script. The installer stages both files before replacing the binary and unit with individual renames. A failure between renames or during daemon reload requires checking both files before restart. Preserve a known-good copy for rollback.
 
 1. Choose a DNS identity in the server certificate SAN, such as tunnel.example.org. On the server, install a PEM certificate chain (leaf first) at /etc/wssmux/fullchain.pem and its private key at /etc/wssmux/private.key. On the client, install the issuing CA at /etc/wssmux/ca.pem. Use a securely provisioned CA or a public CA bundle. Never deploy fixtures/pki.
 2. Generate one high-entropy token on a trusted host with `(umask 077 && openssl rand -hex 32 > token)`. Transfer the identical file privately to both machines. On each, use `sudo install -o wssmux -g wssmux -m 0400 token /etc/wssmux/token`. Apply the same owner and mode to the server private key. Certificates must be readable by the service. Keep the configuration and trust store under administrator control.
@@ -62,7 +56,7 @@ For small hosts, workers=1 runs the service on one Tokio thread. The two-worker 
 
 When status_file is configured, the process keeps one extra file descriptor open for a lock beside the snapshot. Do not remove the .lock file while the service is running. An existing snapshot must belong to WSSMux and match the role. A second process using the same status path fails before it can connect or bind. This does not prevent replacement by a client with a different status path.
 
-For monitoring, build this branch from source and run `wssmux ready --config /etc/wssmux/client.toml` as the service user on each host with the corresponding role file. Exit zero requires a matching snapshot at most five seconds old, a held writer lock, running state, a control peer and at least one data carrier. The check uses local observations and can lag a disconnect. Monitor the backend through a separate application request. During graceful shutdown the service publishes `draining` before `stopped`.
+For monitoring, build this branch from source and run `wssmux ready --config /etc/wssmux/client.toml` as the service user on each host with the corresponding role file. Exit zero requires a matching snapshot at most five seconds old, a held writer lock, running state, a control peer and at least one data carrier. The check uses local observations and can lag a disconnect. Monitor the backend through a separate application request. During graceful shutdown the service publishes `draining` before `stopped`. The server refuses new probes and control replacements while admitted streams drain.
 
 Keep the snapshot and lock in a private local directory. Configuration, status, token and key files are limited to 1 MiB each. Certificate and CA files are limited to 16 MiB each. On Unix set the key and token mode to exactly 0400 or 0600. The configuration check rejects wildcard listeners sharing a port with another listener in the same address family.
 
@@ -84,3 +78,9 @@ python3 tests/lab.py
 ```
 
 Use a dedicated Linux runner. Test certificates are short-lived. The optional [Lab workflow](.github/workflows/lab.yml) fetches only a pinned stock Rust workspace for comparison. [Original benchmark notes](BENCHMARKS.md), patches and CSVs are archived evidence. Paths and Go commands in those notes refer to the upstream lab.
+
+### Additional validation
+
+After generating fixtures and building the release executable, run `python3 -B tests/soak.py --connections 128 --seconds 180` on an isolated loopback host. Each round verifies an 8 KiB echo per persistent stream and a 32 KiB transfer on a new stream. The test checks both endpoints for released streams and connections, rejection counters and reconnects. Its byte count excludes warmup and counts each echoed payload once. Run only one fixture-based integration script at a time.
+
+The Linux lifecycle test exercises secret permissions, reload, probes, admission and graceful shutdown. It runs under `cargo test --workspace --locked`. The `muxalloc` example uses the instrumented system allocator on stable Rust. Measure timing separately with `muxmeasure`, which uses mimalloc on musl like the server.

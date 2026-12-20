@@ -1,10 +1,8 @@
 #[path = "common/measure.rs"]
 mod measure;
-#[cfg(all(target_os = "linux", target_env = "musl"))]
-#[global_allocator]
-static COUNTS: stats_alloc::StatsAlloc<mimalloc::MiMalloc> =
-    stats_alloc::StatsAlloc::new(mimalloc::MiMalloc);
-#[cfg(not(all(target_os = "linux", target_env = "musl")))]
+// stats_alloc 0.1.10 only provides a const system allocator on stable Rust.
+// Count requests consistently across targets. muxmeasure and the service
+// still use mimalloc on musl for timing measurements.
 #[global_allocator]
 static COUNTS: &stats_alloc::StatsAlloc<std::alloc::System> = &stats_alloc::INSTRUMENTED_SYSTEM;
 fn main() {

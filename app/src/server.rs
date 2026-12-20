@@ -215,8 +215,10 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
     };
     let mut candidate = None;
     let pending = ws::accept_if(link, &app.cfg.token, app.cfg.opts, &mut ctx, |info| {
+        // Keep the existing generation available for users already admitted,
+        // but do not advertise readiness or allow a replacement during drain.
         if info.route != Route::Data {
-            return true;
+            return !app.users.is_closed();
         }
         candidate = pool.state.lock().unwrap().current.clone();
         candidate.is_some()
@@ -235,6 +237,10 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
             });
             let previous = {
                 let mut state = pool.state.lock().unwrap();
+                // Shutdown may have begun while sending the upgrade response.
+                if app.users.is_closed() {
+                    return Err("server is draining".into());
+                }
                 state.demand.0.clear();
                 state.warm_retry = None;
                 // Serialize reports with replacement so a retiring control
