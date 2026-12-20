@@ -585,8 +585,7 @@ mod tests {
             })
     }
 
-    #[test]
-    fn concurrent_rust_users_bound_warmup_and_respect_cooldown() {
+    fn check_burst(slow_setup: bool) {
         runtime(RuntimeConfig::new(2, 8).unwrap())
             .unwrap()
             .block_on(async {
@@ -598,7 +597,7 @@ mod tests {
                 });
                 let (mut link, _peer) = quiet_link(&epoch, false).await;
                 link.can_expand = true;
-                link.slow_setup = true;
+                link.slow_setup = slow_setup;
                 let session = link.link.session.clone();
                 let pool = Pool::default();
                 {
@@ -617,8 +616,8 @@ mod tests {
                     assert!(requests.try_recv().is_ok());
                     let _fourth = pool.acquire(8).await;
                     let _fifth = pool.acquire(8).await;
-                    assert!(requests.try_recv().is_ok());
-                    assert!(requests.try_recv().is_ok());
+                    assert_eq!(requests.try_recv().is_ok(), slow_setup);
+                    assert_eq!(requests.try_recv().is_ok(), slow_setup);
                     let _sixth = pool.acquire(8).await;
                     assert!(requests.try_recv().is_err());
                     // Even when the demand queue expires, don't keep
@@ -632,6 +631,16 @@ mod tests {
                 .unwrap();
                 session.shutdown().await.unwrap();
             })
+    }
+
+    #[test]
+    fn fast_setup_requests_only_one_spare_during_a_burst() {
+        check_burst(false);
+    }
+
+    #[test]
+    fn slow_setup_bounds_parallel_warmup_and_respects_cooldown() {
+        check_burst(true);
     }
 
     #[test]
