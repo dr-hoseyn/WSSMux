@@ -1,13 +1,101 @@
 # Download throughput
 
-## Retest with warm connections
+## Paired CI retests
 
-With two or three ready carriers and fast setup, the server now assigns
+On fast links with two carriers, the third concurrent user still uses
+the pair. A fourth can request up to two more carriers for subsequent
+streams. Both requests check the session ceiling and pending demand.
+Current streams stay on their original carrier. This can consume two
+extra sockets and TLS handshakes per endpoint. Slow setup behavior and
+the single-stream transfer path remain unchanged from d867a29.
+
+| Comparison | Loss | Users | Before Mbps | Updated Mbps | Change | 95% interval |
+|---|---:|---:|---:|---:|---:|---:|
+| d867a29 final | 0% | 4 | 1218.49165 | 1775.49033 | +45.71% | [+7.72%, +89.24%] |
+| d867a29 final | 3% | 1 | 0.63935 | 0.66095 | +3.38% | [-9.71%, +18.24%] |
+| d867a29 final | 5% | 1 | 0.41440 | 0.41160 | -0.67% | [-6.60%, +6.89%] |
+| 9907fde final | 0% | 4 | 1021.56023 | 783.08468 | -23.34% | [-55.47%, +30.70%] |
+| 9907fde final | 3% | 1 | 0.60303 | 0.62414 | +3.50% | [-3.25%, +11.10%] |
+| 9907fde final | 5% | 1 | 0.42284 | 0.40883 | -3.31% | [-9.40%, +2.63%] |
+
+The final rows use 188d84f against the [previous PR](https://github.com/dr-hoseyn/WSSMux/actions/runs/50669480741)
+and the [earlier baseline](https://github.com/dr-hoseyn/WSSMux/actions/runs/50669484411).
+[Previous PR data](../results/paired-current.csv) and [earlier baseline data](../results/paired-earlier.csv).
+
+Compared with d867a29, four-user throughput rose 45.71% and 36 of 48
+updated snapshots showed four carriers, up from zero. Against 9907fde
+the rate fell 23.34% on a different runner with a wide interval. The
+older 3.64% figure pooled two VPS workloads. These CI runs cannot
+establish that the regression has been fixed. With one user the 3%
+estimates improved and the 5% estimates declined. All four single-user
+intervals include zero. The scheduling change does not speed up a lone
+stream. Treat single-user differences as inconclusive.
+
+### Discarded read-ahead experiments
+
+We tried overlapping one nonblocking source read with completion of the
+previous bulk write. A stalled writer could hold a buffer grant longer.
+We removed this change because gains varied in sign between comparisons.
+
+| Comparison | Loss | Users | Before Mbps | Updated Mbps | Change | 95% interval |
+|---|---:|---:|---:|---:|---:|---:|
+| d867a29 random | 0% | 4 | 1301.62391 | 1264.76989 | -2.83% | [-24.60%, +29.28%] |
+| d867a29 random | 3% | 1 | 0.61976 | 0.63937 | +3.17% | [-14.09%, +24.39%] |
+| d867a29 random | 5% | 1 | 0.40314 | 0.41420 | +2.74% | [-6.33%, +12.15%] |
+| d867a29 fixed | 0% | 4 | 1534.42613 | 1494.17658 | -2.62% | [-17.14%, +13.53%] |
+| d867a29 fixed | 3% | 1 | 0.63593 | 0.62508 | -1.71% | [-7.84%, +7.26%] |
+| d867a29 fixed | 5% | 1 | 0.40108 | 0.42690 | +6.44% | [+2.57%, +10.62%] |
+| d867a29 solo | 0% | 4 | 784.91770 | 582.07465 | -25.84% | [-57.19%, +27.78%] |
+| d867a29 solo | 3% | 1 | 0.64626 | 0.66819 | +3.39% | [-13.53%, +18.86%] |
+| d867a29 solo | 5% | 1 | 0.40506 | 0.39374 | -2.79% | [-7.65%, +2.93%] |
+| 9907fde solo | 0% | 4 | 1222.13114 | 1150.81365 | -5.84% | [-41.70%, +55.65%] |
+| 9907fde solo | 3% | 1 | 0.62981 | 0.61150 | -2.91% | [-10.57%, +4.88%] |
+| 9907fde solo | 5% | 1 | 0.40616 | 0.40893 | +0.68% | [-4.18%, +5.17%] |
+
+Each row compares binaries built in the same workflow. The initial
+[random trial](https://github.com/dr-hoseyn/WSSMux/actions/runs/50667813021)
+used 82536ad. A capability check incorrectly disabled fixed seeds.
+The [fixed repeat](https://github.com/dr-hoseyn/WSSMux/actions/runs/50668263354)
+used 9bfae9d with the same production code. Both versions staged bulk
+reads even on shared carriers. Both measured lower four-user throughput.
+The two solo rows per scenario use 7f9868c with staging limited to one
+registered stream at admission. See the [PR comparison](https://github.com/dr-hoseyn/WSSMux/actions/runs/50668747643)
+and [earlier baseline comparison](https://github.com/dr-hoseyn/WSSMux/actions/runs/50668787489). The baseline d867a29 is the PR
+before read-ahead. The earlier 9907fde was the comparator for the previous
+combined 3.64% decline.
+
+### Method for all CI comparisons
+
+Each scenario ran on a separate GitHub Actions runner. At 20 ms RTT
+and zero target loss, 12 trials per build ran serially with alternating
+build order. Each trial measured four batches of four users downloading
+32 MiB each. At 160 ms with random loss in both directions, 12 trials per
+build ran concurrently in independent namespaces with three measured 1 MiB
+downloads each. Rates exclude warm-up and use total verified bits divided
+by summed elapsed time. The 95% intervals resample paired trial IDs 10,000
+times. Random runs pair by trial number only. Even equal seeds can produce
+different packet timing and drop counts. Shared host effects are outside
+the intervals. This simulation cannot establish performance on a live route.
+
+Raw data includes warm-ups, trial-wide drop counts and actual netem seeds
+for the [random run](../results/paired-random.csv), [fixed run](../results/paired-fixed.csv),
+[solo run](../results/paired-solo.csv) and [prior baseline](../results/paired-prior.csv). To reproduce, dispatch
+WAN builds with a full ancestor SHA and the retest checkbox selected.
+Download and analyze the trial logs with
+
+```sh
+gh run download RUN_ID -p 'trials-*' -D logs
+python3 tests/paired.py logs rates.csv
+```
+
+## Earlier retest with warm connections (89b7ff2)
+
+With two or three ready carriers and fast setup, the server assigned
 a second user to each carrier before requesting another spare. Four
 concurrent users can share two established TCP connections. A fifth can
 trigger expansion when both hold two users. Slow setups keep the earlier
 parallel growth policy. Capacity limits and idle retirement still apply.
-The regression test is `fast_pair_stays_warm_until_each_has_two_users`.
+The latest policy supersedes this fifth-user threshold.
 
 | RTT, loss, users | Batches per build | Reference Mbps | Prior PR Mbps | Updated Mbps | vs reference | vs prior PR |
 |---|---:|---:|---:|---:|---:|---:|
