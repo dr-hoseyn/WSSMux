@@ -1,0 +1,52 @@
+"""Verify paired speed.sh logs and export every batch, including warmup."""
+import csv
+import json
+import random
+import re
+import sys
+from pathlib import Path
+
+
+def analyze(folder, output):
+    rng = random.Random(134)
+    writer = csv.writer(output, lineterminator="\n")
+    writer.writerow(["rtt_ms", "loss_pct", "users", "trial", "variant", "batch",
+                     "MiB_each", "seconds", "Mbps", "carriers", "trial_drops", "netem_seed"])
+    for loss in (0, 3, 5):
+        times = {"before": [], "after": []}
+        users, delay, blocks, rounds = (1, 80, 2, 3) if loss else (4, 10, 64, 4)
+        for trial in range(81, 93):
+            for variant, elapsed in times.items():
+                path = folder / f"trials-{loss}" / f"{variant}-{trial}.log"
+                text = path.read_text()
+                assert f"/{variant} delay {delay} loss {loss} " in text
+                assert "Traceback" not in text and "panicked" not in text
+                batches = [json.loads(x) for x in text.splitlines() if x.startswith('{"users"')]
+                carriers = re.findall(r"^carriers (\d+)", text, re.M)
+                drops = int(re.findall(r"dropped (\d+)", text)[-1])
+                seed = re.search(r"^qdisc netem .*? seed (\d+)", text, re.M)
+                assert len(batches) - 1 == len(carriers) == rounds
+                for i, batch in enumerate(batches):
+                    assert len(batch["latency_ms"]) == batch["users"] == users
+                    assert batch["blocks"] == (blocks if i else 1)
+                    assert batch["seconds"] > 0
+                    writer.writerow([delay * 2, loss, users, trial, variant, i,
+                                     batch["blocks"] / 2, batch["seconds"], batch["mbps"],
+                                     carriers[i-1] if i else "", drops,
+                                     seed.group(1) if seed else ""])
+                elapsed.append(sum(b["seconds"] for b in batches[1:]))
+        before, after = times.values()
+        bits = 524288 * blocks * users * 8 * rounds * len(before)
+
+        def delta(indices):
+            return 100 * (sum(before[j] for j in indices) / sum(after[j] for j in indices) - 1)
+
+        trials = range(len(before))
+        samples = sorted(delta(rng.choices(trials, k=len(before))) for _ in range(10000))
+        print(loss, bits / sum(before) / 1e6, bits / sum(after) / 1e6,
+              delta(trials), samples[250], samples[9749])
+
+
+if __name__ == "__main__":
+    with open(sys.argv[2], "w", newline="") as out:
+        analyze(Path(sys.argv[1]), out)

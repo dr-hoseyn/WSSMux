@@ -172,6 +172,9 @@ async fn data(app: Arc<App>, mut stop: Stop, retry: &Mutex<Retry>) -> Result<()>
         };
         let Ok(Ok(stream)) = accepted else { break };
         let Ok(permit) = app.users.clone().try_acquire_owned() else {
+            app.metrics
+                .rejected_users
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             stream.reset();
             continue;
         };

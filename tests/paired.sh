@@ -1,0 +1,43 @@
+#!/bin/bash
+set -euo pipefail
+loss=$1
+mkdir trials
+tc -V
+pids=()
+run() {
+    local tag=$1 i=$2 delay=$3 users=$4 blocks=$5 rounds=$6
+    local name="$tag-$i"
+    mkdir -p "trials/$name/fixtures"
+    cp -r tests "trials/$name/"
+    cp -r fixtures/pki "trials/$name/fixtures/"
+    (
+        cd "trials/$name" || exit 1
+        sudo bash tests/speed.sh "../../pair/$tag" "$delay" "$loss" "$i" \
+            "$users" "$blocks" "$rounds"
+    ) > "trials/$name.log" 2>&1 || {
+        tail "trials/$name.log"
+        return 1
+    }
+    # Check what the kernel applied, not just the requested arguments.
+    local expected="delay ${delay}ms"
+    if ((loss)); then expected+=" loss ${loss}%"; fi
+    if ! grep -Eq "^qdisc netem .* ${expected} seed ${i}([[:space:]]|$)" "trials/$name.log"; then
+        echo "Unexpected netem configuration for $name" >&2
+        tail -n 6 "trials/$name.log" >&2
+        return 1
+    fi
+    echo "$name complete"
+}
+for i in {81..92}; do
+    order="before after"
+    if ((i%2 == 0)); then order="after before"; fi
+    for tag in $order; do
+        if ((loss == 0)); then
+            run "$tag" "$i" 10 4 64 4
+        else
+            run "$tag" "$i" 80 1 2 3 &
+            pids+=("$!")
+        fi
+    done
+done
+for pid in "${pids[@]}"; do wait "$pid"; done

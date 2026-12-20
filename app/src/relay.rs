@@ -280,6 +280,16 @@ pub async fn prelude(
 const SMALL: usize = 2048;
 const NORMAL: usize = 32768;
 const BULK: usize = 131072;
+
+// A 32 KiB configured frame is aligned down to 32752 for TLS.
+// Avoid a fifth PSH and an extra TLS write for the last 64 bytes.
+fn relay_limit(capacity: usize, frame: u16) -> usize {
+    if usize::from(frame) == NORMAL - 16 && capacity >= NORMAL {
+        capacity / NORMAL * usize::from(frame)
+    } else {
+        capacity
+    }
+}
 thread_local! {
     static CACHE: std::cell::RefCell<[Vec<u8>; 3]> = const {
         std::cell::RefCell::new([Vec::new(), Vec::new(), Vec::new()])
@@ -343,6 +353,16 @@ impl Drop for Buffer<'_> {
 #[cfg(test)]
 mod grant_tests {
     use super::*;
+    #[test]
+    fn aligned_relay_fits_four_pushes_and_websocket_header() {
+        let frame = MuxConfig::frame_size(32768, true).unwrap();
+        assert_eq!(relay_limit(SMALL, frame), SMALL);
+        assert_eq!(relay_limit(NORMAL, frame), usize::from(frame));
+        let n = relay_limit(BULK, frame);
+        assert_eq!(n, 4 * usize::from(frame));
+        assert!(n + 4 * 8 + 14 <= BULK);
+        assert_eq!(relay_limit(BULK, 8192), BULK);
+    }
     #[test]
     fn bounded_fallback_and_release() {
         let grants = Grants::new();
@@ -424,6 +444,7 @@ pub(super) async fn bridge(
             check()?;
             r.readable().await?;
             let mut b = app.grants.take(bulk);
+            b.len = relay_limit(b.len, app.cfg.frame);
             let n = match r.try_read(b.as_mut()) {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                 other => other?,
@@ -432,7 +453,7 @@ pub(super) async fn bridge(
                 stream.close_write().await?;
                 return Result::Ok(());
             }
-            bulk = n >= NORMAL;
+            bulk = n >= relay_limit(NORMAL, app.cfg.frame);
             b.len = n;
             stream.write_buffer(b).await?;
             app.metrics.sent.fetch_add(n as u64, Relaxed);
@@ -448,7 +469,7 @@ pub(super) async fn bridge(
                 endpoint.incomplete = false;
                 return Result::Ok(());
             };
-            bulk = n >= NORMAL;
+            bulk = n >= relay_limit(NORMAL, app.cfg.frame);
             let mut off = 0;
             while off < n {
                 check()?;

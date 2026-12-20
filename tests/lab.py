@@ -53,22 +53,23 @@ async def echo(r, w):
         w.close()
 
 
-def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, workers=2, interval=1):
+def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, workers=2, interval=1,
+          version="auto", sessions=16, pool=1):
     cfg = ROOT / (role + ".toml")
     status = ROOT / (role + ".json")
     status.unlink(missing_ok=True)
     env = dict(W7_HUB=hub, W7_TOKEN=TOKEN, W7_NAME="test.local", W7_LIMIT="16384",
                W7_PER="1024", W7_SESSIONS="16", W7_DIAL="3")
     env["W7_WORKERS"]=str(workers)
-    opts = dict(role=role, workers=workers, hub=hub, token_file=str(KEY), limit=16384,
-                per=1024, sessions=16, dial=3, status_file=str(status))
+    opts = dict(role=role, version=version, workers=workers, hub=hub, token_file=str(KEY), limit=16384,
+                per=1024, sessions=sessions, dial=3, status_file=str(status))
     if role == "server":
         rule = f"{HOST}:{USER}={TARGET_ADDR}"
         env.update(W7_CERT=str(ROOT/"valid.der"), W7_KEY=str(ROOT/"valid-key.der"), W7_MAP=rule)
         opts.update(cert=env["W7_CERT"], key=env["W7_KEY"], map=[rule])
     else:
         env.update(W7_CA=str(ROOT/"root.der"), W7_ALLOW=TARGET_ADDR)
-        opts.update(ca=env["W7_CA"], allow=[TARGET_ADDR], backups=backups,
+        opts.update(pool=pool, ca=env["W7_CA"], allow=[TARGET_ADDR], backups=backups,
                     name="test.local", health=health, interval=interval, probe_timeout=1,
                     leaf_sha256=hashlib.sha256((ROOT/"valid.der").read_bytes()).hexdigest())
     if legacy:

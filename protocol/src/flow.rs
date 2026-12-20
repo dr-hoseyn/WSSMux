@@ -117,6 +117,23 @@ impl ReceiveWindow {
             adaptive,
         })
     }
+    /// Advertise response credit before the first read on a managed stream.
+    /// Keep the first consumption threshold for the normal pressure check.
+    pub fn early_credit(&mut self, free: i64) -> Option<Update> {
+        if !self.adaptive || self.since != 0 || free < i64::from(self.bucket / 2) {
+            return None;
+        }
+        let window = self.ceiling.min(2 << 20);
+        if window <= self.grant {
+            return None;
+        }
+        self.grant = window;
+        Some(Update {
+            consumed: self.consumed,
+            window,
+        })
+    }
+
     /// Supply the free bucket sampled immediately before returning this read.
     pub fn consume(&mut self, n: u32, free_before: i64) -> Result<Option<Update>, Error> {
         if n == 0 || self.version == Version::V1 {
@@ -147,6 +164,20 @@ impl ReceiveWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn early_response_credit_obeys_pressure_and_stream_limits() {
+        let mut v1 = ReceiveWindow::ordinary(Version::V1, 1 << 20, 2 << 20).unwrap();
+        assert_eq!(v1.early_credit(2 << 20), None);
+        let mut small = ReceiveWindow::ordinary(Version::V2, 65536, 2 << 20).unwrap();
+        assert_eq!(small.early_credit(2 << 20), None);
+        let mut w = ReceiveWindow::ordinary(Version::V2, 1 << 20, 4 << 20).unwrap();
+        assert_eq!(w.early_credit((2 << 20) - 1), None);
+        let u = w.early_credit(2 << 20).unwrap();
+        assert_eq!((u.consumed, u.window), (0, 1 << 20));
+        assert_eq!(w.early_credit(2 << 20), None);
+        assert_eq!(w.consume(257, 0).unwrap().unwrap().window, u.window);
+    }
+
     #[test]
     fn serial_wrap_and_equal_ack() {
         let mut w = SendWindow {

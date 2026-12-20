@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 mod client;
 mod control;
+mod descriptors;
 mod health;
 mod ops;
 mod relay;
@@ -71,6 +72,7 @@ struct App {
     metrics: ops::Metrics,
     halt: Supervisor,
     users: Arc<Semaphore>,
+    budget: descriptors::Budget,
     grants: relay::Grants,
     backends: relay::Backends,
     #[cfg(feature = "diagnostics")]
@@ -145,13 +147,22 @@ fn main() -> Result<()> {
         return Err("command and config role mismatch".into());
     }
     let rt = runtime(RuntimeConfig::new(cfg.workers, cfg.max)?)?;
+    let budget = descriptors::Budget::detect(&cfg)?;
+    if budget.users < cfg.max {
+        eprintln!(
+            "{}",
+            serde_json::json!({"event":"fd_limit_clamped","configured":cfg.max,
+                "effective":budget.users,"soft":budget.soft})
+        );
+    }
     let app = Arc::new(App {
         metrics: ops::Metrics::default(),
         grants: relay::Grants::new(),
         backends: relay::Backends::default(),
         #[cfg(feature = "diagnostics")]
         trace: std::env::var("WSSMUX_TRACE").as_deref() == Ok("1"),
-        users: Arc::new(Semaphore::new(cfg.max)),
+        users: Arc::new(Semaphore::new(budget.users)),
+        budget,
         cfg,
         halt: owner(),
         sessions: Mutex::new(Vec::new()),
