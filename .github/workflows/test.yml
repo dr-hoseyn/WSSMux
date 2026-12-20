@@ -13,6 +13,7 @@ jobs:
       - run: sh fixtures/generate.sh
       - run: cargo test --workspace --locked -- --test-threads=1
       - run: cargo build --locked
+      - run: bash tests/installer.sh
       - run: bash tests/deployment.sh
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B tests/readiness.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/recovery.py

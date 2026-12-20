@@ -21,20 +21,67 @@ if ! id wssmux >/dev/null 2>&1; then
 fi
 install -d -o root -g wssmux -m 0750 /etc/wssmux
 
-# Stage on the destination filesystems. A failed copy must leave the
-# installed executable and unit intact, including during a live upgrade.
-binary=
-unit=
+# Serialize upgrades without leaving a lock file behind.
+exec 9</etc/wssmux
+if ! flock -n 9; then
+  echo "Cannot lock /etc/wssmux for installation (requires flock)." >&2
+  exit 1
+fi
+
+bin_path=/usr/local/bin/wssmux
+unit_path=/etc/systemd/system/wssmux@.service
+bin_dir=
+unit_dir=
 example=
+pending=false
+reload=false
+restore() {
+  # A missing staged file means the rename took effect, even if a signal
+  # arrived before the shell could record success.
+  if [ -e "$1/new" ]; then return 0; fi
+  if [ -e "$1/old" ] || [ -L "$1/old" ]; then
+    mv -fT "$1/old" "$2"
+  else
+    rm -f "$2"
+  fi
+}
 cleanup() {
-  if [ -n "$binary" ]; then rm -f "$binary"; fi
-  if [ -n "$unit" ]; then rm -f "$unit"; fi
+  result=$?
+  trap - 0
+  trap '' HUP INT TERM
+  set +e
+  if $pending; then
+    echo "Installation failed. Restoring previous executable and service unit." >&2
+    if ! restore "$unit_dir" "$unit_path"; then
+      echo "Unit restore failed. Inspect $unit_dir before restarting." >&2
+      unit_dir=
+    fi
+    if ! restore "$bin_dir" "$bin_path"; then
+      echo "Executable restore failed. Inspect $bin_dir before restarting." >&2
+      bin_dir=
+    fi
+    if $reload && ! systemctl daemon-reload; then
+      echo "Reload failed after rollback. Check files and run systemctl daemon-reload." >&2
+    fi
+  fi
+  for dir in "$bin_dir" "$unit_dir"; do
+    if [ -n "$dir" ]; then
+      rm -f "$dir/new" "$dir/old"
+      rmdir "$dir"
+    fi
+  done
   if [ -n "$example" ]; then rm -f "$example"; fi
+  exit "$result"
 }
 trap cleanup 0
 trap 'exit 1' HUP INT TERM
-binary=$(mktemp /usr/local/bin/.wssmux.XXXXXXXX)
-unit=$(mktemp /etc/systemd/system/.wssmux.XXXXXXXX)
+bin_dir=$(mktemp -d /usr/local/bin/.wssmux.XXXXXXXX)
+unit_dir=$(mktemp -d /etc/systemd/system/.wssmux.XXXXXXXX)
+binary=$bin_dir/new
+unit=$unit_dir/new
+# Keep the original inodes and metadata until systemd accepts the reload.
+if [ -e "$bin_path" ] || [ -L "$bin_path" ]; then ln -PT "$bin_path" "$bin_dir/old"; fi
+if [ -e "$unit_path" ] || [ -L "$unit_path" ]; then ln -PT "$unit_path" "$unit_dir/old"; fi
 install -m 0755 "$bin" "$binary"
 install -m 0644 scripts/wssmux@.service "$unit"
 for role in server client; do
@@ -47,9 +94,10 @@ for role in server client; do
     example=
   fi
 done
-mv -fT "$binary" /usr/local/bin/wssmux
-binary=
-mv -fT "$unit" /etc/systemd/system/wssmux@.service
-unit=
+pending=true
+mv -fT "$binary" "$bin_path"
+mv -fT "$unit" "$unit_path"
+reload=true
 systemctl daemon-reload
+pending=false
 printf '%s\n' "Installed. Configure the intended role and credentials before starting it."
