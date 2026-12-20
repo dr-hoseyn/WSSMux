@@ -154,11 +154,7 @@ impl Pool {
                     // Match a burst to at most four independent TCP queues.
                     // Only scan small pools and never count an older epoch.
                     let slow = |e: &Entry| e.slow_setup && Arc::ptr_eq(&e.link.epoch, epoch);
-                    // On fast links let the first pair handle three users.
-                    // A fourth can warm the remaining two queues together.
-                    let parallel = entries.len() < 4 && entries.iter().any(slow);
-                    let paired = entries.len() == 2 && !parallel;
-                    let burst = if parallel || paired {
+                    let burst = if entries.len() < 4 && entries.iter().any(slow) {
                         let users: usize = entries
                             .iter()
                             .filter(|e| Arc::ptr_eq(&e.link.epoch, epoch))
@@ -199,21 +195,12 @@ impl Pool {
                             // warm another for subsequent users without making
                             // this one wait for a handshake. Only peers with
                             // idle retirement may grow speculatively.
-                            if can_spread
-                                && load != 0
-                                && entry.can_expand
-                                && (!paired || burst >= 2 || load >= 2)
-                            {
+                            if can_spread && load != 0 && entry.can_expand {
                                 let now = Instant::now();
                                 if warm_retry.is_none_or(|due| now >= due)
                                     && epoch.capacity.available_permits() != 0
                                 {
                                     demand.request(now, burst.max(1), 1, epoch);
-                                    // Demand enqueues at most one request per call.
-                                    // Recheck headroom and the queue for the other.
-                                    if paired && burst == 2 {
-                                        demand.request(now, burst, 1, epoch);
-                                    }
                                     // The client may have a lower session cap.
                                     *warm_retry = Some(now + Duration::from_secs(10));
                                 } else if burst > 1
@@ -612,46 +599,6 @@ mod tests {
             })
     }
 
-    #[test]
-    fn fast_pair_warms_two_more_on_fourth_user() {
-        runtime(RuntimeConfig::new(2, 8).unwrap())
-            .unwrap()
-            .block_on(async {
-                let (ask, mut requests) = mpsc::channel(4);
-                let epoch = Arc::new(Epoch {
-                    ask,
-                    end: owner(),
-                    capacity: Arc::new(Semaphore::new(2)),
-                });
-                let (mut a, _first) = quiet_link(&epoch, false).await;
-                let (mut b, _second) = quiet_link(&epoch, false).await;
-                a.can_expand = true;
-                b.can_expand = true;
-                let links = [a.link.clone(), b.link.clone()];
-                let pool = Pool::default();
-                {
-                    let mut state = pool.state.lock().unwrap();
-                    state.current = Some(epoch);
-                    state.entries.extend([a, b]);
-                }
-                let mut held = Vec::new();
-                for _ in 0..3 {
-                    held.push(pool.acquire(8).await);
-                }
-                assert!(requests.try_recv().is_err());
-                held.push(pool.acquire(8).await);
-                assert!(links.iter().all(|l| l.assigned.load(Relaxed) == 2));
-                assert!(requests.try_recv().is_ok());
-                assert!(requests.try_recv().is_ok());
-                held.push(pool.acquire(8).await);
-                assert!(requests.try_recv().is_err());
-                drop(held);
-                for link in links {
-                    link.session.shutdown().await.unwrap();
-                }
-            });
-    }
-
     fn check_burst(slow_setup: bool) {
         runtime(RuntimeConfig::new(2, 8).unwrap())
             .unwrap()
@@ -803,5 +750,45 @@ mod tests {
         demand.request(now + Duration::from_secs(1), 1, 128, &epoch);
         assert_eq!(demand.0.len(), 1);
         assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn fast_pair_requests_one_spare_on_third_user() {
+        runtime(RuntimeConfig::new(2, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (ask, mut requests) = mpsc::channel(4);
+                let epoch = Arc::new(Epoch {
+                    ask,
+                    end: owner(),
+                    capacity: Arc::new(Semaphore::new(2)),
+                });
+                let (mut a, _first) = quiet_link(&epoch, false).await;
+                let (mut b, _second) = quiet_link(&epoch, false).await;
+                a.can_expand = true;
+                b.can_expand = true;
+                let links = [a.link.clone(), b.link.clone()];
+                let pool = Pool::default();
+                {
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(epoch);
+                    state.entries.extend([a, b]);
+                }
+                let mut held = Vec::new();
+                for _ in 0..2 {
+                    held.push(pool.acquire(8).await);
+                }
+                assert!(requests.try_recv().is_err());
+                held.push(pool.acquire(8).await);
+                assert!(requests.try_recv().is_ok());
+                assert!(requests.try_recv().is_err());
+                held.push(pool.acquire(8).await);
+                assert!(links.iter().all(|l| l.assigned.load(Relaxed) == 2));
+                assert!(requests.try_recv().is_err());
+                drop(held);
+                for link in links {
+                    link.session.shutdown().await.unwrap();
+                }
+            });
     }
 }

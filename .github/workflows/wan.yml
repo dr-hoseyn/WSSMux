@@ -6,6 +6,10 @@ on:
         description: Full baseline commit SHA
         required: true
         type: string
+      require_identical:
+        description: Require byte-identical releases for a timing control
+        type: boolean
+        default: false
       retest:
         description: Run paired 20 ms and lossy download tests
         type: boolean
@@ -22,6 +26,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - env:
+          IDENTICAL: ${{ inputs.require_identical }}
           BASE: ${{ inputs.baseline }}
         run: |
           [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] || exit 1
@@ -33,7 +38,13 @@ jobs:
           cargo build --release --locked -p wssmux
           cp target/release/wssmux pair/after
           sha256sum pair/*
-          if cmp -s pair/before pair/after; then exit 1; fi
+          if [[ "$IDENTICAL" == true ]]; then
+            cmp pair/before pair/after
+            echo "Identical release binaries. Timing differences measure noise." >> "$GITHUB_STEP_SUMMARY"
+          elif cmp -s pair/before pair/after; then
+            echo "Unexpected identical builds" >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: wan-pair
