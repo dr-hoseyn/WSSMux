@@ -354,6 +354,16 @@ impl Drop for Buffer<'_> {
 mod grant_tests {
     use super::*;
     #[test]
+    fn aligned_relay_fits_four_pushes_and_websocket_header() {
+        let frame = MuxConfig::frame_size(32768, true).unwrap();
+        assert_eq!(relay_limit(SMALL, frame), SMALL);
+        assert_eq!(relay_limit(NORMAL, frame), usize::from(frame));
+        let n = relay_limit(BULK, frame);
+        assert_eq!(n, 4 * usize::from(frame));
+        assert!(n + 4 * 8 + 14 <= BULK);
+        assert_eq!(relay_limit(BULK, 8192), BULK);
+    }
+    #[test]
     fn bounded_fallback_and_release() {
         let grants = Grants::new();
         let big = grants.bulk.try_acquire_many(8).unwrap();

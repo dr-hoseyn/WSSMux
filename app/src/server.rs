@@ -201,7 +201,8 @@ impl Pool {
                                     demand.request(now, burst.max(1), 1, epoch);
                                     // The client may have a lower session cap.
                                     *warm_retry = Some(now + Duration::from_secs(10));
-                                } else if burst > 1 && demand.0.front().is_some_and(|due| now < *due)
+                                } else if burst > 1
+                                    && demand.0.front().is_some_and(|due| now < *due)
                                 {
                                     // Grow only a still-outstanding burst. The cooldown
                                     // remains anchored to the first request.
@@ -578,7 +579,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_rust_users_request_one_spare_without_waiting() {
+    fn concurrent_rust_users_bound_warmup_and_respect_cooldown() {
         runtime(RuntimeConfig::new(2, 8).unwrap())
             .unwrap()
             .block_on(async {
@@ -606,6 +607,12 @@ mod tests {
                     drop(full);
                     let _c = pool.acquire(8).await;
                     assert!(requests.try_recv().is_ok());
+                    let _fourth = pool.acquire(8).await;
+                    let _fifth = pool.acquire(8).await;
+                    assert!(requests.try_recv().is_ok());
+                    assert!(requests.try_recv().is_ok());
+                    let _sixth = pool.acquire(8).await;
+                    assert!(requests.try_recv().is_err());
                     // Even when the demand queue expires, don't keep
                     // asking a client already at its own session cap.
                     pool.state.lock().unwrap().demand.0.clear();

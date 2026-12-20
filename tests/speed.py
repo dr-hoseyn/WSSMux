@@ -1,0 +1,49 @@
+"""Measure verified concurrent downloads in an isolated network namespace."""
+import asyncio as a
+import json
+import sys
+import time
+
+import lab
+import wan
+
+
+async def batch(users, blocks):
+    start = time.monotonic()
+    latencies = await a.wait_for(
+        a.gather(*(wan.download(blocks) for _ in range(users))), 360
+    )
+    elapsed = time.monotonic() - start
+    mbps = len(wan.PAYLOAD) * blocks * users * 8 / elapsed / 1e6
+    print(json.dumps(dict(users=users, blocks=blocks, seconds=elapsed,
+                          mbps=mbps, latency_ms=latencies)), flush=True)
+
+
+async def main(binary, users, blocks, rounds):
+    lab.BIN = binary
+    async with await a.start_server(wan.serve, lab.HOST, lab.TARGET):
+        server = lab.start("server", hub=wan.HUB, version="2", sessions=4)
+        try:
+            await a.sleep(.2)
+            client = lab.start("client", hub=wan.HUB, version="2", sessions=4, pool=1)
+            try:
+                for _ in range(120):
+                    status = lab.ROOT / "server.json"
+                    if status.exists() and json.loads(status.read_text())["carriers"]:
+                        break
+                    await a.sleep(.25)
+                else:
+                    raise RuntimeError("no initial carrier")
+                await batch(users, 1)
+                await a.sleep(1.5)
+                for _ in range(rounds):
+                    print("carriers", json.loads(status.read_text())["carriers"], flush=True)
+                    await batch(users, blocks)
+            finally:
+                await lab.stop(client)
+        finally:
+            await lab.stop(server)
+
+
+if __name__ == "__main__":
+    a.run(main(sys.argv[1], *map(int, sys.argv[2:])))
