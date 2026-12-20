@@ -120,6 +120,15 @@ admission, restart services, check backend reachability or move existing streams
 Use this once before sending a burst. Keep normal live-service checks separate
 so a temporary loss of one carrier does not take a working tunnel out of service.
 
+For interactive requests that share a tunnel with downloads, the optional
+[server](configs/server-mixed.toml) and [client](configs/client-mixed.toml)
+samples set `sessions = 8` on both ends and `pool = 8` on the client.
+Use `--minimum 8` with the helper on each side before sending a burst.
+The installer does not select these samples automatically. Preserve the existing
+addresses and credentials, validate both configs and plan for interrupted
+streams when restarting. The [mixed traffic experiment](docs/TWO-GUESTS.md#interactive-traffic-during-a-download)
+measures interactive latency and download time separately.
+
 ### Additional validation
 
 The [two-guest outage test](docs/TWO-GUESTS.md) runs separate Linux guests over a delayed, isolated Ethernet link. It checks both endpoints lose and recover readiness and verifies fresh transfers after a complete interruption.

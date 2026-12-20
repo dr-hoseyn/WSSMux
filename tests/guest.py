@@ -10,6 +10,10 @@ import sys
 import time
 
 ROLE = sys.argv[1]
+MIXED = "--mixed" in sys.argv
+WIDE = "--wide" in sys.argv
+if MIXED:
+    import mixed
 CONFIG = Path("test.toml")
 STATUS = Path("status.json")
 DONE = b"end of test\n"
@@ -93,6 +97,10 @@ async def run(pool=None, trial=0):
 
     async def echo(reader, writer):
         try:
+            if MIXED and pool:
+                if await mixed.serve(reader, writer) == DONE:
+                    done.set()
+                return
             data = await reader.read(65536)
             marker = data[:len(DONE)+1]
             while data:
@@ -108,7 +116,7 @@ async def run(pool=None, trial=0):
             await writer.wait_closed()
 
     cfg = dict(role=ROLE, hub="192.0.2.1:8443", token_file="token",
-               status_file=str(STATUS.resolve()), workers=2, sessions=4, dial=3)
+               status_file=str(STATUS.resolve()), workers=2, sessions=8 if WIDE and pool else 4, dial=3)
     backend = None
     if ROLE == "client":
         backend = await asyncio.start_server(echo, "127.0.0.1", 9000)
@@ -129,7 +137,11 @@ async def run(pool=None, trial=0):
         if pool:
             await wait(proc, lambda: json.loads(STATUS.read_text())["carriers"] >= pool, 60)
             if ROLE == "server":
-                await latency_trial(pool, trial)
+                if MIXED:
+                    result = await asyncio.wait_for(mixed.trial(("127.0.0.1", 8080)), 150)
+                    print("LOSS_RESULT", json.dumps(dict(trial=trial, pool=pool, **result)))
+                else:
+                    await latency_trial(pool, trial)
         else:
             if ROLE == "server":
                 await batch("before")
@@ -169,13 +181,14 @@ async def run(pool=None, trial=0):
 
 async def main():
     if "--loss" in sys.argv:
-        for trial, pool in enumerate((1, 4, 4, 1)):
+        order = (4, 8, 8, 4) if WIDE else (1, 4, 4, 1)
+        for trial, pool in enumerate(order):
             await run(pool, trial)
         next_trial = 4
         if "--burst" in sys.argv:
             print("RANDOM_COMPLETE")
             await asyncio.sleep(2)
-            for trial, pool in enumerate((4, 1, 1, 4), start=4):
+            for trial, pool in enumerate(order[2:] + order[:2], start=4):
                 await run(pool, trial)
             next_trial = 8
         print("LOSS_COMPLETE")

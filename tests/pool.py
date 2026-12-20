@@ -7,10 +7,10 @@ import sys
 import lab
 
 
-async def check(role, seconds, expected):
+async def check(role, seconds, expected, minimum=4):
     cmd = [sys.executable, "-B", str(Path(__file__).resolve().parents[1] / "scripts/wait_pool.py"),
            "--binary", lab.BIN, "--config", str(lab.ROOT / (role + ".toml")),
-           "--timeout", str(seconds)]
+           "--timeout", str(seconds), "--minimum", str(minimum)]
     result = await asyncio.to_thread(subprocess.run, cmd, timeout=seconds + 5)
     if result.returncode != expected:
         raise RuntimeError(f"{role}: expected {expected}, got {result.returncode}")
@@ -18,17 +18,18 @@ async def check(role, seconds, expected):
 
 async def run():
     async with await asyncio.start_server(lab.echo, lab.HOST, lab.TARGET):
-        server = lab.start("server", sessions=4)
+        server = lab.start("server", sessions=8)
         try:
-            for floor in (1, 4):
-                client = lab.start("client", pool=floor, sessions=4)
+            for floor in (1, 4, 8):
+                client = lab.start("client", pool=floor, sessions=8)
                 try:
                     if floor == 1:
                         await lab.ready("one-carrier")
                     seconds, expected = (3, 1) if floor == 1 else (20, 0)
-                    await asyncio.gather(check("server", seconds, expected),
-                                         check("client", seconds, expected))
-                    if floor == 4 and lab.status()["carriers"] != 4:
+                    threshold = max(4, floor)
+                    await asyncio.gather(check("server", seconds, expected, threshold),
+                                         check("client", seconds, expected, threshold))
+                    if floor > 1 and lab.status()["carriers"] < floor:
                         raise RuntimeError("incomplete client pool")
                     await asyncio.wait_for(lab.transfer(65536), 10)
                 finally:

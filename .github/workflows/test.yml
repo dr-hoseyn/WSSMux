@@ -10,6 +10,7 @@ jobs:
       - uses: actions/checkout@v7
       - run: python3 -B tests/package.py
       - run: python3 -B tests/test_frame_loss.py
+      - run: python3 -B tests/test_mixed.py
       - run: python3 -B tests/test_wait_pool.py
       - run: cargo fmt --all -- --check
       - run: sh fixtures/generate.sh

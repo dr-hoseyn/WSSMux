@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ROLES = ("server", "client")
 
 
-def seed(path, role, index, mac, token, binary, loss, burst):
+def seed(path, role, index, mac, token, binary, loss, burst, mixed, wide):
     cd = pycdlib.PyCdlib()
     cd.new(interchange_level=3, vol_ident="cidata", rock_ridge="1.09", joliet=3)
 
@@ -45,13 +45,15 @@ set -eu
 mount -o ro /dev/sr0 /mnt
 lab=$(mktemp -d)
 cd "$lab"
-cp /mnt/*.der /mnt/token /mnt/guest.py /mnt/wssmux .
+cp /mnt/*.der /mnt/token /mnt/*.py /mnt/wssmux .
 chmod 0600 *.der token
 chmod 0755 wssmux
 chown -R nobody:nogroup "$lab"
-runuser -u nobody -- python3 -Bu guest.py {role} {"--loss" if loss else ""} {"--burst" if burst > 1 else ""}
+runuser -u nobody -- python3 -Bu guest.py {role} {"--loss" if loss else ""} {"--burst" if burst > 1 else ""} {"--mixed" if mixed else ""} {"--wide" if wide else ""}
 """)
     add("guest.py", (ROOT / "tests/guest.py").read_bytes())
+    if mixed:
+        add("mixed.py", (ROOT / "tests/mixed.py").read_bytes())
     add("wssmux", binary.read_bytes())
     add("token", token)
     for name in (["valid.der", "valid-key.der"] if role == "server" else ["root.der"]):
@@ -78,7 +80,7 @@ def run(args, tmp, stack):
     for index, role in enumerate(ROLES, 1):
         mac = f"52:54:00:00:55:0{index}"
         iso = tmp / f"{role}.iso"
-        seed(iso, role, index, mac, token, args.binary, args.loss, args.burst)
+        seed(iso, role, index, mac, token, args.binary, args.loss, args.burst, args.mixed, args.wide)
         log = args.output.resolve() / f"{role}.log"
         logs.append(log)
         bridge = endpoint(stack)
@@ -138,6 +140,9 @@ def run(args, tmp, stack):
             if all(p.poll() is not None for p in processes):
                 if phase != "after" or not dropped or b"BATCH after" not in text[0]:
                     raise RuntimeError("outage test incomplete")
+                if args.mixed:
+                    from mixed import export
+                    export(text[0].decode("utf-8", "replace"), args.output / "mixed.csv", args.wide)
                 print("TWO_GUESTS_PASS")
                 return
 
@@ -171,8 +176,14 @@ if __name__ == "__main__":
     parser.add_argument("--qemu", default="qemu-system-x86_64")
     parser.add_argument("--loss", type=float, default=0, help="percent random frame loss, 0 runs outage test")
     parser.add_argument("--burst", type=int, default=1, help="also drop consecutive frames per direction")
+    parser.add_argument("--mixed", action="store_true", help="compare downloads with interactive traffic")
+    parser.add_argument("--wide", action="store_true", help="compare initial pools 4 and 8 with eight sessions")
     parser.add_argument("--seed", type=int, default=2026)
     options = parser.parse_args()
+    if options.wide and not options.mixed:
+        parser.error("--wide requires --mixed")
+    if options.mixed and not options.loss:
+        parser.error("--mixed requires a positive --loss")
     if not 0 <= options.loss <= 100:
         parser.error("loss must be a percentage")
     if options.burst < 1 or (options.burst > 1 and not options.loss):

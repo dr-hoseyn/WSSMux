@@ -134,3 +134,58 @@ drop fractions and timing differ between phases. The results do not imply that
 burst loss is generally less disruptive. The experiment used 32 parallel streams,
 a single emulation host and only two trials per setting. See
 `results/packet-loss-3pct.csv` in the source archive for individual trials.
+
+## Interactive traffic during a download
+
+Add `--loss 1 --mixed` to the two-guest command for a separate experiment.
+The two guests still use the same WSSMux binaries, TLS, four-session cap
+and delayed link. The test backend sends a deterministic 2 MiB response
+to a one-byte request. The receiving guest verifies every byte and EOF
+against a locally generated reference. These test messages exist only
+inside the isolated backend protocol.
+
+Each trial opens eight connections together. Seven exchange 128-byte echoes
+in parallel for one warm-up and 16 measured rounds. Then a single connection
+starts downloading and the seven interactive streams continue until that
+download finishes. Every probe round waits for its slowest reply, then
+pauses 40 ms. A round already in flight at download completion is included.
+The trial finally opens a fresh stream for a second download with the
+interactive streams idle. Both downloads include the time from the request
+through EOF. The second download may use a different underlying carrier.
+
+The guest prints one JSON record per trial. After a successful full test
+the host exports `mixed.csv` in the log directory. Quiet and busy latencies
+are in milliseconds, download times in seconds. Each quiet phase has 112
+samples. Busy sample counts depend on download duration and delayed probes.
+Compare proportions rather than raw counts across these phases. The trial
+order is fixed and only one download runs at a time. This test measures
+contention between streams. It does not measure direct TCP outside WSSMux,
+bond several paths into one transfer, or predict Internet throughput.
+
+Use `--loss 1 --mixed --wide` for a second comparison. This raises the cap
+to eight sessions on both endpoints for all four mixed trials and changes
+the initial pool order to 4, 8, 8, 4. In both comparisons the ordinary
+complete outage test runs afterward with its original four-session cap.
+Compare measurements within the same cap. The extra carriers cost additional
+sockets, TLS handshakes, memory and heartbeats.
+
+### RC2 mixed results
+
+The same x86_64 RC2 binary ran in two Ubuntu 24.04.5 guests with 15 ms added
+per direction, seed 2026 and 1% target independent loss. The four-session
+experiment discarded 171 of 17219 frames. The eight-session experiment
+discarded 199 of 19379 frames. Each row gives two trials in run order.
+
+|Session cap|Initial pool|Busy p95 ms|Busy echoes over 200 ms|Solo download seconds|
+|---:|---:|---|---|---|
+|4|1|949.58, 1835.07|152 / 154|4.6028, 7.1140|
+|4|4|1607.66, 1211.39|16 / 91|6.1073, 9.1547|
+|8|4|1085.22, 757.12|19 / 112|5.3150, 7.5483|
+|8|8|80.28, 88.60|11 / 609|8.4785, 9.6146|
+
+With eight available sessions, starting with eight carriers lowered interactive
+p95 in both trials, but both solo downloads took longer. For four available
+sessions the p95 result was inconsistent. Faster rounds yield more observations
+because every round waits for the slowest stream. These are exploratory
+measurements on a shared emulator host. See `results/mixed-traffic.csv` in
+the source archive for all observations by trial.

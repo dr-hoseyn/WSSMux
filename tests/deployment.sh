@@ -10,12 +10,10 @@ openssl rand -hex 32 > "$tmp/token"
 cp fixtures/pki/valid-key.der "$tmp/private.key"
 cp fixtures/pki/valid.der "$tmp/fullchain.pem"
 cp fixtures/pki/root.der "$tmp/ca.pem"
-for role in client server; do
+for role in client server client-loss client-mixed server-mixed; do
   sed "s|/etc/wssmux|$tmp|g" "configs/$role.toml" > "$tmp/$role.toml"
   target/debug/wssmux check --config "$tmp/$role.toml"
 done
-sed "s|/etc/wssmux|$tmp|g" configs/client-loss.toml > "$tmp/client-loss.toml"
-target/debug/wssmux check --config "$tmp/client-loss.toml"
 chmod 0644 "$tmp/token"
 if target/debug/wssmux check --config "$tmp/client.toml"; then exit 1; fi
 chmod 0700 "$tmp/token"

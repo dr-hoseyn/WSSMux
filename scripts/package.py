@@ -76,6 +76,7 @@ def package(arch, binary, dest):
         for name in ("LICENSE", "README.md", "scripts/install.sh", "scripts/wssmux@.service",
                      "scripts/wait_pool.py",
                      "configs/server.toml", "configs/client.toml", "configs/client-loss.toml",
+                     "configs/server-mixed.toml", "configs/client-mixed.toml",
                      "docs/cargo-audit.json"):
             files[name] = repo.read("WSSMux/" + name)
         for name in sorted(repo.namelist()):
