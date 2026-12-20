@@ -208,16 +208,20 @@ async fn generation(app: Arc<App>, first: &mut usize, delay: &mut u64) -> Result
     let peer = control::Peer::Server {
         heartbeat_3s: up.info.heartbeat_3s,
     };
+    let agreed = up.info.capacity;
+    let sessions = agreed.map_or(app.cfg.sessions, |c| c.sessions);
+    let floor = app.cfg.floor.min(sessions);
     let socket = up.framed()?;
+    *app.metrics.agreed.lock().unwrap() = agreed;
     health::prefer(&app, active, "control");
     let connected = tokio::time::Instant::now();
     app.report_peer(Some(app.cfg.hubs[active]));
-    let (demand, mut rx) = mpsc::channel(app.cfg.sessions);
+    let (demand, mut rx) = mpsc::channel(sessions);
     let mut tasks = JoinSet::new();
     let epoch = owner();
     let retry = Arc::new(Mutex::new(Retry::default()));
     let pool = async {
-        let mut goal = app.cfg.floor;
+        let mut goal = floor;
         loop {
             while tasks.len() < goal {
                 let (app, stop, retry) = (app.clone(), epoch.token(), retry.clone());
@@ -238,9 +242,9 @@ async fn generation(app: Arc<App>, first: &mut usize, delay: &mut u64) -> Result
                     if let Some(Err(e)) = done {
                         eprintln!("carrier panic {e}")
                     }
-                    goal = app.cfg.floor.max(tasks.len())
+                    goal = floor.max(tasks.len())
                 }
-                Side::Second(Some(())) => goal = (goal + 1).min(app.cfg.sessions),
+                Side::Second(Some(())) => goal = (goal + 1).min(sessions),
                 Side::Second(None) => break,
             }
         }
@@ -255,6 +259,7 @@ async fn generation(app: Arc<App>, first: &mut usize, delay: &mut u64) -> Result
         *delay = 400;
     }
     *app.metrics.health.lock().unwrap() = serde_json::Value::Null;
+    *app.metrics.agreed.lock().unwrap() = None;
     app.report_peer(None);
     epoch.request_stop();
     finish(&mut tasks).await;

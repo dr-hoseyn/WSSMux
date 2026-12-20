@@ -1,0 +1,178 @@
+use super::*;
+use std::fs;
+
+#[derive(Clone, Copy, PartialEq, serde::Deserialize)]
+pub enum Setting {
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(untagged)]
+    Fixed(usize),
+}
+
+impl Setting {
+    fn workers(self, cpus: usize) -> Result<usize> {
+        match self {
+            Self::Auto => Ok(cpus.clamp(1, 4)),
+            Self::Fixed(n @ 1..=128) => Ok(n),
+            Self::Fixed(_) => Err("workers must be between 1 and 128".into()),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Settings {
+    pub workers: Option<Setting>,
+    pub sessions: Option<usize>,
+    pub pool: Option<usize>,
+    pub per: Option<usize>,
+    pub limit: Option<usize>,
+}
+
+pub struct Plan {
+    pub workers: usize,
+    pub sessions: usize,
+    pub floor: usize,
+    pub per: usize,
+    pub max: usize,
+    pub negotiate: bool,
+    pub scale: bool,
+}
+
+fn memory_bytes() -> Option<u64> {
+    let host = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            s.lines().find_map(|line| {
+                line.strip_prefix("MemTotal:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+        })
+        .and_then(|kb| kb.checked_mul(1024));
+    let mut bound = host;
+    // Consider the service and its ancestors, including a namespaced cgroup root.
+    if let Ok(groups) = fs::read_to_string("/proc/self/cgroup") {
+        for line in groups.lines() {
+            let Some(path) = line.strip_prefix("0::/") else {
+                continue;
+            };
+            let mut dir = std::path::PathBuf::from("/sys/fs/cgroup");
+            let mut visit = |p: &std::path::Path| {
+                if let Some(n) = fs::read_to_string(p.join("memory.max"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                {
+                    bound = Some(bound.map_or(n, |v| v.min(n)));
+                }
+            };
+            visit(&dir);
+            for part in std::path::Path::new(path).components() {
+                if let std::path::Component::Normal(name) = part {
+                    dir.push(name);
+                    visit(&dir);
+                }
+            }
+        }
+    }
+    bound
+}
+
+impl Settings {
+    pub fn detect(&self) -> Result<Plan> {
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        let memory = if self.limit.is_none() {
+            memory_bytes()
+        } else {
+            None
+        };
+        self.plan(cpus, memory)
+    }
+
+    fn plan(&self, cpus: usize, memory: Option<u64>) -> Result<Plan> {
+        let workers = self.workers.unwrap_or(Setting::Auto).workers(cpus)?;
+        let Self {
+            limit,
+            sessions,
+            per,
+            pool: floor,
+            ..
+        } = *self;
+        if sessions.is_some_and(|n| !(1..=1024).contains(&n))
+            || floor.is_some_and(|n| !(1..=1024).contains(&n))
+            || limit.is_some_and(|n| !(1..=65536).contains(&n))
+            || per.is_some_and(|n| !(1..=65536).contains(&n))
+        {
+            return Err("invalid sessions, pool, limit or per".into());
+        }
+
+        // Planning allowance, not a reservation. Budget::detect applies the final FD cap.
+        let memory_users = memory.map_or(4096, |n| (n / (3 * 128 * 1024)).clamp(1, 32768) as usize);
+        let target = limit.unwrap_or(memory_users.min(workers.min(4) * 8192));
+        let needed = target.div_ceil(per.unwrap_or(1024));
+        let sessions_auto = sessions.is_none();
+        let sessions = sessions.unwrap_or(needed.clamp(1, 1024).max(floor.unwrap_or(1)));
+        let floor = floor.unwrap_or((2 * workers).min(8).min(sessions));
+        if floor > sessions {
+            return Err("pool exceeds sessions".into());
+        }
+        let per = per.unwrap_or(target.div_ceil(sessions));
+        let capacity = sessions * per;
+        let max = limit.unwrap_or(target.min(capacity));
+        if sessions_auto && max > capacity {
+            return Err("limit requires more than 1024 sessions at this per value".into());
+        }
+        Ok(Plan {
+            workers,
+            sessions,
+            floor,
+            per,
+            max,
+            negotiate: sessions_auto || limit.is_none() || self.per.is_none(),
+            scale: sessions_auto,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_hosts_and_missing_telemetry() {
+        let defaults = Settings::default();
+        for (cpu, expected) in [(1, 1), (2, 2), (3, 3), (4, 4), (8, 4), (256, 4)] {
+            let plan = defaults.plan(cpu, Some(16 << 30)).unwrap();
+            assert_eq!(plan.workers, expected);
+            assert_eq!(plan.max, expected * 8192);
+            assert_eq!(plan.sessions, expected * 8);
+            assert_eq!(plan.per, 1024);
+            assert_eq!(plan.floor, expected * 2);
+        }
+        assert_eq!(defaults.plan(8, None).unwrap().max, 4096);
+        let tiny = defaults.plan(8, Some(256 << 20)).unwrap();
+        assert_eq!((tiny.max, tiny.sessions, tiny.floor), (682, 1, 1));
+    }
+
+    #[test]
+    fn explicit_values_and_partial_overrides() {
+        let mut s = Settings {
+            pool: Some(16),
+            limit: Some(4096),
+            ..Default::default()
+        };
+        let plan = s.plan(8, None).unwrap();
+        assert_eq!((plan.sessions, plan.floor, plan.per), (16, 16, 256));
+        s.sessions = Some(4);
+        assert!(s.plan(8, None).is_err());
+        s.pool = Some(1);
+        s.per = Some(128);
+        let p = s.plan(8, None).unwrap();
+        assert_eq!((p.max, p.per, p.sessions, p.floor), (4096, 128, 4, 1));
+        s.limit = None;
+        assert_eq!(s.plan(8, None).unwrap().max, 512);
+        s.per = Some(0);
+        assert!(s.plan(8, None).is_err());
+    }
+}

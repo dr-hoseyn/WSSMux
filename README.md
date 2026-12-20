@@ -57,8 +57,8 @@ Unknown keys fail validation. Times are seconds. Server map entries use listener
 |ca, name, allow|Client trust roots, TLS name (defaults to primary IP) and required exact targets|
 |leaf_sha256|Optional client leaf DER SHA-256, 64 hex digits, in addition to CA and name|
 |tls, version|Strings both / 12 / 13 and auto / 1 / 2|
-|sessions, pool, per, limit|4 carriers, floor 1, 4096 streams per carrier on server, 4096 concurrent users. Match limits at both ends.|
-|workers, frame, receive, stream|2 Tokio workers, 32768 configured frame, 32 MiB receive, 16 MiB stream windows in bytes|
+|sessions, pool, per, limit|Derived at startup from CPU, memory and explicit limits. The client maintains the pool floor.|
+|workers, frame, receive, stream|Up to 4 workers by default, 32768 configured frame, 32 MiB receive, 16 MiB stream windows in bytes|
 |dial, half|10 total dial budget, 0 disables the half-close idle limit|
 |primary_first|Client only. False by default. True starts each control reconnect at the configured hub.|
 |backups, health|Empty list and false. See [policy](docs/FAILOVER.md).|
@@ -68,9 +68,15 @@ Mapped connections hold an effective user slot until the relay finishes, includi
 
 For high RTT or packet loss, see the [WAN settings and reproducible comparison](docs/WAN.md). See also [download rates with automatic carrier growth](docs/SPEED.md). The early response window requires smux v2. Auto negotiation still prefers v1.
 
-Set `workers = "auto"` on either endpoint to use the available CPU count at startup, capped at four workers. If CPU detection fails the service uses one worker. The status snapshot reports the selected count in `workers`. An explicit integer from 1 to 128 overrides automatic sizing. Omitting the key retains the two-worker default. Restart the process after changing this setting.
+### Automatic sizing
 
-For small hosts, workers=1 runs the service on one Tokio thread. The two-worker default kept memory and tail latency lower at 10,000 streams in the [worker comparison](docs/PERFORMANCE.md). The default connection limit is 4096. The stress lab sets limit=16384, per=1024 and sessions=16 at both ends.
+Both endpoints size themselves on startup. Omit `workers`, `sessions`, `pool`, `per` and `limit` to use the defaults. Each explicit integer overrides its own setting. Restart after changing resource limits. A previously omitted value now follows the new defaults. To reproduce the old fixed defaults set workers=2, sessions=4, pool=1, per=4096 and limit=4096.
+
+* Workers follow available CPU parallelism up to four, falling back to one if detection fails. Explicit values from 1 to 128 are supported.
+* The automatic user target is the smaller of 8192 per worker (up to 32768) and one third of detected RAM divided by 128 KiB. Linux uses the lower of host RAM and visible cgroup v2 memory limits. Unknown memory gives a 4096-user target. This is a planning estimate. Actual memory depends on traffic, socket queues and receive windows. The descriptor budget further limits admissions.
+* The session ceiling is sized for about 1024 users per carrier, or the specified `per`. The client starts up to two warm carriers per worker, capped at eight by default. The server divides the target over the planned sessions to set `per`. A fixed session count and fixed `per` bound the automatic user target.
+* An automatically sized server exchanges capacity on authenticated control setup with compatible clients. Each side honors the smaller session and user ceilings. The server also enforces its per-carrier cap. Older peers use local settings. Check `agreed_sessions` and `agreed_limit` in status alongside local settings, `effective_limit` and live `carriers`.
+* With automatic sessions, the server starts requesting extra carriers around 128 users per carrier or half the per-carrier limit, whichever is smaller. It bounds background requests to four outstanding and retires unused surplus carriers after at least 60 seconds. Active streams stay on their original carrier.
 
 When status_file is configured, the process keeps one extra file descriptor open for a lock beside the snapshot. Do not remove the .lock file while the service is running. An existing snapshot must belong to WSSMux and match the role. A second process using the same status path fails before it can connect or bind. This does not prevent replacement by a client with a different status path.
 

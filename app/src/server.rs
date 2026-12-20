@@ -4,6 +4,9 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use tokio::{sync::Notify, time::Instant};
 
 struct Epoch {
+    agreed: Option<ws::Capacity>,
+    assigned: AtomicUsize,
+    scale: bool,
     end: Supervisor,
     ask: mpsc::Sender<()>,
     capacity: Arc<Semaphore>,
@@ -24,7 +27,7 @@ struct Entry {
 }
 
 // Requests are per control generation. One new carrier can serve many
-// waiters. Expire unanswered requests before the 3s forwarding deadline.
+// waiters. Expire unanswered requests before the route deadline.
 #[derive(Default)]
 struct Demand(VecDeque<Instant>);
 
@@ -69,10 +72,24 @@ struct Assignment<'a> {
 }
 impl Drop for Assignment<'_> {
     fn drop(&mut self) {
+        self.link.epoch.assigned.fetch_sub(1, Relaxed);
         self.link.assigned.fetch_sub(1, Relaxed);
         self.pool.changed.notify_waiters()
     }
 }
+#[derive(Debug)]
+enum Refusal {
+    Capacity,
+    Queue(&'static str),
+}
+
+// Start another carrier ahead of hard saturation. Bound speculative demand
+// even when handshakes are slow or the peer has a lower ceiling.
+fn spare_count(users: usize, carriers: usize, per: usize) -> usize {
+    let target = (per / 2).clamp(1, 128);
+    users.div_ceil(target).saturating_sub(carriers).min(4)
+}
+
 impl Pool {
     fn owns(&self, epoch: &Arc<Epoch>) -> bool {
         self.state
@@ -128,6 +145,7 @@ impl Pool {
 
     fn assign(&self, entry: &mut Entry) -> Assignment<'_> {
         entry.idle_since = None;
+        entry.link.epoch.assigned.fetch_add(1, Relaxed);
         entry.link.assigned.fetch_add(1, Relaxed);
         Assignment {
             pool: self,
@@ -135,7 +153,11 @@ impl Pool {
         }
     }
 
-    async fn acquire(&self, per: usize, queue_limit: usize) -> Result<Assignment<'_>> {
+    async fn acquire(
+        &self,
+        per: usize,
+        queue_limit: usize,
+    ) -> std::result::Result<Assignment<'_>, Refusal> {
         let mut waiting = None;
         let mut spare_deadline = None;
         loop {
@@ -150,7 +172,21 @@ impl Pool {
                     warm_retry,
                 } = &mut *state;
                 if let Some(epoch) = current {
+                    let active = epoch.assigned.load(Relaxed);
+                    if epoch.agreed.is_some_and(|c| active >= c.users) {
+                        return Err(Refusal::Capacity);
+                    }
                     let can_spread = entries.len() < 8;
+                    if epoch.scale && epoch.capacity.available_permits() > 0 {
+                        let ready = entries
+                            .iter()
+                            .filter(|e| Arc::ptr_eq(&e.link.epoch, epoch) && e.can_expand)
+                            .count();
+                        let extra = spare_count(active + 1, ready, per);
+                        if ready > 0 && extra > 0 {
+                            demand.request(Instant::now(), extra, 1, epoch);
+                        }
+                    }
                     // Match a burst to at most four independent TCP queues.
                     // Only scan small pools and never count an older epoch.
                     let slow = |e: &Entry| e.slow_setup && Arc::ptr_eq(&e.link.epoch, epoch);
@@ -223,7 +259,7 @@ impl Pool {
                         } else {
                             "control_queue_full"
                         };
-                        return Err(reason.into());
+                        return Err(Refusal::Queue(reason));
                     }
                     self.waiting.fetch_add(1, Relaxed);
                     waiting = Some(Waiting(&self.waiting));
@@ -257,12 +293,17 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
         Route::Probe => Ok(()),
         Route::Control => {
             let heartbeat_3s = pending.info().heartbeat_3s;
+            let agreed = pending.info().capacity;
+            let sessions = agreed.map_or(app.cfg.sessions, |c| c.sessions);
             let socket = pending.admit(true, &mut ctx).await?.framed()?;
-            let (ask, rx) = mpsc::channel(app.cfg.sessions.min(32));
+            let (ask, rx) = mpsc::channel(sessions.min(32));
             let epoch = Arc::new(Epoch {
                 end: owner(),
                 ask,
-                capacity: Arc::new(Semaphore::new(app.cfg.sessions)),
+                capacity: Arc::new(Semaphore::new(sessions)),
+                agreed,
+                scale: app.cfg.scale,
+                assigned: AtomicUsize::new(0),
             });
             let previous = {
                 let mut state = pool.state.lock().unwrap();
@@ -271,6 +312,7 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
                 // Serialize reports with replacement so a retiring control
                 // cannot clear its successor's live peer.
                 let old = state.current.replace(epoch.clone());
+                *app.metrics.agreed.lock().unwrap() = agreed;
                 app.report_peer(peer);
                 old
             };
@@ -295,6 +337,7 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
                 .is_some_and(|v| Arc::ptr_eq(v, &epoch))
             {
                 state.current = None;
+                *app.metrics.agreed.lock().unwrap() = None;
                 app.report_peer(None);
             }
             pool.changed.notify_waiters();
@@ -367,15 +410,19 @@ async fn forward(
         let acquire = pool.acquire(app.cfg.per, app.budget.users.min(128));
         let assignment = match tokio::time::timeout_at(deadline, acquire).await {
             Ok(Ok(a)) => a,
-            Ok(Err(reason)) => {
+            Ok(Err(Refusal::Capacity)) => {
+                app.metrics.rejected_users.fetch_add(1, Relaxed);
+                return Err("negotiated capacity reached".into());
+            }
+            Ok(Err(Refusal::Queue(reason))) => {
                 app.metrics.queue_full.fetch_add(1, Relaxed);
                 if app.cfg.log {
                     eprintln!(
                         "{}",
-                        serde_json::json!({"event":"user_rejected","reason":reason.to_string()})
+                        serde_json::json!({"event":"user_rejected","reason":reason})
                     );
                 }
-                return Err(reason);
+                return Err(reason.into());
             }
             Err(_) => {
                 if pool.state.lock().unwrap().current.is_some() {
@@ -545,6 +592,15 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn growth_is_bounded_and_precedes_saturation() {
+        assert_eq!(spare_count(1024, 8, 1024), 0);
+        assert_eq!(spare_count(1025, 8, 1024), 1);
+        assert_eq!(spare_count(4096, 8, 1024), 4);
+        assert_eq!(spare_count(4096, 32, 1024), 0);
+        assert_eq!(spare_count(5, 2, 4), 1);
+    }
+
     // Leave the remote socket open without starting its smux driver.
     async fn quiet_link(epoch: &Arc<Epoch>, timed: bool) -> (Entry, ws::Upgraded) {
         let listener = Listener::bind("127.0.0.1:0".parse().unwrap())
@@ -603,6 +659,9 @@ mod tests {
             .unwrap()
             .block_on(async {
                 let epoch = Arc::new(Epoch {
+                    agreed: None,
+                    scale: false,
+                    assigned: AtomicUsize::new(0),
                     ask: mpsc::channel(1).0,
                     end: owner(),
                     capacity: Arc::new(Semaphore::new(2)),
@@ -646,6 +705,9 @@ mod tests {
             .block_on(async {
                 let (ask, mut requests) = mpsc::channel(4);
                 let epoch = Arc::new(Epoch {
+                    agreed: None,
+                    scale: false,
+                    assigned: AtomicUsize::new(0),
                     ask,
                     end: owner(),
                     capacity: Arc::new(Semaphore::new(3)),
@@ -705,6 +767,9 @@ mod tests {
             .block_on(async {
                 let (ask, mut requests) = mpsc::channel(4);
                 let epoch = Arc::new(Epoch {
+                    agreed: None,
+                    scale: false,
+                    assigned: AtomicUsize::new(0),
                     ask,
                     end: owner(),
                     capacity: Arc::new(Semaphore::new(1)),
@@ -772,6 +837,9 @@ mod tests {
     fn demand_accounts_for_multiple_users_and_retries_dropped_requests() {
         let (ask, mut rx) = mpsc::channel(2);
         let epoch = Epoch {
+            agreed: None,
+            scale: false,
+            assigned: AtomicUsize::new(0),
             ask,
             end: owner(),
             capacity: Arc::new(Semaphore::new(4)),
@@ -803,6 +871,9 @@ mod tests {
             .block_on(async {
                 let (ask, mut requests) = mpsc::channel(4);
                 let epoch = Arc::new(Epoch {
+                    agreed: None,
+                    scale: false,
+                    assigned: AtomicUsize::new(0),
                     ask,
                     end: owner(),
                     capacity: Arc::new(Semaphore::new(2)),
