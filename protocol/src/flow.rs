@@ -1,0 +1,249 @@
+//! Serial numbers wrap at 32 bits. Allocation lengths and local counts do not.
+use crate::{Error, Update, Version};
+
+pub const INITIAL_GRANT: u32 = 1 << 18;
+
+#[derive(Debug)]
+pub struct SendWindow {
+    version: Version,
+    written: u32,
+    peer: Update,
+}
+impl SendWindow {
+    pub fn new(version: Version) -> Self {
+        Self {
+            version,
+            written: 0,
+            peer: Update {
+                consumed: 0,
+                window: INITIAL_GRANT,
+            },
+        }
+    }
+    /// False means stale. An equal acknowledgement can change the window.
+    pub fn update(&mut self, peer: Update) -> Result<bool, Error> {
+        if self.version == Version::V1 {
+            return Err(Error::UpdateOnV1);
+        }
+        if (peer.consumed.wrapping_sub(self.peer.consumed) as i32) < 0 {
+            return Ok(false);
+        }
+        self.peer = peer;
+        Ok(true)
+    }
+    pub fn available(&self) -> Result<u32, Error> {
+        if self.version == Version::V1 {
+            return Ok(u32::MAX);
+        }
+        let flight = self.written.wrapping_sub(self.peer.consumed) as i32;
+        if flight < 0 {
+            return Err(Error::ConsumedAhead);
+        }
+        // Mirror the signed subtraction of the pinned writer, including high-bit windows.
+        Ok((self.peer.window as i32).wrapping_sub(flight).max(0) as u32)
+    }
+    /// Commit only payload actually accepted by the writer, including target bytes.
+    pub fn commit(&mut self, n: u16) -> Result<(), Error> {
+        if u32::from(n) > self.available()? {
+            return Err(Error::Credit);
+        }
+        self.written = self.written.wrapping_add(u32::from(n));
+        Ok(())
+    }
+}
+
+/// The protocol can charge a whole PSH with one token remaining. Physical
+/// storage is accounted independently and must still fit its hard budget.
+#[derive(Debug)]
+pub struct Bucket {
+    limit: u32,
+    used: u32,
+}
+impl Bucket {
+    pub fn new(limit: u32) -> Result<Self, Error> {
+        if limit == 0 || limit > i32::MAX as u32 {
+            return Err(Error::Limits);
+        }
+        Ok(Self { limit, used: 0 })
+    }
+    pub fn remaining(&self) -> i64 {
+        i64::from(self.limit) - i64::from(self.used)
+    }
+    pub fn used(&self) -> u32 {
+        self.used
+    }
+    pub fn admit(&mut self, len: u16) -> Result<(), Error> {
+        if len != 0 && self.used >= self.limit {
+            return Err(Error::Credit);
+        }
+        self.used = self.used.checked_add(u32::from(len)).ok_or(Error::Limits)?;
+        Ok(())
+    }
+    /// True iff a blocked reader can resume.
+    pub fn release(&mut self, n: u32) -> Result<bool, Error> {
+        let blocked = self.used >= self.limit;
+        self.used = self.used.checked_sub(n).ok_or(Error::Credit)?;
+        Ok(blocked && self.used < self.limit)
+    }
+}
+
+#[derive(Debug)]
+pub struct ReceiveWindow {
+    version: Version,
+    ceiling: u32,
+    bucket: u32,
+    grant: u32,
+    consumed: u32,
+    since: u32,
+    threshold: u32,
+    adaptive: bool,
+}
+impl ReceiveWindow {
+    /// Secure ordinary non-LAN, non-batched, framed policy only.
+    pub fn ordinary(version: Version, stream: u32, bucket: u32) -> Result<Self, Error> {
+        if stream == 0 || stream > bucket || bucket > i32::MAX as u32 {
+            return Err(Error::Limits);
+        }
+        let ceiling = stream.min(INITIAL_GRANT.max(bucket / 2));
+        let adaptive = version == Version::V2 && ceiling >= INITIAL_GRANT;
+        Ok(Self {
+            version,
+            ceiling,
+            bucket,
+            grant: ceiling.min(INITIAL_GRANT),
+            consumed: 0,
+            since: 0,
+            threshold: if adaptive { 257 } else { ceiling / 2 },
+            adaptive,
+        })
+    }
+    /// Supply the free bucket sampled immediately before returning this read.
+    pub fn consume(&mut self, n: u32, free_before: i64) -> Result<Option<Update>, Error> {
+        if n == 0 || self.version == Version::V1 {
+            return Ok(None);
+        }
+        if n > self.bucket + 65534 || free_before > i64::from(self.bucket) || free_before < -65534 {
+            return Err(Error::Limits);
+        }
+        let first = self.consumed == 0;
+        self.since = self.since.checked_add(n).ok_or(Error::Limits)?;
+        self.consumed = self.consumed.wrapping_add(n);
+        if self.since < self.threshold && (!first || self.adaptive) {
+            return Ok(None);
+        }
+        if self.adaptive && free_before >= i64::from(self.bucket / 2) {
+            self.grant = self.ceiling;
+            self.adaptive = false;
+        }
+        self.since = 0;
+        self.threshold = self.grant / 2;
+        Ok(Some(Update {
+            consumed: self.consumed,
+            window: self.grant,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn serial_wrap_and_equal_ack() {
+        let mut w = SendWindow {
+            version: Version::V2,
+            written: u32::MAX,
+            peer: Update {
+                consumed: u32::MAX - 1,
+                window: 8,
+            },
+        };
+        w.commit(2).unwrap();
+        assert_eq!(w.available(), Ok(5));
+        assert!(
+            w.update(Update {
+                consumed: 0,
+                window: 1
+            })
+            .unwrap()
+        );
+        assert_eq!(w.available(), Ok(0));
+        assert!(
+            w.update(Update {
+                consumed: 0,
+                window: 9
+            })
+            .unwrap()
+        );
+        assert!(
+            !w.update(Update {
+                consumed: u32::MAX,
+                window: 0
+            })
+            .unwrap()
+        );
+        assert_eq!(w.available(), Ok(8));
+        w.update(Update {
+            consumed: 2,
+            window: 9,
+        })
+        .unwrap();
+        assert_eq!(w.available(), Err(Error::ConsumedAhead));
+    }
+    #[test]
+    fn signed_peer_window_matches_go() {
+        let mut w = SendWindow::new(Version::V2);
+        w.update(Update {
+            consumed: 0,
+            window: u32::MAX,
+        })
+        .unwrap();
+        assert_eq!(w.available(), Ok(0));
+        w.update(Update {
+            consumed: 0,
+            window: 8,
+        })
+        .unwrap();
+        w.commit(1).unwrap();
+        w.update(Update {
+            consumed: 0,
+            window: 1 << 31,
+        })
+        .unwrap();
+        assert_eq!(w.available(), Ok(i32::MAX as u32));
+    }
+    #[test]
+    fn zero_after_wrap_is_an_update() {
+        let mut w = ReceiveWindow::ordinary(Version::V2, 128, 256).unwrap();
+        w.consumed = u32::MAX - 63;
+        assert_eq!(w.consume(64, 0).unwrap().unwrap().consumed, 0);
+    }
+    #[test]
+    fn headroom_and_half_window() {
+        let mut w = ReceiveWindow::ordinary(Version::V2, 1 << 21, 1 << 21).unwrap();
+        assert_eq!(w.consume(256, 0), Ok(None));
+        assert_eq!(w.consume(1, 0).unwrap().unwrap().window, INITIAL_GRANT);
+        assert_eq!(w.consume(INITIAL_GRANT / 2 - 1, 1 << 20), Ok(None));
+        assert_eq!(w.consume(1, 1 << 20).unwrap().unwrap().window, 1 << 20);
+        assert_eq!(w.consume(1 << 19, -1).unwrap().unwrap().window, 1 << 20);
+    }
+    #[test]
+    fn v1_has_no_upd_and_session_debt_is_bounded() {
+        let mut r = ReceiveWindow::ordinary(Version::V1, 1, 1).unwrap();
+        let mut w = SendWindow::new(Version::V1);
+        assert_eq!(r.consume(1, 1), Ok(None));
+        assert_eq!(
+            w.update(Update {
+                consumed: 0,
+                window: 1
+            }),
+            Err(Error::UpdateOnV1)
+        );
+        let mut b = Bucket::new(1).unwrap();
+        b.admit(u16::MAX).unwrap();
+        assert_eq!(b.remaining(), -65534);
+        assert_eq!(b.admit(1), Err(Error::Credit));
+        assert_eq!(b.release(65536), Err(Error::Credit));
+        assert!(!b.release(65534).unwrap());
+        assert!(b.release(1).unwrap());
+    }
+}

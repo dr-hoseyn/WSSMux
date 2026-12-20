@@ -1,0 +1,125 @@
+#![forbid(unsafe_code)]
+mod client;
+mod control;
+mod relay;
+mod server;
+mod settings;
+use settings::{Config, Security};
+use std::{
+    error::Error,
+    future::{Future, poll_fn},
+    pin::pin,
+    sync::{Arc, Mutex, Weak},
+    task::Poll,
+    time::Duration,
+};
+use tokio::{
+    sync::{Semaphore, mpsc},
+    task::JoinSet,
+    time::{sleep, timeout},
+};
+use wssmux_smux::{Config as MuxConfig, Role, Session, Stream, Version};
+use wssmux_transport::{Deadline, Listener, RuntimeConfig, Scope, Stop, Supervisor, Tcp, runtime};
+use wssmux_websocket::{self as ws, Kind, Route};
+type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+enum Side<A, B> {
+    First(A),
+    Second(B),
+}
+async fn either<A: Future, B: Future>(a: A, b: B) -> Side<A::Output, B::Output> {
+    let mut a = pin!(a);
+    let mut b = pin!(b);
+    poll_fn(|cx| {
+        if let Poll::Ready(x) = a.as_mut().poll(cx) {
+            return Poll::Ready(Side::First(x));
+        }
+        b.as_mut().poll(cx).map(Side::Second)
+    })
+    .await
+}
+fn owner() -> Supervisor {
+    Supervisor::new(RuntimeConfig::new(1, 1).unwrap())
+}
+fn scope(stop: Stop, seconds: u64) -> Scope {
+    Scope::new(stop, Deadline::after(Duration::from_secs(seconds)).unwrap())
+}
+async fn finish(tasks: &mut JoinSet<()>) {
+    if timeout(Duration::from_secs(5), async {
+        while let Some(done) = tasks.join_next().await {
+            if let Err(err) = done {
+                eprintln!("task error {err}")
+            }
+        }
+    })
+    .await
+    .is_err()
+    {
+        eprintln!("shutdown grace elapsed");
+        tasks.shutdown().await
+    }
+}
+struct App {
+    cfg: Config,
+    halt: Supervisor,
+    users: Arc<Semaphore>,
+    grants: relay::Grants,
+    backends: relay::Backends,
+    #[cfg(feature = "diagnostics")]
+    trace: bool,
+    sessions: Mutex<Vec<Weak<Session>>>,
+}
+impl App {
+    fn report_peer(&self, peer: Option<std::net::SocketAddr>) {
+        match peer {
+            Some(addr) => eprintln!("Connected to {addr}"),
+            None => eprintln!("Disconnected"),
+        }
+    }
+
+    fn start(&self, up: ws::Upgraded, role: Role) -> Result<Arc<Session>> {
+        let mut cfg = MuxConfig::new(up.info.version, true);
+        cfg.max_streams = self.cfg.max.max(self.cfg.per);
+        if up.info.data_heartbeat_4s {
+            cfg.keepalive = Some((Duration::from_secs(4), Duration::from_secs(12)));
+        }
+        cfg.frame = self.cfg.frame;
+        cfg.receive = self.cfg.receive;
+        cfg.stream = self.cfg.stream;
+        cfg.policy = wssmux_smux::Policy::Short;
+        let s = Arc::new(Session::start(up, role, cfg)?);
+        let mut all = self.sessions.lock().unwrap();
+        all.retain(|v| v.strong_count() > 0);
+        all.push(Arc::downgrade(&s));
+        Ok(s)
+    }
+}
+async fn run(app: Arc<App>) -> Result<()> {
+    if app.cfg.role == "probe" {
+        client::dial(&app, "/probe", app.halt.token(), 0).await?;
+        println!("PROBE OK");
+        return Ok(());
+    }
+    if app.cfg.role == "server" {
+        server::serve(app).await
+    } else {
+        client::connect(app).await
+    }
+}
+fn main() -> Result<()> {
+    let cfg = Config::parse()?;
+    let rt = runtime(RuntimeConfig::new(cfg.workers, cfg.max)?)?;
+    let app = Arc::new(App {
+        grants: relay::Grants::new(),
+        backends: relay::Backends::default(),
+        #[cfg(feature = "diagnostics")]
+        trace: settings::value("TRACE_CARRIERS", "0") == "1",
+        users: Arc::new(Semaphore::new(cfg.max)),
+        cfg,
+        halt: owner(),
+        sessions: Mutex::new(Vec::new()),
+    });
+    rt.block_on(run(app))
+}

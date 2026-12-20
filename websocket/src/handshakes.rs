@@ -1,0 +1,273 @@
+use super::*;
+use crate::tests::{cfg, pair, run, scope};
+use wssmux_transport::Supervisor;
+const SAMPLE: &str = "GET /tunnel/x HTTP/1.1\r\nHost: test.local\r\nAuthorization: Bearer token\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: binary\r\n";
+#[test]
+fn server_auth_and_header_ambiguity() {
+    run(async {
+        let g = Supervisor::new(cfg());
+        let mut s = scope(&g, 5000);
+        let (a, _b) = pair(&mut s).await;
+        let link = Link::plain(a);
+        for (from, to) in [
+            ("token", "wrong"),
+            ("Bearer token", ""),
+            ("GET", "POST"),
+            ("1.1", "1.0"),
+            ("/tunnel", "/unknown"),
+            ("test.local", "bad host"),
+            ("13", "12"),
+            ("keep-alive, Upgrade", "not-upgrade"),
+            ("websocket", "websocket2"),
+            ("binary", "other"),
+            ("dGhlIHNhbXBsZSBub25jZQ==", "AAAA"),
+            ("Host", "Bad"),
+            ("binary", "binary\r\nTransfer-Encoding: chunked"),
+            ("binary", "binary\r\nContent-Length: 1"),
+            ("binary", "binary\r\nAuthorization: token"),
+            ("binary", "binary\r\nHost: two"),
+            ("binary", "binary\r\nX-Backpack-Mux-Versions: 1,3"),
+            (
+                "binary",
+                "binary\r\nX-Backpack-Mux-Versions: 2\r\nX-Backpack-Mux-Pool: 0",
+            ),
+        ] {
+            let bad = format!("{}\r\n", SAMPLE.replace(from, to));
+            assert!(
+                response(&link, bad.as_bytes(), "token", Options::default()).is_err(),
+                "accepted {to}"
+            )
+        }
+        let good = format!("{SAMPLE}Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n");
+        let (head, _, raw) = response(&link, good.as_bytes(), "token", Options::default()).unwrap();
+        assert!(!raw && !head.contains("Extensions"));
+        assert!(head.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+        assert!(lines(b"HTTP/1.1 101\n\r\n").is_err());
+        assert!(route("/tunnel\r\nx").is_err());
+        assert!(!host_ok("a\r\n"));
+    })
+}
+#[test]
+fn bounded_header_and_early_data() {
+    run(async {
+        let g = Supervisor::new(cfg());
+        let mut s = scope(&g, 5000);
+        for n in [HTTP_LIMIT, HTTP_LIMIT + 1] {
+            let (a, b) = pair(&mut s).await;
+            let mut h = format!("{SAMPLE}X-Fill: ");
+            h.push_str(&"X".repeat(n - h.len() - 4));
+            h.push_str("\r\n\r\n");
+            let mut t = scope(&g, 5000);
+            let job = tokio::spawn(async move {
+                let (_r, mut w) = a.split();
+                all(&mut w, h.as_bytes(), &mut t).await.unwrap()
+            });
+            let res = accept(Link::plain(b), "token", Options::default(), &mut s).await;
+            assert_eq!(res.is_ok(), n == HTTP_LIMIT);
+            job.await.unwrap()
+        }
+        let (a, b) = pair(&mut s).await;
+        let (_r, mut w) = a.split();
+        all(&mut w, format!("{SAMPLE}\r\nextra").as_bytes(), &mut s)
+            .await
+            .unwrap();
+        assert!(matches!(
+            accept(Link::plain(b), "token", Options::default(), &mut s).await,
+            Err(Error::Handshake)
+        ));
+    })
+}
+#[test]
+fn client_response_selection_and_proofs() {
+    let key = "dGhlIHNhbXBsZSBub25jZQ==";
+    let ok = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {}\r\n",
+        accept_key(key)
+    );
+    let decode = |s: &str, path: Route, opts: Options, proof: Option<&str>| {
+        validate_response(s.as_bytes(), key, path, opts, proof, true)
+    };
+    let opts = Options::default();
+    let framed = format!("{ok}Sec-WebSocket-Protocol: binary\r\n\r\n");
+    let raw = format!("{ok}\r\n");
+    assert!(decode(&framed, Route::Data, opts, None).is_ok());
+    assert!(decode(&framed, Route::Control, opts, None).is_err());
+    assert!(decode(&raw, Route::Data, opts, None).is_err());
+    let fast = Options {
+        heartbeat_3s: true,
+        ..opts
+    };
+    let mux = Options {
+        data_heartbeat_4s: true,
+        ..opts
+    };
+    let data = format!(
+        "{ok}Sec-WebSocket-Protocol: binary\r\nX-Backpack-Mux-Version: 2\r\nX-Backpack-Mux-Heartbeat: 4\r\n\r\n"
+    );
+    let reset = Options {
+        stream_reset: true,
+        ..opts
+    };
+    let flag = data.replace("Heartbeat: 4", "Reset: 1");
+    assert!(
+        decode(&flag, Route::Data, reset, None)
+            .unwrap()
+            .0
+            .stream_reset
+    );
+    assert!(
+        !decode(&flag, Route::Data, mux, None)
+            .unwrap()
+            .0
+            .stream_reset
+    );
+    assert!(
+        !decode(&data, Route::Data, reset, None)
+            .unwrap()
+            .0
+            .stream_reset
+    );
+    let duplicate = flag.replace("Reset: 1", "Reset: 1\r\nX-Backpack-Mux-Reset: 1");
+    assert!(decode(&duplicate, Route::Data, reset, None).is_err());
+    let selected_mux = |s: &str, o| decode(s, Route::Data, o, None).unwrap().0.data_heartbeat_4s;
+    assert!(selected_mux(&data, mux));
+    let repeated = data.replace(
+        "Heartbeat: 4",
+        "Heartbeat: 4\r\nX-Backpack-Mux-Heartbeat: 4",
+    );
+    assert!(decode(&repeated, Route::Data, mux, None).is_err());
+    assert!(!selected_mux(&data, opts));
+    assert!(!selected_mux(&framed, mux));
+    assert!(!selected_mux(&data.replace(": 4", ": 3"), mux));
+    assert!(
+        !validate_response(data.as_bytes(), key, Route::Data, mux, None, false)
+            .unwrap()
+            .0
+            .data_heartbeat_4s
+    );
+    let offer = format!("{ok}X-Backpack-Control-Heartbeat: 3\r\n\r\n");
+    let selected = |s: &str, o| decode(s, Route::Control, o, None).unwrap().0.heartbeat_3s;
+    assert!(selected(&offer, fast));
+    assert!(!selected(&raw, fast));
+    assert!(!selected(&offer, opts));
+    assert!(!selected(&offer.replace(": 3", ": 5"), fast));
+    assert!(
+        !validate_response(offer.as_bytes(), key, Route::Control, fast, None, false)
+            .unwrap()
+            .0
+            .heartbeat_3s
+    );
+    assert!(decode(&raw, Route::Probe, opts, None).is_err());
+    assert!(
+        decode(
+            &raw,
+            Route::Data,
+            Options {
+                allow_raw: true,
+                ..opts
+            },
+            None
+        )
+        .unwrap()
+        .1
+    );
+    assert!(matches!(
+        decode(&framed, Route::Data, opts, Some("secret")),
+        Err(Error::Authentication)
+    ));
+    for (from, to) in [
+        ("binary", "ignored"),
+        ("101", "200"),
+        ("Upgrade:", "Other:"),
+        ("Connection:", "Other:"),
+        ("s3pPL", "wrong"),
+        ("binary", "binary\r\nSec-WebSocket-Extensions: gzip"),
+    ] {
+        assert!(decode(&framed.replace(from, to), Route::Data, opts, None).is_err())
+    }
+    for limited in [true, false] {
+        let header = if limited {
+            "X-Backpack-Mux-Capacity: exhausted\r\n"
+        } else {
+            ""
+        };
+        let e = decode(
+            &format!("HTTP/1.1 503 Busy\r\n{header}\r\n"),
+            Route::Data,
+            opts,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            (limited, e),
+            (true, Error::Capacity) | (false, Error::Unavailable)
+        ));
+    }
+}
+#[test]
+fn client_keeps_prefetched_payload() {
+    run(async {
+        let g = Supervisor::new(cfg());
+        let mut s = scope(&g, 5000);
+        for raw in [true, false] {
+            let (a, b) = pair(&mut s).await;
+            let mut t = scope(&g, 5000);
+            let job = tokio::spawn(async move {
+                let (mut rx, mut tx) = b.split();
+                let (head, _) = head(&mut rx, &mut t).await.unwrap();
+                let request = std::str::from_utf8(&head).unwrap();
+                let key = request
+                    .lines()
+                    .find_map(|s| s.strip_prefix("Sec-WebSocket-Key: "))
+                    .unwrap();
+                assert!(valid_key(key));
+                let protocol = if raw {
+                    ""
+                } else {
+                    "Sec-WebSocket-Protocol: binary\r\n"
+                };
+                let mut data=format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {}\r\n{protocol}\r\n",accept_key(key)).into_bytes();
+                if !raw {
+                    data.extend_from_slice(&[130, 3])
+                }
+                data.extend_from_slice(b"abc");
+                all(&mut tx, &data, &mut t).await.unwrap();
+            });
+            let c = connect(
+                Link::plain(a),
+                "test.local",
+                "/tunnel",
+                "token",
+                Options {
+                    allow_raw: true,
+                    ..Options::default()
+                },
+                &mut s,
+            )
+            .await
+            .unwrap();
+            let mut out = [0; 125];
+            let mut bytes = Vec::new();
+            match c.carrier {
+                Carrier::Raw(mut r, _) => {
+                    assert!(raw);
+                    while bytes.len() < 3 {
+                        let n = r.read(&mut out, &mut s).await.unwrap();
+                        assert!(n > 0);
+                        bytes.extend_from_slice(&out[..n])
+                    }
+                }
+                Carrier::Framed(mut ws) => {
+                    assert!(!raw);
+                    while bytes.len() < 3 {
+                        let n = ws.binary(&mut out, &mut s).await.unwrap();
+                        assert!(n > 0);
+                        bytes.extend_from_slice(&out[..n])
+                    }
+                }
+            }
+            assert_eq!(bytes, b"abc");
+            job.await.unwrap()
+        }
+    })
+}

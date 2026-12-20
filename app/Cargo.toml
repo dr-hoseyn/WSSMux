@@ -1,0 +1,24 @@
+[package]
+name = "wssmux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+diagnostics = ["wssmux-smux/diagnostics"]
+
+[dependencies]
+tokio.workspace = true
+wssmux-transport = {path="../transport"}
+wssmux-smux = {path="../smux"}
+wssmux-websocket = {path="../websocket"}
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "=0.17.14"
+
+[lints]
+workspace = true
+
+[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
+mimalloc = { version = "=0.1.52", default-features = false }

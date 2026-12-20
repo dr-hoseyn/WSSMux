@@ -1,0 +1,685 @@
+use super::*;
+use std::future::Future;
+use wssmux_websocket as ws;
+
+enum Reader {
+    Framed(ws::Reader),
+    Raw(ws::Input),
+}
+enum Writer {
+    Framed(ws::Writer),
+    Raw(wssmux_transport::Tx),
+}
+impl Reader {
+    async fn receive(&mut self, buf: &mut [u8], s: &mut Scope) -> ws::Result<ws::Chunk> {
+        match self {
+            Self::Framed(r) => r.receive(buf, s).await,
+            Self::Raw(r) => {
+                let len = r.read(buf, s).await?;
+                if len == 0 {
+                    return Err(ws::Error::Closed);
+                }
+                Ok(ws::Chunk {
+                    kind: Kind::Binary,
+                    len,
+                    frame_end: true,
+                    message_end: true,
+                })
+            }
+        }
+    }
+}
+impl Writer {
+    async fn respond(&mut self, k: Kind, b: &[u8], s: &mut Scope) -> ws::Result<()> {
+        match self {
+            Self::Framed(w) => w.respond(k, b, s).await,
+            Self::Raw(_) => Err(ws::Error::Closed),
+        }
+    }
+    async fn payload(&mut self, mut b: &[u8], s: &mut Scope) -> ws::Result<()> {
+        match self {
+            Self::Framed(w) => w.send(Kind::Binary, true, b, s).await,
+            Self::Raw(w) => {
+                while !b.is_empty() {
+                    let n = w.write(b, s).await?;
+                    b = &b[n..];
+                }
+                Ok(w.flush(s).await?)
+            }
+        }
+    }
+}
+
+struct Guard(Arc<Core>);
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.0.fail(Error::Driver)
+    }
+}
+async fn drive(c: Arc<Core>, job: impl Future<Output = Result<()>>) {
+    let guard = Guard(c);
+    let result = job.await;
+    guard.0.fail(result.err().unwrap_or(Error::Closed))
+}
+pub(super) fn spawn(c: &Arc<Core>, socket: Carrier) -> JoinSet<()> {
+    let mut jobs = JoinSet::new();
+    let (r, w) = match socket {
+        Carrier::Framed(s) => {
+            let (r, mut w) = s.split();
+            if c.cfg.pack_prefix {
+                w.pack_prefix()
+            }
+            (Reader::Framed(r), Writer::Framed(w))
+        }
+        Carrier::Raw(r, w) => (Reader::Raw(r), Writer::Raw(w)),
+    };
+    jobs.spawn(drive(c.clone(), receive(c.clone(), r)));
+    jobs.spawn(drive(c.clone(), send(c.clone(), w)));
+    if let Some((ping, check)) = c.cfg.keepalive {
+        jobs.spawn(drive(c.clone(), heartbeat(c.clone(), ping, check)));
+    }
+    jobs
+}
+impl Hub {
+    // Only trim after an entire sampling interval without a stream. Registering
+    // even a short-lived stream resets the sample. Keep the carrier alive.
+    fn trim_due(&mut self) -> bool {
+        let empty = self.slots.is_empty();
+        std::mem::replace(&mut self.empty_since_ping, empty) && empty
+    }
+}
+
+// NOP has no stream semantics. Older peers ignore its ID. Never reflect
+// peer_stalled: only a local observation may set this advisory marker.
+const STALLED: u32 = u32::from_le_bytes(*b"SLOW");
+
+async fn heartbeat(c: Arc<Core>, ping: Duration, check: Duration) -> Result<()> {
+    let now = Instant::now();
+    let trim_interval = Duration::from_secs(20);
+    let mut trim_at = now + trim_interval;
+    let mut recheck = None;
+    let (mut p, mut t) = (now + ping, now + check);
+    loop {
+        c.stop
+            .token()
+            .until(tokio::time::sleep_until(recheck.unwrap_or(p).min(t)))
+            .await
+            .map_err(|_| Error::Closed)?;
+        let now = Instant::now();
+        let mut h = c.lock();
+        h.check()?;
+        let mut retired = None;
+        // A peer ping can arrive just after our own tick. On the first
+        // quiet interval, allow a quarter interval for jitter. Observe
+        // activity without consuming it or shifting the expiry deadline.
+        if recheck.take().is_some() && now < p && now < t {
+            let stalled = h.pressured || !h.active;
+            c.deprioritized.store(stalled, Ordering::Relaxed);
+            if stalled && c.hints {
+                h.nop = true;
+                c.writer.notify_one();
+            }
+            continue;
+        }
+        let ping_due = now >= p;
+        if ping_due {
+            p = now + ping;
+            h.nop = true;
+            c.writer.notify_one();
+            if now >= trim_at {
+                trim_at = now + trim_interval;
+                if h.trim_due() {
+                    retired = Some((std::mem::take(&mut h.pool), std::mem::take(&mut h.rx_pool)));
+                }
+            }
+        }
+        // Sample activity on existing ping wakes. Nothing on the hot
+        // path needs to read a clock or reset a timer. Local receive
+        // backpressure is not evidence that the remote carrier failed.
+        let active = std::mem::take(&mut h.active);
+        if h.pressured || active {
+            t = now + check;
+            c.deprioritized.store(h.pressured, Ordering::Relaxed);
+            // Data early in this interval can mask a subsequent outage.
+            // Negotiated peers send periodic NOPs even on a busy carrier.
+            // Recheck after the expected NOP plus jitter, without extending
+            // the idle deadline or timing individual payload frames.
+            if c.hints && ping_due && !h.pressured {
+                let expected = h.last_nop.map_or(now, |last| (last + ping).max(now));
+                let due = expected + ping / 4;
+                if due < p {
+                    recheck = Some(due);
+                }
+            }
+        } else if now >= t {
+            return Err(Error::Idle);
+        } else if ping_due && !c.deprioritized.load(Ordering::Relaxed) {
+            recheck = Some(now + ping / 4);
+        }
+        drop(h);
+        drop(retired);
+    }
+}
+struct Input {
+    reader: Reader,
+    buf: Box<[u8]>,
+    lo: usize,
+    hi: usize,
+}
+impl Input {
+    async fn exact(&mut self, c: &Core, out: &mut [u8], s: &mut Scope) -> Result<()> {
+        let mut next = 0;
+        while next < out.len() {
+            if self.lo == self.hi {
+                let part = self
+                    .reader
+                    .receive(&mut self.buf, s)
+                    .await
+                    .map_err(|_| Error::Carrier)?;
+                self.lo = 0;
+                self.hi = 0;
+                match part.kind {
+                    Kind::Binary => self.hi = part.len,
+                    Kind::Pong => continue,
+                    Kind::Ping => {
+                        loop {
+                            let wake = c.capacity.notified();
+                            {
+                                let mut h = c.lock();
+                                h.check()?;
+                                if h.pong.is_none() {
+                                    h.pong = Some(self.buf[..part.len].to_vec());
+                                    c.writer.notify_one();
+                                    break;
+                                }
+                            }
+                            wake.await
+                        }
+                        continue;
+                    }
+                    Kind::Close => {
+                        {
+                            let mut h = c.lock();
+                            h.check()?;
+                            h.peer_close = Some(self.buf[..part.len].to_vec());
+                            c.writer.notify_one();
+                        }
+                        c.stop.token().cancelled().await;
+                        return Err(Error::Closed);
+                    }
+                    _ => return Err(Error::Protocol),
+                }
+            }
+            let n = (self.hi - self.lo).min(out.len() - next);
+            out[next..next + n].copy_from_slice(&self.buf[self.lo..self.lo + n]);
+            self.lo += n;
+            next += n
+        }
+        Ok(())
+    }
+}
+async fn capacity(c: &Core, target: Option<u32>) -> Result<bool> {
+    // For a nonempty secure push, mark activity on the first budget
+    // check. A wakeup on the same blocked frame is not new activity.
+    let mut arrived = target.is_some();
+    loop {
+        let wake = c.capacity.notified();
+        {
+            let mut h = c.lock();
+            h.check()?;
+            if std::mem::take(&mut arrived) {
+                h.active = true;
+            }
+            let discard = target.is_some_and(|id| {
+                h.slots
+                    .get(&id)
+                    .is_none_or(|s| s.remote || s.sig.reset.load(Ordering::Acquire))
+            });
+            if discard || h.budget.remaining() > 0 {
+                if h.pressured {
+                    h.active = true;
+                    h.pressured = false
+                }
+                return Ok(!discard);
+            }
+            h.pressured = true;
+        }
+        wake.await
+    }
+}
+async fn incoming(c: &Core, id: u32) -> Result<()> {
+    loop {
+        let wake = c.capacity.notified();
+        {
+            let mut h = c.lock();
+            h.check()?;
+            if h.slots.contains_key(&id) {
+                return Ok(());
+            }
+            if h.accept.len() < 1024 {
+                h.register(id, c.cfg, false)?;
+                h.accept.push_back(id);
+                c.incoming.notify_waiters();
+                return Ok(());
+            }
+        }
+        wake.await
+    }
+}
+async fn receive(c: Arc<Core>, reader: Reader) -> Result<()> {
+    let mut raw = Input {
+        reader,
+        buf: vec![0; 16384].into_boxed_slice(),
+        lo: 0,
+        hi: 0,
+    };
+    let mut scope = c.scope(Duration::from_secs(86400 * 365));
+    let mut body = Vec::new();
+    let mut bytes = [0; 8];
+    loop {
+        if !c.cfg.secure {
+            capacity(&c, None).await?;
+        }
+        raw.exact(&c, &mut bytes, &mut scope).await?;
+        let hdr = Header::parse(c.cfg.version, &bytes).map_err(|_| Error::Protocol)?;
+        let id = hdr.id().0;
+        if !c.cfg.secure || hdr.command() != Command::Push || hdr.body_len() == 0 {
+            let mut h = c.lock();
+            h.check()?;
+            h.active = true;
+            if c.hints && hdr.command() == Command::Nop {
+                h.last_nop = Some(Instant::now());
+            }
+        }
+        match hdr.command() {
+            Command::Nop => {
+                if c.hints {
+                    c.peer_stalled.store(id == STALLED, Ordering::Relaxed);
+                }
+            }
+            Command::Syn => incoming(&c, id).await?,
+            Command::Fin => {
+                let mut h = c.lock();
+                if let Some(st) = h.slots.get_mut(&id) {
+                    st.remote = true;
+                    st.update = None;
+                    st.sig.read.notify_waiters();
+                    h.reap(id)
+                }
+            }
+            Command::Update => {
+                raw.exact(&c, &mut bytes, &mut scope).await?;
+                let u = Update {
+                    consumed: u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+                    window: u32::from_le_bytes(bytes[4..].try_into().unwrap()),
+                };
+                let mut h = c.lock();
+                #[cfg(feature = "diagnostics")]
+                {
+                    h.stats.updates_in += 1;
+                }
+                if let Some(st) = h.slots.get_mut(&id)
+                    && st.send.update(u).map_err(|_| Error::Protocol)?
+                {
+                    st.sig.write.notify_waiters()
+                }
+            }
+            Command::Push => {
+                let n = hdr.body_len();
+                if n == 0 {
+                    if c.stream_reset {
+                        c.lock().reset(id, &c, true);
+                    }
+                    continue;
+                }
+                let keep = !c.cfg.secure || capacity(&c, Some(id)).await?;
+                // Keep the staging buffer for fragmented payloads only.
+                // Both paths consume the payload even if the stream reset.
+                let payload = if n <= raw.hi - raw.lo {
+                    let start = raw.lo;
+                    raw.lo += n;
+                    &raw.buf[start..raw.lo]
+                } else {
+                    // Allocate only for fragmented frames. Payload length
+                    // is a u16, so the largest reusable buffer is 64 KiB.
+                    if body.len() < n {
+                        body.resize(n.next_power_of_two().max(2048), 0);
+                    }
+                    raw.exact(&c, &mut body[..n], &mut scope).await?;
+                    &body[..n]
+                };
+                if !keep {
+                    continue;
+                }
+                let mut h = c.lock();
+                h.check()?;
+                let Hub { slots, rx_pool, .. } = &mut *h;
+                if let Some(st) = slots.get_mut(&id)
+                    && !st.remote
+                    && !st.sig.reset.load(Ordering::Acquire)
+                {
+                    #[cfg(feature = "diagnostics")]
+                    let copy = std::time::Instant::now();
+                    if c.cfg.cache_rx
+                        && st.rx.capacity() == 0
+                        && n >= 16384
+                        && let Some(buf) = rx_pool.pop()
+                    {
+                        st.rx = buf
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    let grow = st.rx.capacity() - st.rx.len() < n;
+                    st.rx.extend(payload);
+                    st.sig.read.notify_waiters();
+                    h.budget.admit(n as u16).map_err(|_| Error::Protocol)?;
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        h.stats.grows += u64::from(grow);
+                        h.stats.copy_ns += copy.elapsed().as_nanos() as u64;
+                        h.stats.peak_buffer = h.stats.peak_buffer.max(h.budget.used());
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum Item {
+    Data(u32, Vec<u8>),
+    Control(u32, Command, [u8; 16]),
+    Pong(Vec<u8>),
+    Close(Vec<u8>),
+}
+impl Item {
+    fn data(&self) -> &[u8] {
+        match self {
+            Self::Data(_, b) | Self::Pong(b) | Self::Close(b) => b,
+            Self::Control(_, Command::Update, b) => b,
+            Self::Control(_, _, b) => &b[..8],
+        }
+    }
+    fn control(cfg: Config, id: u32, op: Command, u: Option<Update>) -> Self {
+        let mut b = [0; 16];
+        if let Some(u) = u {
+            b[8..12].copy_from_slice(&u.consumed.to_le_bytes());
+            b[12..].copy_from_slice(&u.window.to_le_bytes())
+        }
+        b[..8].copy_from_slice(
+            &Header::new(
+                cfg.version,
+                op,
+                StreamId(id),
+                if u.is_some() { 8 } else { 0 },
+            )
+            .unwrap()
+            .encode(),
+        );
+        Self::Control(id, op, b)
+    }
+}
+impl Hub {
+    // Only the ready head may join. If it has pending data, bound that
+    // packet too, even if an update would normally be sent first. A small
+    // head never triggers choose's large-head bypass.
+    fn compact_head(&self) -> bool {
+        self.ready.front().is_some_and(|id| {
+            let slot = &self.slots[id];
+            slot.has_turn() && slot.packet.as_ref().is_none_or(|p| p.len() <= 520)
+        })
+    }
+    fn choose(&mut self, cfg: Config) -> Option<u32> {
+        let id = *self.ready.front()?;
+        if cfg.policy == Policy::Short && !self.promoted && self.slots[&id].large() {
+            let found = self
+                .ready
+                .iter()
+                .take(9)
+                .enumerate()
+                .skip(1)
+                .find(|(_, id)| {
+                    let s = &self.slots[id];
+                    !s.syn
+                        && s.update.is_none()
+                        && s.packet.as_ref().is_some_and(|p| p.len() <= 1032)
+                });
+            if let Some((i, _)) = found {
+                self.promoted = true;
+                return self.ready.remove(i);
+            }
+        }
+        self.promoted = false;
+        self.ready.pop_front()
+    }
+    fn take(&mut self, c: &Core, controls: bool) -> Option<Item> {
+        if controls {
+            if let Some(b) = self.peer_close.take() {
+                return Some(Item::Close(b));
+            }
+            if let Some(b) = self.pong.take() {
+                c.capacity.notify_one();
+                return Some(Item::Pong(b));
+            }
+            if std::mem::take(&mut self.nop) {
+                let id = if c.hints && c.deprioritized.load(Ordering::Relaxed) {
+                    STALLED
+                } else {
+                    0
+                };
+                return Some(Item::control(c.cfg, id, Command::Nop, None));
+            }
+        }
+        let id = self.choose(c.cfg)?;
+        let st = self.slots.get_mut(&id).unwrap();
+        st.queued = false;
+        let item = if std::mem::take(&mut st.syn) {
+            Item::control(c.cfg, id, Command::Syn, None)
+        } else if st.update.is_some()
+            && (!st.credit_last || (st.packet.is_none() && !st.fin_pending))
+        {
+            st.credit_last = true;
+            Item::control(c.cfg, id, Command::Update, st.update.take())
+        } else if let Some(buf) = st.packet.take() {
+            st.credit_last = false;
+            #[cfg(feature = "diagnostics")]
+            if let Some(t) = st.queued_at.take() {
+                let elapsed = t.elapsed().as_nanos() as u64;
+                self.stats.queued_ns += elapsed;
+                self.stats.max_queue_ns = self.stats.max_queue_ns.max(elapsed);
+            }
+            Item::Data(id, buf)
+        } else {
+            st.fin_pending = false;
+            st.credit_last = false;
+            let op = if st.reset_pending {
+                Command::Push
+            } else {
+                Command::Fin
+            };
+            Item::control(c.cfg, id, op, None)
+        };
+        #[cfg(feature = "diagnostics")]
+        {
+            self.stats.turns += 1;
+            if matches!(item, Item::Control(_, Command::Update, _)) {
+                self.stats.updates_out += 1
+            }
+        }
+        self.enqueue(id, c);
+        Some(item)
+    }
+    fn complete(&mut self, item: Item, c: &Core) {
+        let id = match item {
+            Item::Data(id, buf) => {
+                if c.cfg.reuse && self.pool.len() < 32 {
+                    self.pool.push(buf)
+                }
+                if self.payloads == c.cfg.output_slots {
+                    c.space.notify_waiters()
+                }
+                self.payloads -= 1;
+                let st = self.slots.get_mut(&id).unwrap();
+                st.busy = false;
+                st.sig.ack.store(st.serial, Ordering::Release);
+                st.sig.write.notify_waiters();
+                id
+            }
+            Item::Control(id, Command::Syn, _) => {
+                let sig = &self.slots[&id].sig;
+                sig.opened.store(true, Ordering::Release);
+                sig.write.notify_waiters();
+                id
+            }
+            Item::Control(id, Command::Fin | Command::Push, _) => {
+                let sig = &self.slots[&id].sig;
+                sig.fin.store(true, Ordering::Release);
+                sig.write.notify_waiters();
+                id
+            }
+            _ => return,
+        };
+        self.reap(id)
+    }
+}
+async fn send(c: Arc<Core>, mut writer: Writer) -> Result<()> {
+    let mut batch = Vec::with_capacity(16);
+    let mut scratch = Vec::new();
+    let mut give_data = false;
+    loop {
+        let wait = c.writer.notified();
+        {
+            let mut h = c.lock();
+            h.check()?;
+            let allow = !give_data || h.ready.is_empty() || h.peer_close.is_some();
+            if let Some(first) = h.take(&c, allow) {
+                give_data = matches!(first, Item::Pong(_) | Item::Control(_, Command::Nop, _));
+                let mut size = first.data().len();
+                batch.push(first);
+                if c.cfg.policy == Policy::Short
+                    && !give_data
+                    && !matches!(batch[0], Item::Close(_))
+                    && size <= 520
+                {
+                    // Drain ready setup, credit, FIN and small data turns
+                    // without a timer. 16 * 520 fits in one TLS record.
+                    while batch.len() < 16 && h.compact_head() {
+                        let Some(x) = h.take(&c, false) else { break };
+                        size += x.data().len();
+                        batch.push(x);
+                    }
+                    debug_assert!(size <= 8320);
+                } else if c.cfg.policy == Policy::Batch
+                    && !give_data
+                    && !matches!(batch[0], Item::Close(_))
+                {
+                    while batch.len() < 8
+                        && size <= 65536 - (c.cfg.frame as usize + 8).clamp(16, 65536)
+                    {
+                        let Some(x) = h.take(&c, false) else { break };
+                        size += x.data().len();
+                        batch.push(x)
+                    }
+                }
+            }
+        }
+        if batch.is_empty() {
+            wait.await;
+            #[cfg(feature = "diagnostics")]
+            {
+                c.lock().stats.wakes += 1;
+            }
+            continue;
+        }
+        #[cfg(feature = "diagnostics")]
+        let send_at = std::time::Instant::now();
+        let mut scope = c.scope(c.cfg.write_timeout);
+        let result = match &batch[0] {
+            Item::Pong(b) => writer.respond(Kind::Ping, b, &mut scope).await,
+            Item::Close(b) => {
+                let _ = writer.respond(Kind::Close, b, &mut scope).await;
+                return Ok(());
+            }
+            _ => {
+                let data = if batch.len() == 1 {
+                    batch[0].data()
+                } else {
+                    scratch.clear();
+                    for item in &batch {
+                        scratch.extend_from_slice(item.data())
+                    }
+                    &scratch
+                };
+                writer.payload(data, &mut scope).await
+            }
+        };
+        result.map_err(|_| Error::Carrier)?;
+        let mut h = c.lock();
+        h.check()?;
+        #[cfg(feature = "diagnostics")]
+        {
+            h.stats.output_ns += send_at.elapsed().as_nanos() as u64;
+            h.stats.batches += 1;
+        }
+        for item in batch.drain(..) {
+            h.complete(item, &c)
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn compact_turn_is_bounded_even_with_pending_control() {
+        let mut h = super::super::tests::hub(1);
+        assert!(!h.compact_head());
+        h.register(2, Config::new(Version::V2, true), true).unwrap();
+        h.ready.push_back(2);
+        assert!(h.compact_head());
+        h.slots.get_mut(&2).unwrap().packet = Some(vec![0; 521]);
+        assert!(!h.compact_head());
+        let slot = h.slots.get_mut(&2).unwrap();
+        slot.syn = false;
+        slot.packet = Some(vec![0; 520]);
+        assert!(h.compact_head());
+        h.slots.get_mut(&2).unwrap().packet = None;
+        assert!(!h.compact_head());
+        h.slots.get_mut(&2).unwrap().fin_pending = true;
+        assert!(h.compact_head());
+    }
+    #[test]
+    fn continual_arrivals_cannot_overtake_a_displaced_bulk_head() {
+        let mut cfg = Config::new(Version::V2, true);
+        for policy in [Policy::Short, Policy::RoundRobin, Policy::Batch] {
+            cfg.policy = policy;
+            let mut h = super::super::tests::hub(1);
+            for id in 0..64 {
+                h.register(id, cfg, false).unwrap();
+                let s = h.slots.get_mut(&id).unwrap();
+                s.packet = Some(vec![0; if id % 2 == 0 { 20000 } else { 16 }]);
+                h.ready.push_back(id)
+            }
+            let mut last = [0usize; 64];
+            for turn in 1..8193 {
+                let id = h.choose(cfg).unwrap();
+                assert!(turn - last[id as usize] <= 128);
+                last[id as usize] = turn;
+                h.ready.push_back(id)
+            }
+            assert!(last.iter().all(|v| *v >= 8192 - 128))
+        }
+    }
+    #[test]
+    fn cache_trimming_requires_an_uninterrupted_idle_interval() {
+        let mut h = super::super::tests::hub(1);
+        assert!(!h.trim_due());
+        h.register(2, Config::new(Version::V2, true), true).unwrap();
+        h.slots.clear();
+        assert!(!h.trim_due());
+        assert!(h.trim_due());
+        h.register(4, Config::new(Version::V2, true), true).unwrap();
+        assert!(!h.trim_due());
+        assert!(!h.trim_due());
+        h.slots.clear();
+        assert!(!h.trim_due());
+        assert!(h.trim_due());
+    }
+}

@@ -1,0 +1,5 @@
+/target/
+/fixtures/pki/
+*.pem
+*.key
+*.env

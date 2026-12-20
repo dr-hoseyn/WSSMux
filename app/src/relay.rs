@@ -1,0 +1,671 @@
+use super::*;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use tokio::time::Instant;
+
+pub(super) async fn exact(stream: &Stream, mut buf: &mut [u8]) -> Result<()> {
+    while !buf.is_empty() {
+        let n = stream.read(buf).await?;
+        if n == 0 {
+            return Err("short target".into());
+        }
+        buf = &mut buf[n..]
+    }
+    Ok(())
+}
+// Keep the single-target path free of locks. Bound both the number of
+// peer-supplied lists and the number of members, as in the Go client.
+#[derive(Default)]
+pub(super) struct Backends(Mutex<std::collections::HashMap<String, Group>>);
+#[derive(Default)]
+struct Group {
+    next: usize,
+    ticket: u8,
+    members: Vec<Member>,
+}
+#[derive(Clone, Copy)]
+enum Member {
+    Unknown,
+    Connected,
+    RetryAt(Instant),
+}
+impl Backends {
+    fn order(&self, key: &str, count: usize) -> (Vec<usize>, u8) {
+        let mut groups = self.0.lock().unwrap();
+        if groups.len() >= 256 && !groups.contains_key(key) {
+            let victim = groups.keys().next().unwrap().clone();
+            groups.remove(&victim);
+        }
+        let group = groups.entry(key.to_owned()).or_default();
+        group.members.resize(count, Member::Unknown);
+        let now = Instant::now();
+        let mut order: Vec<_> = (0..count).map(|i| (group.next + i) % count).collect();
+        // Keep failed members as last-resort choices during cooldown.
+        order.sort_by_key(|&i| matches!(group.members[i], Member::RetryAt(t) if t > now));
+        group.next = (order[0] + 1) % count;
+        let ticket = group.ticket;
+        group.ticket = ticket.wrapping_add(1);
+        (order, ticket)
+    }
+    fn record(&self, key: &str, index: usize, ok: bool, remaining: &mut [usize]) {
+        if let Some(group) = self.0.lock().unwrap().get_mut(key) {
+            if ok {
+                group.members[index] = Member::Connected;
+                return;
+            }
+            group.members[index] = Member::RetryAt(Instant::now() + Duration::from_secs(10));
+            // Another stream may have found a working member during our dial.
+            // Reorder only untried choices. Leave initial rotation untouched.
+            if let Some(pos) = remaining
+                .iter()
+                .position(|&i| matches!(group.members[i], Member::Connected))
+            {
+                remaining[..=pos].rotate_right(1);
+            }
+        }
+    }
+}
+
+pub async fn backend(app: &App, stream: &Stream, stop: Stop) -> Result<()> {
+    let mut len = [0; 2];
+    let target = timeout(Duration::from_secs(15), async {
+        exact(stream, &mut len).await?;
+        let mut bytes = vec![0; u16::from_be_bytes(len) as usize];
+        exact(stream, &mut bytes).await?;
+        Result::Ok(String::from_utf8(bytes)?)
+    })
+    .await??;
+    if app
+        .cfg
+        .allowed
+        .as_ref()
+        .is_some_and(|allowed| !allowed.contains(&target))
+        || target.contains("://")
+        || target.is_empty()
+        || target.chars().any(char::is_control)
+    {
+        return Err("target not allowed".into());
+    }
+    let budget =
+        Deadline::after(Duration::from_secs(app.cfg.dial)).ok_or("invalid dial deadline")?;
+    let mut choices = target
+        .split('|')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(32);
+    let first = choices.next().ok_or("empty backend list")?;
+    let tcp = if let Some(second) = choices.next() {
+        let entries: Vec<_> = [first, second].into_iter().chain(choices).collect();
+        app.backends
+            .connect(&target, entries.len(), budget, |index, limit| {
+                dial_backend(entries[index], &stop, limit)
+            })
+            .await?
+    } else {
+        dial_backend(first, &stop, budget).await?
+    };
+    bridge(Endpoint::new(tcp, true), stream, stop, app).await
+}
+
+// Share the remaining time, so an early timeout cannot consume the
+// entire dial budget. Fast failures leave more time for later choices.
+fn attempt(remaining: Duration, count: usize) -> Duration {
+    (remaining / count as u32).min(Duration::from_secs(3))
+}
+
+// Spread a burst of first-attempt timeouts across eight slots. No sleep
+// or extra timer is needed. Leave at least 80% of the first share and
+// give unused time back to the remaining members.
+fn first_share(share: Duration, ticket: u8) -> Duration {
+    let spread = (share / 5).min(Duration::from_millis(50));
+    share - spread * u32::from(ticket % 8) / 7
+}
+
+impl Backends {
+    async fn connect<T, F: Future<Output = Result<T>>>(
+        &self,
+        key: &str,
+        count: usize,
+        budget: Deadline,
+        dial: impl Fn(usize, Deadline) -> F,
+    ) -> Result<T> {
+        let (mut order, ticket) = self.order(key, count);
+        for pos in 0..count {
+            let index = order[pos];
+            let mut share = attempt(budget.remaining(), count - pos);
+            if pos == 0 && count > 1 {
+                share = first_share(share, ticket);
+            }
+            if share.is_zero() {
+                break;
+            }
+            let limit = budget.capped(share);
+            let tcp = limit
+                .run(dial(index, limit))
+                .await
+                .ok()
+                .and_then(Result::ok);
+            self.record(key, index, tcp.is_some(), &mut order[pos + 1..]);
+            if let Some(tcp) = tcp {
+                return Ok(tcp);
+            }
+        }
+        Err("backend unavailable".into())
+    }
+}
+
+async fn dial_backend(entry: &str, stop: &Stop, budget: Deadline) -> Result<Tcp> {
+    // The usual single IP or local port needs neither DNS nor a String.
+    let literal = entry
+        .parse::<u16>()
+        .map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
+        .or_else(|_| entry.parse::<SocketAddr>());
+    if let Ok(dst) = literal {
+        let limit = budget.capped(Duration::from_secs(3));
+        return Ok(Tcp::connect(dst, &mut Scope::new(stop.clone(), limit)).await?);
+    }
+    // Keep resolver and dual-stack state off numeric connections.
+    Box::pin(dial_hostname(entry, stop, budget)).await
+}
+
+async fn dial_hostname(entry: &str, stop: &Stop, budget: Deadline) -> Result<Tcp> {
+    let addrs: Vec<_> = budget
+        .run(tokio::net::lookup_host(entry))
+        .await??
+        .take(8)
+        .collect();
+    let ipv4 = addrs.first().ok_or("no backend addresses")?.is_ipv4();
+    let primary = dial_family(&addrs, ipv4, stop, budget);
+    if addrs.iter().all(|addr| addr.is_ipv4() == ipv4) {
+        return primary.await;
+    }
+    let delay = Duration::from_millis(250).min(budget.remaining() / 2);
+    race_families(primary, dial_family(&addrs, !ipv4, stop, budget), delay).await
+}
+
+// Only race addresses for the same hostname. The winning TCP connection
+// receives application bytes after both dial futures have been dropped.
+async fn race_families<T>(
+    primary: impl Future<Output = Result<T>>,
+    fallback: impl Future<Output = Result<T>>,
+    delay: Duration,
+) -> Result<T> {
+    let mut primary = pin!(primary);
+    match timeout(delay, &mut primary).await {
+        Ok(Ok(value)) => return Ok(value),
+        Ok(Err(_)) => return fallback.await,
+        Err(_) => {}
+    }
+    let mut fallback = pin!(fallback);
+    match either(&mut primary, &mut fallback).await {
+        Side::First(Ok(value)) | Side::Second(Ok(value)) => Ok(value),
+        Side::First(Err(_)) => fallback.await,
+        Side::Second(Err(_)) => primary.await,
+    }
+}
+
+async fn dial_family(
+    addrs: &[SocketAddr],
+    ipv4: bool,
+    stop: &Stop,
+    budget: Deadline,
+) -> Result<Tcp> {
+    let choices = addrs.iter().filter(|addr| addr.is_ipv4() == ipv4);
+    let count = choices.clone().count();
+    for (pos, &dst) in choices.enumerate() {
+        let share = attempt(budget.remaining(), count - pos);
+        if share.is_zero() || stop.requested() {
+            break;
+        }
+        let mut ctx = Scope::new(stop.clone(), budget.capped(share));
+        if let Ok(tcp) = Tcp::connect(dst, &mut ctx).await {
+            return Ok(tcp);
+        }
+    }
+    Err("backend unavailable".into())
+}
+fn proxy(src: SocketAddr, dst: SocketAddr) -> Result<Vec<u8>> {
+    let mut out = b"\r\n\r\n\0\r\nQUIT\n\x21".to_vec();
+    match (src.ip(), dst.ip()) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => {
+            out.extend([0x11, 0, 12]);
+            out.extend(a.octets());
+            out.extend(b.octets())
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) => {
+            out.extend([0x21, 0, 36]);
+            out.extend(a.octets());
+            out.extend(b.octets())
+        }
+        _ => return Err("address families differ".into()),
+    }
+    out.extend(src.port().to_be_bytes());
+    out.extend(dst.port().to_be_bytes());
+    Ok(out)
+}
+pub async fn prelude(
+    st: &Stream,
+    tcp: &mut Tcp,
+    target: &str,
+    with_proxy: bool,
+    compact: bool,
+) -> Result<()> {
+    let len = u16::try_from(target.len())?;
+    let capacity = 2 + target.len() + if with_proxy { 52 } else { 0 };
+    let mut bytes = Vec::with_capacity(if compact { capacity.max(512) } else { capacity });
+    bytes.extend_from_slice(&len.to_be_bytes());
+    bytes.extend_from_slice(target.as_bytes());
+    if with_proxy {
+        bytes.extend(proxy(tcp.peer_addr()?, tcp.local_addr()?)?)
+    }
+    // A compact PSH fits beside SYN in the existing short-frame batch.
+    // Never wait on a server-first protocol or read before committing to
+    // this carrier. The peer consumes the exact target length before relay.
+    if compact && bytes.len() < 512 {
+        let start = bytes.len();
+        bytes.resize(512, 0);
+        let n = match tcp.relay_halves().0.try_read(&mut bytes[start..]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
+            Err(e) => return Err(e.into()),
+        };
+        bytes.truncate(start + n);
+    }
+    st.write_relay(&bytes).await?;
+    Ok(())
+}
+// A full 2 KiB read qualifies for 8 KiB. Only a full 8 KiB read
+// competes for the bulk tier. Grants are per direction and never block.
+const BASE: usize = 2048;
+const STEP: usize = 8192;
+const STEPS: usize = 4096;
+const MEDIUM: usize = 1024;
+const LARGE: usize = 8;
+
+pub(super) struct Grants {
+    step: Semaphore,
+    medium: Semaphore,
+    large: Semaphore,
+}
+impl Grants {
+    pub(super) fn new() -> Self {
+        Self {
+            step: Semaphore::new(STEPS),
+            medium: Semaphore::new(MEDIUM),
+            large: Semaphore::new(LARGE),
+        }
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) fn used(&self) -> [usize; 3] {
+        [
+            LARGE - self.large.available_permits(),
+            MEDIUM - self.medium.available_permits(),
+            STEPS - self.step.available_permits(),
+        ]
+    }
+
+    fn grow<'a>(&'a self, buf: &mut Vec<u8>, held: &mut Option<tokio::sync::SemaphorePermit<'a>>) {
+        let (grant, len) = match buf.len() {
+            BASE => (self.step.try_acquire(), STEP),
+            STEP => match self.large.try_acquire() {
+                Ok(grant) => (Ok(grant), 131072),
+                Err(_) => (self.medium.try_acquire(), 32768),
+            },
+            _ => return,
+        };
+        if let Ok(permit) = grant {
+            // Keep the old grant if the next tier is full. Replacing the
+            // guard returns the old permit after the new buffer is ready.
+            buf.resize(len, 0);
+            *held = Some(permit);
+        }
+    }
+}
+
+#[cfg(test)]
+mod grant_tests {
+    use super::*;
+
+    #[test]
+    fn promote_and_release() {
+        let grants = Grants::new();
+        let mut buf = vec![3; BASE];
+        let mut held = None;
+        grants.grow(&mut buf, &mut held);
+        assert_eq!((buf.len(), grants.used()), (STEP, [0, 0, 1]));
+        grants.grow(&mut buf, &mut held);
+        assert_eq!((buf.len(), grants.used()), (131072, [1, 0, 0]));
+        grants.grow(&mut buf, &mut held);
+        assert_eq!(grants.used(), [1, 0, 0]);
+        assert!(buf[..BASE].iter().all(|v| *v == 3));
+        drop(held);
+        assert_eq!(grants.used(), [0; 3]);
+    }
+
+    #[test]
+    fn exhausted_grants_do_not_block_or_drop_existing_capacity() {
+        let grants = Grants::new();
+        let mut buf = vec![0; BASE];
+        let mut held = None;
+        let small = grants.step.try_acquire_many(STEPS as u32).unwrap();
+        grants.grow(&mut buf, &mut held);
+        assert_eq!(buf.len(), BASE);
+        assert!(held.is_none());
+        drop(small);
+        grants.grow(&mut buf, &mut held);
+        let large = grants.large.try_acquire_many(LARGE as u32).unwrap();
+        let medium = grants.medium.try_acquire_many(MEDIUM as u32).unwrap();
+        grants.grow(&mut buf, &mut held);
+        assert_eq!(buf.len(), STEP);
+        assert_eq!(grants.used(), [LARGE, MEDIUM, 1]);
+        drop(medium);
+        grants.grow(&mut buf, &mut held);
+        assert_eq!((buf.len(), grants.used()), (32768, [LARGE, 1, 0]));
+        drop((large, held));
+        assert_eq!(grants.used(), [0; 3]);
+    }
+}
+
+// Arm before waiting for a carrier. A rejected or cancelled connection
+// must not look like a successful empty response. Only a remote FIN
+// followed by a successful TCP half-close disarms the guard.
+pub(super) struct Endpoint {
+    pub(super) tcp: Tcp,
+    incomplete: bool,
+}
+impl Endpoint {
+    pub(super) fn new(tcp: Tcp, managed: bool) -> Self {
+        Self {
+            tcp,
+            incomplete: managed,
+        }
+    }
+}
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        if self.incomplete {
+            let _ = self.tcp.relay_halves().1.as_ref().set_zero_linger();
+        }
+    }
+}
+
+/// Poll both directions independently. EOF seals only that half.
+/// Drop on error cancels the opposite future and the owner resets this stream.
+pub(super) async fn bridge(
+    mut endpoint: Endpoint,
+    stream: &Stream,
+    stop: Stop,
+    app: &App,
+) -> Result<()> {
+    let half = app.cfg.half;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut r, mut writer) = endpoint.tcp.relay_halves();
+    let check = || -> Result<()> {
+        if stop.requested() {
+            return Err("relay stopped".into());
+        }
+        Ok(())
+    };
+    let start = Instant::now();
+    let last = AtomicU64::new(0);
+    let progress = || {
+        if !half.is_zero() {
+            last.store(start.elapsed().as_millis() as u64, Relaxed)
+        }
+    };
+    let mut up = pin!(async {
+        let mut b = vec![0; BASE];
+        let mut lease = None;
+        loop {
+            check()?;
+            let n = r.read(&mut b).await?;
+            if n == 0 {
+                stream.close_write().await?;
+                return Result::Ok(());
+            }
+            stream.write_relay(&b[..n]).await?;
+            if n == b.len() && n <= STEP {
+                app.grants.grow(&mut b, &mut lease);
+            }
+            progress()
+        }
+    });
+    let mut down = pin!(async {
+        let mut b = vec![0; BASE];
+        let mut lease = None;
+        loop {
+            let n = stream.read(&mut b).await?;
+            if n == 0 {
+                check()?;
+                writer.shutdown().await?;
+                endpoint.incomplete = false;
+                return Result::Ok(());
+            }
+            let mut off = 0;
+            while off < n {
+                check()?;
+                let sent = writer.write(&b[off..n]).await?;
+                if sent == 0 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
+                }
+                off += sent;
+                progress()
+            }
+            if n == b.len() && n <= STEP {
+                app.grants.grow(&mut b, &mut lease);
+            }
+        }
+    });
+    let rest: &mut (dyn Future<Output = Result<()>> + Send + Unpin) =
+        match either(&mut up, &mut down).await {
+            Side::First(a) => {
+                a?;
+                &mut down
+            }
+            Side::Second(b) => {
+                b?;
+                &mut up
+            }
+        };
+    if half.is_zero() {
+        return rest.await;
+    }
+    progress();
+    loop {
+        let due = start + Duration::from_millis(last.load(Relaxed)) + half;
+        if let Ok(done) = tokio::time::timeout_at(due, &mut *rest).await {
+            return done;
+        }
+        if start + Duration::from_millis(last.load(Relaxed)) + half <= Instant::now() {
+            return Err("half-close inactivity".into());
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn rejected_managed_user_observes_reset_even_before_a_carrier_is_assigned() {
+        use super::*;
+        use tokio::io::AsyncReadExt;
+        runtime(RuntimeConfig::new(1, 2).unwrap())
+            .unwrap()
+            .block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut user = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let (socket, _) = listener.accept().await.unwrap();
+                drop(Endpoint::new(Tcp::adopt(socket).unwrap(), true));
+                let error = timeout(Duration::from_secs(2), user.read(&mut [0]))
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+            });
+    }
+    #[test]
+    fn dual_stack_dial_uses_first_success_and_cancels_the_loser() {
+        use super::*;
+        runtime(RuntimeConfig::new(1, 2).unwrap())
+            .unwrap()
+            .block_on(async {
+                let delay = Duration::from_millis(10);
+                let first = race_families(
+                    async { Ok(1) },
+                    async { panic!("unnecessary fallback") },
+                    delay,
+                );
+                assert_eq!(first.await.unwrap(), 1);
+                let early = race_families(
+                    async { Err("refused".into()) },
+                    async { Ok(2) },
+                    Duration::from_secs(30),
+                );
+                assert_eq!(
+                    timeout(Duration::from_secs(2), early)
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    2
+                );
+                let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
+                let stalled = race_families(
+                    async move {
+                        receiver.await?;
+                        Ok(1)
+                    },
+                    async { Ok(2) },
+                    delay,
+                );
+                assert_eq!(
+                    timeout(Duration::from_secs(2), stalled)
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    2
+                );
+                assert!(sender.is_closed());
+                let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
+                let recovered = race_families(
+                    async move {
+                        receiver.await?;
+                        Ok(1)
+                    },
+                    async move {
+                        sender.send(()).unwrap();
+                        Err("fallback refused".into())
+                    },
+                    delay,
+                );
+                assert_eq!(
+                    timeout(Duration::from_secs(2), recovered)
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    1
+                );
+            });
+    }
+
+    #[test]
+    fn backend_timeout_preserves_fallback_and_cooldown() {
+        use super::*;
+        assert_eq!(attempt(Duration::from_secs(10), 2), Duration::from_secs(3));
+        assert_eq!(
+            attempt(Duration::from_secs(1), 2),
+            Duration::from_millis(500)
+        );
+        assert_eq!(attempt(Duration::ZERO, 1), Duration::ZERO);
+        runtime(RuntimeConfig::new(1, 2).unwrap())
+            .unwrap()
+            .block_on(async {
+                let pool = Backends::default();
+                let key = "slow|ready";
+                let budget = || Deadline::after(Duration::from_secs(1)).unwrap();
+                let result = pool
+                    .connect(key, 2, budget(), |index, _| async move {
+                        if index == 0 {
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(index)
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(result, 1);
+                // The rotation wraps around after the next success. A timed-out
+                // member must still sort behind the responsive one.
+                for _ in 0..3 {
+                    assert_eq!(pool.order(key, 2).0, [1, 0]);
+                }
+                assert!(
+                    pool.connect(key, 2, Deadline::after(Duration::ZERO).unwrap(), |_, _| {
+                        std::future::ready(Result::Ok(()))
+                    })
+                    .await
+                    .is_err()
+                );
+            });
+    }
+
+    #[test]
+    fn first_attempt_spreads_across_a_bounded_window() {
+        use super::*;
+        let pool = Backends::default();
+        for n in 0..=u8::MAX {
+            let (order, ticket) = pool.order("a|b", 2);
+            assert_eq!(order[0], usize::from(n % 2));
+            assert_eq!(ticket, n);
+            let d = first_share(Duration::from_millis(250), ticket);
+            assert!((Duration::from_millis(200)..=Duration::from_millis(250)).contains(&d));
+        }
+        assert_eq!(pool.order("a|b", 2).1, 0);
+        assert_eq!(
+            first_share(Duration::from_secs(3), 7),
+            Duration::from_millis(2950)
+        );
+    }
+
+    #[test]
+    fn backend_retry_uses_concurrent_success_without_replaying() {
+        let pool = super::Backends::default();
+        let key = "a|b|c|d";
+        let mut plan = pool.order(key, 4).0;
+        pool.record(key, 3, true, &mut []);
+        pool.record(key, 0, false, &mut plan[1..]);
+        assert_eq!(plan, [0, 3, 1, 2]);
+        pool.record(key, 3, false, &mut plan[2..]);
+        assert_eq!(plan, [0, 3, 1, 2]);
+        assert_eq!(pool.order(key, 4).0, [1, 2, 3, 0]);
+    }
+
+    #[test]
+    fn backend_rotation_and_recovery() {
+        let pool = super::Backends::default();
+        let key = "a|b|c";
+        assert_eq!(pool.order(key, 3).0, [0, 1, 2]);
+        assert_eq!(pool.order(key, 3).0, [1, 2, 0]);
+        pool.record(key, 2, false, &mut []);
+        assert_eq!(pool.order(key, 3).0, [0, 1, 2]);
+        assert_eq!(pool.order(key, 3).0, [1, 0, 2]);
+        pool.record(key, 2, true, &mut []);
+        assert_eq!(pool.order(key, 3).0, [2, 0, 1]);
+    }
+    #[test]
+    fn proxy_addresses() {
+        let p = super::proxy(
+            "127.0.0.1:42".parse().unwrap(),
+            "127.0.0.1:443".parse().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(&p[12..16], &[33, 17, 0, 12]);
+        assert_eq!(&p[24..], &[0, 42, 1, 187]);
+        assert_eq!(
+            super::proxy("[::1]:42".parse().unwrap(), "[::1]:443".parse().unwrap())
+                .unwrap()
+                .len(),
+            52
+        )
+    }
+}

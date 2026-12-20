@@ -1,0 +1,766 @@
+use super::*;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use ring::{digest, hmac};
+use std::fmt::Write as _;
+use wssmux_protocol::{Version, negotiate};
+use wssmux_transport::{Tcp, tls::Tls};
+
+pub const HTTP_LIMIT: usize = 65536;
+const MUX: &str = "X-Backpack-Mux-";
+const BAD: Error = Error::Handshake;
+const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/// Physical transport and optional pre-upgrade TLS channel binding.
+pub struct Link {
+    rx: Rx,
+    tx: Tx,
+    secure: bool,
+    binding: Option<[u8; 32]>,
+}
+impl Link {
+    pub fn plain(socket: Tcp) -> Self {
+        let (rx, tx) = socket.split();
+        Self {
+            rx,
+            tx,
+            secure: false,
+            binding: None,
+        }
+    }
+    /// Set bound for the mutual exporter proof profile. Unbound verified TLS uses bearer authentication.
+    pub fn secure(socket: Tls, bound: bool) -> Result<Self> {
+        let binding = if bound {
+            Some(socket.export(None).map_err(|_| Error::Authentication)?)
+        } else {
+            None
+        };
+        let (rx, tx) = socket.split();
+        Ok(Self {
+            rx,
+            tx,
+            secure: true,
+            binding,
+        })
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Route {
+    Data,
+    Control,
+    Probe,
+}
+#[derive(Clone, Copy)]
+pub struct Options {
+    pub version: Option<Version>,
+    pub floor: Option<u32>,
+    pub idle: bool,
+    pub admission: bool,
+    /// A secure control server promises heartbeats at most three seconds apart.
+    pub heartbeat_3s: bool,
+    /// Both framed WSS peers send a smux keepalive every four seconds.
+    pub data_heartbeat_4s: bool,
+    /// An empty smux PUSH signals abnormal stream termination.
+    pub stream_reset: bool,
+    pub allow_raw: bool,
+    pub limits: Limits,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            version: None,
+            floor: None,
+            idle: false,
+            admission: false,
+            heartbeat_3s: false,
+            data_heartbeat_4s: false,
+            stream_reset: false,
+            allow_raw: false,
+            limits: Limits::DATA,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy)]
+pub struct Negotiated {
+    pub route: Route,
+    pub version: Version,
+    pub floor: Option<u32>,
+    pub idle: bool,
+    pub admission: bool,
+    /// A secure control server promises heartbeats at most three seconds apart.
+    pub heartbeat_3s: bool,
+    /// Both framed WSS peers send a smux keepalive every four seconds.
+    pub data_heartbeat_4s: bool,
+    /// An empty smux PUSH signals abnormal stream termination.
+    pub stream_reset: bool,
+}
+pub enum Carrier {
+    Framed(Socket),
+    Raw(Input, Tx),
+}
+pub struct Upgraded {
+    pub info: Negotiated,
+    pub carrier: Carrier,
+}
+impl Upgraded {
+    pub fn framed(self) -> Result<Socket> {
+        match self.carrier {
+            Carrier::Framed(c) => Ok(c),
+            _ => Err(BAD),
+        }
+    }
+}
+
+fn route(path: &str) -> Result<Route> {
+    if path.len() > 8192 || !visible(path) || path.contains('#') {
+        return Err(BAD);
+    }
+    match path.split('?').next() {
+        Some("/channel") => Ok(Route::Control),
+        Some("/probe") => Ok(Route::Probe),
+        Some(p) if p.starts_with("/tunnel") => Ok(Route::Data),
+        _ => Err(BAD),
+    }
+}
+fn visible(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|v| v.is_ascii_graphic())
+}
+fn host_ok(host: &str) -> bool {
+    host.len() <= 1024
+        && visible(host)
+        && host
+            .bytes()
+            .all(|v| v.is_ascii_alphanumeric() || b".-:[]_".contains(&v))
+}
+fn accept_key(key: &str) -> String {
+    // SHA-1 is required solely for the public RFC 6455 handshake transform.
+    let mut sha = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
+    sha.update(key.as_bytes());
+    sha.update(GUID);
+    STANDARD.encode(sha.finish())
+}
+fn valid_key(key: &str) -> bool {
+    let mut raw = [0u8; 16];
+    key.len() == 24 && STANDARD.decode_slice(key, &mut raw) == Ok(16)
+}
+fn proof(token: &str, key: &[u8; 32], server: bool) -> String {
+    let mut h = hmac::Context::with_key(&hmac::Key::new(hmac::HMAC_SHA256, token.as_bytes()));
+    if server {
+        h.update(b"server")
+    }
+    h.update(key);
+    let mut s = String::with_capacity(64);
+    for b in h.sign().as_ref() {
+        write!(&mut s, "{b:02x}").expect("String formatting")
+    }
+    s
+}
+fn authenticate(expected: &str, got: &str) -> Result<()> {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, expected.as_bytes());
+    let tag = hmac::sign(&key, expected.as_bytes());
+    hmac::verify(&key, got.as_bytes(), tag.as_ref()).map_err(|_| Error::Authentication)
+}
+fn token_ok(token: &str) -> Result<()> {
+    if token.len() > 8192 || !visible(token) {
+        return Err(Error::Authentication);
+    }
+    Ok(())
+}
+type Fields<'a> = &'a [httparse::Header<'a>];
+fn field<'a>(headers: Fields<'a>, name: &str) -> Result<Option<&'a str>> {
+    let mut v = None;
+    for h in headers.iter().filter(|h| h.name.eq_ignore_ascii_case(name)) {
+        if v.is_some() {
+            return Err(BAD);
+        }
+        v = Some(std::str::from_utf8(h.value).map_err(|_| BAD)?);
+    }
+    Ok(v)
+}
+fn list(headers: Fields<'_>, name: &str, want: &str, case_sensitive: bool) -> Result<bool> {
+    let mut yes = false;
+    for h in headers.iter().filter(|h| h.name.eq_ignore_ascii_case(name)) {
+        for part in std::str::from_utf8(h.value).map_err(|_| BAD)?.split(',') {
+            let v = part.trim_matches([' ', '\t']);
+            if v.is_empty()
+                || !v
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            {
+                return Err(BAD);
+            }
+            yes |= if case_sensitive {
+                v == want
+            } else {
+                v.eq_ignore_ascii_case(want)
+            };
+        }
+    }
+    Ok(yes)
+}
+fn common(headers: Fields<'_>) -> Result<()> {
+    if !list(headers, "Connection", "upgrade", false)?
+        || !list(headers, "Upgrade", "websocket", false)?
+        || field(headers, "Transfer-Encoding")?.is_some()
+        || !matches!(field(headers, "Content-Length")?, None | Some("0"))
+    {
+        return Err(BAD);
+    }
+    Ok(())
+}
+fn lines(data: &[u8]) -> Result<()> {
+    for (i, b) in data.iter().enumerate() {
+        if (*b == b'\n' && (i == 0 || data[i - 1] != b'\r'))
+            || (*b == b'\r' && data.get(i + 1) != Some(&b'\n'))
+        {
+            return Err(BAD);
+        }
+    }
+    Ok(())
+}
+async fn head(rx: &mut Rx, ctx: &mut Scope) -> Result<(Vec<u8>, usize)> {
+    let mut data = vec![0; 4096];
+    let mut used = 0usize;
+    loop {
+        if used == HTTP_LIMIT {
+            return Err(BAD);
+        }
+        if used == data.len() {
+            data.resize((used * 2).min(HTTP_LIMIT), 0)
+        }
+        let n = rx.read(&mut data[used..], ctx).await?;
+        if n == 0 {
+            return Err(Error::Truncated);
+        }
+        let from = used.saturating_sub(3);
+        used += n;
+        if let Some(i) = data[from..used].windows(4).position(|w| w == b"\r\n\r\n") {
+            let end = from + i + 4;
+            lines(&data[..end])?;
+            data.truncate(used);
+            return Ok((data, end));
+        }
+    }
+}
+async fn send_head(tx: &mut Tx, data: &str, ctx: &mut Scope) -> Result<()> {
+    if data.len() > HTTP_LIMIT {
+        return Err(BAD);
+    }
+    all(tx, data.as_bytes(), ctx).await?;
+    tx.flush(ctx).await?;
+    Ok(())
+}
+fn carrier(
+    link: Link,
+    tail: &[u8],
+    server: bool,
+    raw: bool,
+    opts: Options,
+    info: Negotiated,
+) -> Upgraded {
+    let (rx, tx) = (link.rx, link.tx);
+    #[cfg(target_os = "linux")]
+    let (rx, tx) = if info.route == Route::Data && info.data_heartbeat_4s && !raw {
+        wssmux_transport::tune_data_carrier(rx, tx)
+    } else {
+        (rx, tx)
+    };
+    let input = Input::new(rx, tail);
+    let limits = if info.route == Route::Control {
+        Limits::CONTROL
+    } else {
+        opts.limits
+    };
+    let carrier = if raw {
+        Carrier::Raw(input, tx)
+    } else {
+        Carrier::Framed(Socket::open(input, tx, server, limits))
+    };
+    Upgraded { carrier, info }
+}
+fn validate_response(
+    data: &[u8],
+    key: &str,
+    path: Route,
+    opts: Options,
+    bound: Option<&str>,
+    secure: bool,
+) -> Result<(Negotiated, bool)> {
+    let mut buf = [httparse::EMPTY_HEADER; 128];
+    let mut resp = httparse::Response::new(&mut buf);
+    if !resp.parse(data).map_err(|_| BAD)?.is_complete() || resp.version != Some(1) {
+        return Err(BAD);
+    }
+    let h = resp.headers;
+    if resp.code == Some(503) && path == Route::Data {
+        return Err(
+            if field(h, "X-Backpack-Mux-Capacity")? == Some("exhausted") {
+                Error::Capacity
+            } else {
+                Error::Unavailable
+            },
+        );
+    }
+    if resp.code != Some(101) {
+        return Err(BAD);
+    }
+    common(h)?;
+    if field(h, "Sec-WebSocket-Accept")? != Some(accept_key(key).as_str())
+        || field(h, "Sec-WebSocket-Extensions")?.is_some()
+    {
+        return Err(BAD);
+    }
+    if let Some(expected) = bound {
+        authenticate(
+            expected,
+            field(h, "X-Backpack-Proof")?.ok_or(Error::Authentication)?,
+        )?
+    }
+    if path == Route::Probe && field(h, "X-Backpack-Probe")? != Some("1") {
+        return Err(BAD);
+    }
+    let raw = match (path, field(h, "Sec-WebSocket-Protocol")?) {
+        (Route::Data, Some("binary")) => false,
+        (Route::Data, None) if opts.allow_raw => true,
+        (Route::Control | Route::Probe, None) => false,
+        _ => return Err(BAD),
+    };
+    let mut info = Negotiated {
+        route: path,
+        version: opts.version.unwrap_or(Version::V1),
+        floor: None,
+        idle: false,
+        admission: false,
+        heartbeat_3s: false,
+        data_heartbeat_4s: false,
+        stream_reset: false,
+    };
+    if path == Route::Control && secure && opts.heartbeat_3s {
+        info.heartbeat_3s = field(h, "X-Backpack-Control-Heartbeat")? == Some("3");
+    }
+    if path == Route::Data {
+        if let Some(s) = field(h, "X-Backpack-Mux-Version")?.filter(|s| !s.is_empty()) {
+            let v = match s.parse::<u32>() {
+                Ok(1) => Version::V1,
+                Ok(2) => Version::V2,
+                _ => return Err(BAD),
+            };
+            if opts.version.is_some_and(|p| p != v) {
+                return Err(BAD);
+            }
+            info.version = v;
+            info.data_heartbeat_4s = secure
+                && !raw
+                && opts.data_heartbeat_4s
+                && field(h, "X-Backpack-Mux-Heartbeat")? == Some("4");
+            info.stream_reset = secure
+                && !raw
+                && opts.stream_reset
+                && field(h, "X-Backpack-Mux-Reset")? == Some("1");
+            let floor = field(h, "X-Backpack-Mux-Pool")?;
+            info.floor = opts.floor.filter(|n| Some(n.to_string().as_str()) == floor);
+            info.idle = secure
+                && opts.idle
+                && info.floor.is_some()
+                && field(h, "X-Backpack-Mux-Idle")? == Some("1");
+        }
+        info.admission =
+            secure && opts.admission && field(h, "X-Backpack-Mux-Admission")? == Some("1");
+        if raw && info.admission {
+            return Err(Error::Admission);
+        }
+    }
+    Ok((info, raw))
+}
+
+/// The path is the final request target including any caller-selected tunnel suffix.
+pub async fn connect(
+    link: Link,
+    host: &str,
+    path: &str,
+    token: &str,
+    opts: Options,
+    ctx: &mut Scope,
+) -> Result<Upgraded> {
+    connect_inner(link, host, path, token, opts, ctx, true).await
+}
+/// Explicit compatibility offer for a data peer without binary framing.
+pub async fn connect_legacy(
+    link: Link,
+    host: &str,
+    path: &str,
+    token: &str,
+    opts: Options,
+    ctx: &mut Scope,
+) -> Result<Upgraded> {
+    if !opts.allow_raw || route(path)? != Route::Data {
+        return Err(BAD);
+    }
+    connect_inner(
+        link,
+        host,
+        path,
+        token,
+        Options {
+            admission: false,
+            ..opts
+        },
+        ctx,
+        false,
+    )
+    .await
+}
+async fn connect_inner(
+    mut link: Link,
+    host: &str,
+    path: &str,
+    token: &str,
+    opts: Options,
+    ctx: &mut Scope,
+    binary: bool,
+) -> Result<Upgraded> {
+    token_ok(token)?;
+    if !host_ok(host) || opts.floor.is_some_and(|v| !(1..=65536).contains(&v)) {
+        return Err(BAD);
+    }
+    let purpose = route(path)?;
+    let mut nonce = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| Error::Entropy)?;
+    let key = STANDARD.encode(nonce);
+    let auth = link.binding.as_ref().map(|k| proof(token, k, false));
+    let mut req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: wssmux-rust\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\nAuthorization: Bearer {}\r\n",
+        auth.as_deref().unwrap_or(token)
+    );
+    if purpose == Route::Control && link.secure && opts.heartbeat_3s {
+        req.push_str("X-Backpack-Control-Heartbeat: 3\r\n");
+    }
+    if purpose == Route::Data {
+        let offer = match opts.version {
+            None => "1,2",
+            Some(Version::V1) => "1",
+            Some(Version::V2) => "2",
+        };
+        if binary {
+            req.push_str("Sec-WebSocket-Protocol: binary\r\n")
+        }
+        write!(req, "{MUX}Versions: {offer}\r\n").unwrap();
+        if let Some(n) = opts.floor {
+            write!(req, "{MUX}Pool: {n}\r\n").unwrap()
+        }
+        if link.secure && binary && opts.stream_reset {
+            write!(req, "{MUX}Reset: 1\r\n").unwrap()
+        }
+        if link.secure && binary && opts.data_heartbeat_4s {
+            write!(req, "{MUX}Heartbeat: 4\r\n").unwrap()
+        }
+        if link.secure && opts.idle {
+            write!(req, "{MUX}Idle: 1\r\n").unwrap()
+        }
+        if link.secure && opts.admission {
+            write!(req, "{MUX}Admission: 1\r\n").unwrap()
+        }
+    }
+    req.push_str("\r\n");
+    send_head(&mut link.tx, &req, ctx).await?;
+    let (data, end) = head(&mut link.rx, ctx).await?;
+    let proof = link.binding.as_ref().map(|k| proof(token, k, true));
+    let (info, raw) = validate_response(
+        &data[..end],
+        &key,
+        purpose,
+        opts,
+        proof.as_deref(),
+        link.secure,
+    )?;
+    let mut ws = carrier(link, &data[end..], false, raw, opts, info);
+    if info.admission {
+        let Carrier::Framed(socket) = &mut ws.carrier else {
+            return Err(Error::Admission);
+        };
+        let mut got = false;
+        let mut buf = [0; 125];
+        loop {
+            let part = match socket.reader.receive(&mut buf, ctx).await {
+                Err(Error::Protocol(code)) => {
+                    let _ = socket.writer.close(code, "", ctx).await;
+                    return Err(Error::Protocol(code));
+                }
+                res => res?,
+            };
+            match part.kind {
+                Kind::Ping | Kind::Pong => {
+                    socket
+                        .writer
+                        .respond(part.kind, &buf[..part.len], ctx)
+                        .await?;
+                    continue;
+                }
+                Kind::Close => {
+                    // The Go admission gate closes immediately after publishing the
+                    // rejection. A lost acknowledgement must not erase the reason.
+                    let code = close_code(&buf[..part.len])?;
+                    let _ = socket
+                        .writer
+                        .respond(Kind::Close, &buf[..part.len], ctx)
+                        .await;
+                    return Err(if code == Some(4429) {
+                        Error::Capacity
+                    } else {
+                        Error::Admission
+                    });
+                }
+                Kind::Binary => {
+                    if part.len > 0 {
+                        if got || part.len != 1 || buf[0] != 1 {
+                            return Err(Error::Admission);
+                        }
+                        got = true
+                    }
+                    if part.message_end {
+                        if !got {
+                            return Err(Error::Admission);
+                        }
+                        break;
+                    }
+                }
+                _ => return Err(Error::Admission),
+            }
+        }
+    }
+    Ok(ws)
+}
+
+fn response(
+    link: &Link,
+    bytes: &[u8],
+    token: &str,
+    opts: Options,
+) -> Result<(String, Negotiated, bool)> {
+    token_ok(token)?;
+    let mut storage = [httparse::EMPTY_HEADER; 128];
+    let mut req = httparse::Request::new(&mut storage);
+    if !req.parse(bytes).map_err(|_| BAD)?.is_complete()
+        || req.method != Some("GET")
+        || req.version != Some(1)
+    {
+        return Err(BAD);
+    }
+    let h = req.headers;
+    common(h)?;
+    if !host_ok(field(h, "Host")?.ok_or(BAD)?) || field(h, "Sec-WebSocket-Version")? != Some("13") {
+        return Err(BAD);
+    }
+    let path = route(req.path.ok_or(BAD)?)?;
+    let key = field(h, "Sec-WebSocket-Key")?
+        .filter(|k| valid_key(k))
+        .ok_or(BAD)?;
+    let auth = field(h, "Authorization")?.ok_or(Error::Authentication)?;
+    let expected = link.binding.as_ref().map(|k| proof(token, k, false));
+    authenticate(
+        expected.as_deref().unwrap_or(token),
+        auth.strip_prefix("Bearer ").unwrap_or(auth),
+    )?;
+    let mut res = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {}\r\n",
+        accept_key(key)
+    );
+    if let Some(k) = link.binding.as_ref() {
+        write!(res, "X-Backpack-Proof: {}\r\n", proof(token, k, true)).unwrap()
+    }
+    let mut info = Negotiated {
+        route: path,
+        version: opts.version.unwrap_or(Version::V1),
+        floor: None,
+        idle: false,
+        admission: false,
+        heartbeat_3s: false,
+        data_heartbeat_4s: false,
+        stream_reset: false,
+    };
+    let mut raw = false;
+    if path == Route::Probe {
+        res.push_str("X-Backpack-Probe: 1\r\n")
+    }
+    if path == Route::Control
+        && link.secure
+        && opts.heartbeat_3s
+        && field(h, "X-Backpack-Control-Heartbeat")? == Some("3")
+    {
+        info.heartbeat_3s = true;
+        res.push_str("X-Backpack-Control-Heartbeat: 3\r\n");
+    }
+    if path == Route::Data {
+        let binary = list(h, "Sec-WebSocket-Protocol", "binary", true)?;
+        if binary {
+            res.push_str("Sec-WebSocket-Protocol: binary\r\n")
+        } else if opts.allow_raw {
+            raw = true
+        } else {
+            return Err(BAD);
+        }
+        let versions = field(h, "X-Backpack-Mux-Versions")?.filter(|s| !s.is_empty());
+        let choice =
+            negotiate(opts.version, versions, field(h, "X-Backpack-Mux-Pool")?).map_err(|_| BAD)?;
+        info.version = choice.version;
+        info.floor = choice.floor;
+        if versions.is_some() {
+            write!(res, "{MUX}Version: {}\r\n", choice.version as u8).unwrap();
+            if let Some(n) = choice.floor {
+                write!(res, "{MUX}Pool: {n}\r\n").unwrap()
+            }
+            info.idle = link.secure
+                && opts.idle
+                && choice.floor.is_some()
+                && field(h, "X-Backpack-Mux-Idle")? == Some("1");
+            info.admission = link.secure
+                && opts.admission
+                && binary
+                && field(h, "X-Backpack-Mux-Admission")? == Some("1");
+            info.data_heartbeat_4s = link.secure
+                && binary
+                && opts.data_heartbeat_4s
+                && field(h, "X-Backpack-Mux-Heartbeat")? == Some("4");
+            info.stream_reset = link.secure
+                && binary
+                && opts.stream_reset
+                && field(h, "X-Backpack-Mux-Reset")? == Some("1");
+            if info.stream_reset {
+                write!(res, "{MUX}Reset: 1\r\n").unwrap()
+            }
+            if info.data_heartbeat_4s {
+                write!(res, "{MUX}Heartbeat: 4\r\n").unwrap()
+            }
+            if info.idle {
+                write!(res, "{MUX}Idle: 1\r\n").unwrap()
+            }
+            if info.admission {
+                write!(res, "{MUX}Admission: 1\r\n").unwrap()
+            }
+        }
+    }
+    res.push_str("\r\n");
+    Ok((res, info, raw))
+}
+
+/// A server-side upgrade cannot expose its payload carrier until resolved.
+pub struct Pending(Upgraded);
+impl Pending {
+    pub fn info(&self) -> Negotiated {
+        self.0.info
+    }
+}
+pub async fn accept(link: Link, token: &str, opts: Options, ctx: &mut Scope) -> Result<Pending> {
+    accept_if(link, token, opts, ctx, |_| true).await
+}
+
+/// Validate authentication before asking the service to reserve a live owner.
+pub async fn accept_if(
+    mut link: Link,
+    token: &str,
+    opts: Options,
+    ctx: &mut Scope,
+    mut permitted: impl FnMut(Negotiated) -> bool,
+) -> Result<Pending> {
+    let (data, end) = head(&mut link.rx, ctx).await?;
+    let decision = if end != data.len() {
+        Err(BAD)
+    } else {
+        response(&link, &data, token, opts)
+    };
+    let (res, info, raw) = match decision {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = send_head(
+                &mut link.tx,
+                "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                ctx,
+            )
+            .await;
+            return Err(e);
+        }
+    };
+    if !permitted(info) {
+        send_head(
+            &mut link.tx,
+            "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            ctx,
+        )
+        .await?;
+        return Err(Error::Admission);
+    }
+    send_head(&mut link.tx, &res, ctx).await?;
+    Ok(Pending(carrier(link, &[], true, raw, opts, info)))
+}
+impl Pending {
+    pub async fn admit(self, accepted: bool, ctx: &mut Scope) -> Result<Upgraded> {
+        let mut x = self.0;
+        if x.info.admission {
+            let Carrier::Framed(ws) = &mut x.carrier else {
+                return Err(Error::Admission);
+            };
+            if !accepted {
+                ws.writer
+                    .close(4429, "wssmux capacity unavailable", ctx)
+                    .await?;
+                return Err(Error::Capacity);
+            }
+            ws.writer.send(Kind::Binary, true, &[1], ctx).await?;
+        } else if !accepted {
+            return Err(Error::Unavailable);
+        }
+        Ok(x)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn accept_vector_and_nonce() {
+        let k = "dGhlIHNhbXBsZSBub25jZQ==";
+        assert!(valid_key(k));
+        assert_eq!(accept_key(k), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+        for bad in [
+            "",
+            "QQ==",
+            "dGhlIHNhbXBsZSBub25jZR==",
+            "dGhlIHNhbXBsZSBub25jZQ=!",
+        ] {
+            assert!(!valid_key(bad))
+        }
+    }
+    #[test]
+    fn bad_responses() {
+        let k = "dGhlIHNhbXBsZSBub25jZQ==";
+        let base = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive, UpGrAdE\r\nSec-WebSocket-Accept: {}\r\nSec-WebSocket-Protocol: binary\r\n",
+            accept_key(k)
+        );
+        for (extra, ok) in [
+            ("", true),
+            ("Sec-WebSocket-Accept: other\r\n", false),
+            ("Sec-WebSocket-Extensions: permessage-deflate\r\n", false),
+            ("X-Backpack-Mux-Version: 3\r\n", false),
+            ("Content-Length: 1\r\n", false),
+        ] {
+            assert_eq!(
+                validate_response(
+                    format!("{base}{extra}\r\n").as_bytes(),
+                    k,
+                    Route::Data,
+                    Options::default(),
+                    None,
+                    false
+                )
+                .is_ok(),
+                ok
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "handshakes.rs"]
+mod handshakes;

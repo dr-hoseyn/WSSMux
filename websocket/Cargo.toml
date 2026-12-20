@@ -1,0 +1,21 @@
+[package]
+name = "wssmux-websocket"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+wssmux-transport = { path = "../transport" }
+wssmux-protocol.workspace = true
+ring = "=0.17.14"
+base64 = "=0.22.1"
+httparse = "=1.10.1"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+stats_alloc = "=0.1.10"
+
+[lints]
+workspace = true

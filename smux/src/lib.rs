@@ -1,0 +1,1011 @@
+#![forbid(unsafe_code)]
+//! Native BackPack smux sessions over a binary WebSocket carrier.
+mod wire;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::Notify,
+    task::JoinSet,
+    time::{Instant, timeout, timeout_at},
+};
+use wssmux_protocol::{Bucket, Command, Header, ReceiveWindow, SendWindow, Update};
+pub use wssmux_protocol::{StreamId, Version};
+use wssmux_transport::{Deadline, RuntimeConfig, Scope, Supervisor};
+use wssmux_websocket::{Carrier, Kind, Route, Upgraded};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Client,
+    Server,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Policy {
+    RoundRobin,
+    Short,
+    Batch,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    pub version: Version,
+    pub secure: bool,
+    pub frame: u16,
+    pub receive: u32,
+    pub stream: u32,
+    pub max_streams: usize,
+    pub output_slots: usize,
+    pub policy: Policy,
+    pub reuse: bool,
+    pub cache_rx: bool,
+    pub pack_prefix: bool,
+    pub group: u8,
+    pub keepalive: Option<(Duration, Duration)>,
+    pub write_timeout: Duration,
+}
+impl Config {
+    pub fn new(version: Version, secure: bool) -> Self {
+        Self {
+            version,
+            secure,
+            frame: if secure { 32752 } else { 32768 },
+            receive: 32 << 20,
+            stream: 16 << 20,
+            max_streams: 4096,
+            output_slots: 1024,
+            policy: Policy::RoundRobin,
+            reuse: true,
+            cache_rx: true,
+            pack_prefix: true,
+            group: 5,
+            keepalive: Some((Duration::from_secs(20), Duration::from_secs(40))),
+            write_timeout: Duration::from_secs(40),
+        }
+    }
+    pub fn frame_size(configured: u32, secure: bool) -> Result<u16> {
+        let mut n = configured;
+        if secure && (16384..=65536).contains(&n) {
+            let aligned = ((n + 16) / 16384) * 16384 - 16;
+            if n - aligned <= 16 {
+                n = aligned
+            }
+        }
+        if n == 0 {
+            return Err(Error::Config);
+        }
+        u16::try_from(n).map_err(|_| Error::Config)
+    }
+    fn validate(self) -> Result<()> {
+        if !(1..=5).contains(&self.group)
+            || self.frame == 0
+            || self.stream == 0
+            || self.stream > self.receive
+            || self.receive > i32::MAX as u32
+            || !(1..=65536).contains(&self.max_streams)
+            || !(1..=1024).contains(&self.output_slots)
+            || self.write_timeout.is_zero()
+            || self.write_timeout > Duration::from_secs(86400)
+            || self
+                .keepalive
+                .is_some_and(|(p, t)| p.is_zero() || t < p || t > Duration::from_secs(86400))
+        {
+            Err(Error::Config)
+        } else {
+            Ok(())
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Config,
+    Closed,
+    Reset,
+    Carrier,
+    Protocol,
+    Exhausted,
+    Capacity,
+    Timeout,
+    ConsumedAhead,
+    Idle,
+    Driver,
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "smux {self:?}")
+    }
+}
+impl std::error::Error for Error {}
+pub type Result<T> = std::result::Result<T, Error>;
+#[derive(Debug)]
+pub struct WriteError {
+    pub admitted: usize,
+    pub cause: Error,
+}
+#[derive(Default, Debug, Clone, Copy)]
+#[cfg(feature = "diagnostics")]
+pub struct Counters {
+    pub opened: u64,
+    pub released: u64,
+    pub resets: u64,
+    pub updates_in: u64,
+    pub updates_out: u64,
+    pub turns: u64,
+    pub wakes: u64,
+    pub batches: u64,
+    pub reused: u64,
+    pub peak_ready: usize,
+    pub peak_buffer: u32,
+    pub waits: u64,
+    pub failures: u64,
+    pub locks: u64,
+    pub lock_ns: u64,
+    pub queued_ns: u64,
+    pub output_ns: u64,
+    pub busy_ns: u64,
+    pub credit_ns: u64,
+    pub full_ns: u64,
+    pub packets: u64,
+    pub small: u64,
+    pub payload_bytes: u64,
+    pub grows: u64,
+    pub copy_ns: u64,
+    pub build_ns: u64,
+    pub max_queue_ns: u64,
+}
+#[derive(Debug, Clone, Copy)]
+pub struct Status {
+    pub active: usize,
+    pub pending_accept: usize,
+    pub ready: usize,
+    pub payloads: usize,
+    pub buffered: u32,
+    pub blocked: bool,
+    pub error: Option<Error>,
+    #[cfg(feature = "diagnostics")]
+    pub counters: Counters,
+}
+
+#[derive(Default)]
+struct Signal {
+    read: Notify,
+    write: Notify,
+    opened: AtomicBool,
+    fin: AtomicBool,
+    eof: AtomicBool,
+    reset: AtomicBool,
+    ack: AtomicU64,
+}
+impl Signal {
+    fn wake(&self) {
+        self.read.notify_waiters();
+        self.write.notify_waiters()
+    }
+}
+struct Slot {
+    sig: Arc<Signal>,
+    rx: VecDeque<u8>,
+    send: SendWindow,
+    grant: ReceiveWindow,
+    plain_consumed: u32,
+    plain_since: u32,
+    update: Option<Update>,
+    credit_last: bool,
+    syn: bool,
+    remote: bool,
+    sealed: bool,
+    fin_pending: bool,
+    reset_pending: bool,
+    queued: bool,
+    packet: Option<Vec<u8>>,
+    busy: bool,
+    serial: u64,
+    #[cfg(feature = "diagnostics")]
+    queued_at: Option<std::time::Instant>,
+}
+impl Slot {
+    fn new(cfg: Config, local: bool) -> Self {
+        Self {
+            sig: Arc::default(),
+            rx: VecDeque::new(),
+            send: SendWindow::new(cfg.version),
+            grant: ReceiveWindow::ordinary(cfg.version, cfg.stream, cfg.receive)
+                .expect("validated limits"),
+            plain_consumed: 0,
+            plain_since: 0,
+            update: None,
+            credit_last: false,
+            syn: local,
+            remote: false,
+            sealed: false,
+            fin_pending: false,
+            reset_pending: false,
+            queued: false,
+            packet: None,
+            busy: false,
+            serial: 0,
+            #[cfg(feature = "diagnostics")]
+            queued_at: None,
+        }
+    }
+    fn credit(&mut self, cfg: Config, n: u32, free: i64) -> Option<Update> {
+        if self.remote || cfg.version == Version::V1 {
+            return None;
+        }
+        if cfg.secure {
+            return self.grant.consume(n, free).expect("bounded charge");
+        }
+        let first = self.plain_consumed == 0;
+        self.plain_consumed = self.plain_consumed.wrapping_add(n);
+        self.plain_since += n;
+        if first || self.plain_since >= cfg.stream / 2 {
+            self.plain_since = 0;
+            Some(Update {
+                consumed: self.plain_consumed,
+                window: cfg.stream,
+            })
+        } else {
+            None
+        }
+    }
+    fn has_turn(&self) -> bool {
+        self.syn || self.update.is_some() || self.packet.is_some() || self.fin_pending
+    }
+    fn large(&self) -> bool {
+        !self.syn && self.update.is_none() && self.packet.as_ref().is_some_and(|p| p.len() > 16384)
+    }
+}
+struct Hub {
+    slots: HashMap<u32, Slot>,
+    next: u32,
+    accept: VecDeque<u32>,
+    ready: VecDeque<u32>,
+    budget: Bucket,
+    payloads: usize,
+    pool: Vec<Vec<u8>>,
+    rx_pool: Vec<VecDeque<u8>>,
+    empty_since_ping: bool,
+    failure: Option<Error>,
+    pressured: bool,
+    active: bool,
+    last_nop: Option<Instant>,
+    promoted: bool,
+    pong: Option<Vec<u8>>,
+    nop: bool,
+    peer_close: Option<Vec<u8>>,
+    #[cfg(feature = "diagnostics")]
+    stats: Counters,
+}
+impl Hub {
+    fn check(&self) -> Result<()> {
+        self.failure.map_or(Ok(()), Err)
+    }
+    fn alloc(&mut self) -> Result<u32> {
+        loop {
+            self.next = self.next.checked_add(2).ok_or(Error::Exhausted)?;
+            if !self.slots.contains_key(&self.next) {
+                return Ok(self.next);
+            }
+        }
+    }
+    fn register(&mut self, id: u32, cfg: Config, local: bool) -> Result<Arc<Signal>> {
+        self.check()?;
+        if self.slots.len() >= cfg.max_streams {
+            return Err(Error::Capacity);
+        }
+        let slot = Slot::new(cfg, local);
+        let sig = slot.sig.clone();
+        self.slots.insert(id, slot);
+        self.empty_since_ping = false;
+        #[cfg(feature = "diagnostics")]
+        {
+            self.stats.opened += 1;
+        }
+        Ok(sig)
+    }
+    fn enqueue(&mut self, id: u32, core: &Core) {
+        let st = self.slots.get_mut(&id).unwrap();
+        if st.has_turn() && !st.queued {
+            st.queued = true;
+            self.ready.push_back(id);
+            #[cfg(feature = "diagnostics")]
+            {
+                self.stats.peak_ready = self.stats.peak_ready.max(self.ready.len());
+            }
+            if self.ready.len() == 1 {
+                core.writer.notify_one()
+            }
+        }
+    }
+    fn reap(&mut self, id: u32) {
+        if let Some(st) = self.slots.get_mut(&id)
+            && st.queued
+            && !st.has_turn()
+        {
+            st.queued = false;
+            self.ready.retain(|&sid| sid != id);
+        }
+
+        if self.slots.get(&id).is_some_and(|s| {
+            s.sig.fin.load(Ordering::Acquire)
+                && (s.remote || s.sig.reset.load(Ordering::Acquire))
+                && s.rx.is_empty()
+                && !s.queued
+        }) {
+            let s = self.slots.remove(&id).unwrap();
+            s.sig.eof.store(true, Ordering::Release);
+            s.sig.wake();
+            #[cfg(feature = "diagnostics")]
+            {
+                self.stats.released += 1;
+            }
+        }
+    }
+    fn reset(&mut self, id: u32, core: &Core, from_peer: bool) {
+        let Some(s) = self.slots.get_mut(&id) else {
+            return;
+        };
+        if s.sig.reset.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let n = s.rx.len();
+        s.rx = VecDeque::new();
+        s.update = None;
+        if !s.sealed {
+            s.sealed = true;
+            s.fin_pending = true;
+            // Do not reflect a reset. An ordinary FIN lets the writer
+            // complete any in-flight turn before the slot is reaped.
+            s.reset_pending = core.stream_reset && !from_peer;
+        }
+        s.sig.wake();
+        if from_peer {
+            self.accept.retain(|&pending| pending != id);
+        }
+        self.release(n, core);
+        self.enqueue(id, core);
+        self.reap(id);
+        #[cfg(feature = "diagnostics")]
+        {
+            self.stats.resets += 1;
+        }
+        core.space.notify_waiters();
+        core.capacity.notify_one();
+    }
+    fn release(&mut self, n: usize, core: &Core) {
+        if self.budget.release(n as u32).expect("charged payload") {
+            core.capacity.notify_one()
+        }
+    }
+}
+struct Core {
+    deprioritized: AtomicBool,
+    peer_stalled: AtomicBool,
+    hints: bool,
+    stream_reset: bool,
+    cfg: Config,
+    hub: Mutex<Hub>,
+    writer: Notify,
+    capacity: Notify,
+    incoming: Notify,
+    space: Notify,
+    stop: Supervisor,
+}
+impl Core {
+    fn lock(&self) -> MutexGuard<'_, Hub> {
+        #[cfg(feature = "diagnostics")]
+        let start = std::time::Instant::now();
+        let guard = self.hub.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "diagnostics")]
+        let guard = {
+            let mut h = guard;
+            h.stats.locks += 1;
+            h.stats.lock_ns += start.elapsed().as_nanos() as u64;
+            h
+        };
+        guard
+    }
+    fn fail(&self, cause: Error) {
+        let mut h = self.lock();
+        if h.failure.is_some() {
+            return;
+        }
+        h.failure = Some(cause);
+        self.deprioritized.store(true, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        {
+            h.stats.released += h.slots.len() as u64;
+            if cause != Error::Closed {
+                h.stats.failures += 1
+            }
+        }
+        // Publish terminal state and detach all slots atomically. Woken
+        // readers can observe failure without queuing behind the whole map.
+        let retired = std::mem::take(&mut h.slots);
+        h.accept.clear();
+        h.ready.clear();
+        h.pool.clear();
+        h.rx_pool.clear();
+        h.payloads = 0;
+        h.pressured = false;
+        h.pong = None;
+        h.peer_close = None;
+        h.budget = Bucket::new(self.cfg.receive).unwrap();
+        drop(h);
+        for slot in retired.into_values() {
+            slot.sig.wake()
+        }
+        self.stop.request_stop();
+        self.incoming.notify_waiters();
+        self.space.notify_waiters();
+        self.writer.notify_one();
+        self.capacity.notify_one()
+    }
+    fn scope(&self, d: Duration) -> Scope {
+        Scope::new(self.stop.token(), Deadline::after(d).unwrap())
+    }
+}
+/// Keep the session alive while using its streams. Drop is a forced cancellation.
+pub struct Session {
+    core: Arc<Core>,
+    tasks: tokio::sync::Mutex<JoinSet<()>>,
+}
+impl Session {
+    pub fn start(up: Upgraded, role: Role, cfg: Config) -> Result<Self> {
+        if up.info.route != Route::Data || up.info.version != cfg.version {
+            return Err(Error::Config);
+        }
+        Self::attach(
+            up.carrier,
+            role,
+            cfg,
+            up.info.data_heartbeat_4s,
+            up.info.stream_reset,
+        )
+    }
+    fn attach(
+        socket: Carrier,
+        role: Role,
+        cfg: Config,
+        hints: bool,
+        stream_reset: bool,
+    ) -> Result<Self> {
+        cfg.validate()?;
+        tokio::runtime::Handle::try_current().map_err(|_| Error::Driver)?;
+        let h = Hub {
+            slots: HashMap::new(),
+            next: u32::from(role == Role::Client),
+            accept: VecDeque::new(),
+            ready: VecDeque::new(),
+            budget: Bucket::new(cfg.receive).unwrap(),
+            payloads: 0,
+            pool: Vec::new(),
+            rx_pool: Vec::new(),
+            empty_since_ping: false,
+            failure: None,
+            pressured: false,
+            active: false,
+            last_nop: None,
+            promoted: false,
+            pong: None,
+            nop: false,
+            peer_close: None,
+            #[cfg(feature = "diagnostics")]
+            stats: Counters::default(),
+        };
+        let core = Arc::new(Core {
+            deprioritized: AtomicBool::new(false),
+            peer_stalled: AtomicBool::new(false),
+            hints,
+            stream_reset,
+            cfg,
+            hub: Mutex::new(h),
+            writer: Notify::new(),
+            capacity: Notify::new(),
+            incoming: Notify::new(),
+            space: Notify::new(),
+            stop: Supervisor::new(RuntimeConfig::new(1, 3).unwrap()),
+        });
+        let jobs = wire::spawn(&core, socket);
+        Ok(Self {
+            core,
+            tasks: tokio::sync::Mutex::new(jobs),
+        })
+    }
+    /// Both peers negotiated the four-second data heartbeat.
+    pub fn supports_hints(&self) -> bool {
+        self.core.hints
+    }
+    /// Advisory only. Prefer another carrier for new streams when possible.
+    /// No hub lock is needed while scanning the pool.
+    pub fn deprioritized(&self) -> bool {
+        self.core.deprioritized.load(Ordering::Relaxed)
+            || self.core.peer_stalled.load(Ordering::Relaxed)
+    }
+    pub fn status(&self) -> Status {
+        let h = self.core.lock();
+        Status {
+            active: h.slots.len(),
+            ready: h.ready.len(),
+            payloads: h.payloads,
+            pending_accept: h.accept.len(),
+            buffered: h.budget.used(),
+            blocked: h.pressured,
+            error: h.failure,
+            #[cfg(feature = "diagnostics")]
+            counters: h.stats,
+        }
+    }
+    fn begin_open(&self, enqueue: bool) -> Result<Stream> {
+        let mut h = self.core.lock();
+        h.check()?;
+        let id = h.alloc()?;
+        let sig = h.register(id, self.core.cfg, true)?;
+        if enqueue {
+            h.enqueue(id, &self.core);
+        }
+        Ok(Stream {
+            id,
+            sig,
+            core: self.core.clone(),
+        })
+    }
+
+    /// Reserve a stream for an immediate nonempty write. The first write
+    /// queues SYN and payload together. Do not wait for a read first.
+    /// Dropping the reservation follows the normal stream reset path.
+    pub fn open_for_write(&self) -> Result<Stream> {
+        self.begin_open(false)
+    }
+
+    pub async fn open(&self) -> Result<Stream> {
+        let stream = self.begin_open(true)?;
+        timeout(
+            Duration::from_secs(30),
+            stream.wait_for(|s| s.opened.load(Ordering::Acquire)),
+        )
+        .await
+        .map_err(|_| Error::Timeout)??;
+        Ok(stream)
+    }
+    pub async fn accept(&self) -> Result<Stream> {
+        loop {
+            let wait = self.core.incoming.notified();
+            {
+                let mut h = self.core.lock();
+                h.check()?;
+                if let Some(id) = h.accept.pop_front() {
+                    self.core.capacity.notify_one();
+                    return Ok(Stream {
+                        id,
+                        sig: h.slots[&id].sig.clone(),
+                        core: self.core.clone(),
+                    });
+                }
+            }
+            wait.await
+        }
+    }
+    pub fn close(&self) {
+        self.core.fail(Error::Closed)
+    }
+    pub async fn closed(&self) -> Error {
+        self.core.stop.token().cancelled().await;
+        self.status().error.unwrap_or(Error::Driver)
+    }
+    /// Interrupt carrier I/O and join every driver, even after remote failure.
+    pub async fn shutdown(&self) -> Result<()> {
+        self.close();
+        let mut tasks = self.tasks.lock().await;
+        let mut failed = false;
+        while let Some(t) = tasks.join_next().await {
+            failed |= t.is_err()
+        }
+        if failed { Err(Error::Driver) } else { Ok(()) }
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.close()
+    }
+}
+
+/// Share with Arc to read and write simultaneously. Last drop abandons this stream only.
+pub struct Stream {
+    id: u32,
+    sig: Arc<Signal>,
+    core: Arc<Core>,
+}
+impl Stream {
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+    fn slot<'a>(&self, h: &'a mut Hub) -> Result<&'a mut Slot> {
+        h.check()?;
+        if self.sig.reset.load(Ordering::Acquire) {
+            return Err(Error::Reset);
+        }
+        h.slots
+            .get_mut(&self.id)
+            .filter(|s| Arc::ptr_eq(&s.sig, &self.sig))
+            .ok_or(Error::Closed)
+    }
+    async fn wait_for(&self, ready: impl Fn(&Signal) -> bool) -> Result<()> {
+        loop {
+            let wake = self.sig.write.notified();
+            if ready(&self.sig) {
+                return Ok(());
+            }
+            if self.sig.reset.load(Ordering::Acquire) {
+                return Err(Error::Reset);
+            }
+            self.core.lock().check()?;
+            wake.await
+        }
+    }
+    pub fn available(&self) -> Result<u32> {
+        self.slot(&mut self.core.lock())?
+            .send
+            .available()
+            .map_err(|_| Error::ConsumedAhead)
+    }
+    pub async fn read(&self, out: &mut [u8]) -> Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let wake = self.sig.read.notified();
+            {
+                let mut h = self.core.lock();
+                if self.sig.reset.load(Ordering::Acquire) {
+                    return Err(Error::Reset);
+                }
+                if self.sig.eof.load(Ordering::Acquire) {
+                    return Ok(0);
+                }
+                let free = h.budget.remaining();
+                let st = self.slot(&mut h)?;
+                let n = out.len().min(st.rx.len());
+                if n > 0 {
+                    let (a, b) = st.rx.as_slices();
+                    let k = n.min(a.len());
+                    out[..k].copy_from_slice(&a[..k]);
+                    out[k..n].copy_from_slice(&b[..n - k]);
+                    if n == st.rx.len() {
+                        st.rx.clear();
+                    } else {
+                        st.rx.drain(..n);
+                    }
+                    let cache = if self.core.cfg.cache_rx
+                        && st.rx.is_empty()
+                        && (16384..=262144).contains(&st.rx.capacity())
+                    {
+                        Some(std::mem::take(&mut st.rx))
+                    } else {
+                        None
+                    };
+                    if st.rx.capacity() > 4 * st.rx.len() + 16384 {
+                        st.rx.shrink_to_fit()
+                    }
+                    // Reading can only create a new writer turn via credit.
+                    // Only the last read after remote FIN can finish a live slot.
+                    let drained = st.remote && st.rx.is_empty();
+                    let update = st.credit(self.core.cfg, n as u32, free);
+                    if let Some(u) = update {
+                        st.update = Some(u)
+                    }
+                    if let Some(buf) = cache
+                        && h.rx_pool.len() < 16
+                    {
+                        h.rx_pool.push(buf)
+                    }
+                    h.release(n, &self.core);
+                    if update.is_some() {
+                        h.enqueue(self.id, &self.core);
+                    }
+                    if drained {
+                        h.reap(self.id);
+                    }
+                    return Ok(n);
+                }
+                if st.remote {
+                    return Ok(0);
+                }
+            }
+            wake.await
+        }
+    }
+    /// One cancel-safe admission. Once accepted the bytes belong to the carrier.
+    pub async fn admit(&self, src: &[u8]) -> Result<usize> {
+        self.admit_tagged(src).await.map(|(n, _)| n)
+    }
+    async fn admit_tagged(&self, src: &[u8]) -> Result<(usize, u64)> {
+        if src.is_empty() {
+            return Ok((0, 0));
+        }
+        let cfg = self.core.cfg;
+        loop {
+            let wake = self.sig.write.notified();
+            let space = self.core.space.notified();
+            let full;
+            #[cfg(feature = "diagnostics")]
+            let no_credit;
+            {
+                let mut h = self.core.lock();
+                let st = self.slot(&mut h)?;
+                if st.sealed {
+                    return Err(Error::Closed);
+                }
+                let n = src
+                    .len()
+                    .min(
+                        (usize::from(cfg.frame)
+                            * usize::from(if cfg.policy != Policy::Batch {
+                                cfg.group
+                            } else {
+                                1
+                            }))
+                        .min(131072),
+                    )
+                    .min(st.send.available().map_err(|_| Error::ConsumedAhead)? as usize);
+                let eligible = n > 0 && !st.busy;
+                full = eligible && h.payloads == cfg.output_slots;
+                if eligible && !full {
+                    let existing = h.pool.pop();
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        if existing.is_some() {
+                            h.stats.reused += 1
+                        }
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    let build = std::time::Instant::now();
+                    let mut buf = existing.unwrap_or_default();
+                    buf.clear();
+                    let frame = usize::from(cfg.frame);
+                    buf.reserve(n + 8 * n.div_ceil(frame));
+                    let st = self.slot(&mut h)?;
+                    // Each piece is still a real Go-compatible PSH with its
+                    // own length. Credit is reserved once under the hub lock.
+                    for part in src[..n].chunks(frame) {
+                        let header =
+                            Header::new(cfg.version, Command::Push, StreamId(self.id), part.len())
+                                .unwrap();
+                        buf.extend_from_slice(&header.encode());
+                        buf.extend_from_slice(part);
+                        st.send.commit(part.len() as u16).expect("reserved window");
+                    }
+                    st.busy = true;
+                    st.serial += 1;
+                    let serial = st.serial;
+                    st.packet = Some(buf);
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        st.queued_at = Some(std::time::Instant::now());
+                        h.stats.build_ns += build.elapsed().as_nanos() as u64;
+                        h.stats.small += u64::from(n <= 256);
+                        h.stats.packets += 1;
+                        h.stats.payload_bytes += n as u64;
+                    }
+                    h.payloads += 1;
+                    h.enqueue(self.id, &self.core);
+                    return Ok((n, serial));
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    no_credit = n == 0;
+                    h.stats.waits += 1;
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            let tick = std::time::Instant::now();
+            if full {
+                space.await
+            } else {
+                wake.await
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                let elapsed = tick.elapsed().as_nanos() as u64;
+                let mut h = self.core.lock();
+                if full {
+                    h.stats.full_ns += elapsed
+                } else if no_credit {
+                    h.stats.credit_ns += elapsed
+                } else {
+                    h.stats.busy_ns += elapsed
+                }
+            }
+        }
+    }
+    pub async fn flush(&self) -> Result<()> {
+        let target = {
+            let mut h = self.core.lock();
+            if self.sig.eof.load(Ordering::Acquire) && !self.sig.reset.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            self.slot(&mut h)?.serial
+        };
+        self.wait_for(|s| s.ack.load(Ordering::Acquire) >= target)
+            .await
+    }
+    /// Includes admitted (possibly still in-flight) bytes on timeout. Never replay that prefix.
+    pub async fn write_until(
+        &self,
+        src: &[u8],
+        until: Instant,
+    ) -> std::result::Result<(), WriteError> {
+        let mut admitted = 0;
+        let work = async {
+            while admitted < src.len() {
+                if Instant::now() >= until {
+                    return Err(Error::Timeout);
+                }
+                admitted += self.admit(&src[admitted..]).await?;
+            }
+            if admitted != 0 {
+                self.flush().await?
+            }
+            Ok(())
+        };
+        timeout_at(until, work)
+            .await
+            .unwrap_or(Err(Error::Timeout))
+            .map_err(|cause| WriteError { admitted, cause })
+    }
+    /// The bridge has exactly one producer per stream. Wait for the
+    /// serial reserved by its last admission, without a second hub lookup.
+    /// General writers retain write_all's shared flush semantics.
+    pub async fn write_relay(&self, mut src: &[u8]) -> Result<()> {
+        while !src.is_empty() {
+            let (n, serial) = self.admit_tagged(src).await?;
+            src = &src[n..];
+            if src.is_empty() {
+                return self
+                    .wait_for(|s| s.ack.load(Ordering::Acquire) >= serial)
+                    .await;
+            }
+        }
+        Ok(())
+    }
+    pub async fn write_all(&self, mut src: &[u8]) -> Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        while !src.is_empty() {
+            let n = self.admit(src).await?;
+            src = &src[n..]
+        }
+        self.flush().await
+    }
+    pub async fn close_write(&self) -> Result<()> {
+        {
+            let mut h = self.core.lock();
+            let s = self.slot(&mut h)?;
+            if s.sealed {
+                return Err(Error::Closed);
+            }
+            s.sealed = true;
+            s.fin_pending = true;
+            h.enqueue(self.id, &self.core);
+            self.core.space.notify_waiters();
+            self.sig.write.notify_waiters()
+        }
+        timeout(
+            Duration::from_secs(30),
+            self.wait_for(|s| s.fin.load(Ordering::Acquire)),
+        )
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+    /// Full close. Negotiated peers distinguish an abort from a clean FIN.
+    pub fn reset(&self) {
+        let mut h = self.core.lock();
+        if self.slot(&mut h).is_ok() {
+            h.reset(self.id, &self.core, false);
+        }
+    }
+}
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.reset()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    pub(super) fn hub(next: u32) -> Hub {
+        Hub {
+            slots: HashMap::new(),
+            next,
+            accept: VecDeque::new(),
+            ready: VecDeque::new(),
+            budget: Bucket::new(1 << 20).unwrap(),
+            payloads: 0,
+            pool: Vec::new(),
+            rx_pool: Vec::new(),
+            empty_since_ping: false,
+            failure: None,
+            pressured: false,
+            active: false,
+            last_nop: None,
+            promoted: false,
+            pong: None,
+            nop: false,
+            peer_close: None,
+            #[cfg(feature = "diagnostics")]
+            stats: Counters::default(),
+        }
+    }
+    #[test]
+    fn allocation_exhaustion_and_no_reuse() {
+        for first in [0u32, 1] {
+            let mut h = hub(first);
+            assert_eq!(h.alloc(), Ok(first + 2));
+            h.next = u32::MAX - 3 + first;
+            assert_eq!(h.alloc(), Ok(u32::MAX - 1 + first));
+            for _ in 0..3 {
+                assert_eq!(h.alloc(), Err(Error::Exhausted))
+            }
+        }
+    }
+    #[test]
+    fn exact_growth_and_plain_first_byte() {
+        let mut cfg = Config::new(Version::V2, true);
+        cfg.receive = 1 << 20;
+        cfg.stream = cfg.receive;
+        let mut s = Slot::new(cfg, false);
+        assert_eq!(s.credit(cfg, 256, 1 << 19), None);
+        assert_eq!(
+            s.credit(cfg, 1, (1 << 19) - 1),
+            Some(Update {
+                consumed: 257,
+                window: 262144
+            })
+        );
+        assert_eq!(s.credit(cfg, 131071, 1 << 19), None);
+        assert_eq!(
+            s.credit(cfg, 1, 1 << 19),
+            Some(Update {
+                consumed: 131329,
+                window: 524288
+            })
+        );
+        assert_eq!(s.credit(cfg, 262144, 0).unwrap().window, 524288);
+        cfg.secure = false;
+        let mut s = Slot::new(cfg, false);
+        assert_eq!(
+            s.credit(cfg, 1, 0),
+            Some(Update {
+                consumed: 1,
+                window: 1 << 20
+            })
+        );
+    }
+    #[test]
+    fn config_rejects_bad_limits() {
+        let c = Config::new(Version::V2, true);
+        for bad in [
+            Config { frame: 0, ..c },
+            Config { stream: 0, ..c },
+            Config {
+                output_slots: 0,
+                ..c
+            },
+            Config { receive: 1, ..c },
+            Config {
+                max_streams: 65537,
+                ..c
+            },
+            Config {
+                keepalive: Some((Duration::ZERO, Duration::ZERO)),
+                ..c
+            },
+        ] {
+            assert_eq!(bad.validate(), Err(Error::Config))
+        }
+    }
+}
