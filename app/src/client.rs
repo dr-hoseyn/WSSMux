@@ -100,7 +100,38 @@ pub(super) async fn dial_peer(
     }
     Ok(upgraded)
 }
-async fn data(app: Arc<App>, mut stop: Stop, first: usize) -> Result<()> {
+// All floor and on-demand dials on this control generation share a
+// cooldown. A failed route does not count if a backup succeeds.
+#[derive(Default)]
+struct Retry {
+    delay_ms: u64,
+    next: Option<tokio::time::Instant>,
+}
+impl Retry {
+    fn failed(&mut self, now: tokio::time::Instant) {
+        self.delay_ms = (self.delay_ms * 2).clamp(250, 2000);
+        self.next = Some(now + Duration::from_millis(self.delay_ms));
+    }
+    fn reserve(&mut self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        let at = self.next?;
+        if at > now {
+            return Some(at);
+        }
+        // Admit only one task per interval after a simultaneous outage.
+        self.next = Some(now + Duration::from_millis(self.delay_ms));
+        None
+    }
+}
+async fn data(app: Arc<App>, mut stop: Stop, retry: &Mutex<Retry>) -> Result<()> {
+    loop {
+        let until = retry.lock().unwrap().reserve(tokio::time::Instant::now());
+        let Some(until) = until else { break };
+        stop.until(tokio::time::sleep_until(until)).await?;
+    }
+    let first = app
+        .metrics
+        .preferred
+        .load(std::sync::atomic::Ordering::Relaxed);
     let mut suffix = [0; 12];
     SystemRandom::new()
         .fill(&mut suffix)
@@ -109,7 +140,12 @@ async fn data(app: Arc<App>, mut stop: Stop, first: usize) -> Result<()> {
         .iter()
         .map(|x| format!("{x:02x}"))
         .collect::<String>();
-    let (up, _) = dial(&app, &format!("/tunnel/{name}"), stop.clone(), first).await?;
+    let attempt = dial(&app, &format!("/tunnel/{name}"), stop.clone(), first).await;
+    if attempt.is_err() && !stop.requested() {
+        retry.lock().unwrap().failed(tokio::time::Instant::now());
+    }
+    let (up, _) = attempt?;
+    *retry.lock().unwrap() = Retry::default();
     #[cfg(feature = "diagnostics")]
     let init = std::time::Instant::now();
     let sess = app.start(up, Role::Server)?;
@@ -158,7 +194,7 @@ async fn data(app: Arc<App>, mut stop: Stop, first: usize) -> Result<()> {
     finish(&mut tasks).await;
     Ok(())
 }
-async fn generation(app: Arc<App>, first: &mut usize) -> Result<()> {
+async fn generation(app: Arc<App>, first: &mut usize, delay: &mut u64) -> Result<()> {
     let (up, active) = dial(&app, "/channel", app.halt.token(), *first).await?;
     // Only advance after losing this control generation (BackPack #324).
     *first = (active + 1) % app.cfg.hubs.len();
@@ -167,22 +203,20 @@ async fn generation(app: Arc<App>, first: &mut usize) -> Result<()> {
     };
     let socket = up.framed()?;
     health::prefer(&app, active, "control");
+    let connected = tokio::time::Instant::now();
     app.report_peer(Some(app.cfg.hubs[active]));
     let (demand, mut rx) = mpsc::channel(app.cfg.sessions);
     let mut tasks = JoinSet::new();
     let epoch = owner();
+    let retry = Arc::new(Mutex::new(Retry::default()));
     let pool = async {
         let mut goal = app.cfg.floor;
         loop {
             while tasks.len() < goal {
-                let (app, stop) = (app.clone(), epoch.token());
+                let (app, stop, retry) = (app.clone(), epoch.token(), retry.clone());
                 tasks.spawn(async move {
                     let when = tokio::time::Instant::now();
-                    let first = app
-                        .metrics
-                        .preferred
-                        .load(std::sync::atomic::Ordering::Relaxed);
-                    if let Err(_e) = data(app, stop.clone(), first).await {
+                    if let Err(_e) = data(app, stop.clone(), &retry).await {
                         #[cfg(feature = "diagnostics")]
                         eprintln!("carrier ended {_e}");
                     }
@@ -210,6 +244,10 @@ async fn generation(app: Arc<App>, first: &mut usize) -> Result<()> {
         Side::First(r) => r,
         _ => Ok(()),
     };
+    if connected.elapsed() >= Duration::from_secs(30) {
+        *delay = 400;
+    }
+    *app.metrics.health.lock().unwrap() = serde_json::Value::Null;
     app.report_peer(None);
     epoch.request_stop();
     finish(&mut tasks).await;
@@ -221,15 +259,35 @@ pub async fn connect(app: Arc<App>) -> Result<()> {
     let mut first = 0;
     let mut delay = 400;
     while !stop.requested() {
-        let start = tokio::time::Instant::now();
-        if generation(app.clone(), &mut first).await.is_err() && !stop.requested() && app.cfg.log {
+        if generation(app.clone(), &mut first, &mut delay)
+            .await
+            .is_err()
+            && !stop.requested()
+            && app.cfg.log
+        {
             eprintln!(r#"{{"event":"control_retry"}}"#);
-        }
-        if start.elapsed() >= Duration::from_secs(30) {
-            delay = 400
         }
         let _ = stop.until(sleep(Duration::from_millis(delay))).await;
         delay = (delay * 2).min(10000);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn failure_gate_caps_and_spaces_competing_dials() {
+        let mut retry = Retry::default();
+        let mut now = tokio::time::Instant::now();
+        assert_eq!(retry.reserve(now), None);
+        for ms in [250, 500, 1000, 2000, 2000] {
+            retry.failed(now);
+            let due = now + Duration::from_millis(ms);
+            assert_eq!(retry.reserve(now), Some(due));
+            now = due;
+            assert_eq!(retry.reserve(now), None);
+            assert!(retry.reserve(now).is_some());
+        }
+    }
 }

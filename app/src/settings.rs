@@ -154,7 +154,7 @@ pub struct Config {
     pub hub: SocketAddr,
     pub role: String,
     pub health: bool,
-    pub policy: Mutex<Policy>,
+    pub policy: tokio::sync::watch::Sender<Policy>,
     pub status_file: Option<String>,
     pub log: bool,
     pub name: String,
@@ -179,7 +179,7 @@ pub struct Config {
 }
 impl Config {
     pub fn parse(f: File) -> Result<Self> {
-        let policy = Mutex::new(f.policy()?);
+        let policy = tokio::sync::watch::Sender::new(f.policy()?);
         let role = f.role;
         if !matches!(role.as_str(), "server" | "client") {
             return Err("expected server or client role".into());

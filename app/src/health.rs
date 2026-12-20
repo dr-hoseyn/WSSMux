@@ -99,13 +99,9 @@ pub async fn monitor(app: &Arc<App>, stop: Stop) {
     }
     let mut history: Vec<_> = cfg.hubs.iter().map(|_| History::default()).collect();
     let mut choice = Choice::default();
-    let mut policy = *cfg.policy.lock().unwrap();
+    let mut updates = cfg.policy.subscribe();
     loop {
-        let updated = *cfg.policy.lock().unwrap();
-        if policy != updated {
-            choice = Choice::default();
-            policy = updated;
-        }
+        let policy = *updates.borrow_and_update();
         let mut probes = JoinSet::new();
         for (i, &addr) in cfg.hubs.iter().enumerate() {
             let (app, stop) = (app.clone(), stop.clone());
@@ -123,10 +119,18 @@ pub async fn monitor(app: &Arc<App>, stop: Stop) {
             });
         }
         let mut times = vec![None; cfg.hubs.len()];
-        while let Some(done) = probes.join_next().await {
-            if let Ok((i, ms)) = done {
-                times[i] = ms;
+        let gather = async {
+            while let Some(done) = probes.join_next().await {
+                if let Ok((i, ms)) = done {
+                    times[i] = ms;
+                }
             }
+        };
+        // A live edit invalidates this entire round, including any
+        // unfinished dials. Dropping JoinSet cancels them.
+        if matches!(either(updates.changed(), gather).await, Side::First(_)) {
+            choice = Choice::default();
+            continue;
         }
         let scores: Vec<_> = history
             .iter_mut()
@@ -143,7 +147,16 @@ pub async fn monitor(app: &Arc<App>, stop: Stop) {
                 .map(|(ip, s)| json!({"addr":ip,"sample":s}))
                 .collect::<Vec<_>>()
         );
-        sleep(Duration::from_secs(policy.interval)).await;
+        if matches!(
+            either(
+                updates.changed(),
+                sleep(Duration::from_secs(policy.interval))
+            )
+            .await,
+            Side::First(_)
+        ) {
+            choice = Choice::default();
+        }
     }
 }
 

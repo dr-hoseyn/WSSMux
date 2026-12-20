@@ -75,7 +75,7 @@ impl Metrics {
         json!({"wssmux":true,"state":state,"pid":std::process::id(),"role":app.cfg.role,
           "unix":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
           "peer":*self.peer.lock().unwrap(),"preferred":app.cfg.hubs[self.preferred.load(Relaxed)],
-          "policy":*app.cfg.policy.lock().unwrap(),"allocations":allocations,"cpu_ticks":cpu,"rss_kib":rss,"carriers":carriers,"streams":streams,
+          "policy":*app.cfg.policy.borrow(),"allocations":allocations,"cpu_ticks":cpu,"rss_kib":rss,"carriers":carriers,"streams":streams,
           "connections":app.cfg.max-app.users.available_permits(),"sent":self.sent.load(Relaxed),
           "received":self.received.load(Relaxed),"reconnects":self.established.load(Relaxed).saturating_sub(1),
           "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),
@@ -120,7 +120,11 @@ async fn signal(_app: &App, _path: &str, _file: &settings::File) -> Result<()> {
                 Side::Second(Side::Second(Some(_))) => {
                     let accepted = match _file.reload(_path) {
                         Ok(policy) => {
-                            *_app.cfg.policy.lock().unwrap() = policy;
+                            _app.cfg.policy.send_if_modified(|old| {
+                                let changed = *old != policy;
+                                *old = policy;
+                                changed
+                            });
                             true
                         }
                         Err(_) => false,
