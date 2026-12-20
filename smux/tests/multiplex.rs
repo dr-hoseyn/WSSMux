@@ -594,6 +594,28 @@ fn cancelled_first_write_does_not_leave_a_pending_stream() {
 }
 
 #[test]
+fn managed_response_can_cross_initial_window_before_first_read() {
+    run(async {
+        let cfg = config();
+        let (x, y) = negotiated_links(cfg, true, true).await;
+        let a = Session::start(x, Role::Client, cfg).unwrap();
+        let b = Session::start(y, Role::Server, cfg).unwrap();
+        let request = a.open_for_write().unwrap();
+        request.write_relay(b"x").await.unwrap();
+        let response = b.accept().await.unwrap();
+        assert_eq!(response.read(&mut [0]).await, Ok(1));
+        let data = vec![42; 512 * 1024];
+        timeout(SEC, response.write_relay(&data))
+            .await
+            .unwrap()
+            .unwrap();
+        until(|| a.status().buffered as usize == data.len()).await;
+        request.reset();
+        clean(&a, &b).await;
+    })
+}
+
+#[test]
 fn short_first_write_shares_a_message_with_syn() {
     run(async {
         let mut cfg = config();

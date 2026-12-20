@@ -165,6 +165,20 @@ impl ReceiveWindow {
 mod tests {
     use super::*;
     #[test]
+    fn early_response_credit_obeys_pressure_and_stream_limits() {
+        let mut v1 = ReceiveWindow::ordinary(Version::V1, 1 << 20, 2 << 20).unwrap();
+        assert_eq!(v1.early_credit(2 << 20), None);
+        let mut small = ReceiveWindow::ordinary(Version::V2, 65536, 2 << 20).unwrap();
+        assert_eq!(small.early_credit(2 << 20), None);
+        let mut w = ReceiveWindow::ordinary(Version::V2, 1 << 20, 4 << 20).unwrap();
+        assert_eq!(w.early_credit((2 << 20) - 1), None);
+        let u = w.early_credit(2 << 20).unwrap();
+        assert_eq!((u.consumed, u.window), (0, 1 << 20));
+        assert_eq!(w.early_credit(2 << 20), None);
+        assert_eq!(w.consume(257, 0).unwrap().unwrap().window, u.window);
+    }
+
+    #[test]
     fn serial_wrap_and_equal_ack() {
         let mut w = SendWindow {
             version: Version::V2,

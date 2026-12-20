@@ -19,14 +19,13 @@ jobs:
           base=$(git merge-base HEAD origin/main)
           echo "Baseline $base"
           git worktree add --detach ../baseline "$base"
-          export CARGO_TARGET_DIR="$PWD/target"
           cargo build --manifest-path ../baseline/Cargo.toml --release --locked -p wssmux
           mkdir pair
-          cp target/release/wssmux pair/before
-          cargo clean -p wssmux --release
+          cp ../baseline/target/release/wssmux pair/before
           cargo build --release --locked -p wssmux
           cp target/release/wssmux pair/after
           sha256sum pair/*
+          if cmp -s pair/before pair/after; then exit 1; fi
       - uses: actions/upload-artifact@v7
         with:
           name: wan-pair
