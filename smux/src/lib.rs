@@ -880,12 +880,23 @@ impl Stream {
     /// Release the caller's scratch space immediately after copying the
     /// last byte. The original ACK remains the completion boundary.
     pub async fn write_buffer(&self, buffer: impl AsRef<[u8]>) -> Result<()> {
+        self.write_buffer_then(buffer, || {}).await
+    }
+
+    /// The callback may stage one more read after admission. The writer
+    /// still owns the only in-flight packet and must acknowledge it.
+    pub async fn write_buffer_then(
+        &self,
+        buffer: impl AsRef<[u8]>,
+        staged: impl FnOnce(),
+    ) -> Result<()> {
         let mut src = buffer.as_ref();
         while !src.is_empty() {
             let (n, serial) = self.admit_tagged(src).await?;
             src = &src[n..];
             if src.is_empty() {
                 drop(buffer);
+                staged();
                 return self
                     .wait_for(|s| s.ack.load(Ordering::Acquire) >= serial)
                     .await;

@@ -440,12 +440,22 @@ pub(super) async fn bridge(
     };
     let mut up = pin!(async {
         let mut bulk = false;
-        loop {
-            check()?;
-            r.readable().await?;
+        let read = |bulk| {
             let mut b = app.grants.take(bulk);
             b.len = relay_limit(b.len, app.cfg.frame);
-            let n = match r.try_read(b.as_mut()) {
+            r.try_read(b.as_mut()).map(|n| (b, n))
+        };
+        let mut staged = None;
+        loop {
+            check()?;
+            let next = match staged.take() {
+                Some(result) => result,
+                None => {
+                    r.readable().await?;
+                    read(bulk)
+                }
+            };
+            let (mut b, n) = match next {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                 other => other?,
             };
@@ -455,7 +465,15 @@ pub(super) async fn bridge(
             }
             bulk = n >= relay_limit(NORMAL, app.cfg.frame);
             b.len = n;
-            stream.write_buffer(b).await?;
+            if bulk {
+                // Reuse the released grant while the writer drains this packet.
+                // Never wait on the source or admit another packet before ACK.
+                stream
+                    .write_buffer_then(b, || staged = Some(read(true)))
+                    .await?;
+            } else {
+                stream.write_buffer(b).await?;
+            }
             app.metrics.sent.fetch_add(n as u64, Relaxed);
             progress()
         }

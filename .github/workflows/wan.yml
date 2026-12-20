@@ -34,3 +34,28 @@ jobs:
         with:
           name: wan-pair
           path: pair/
+  retest:
+    needs: builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    strategy:
+      fail-fast: false
+      matrix:
+        loss: [0, 3, 5]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: wan-pair
+          path: pair
+      - run: |
+          chmod +x pair/*
+          sh fixtures/generate.sh
+          bash tests/paired.sh ${{ matrix.loss }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: trials-${{ matrix.loss }}
+          path: trials/*.log
