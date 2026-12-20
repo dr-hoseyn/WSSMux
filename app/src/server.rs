@@ -19,6 +19,7 @@ struct Entry {
     link: Arc<Carrier>,
     floor: Option<usize>,
     can_expand: bool,
+    slow_setup: bool,
     idle_since: Option<Instant>,
 }
 
@@ -152,7 +153,8 @@ impl Pool {
                     let can_spread = entries.len() < 8;
                     // Match a burst to at most four independent TCP queues.
                     // Only scan small pools and never count an older epoch.
-                    let burst = if entries.len() < 4 {
+                    let slow = |e: &Entry| e.slow_setup && Arc::ptr_eq(&e.link.epoch, epoch);
+                    let burst = if entries.len() < 4 && entries.iter().any(slow) {
                         let users: usize = entries
                             .iter()
                             .filter(|e| Arc::ptr_eq(&e.link.epoch, epoch))
@@ -227,6 +229,7 @@ impl Pool {
 async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
     let mut ctx = scope(app.halt.token(), 15);
     let peer = tcp.peer_addr().ok();
+    let started = Instant::now();
     let link = match &app.cfg.security {
         Security::Listen(tls) => ws::Link::secure(tls.accept(tcp, &mut ctx).await?, true)?,
         _ => unreachable!(),
@@ -319,6 +322,9 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
                     link: carrier.clone(),
                     floor,
                     can_expand,
+                    // Use setup time as a hint only. Fast handshakes can
+                    // grow sequentially without several cold TCP queues.
+                    slow_setup: started.elapsed() >= Duration::from_millis(80),
                     idle_since: Some(Instant::now()),
                 })
             }
@@ -532,6 +538,7 @@ mod tests {
                 link,
                 floor: None,
                 can_expand: false,
+                slow_setup: false,
                 idle_since: None,
             },
             peer.await.unwrap(),
@@ -591,6 +598,7 @@ mod tests {
                 });
                 let (mut link, _peer) = quiet_link(&epoch, false).await;
                 link.can_expand = true;
+                link.slow_setup = true;
                 let session = link.link.session.clone();
                 let pool = Pool::default();
                 {
