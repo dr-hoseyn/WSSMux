@@ -6,6 +6,32 @@ use rustls::{
 use std::{fs, net::SocketAddr};
 use wssmux_transport::tls::{Client, Server, Versions};
 
+#[derive(serde::Deserialize, Clone, Copy, PartialEq)]
+enum Workers {
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(untagged)]
+    Fixed(usize),
+}
+
+impl Workers {
+    fn resolve(self) -> Result<usize> {
+        match self {
+            Self::Fixed(n @ 1..=128) => Ok(n),
+            Self::Fixed(_) => Err("workers must be auto or an integer from 1 to 128".into()),
+            Self::Auto => {
+                let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+                Ok(auto_workers(cpus))
+            }
+        }
+    }
+}
+
+fn auto_workers(cpus: usize) -> usize {
+    // Four workers sustained the 4096-stream target on eight vCPUs.
+    cpus.clamp(1, 4)
+}
+
 #[derive(serde::Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct File {
@@ -26,7 +52,7 @@ pub struct File {
     pool: Option<usize>,
     limit: Option<usize>,
     per: Option<usize>,
-    workers: Option<usize>,
+    workers: Option<Workers>,
     #[serde(default)]
     map: Vec<String>,
     #[serde(default)]
@@ -265,16 +291,15 @@ impl Config {
         let floor = f.pool.unwrap_or(1);
         let max = f.limit.unwrap_or(4096);
         let per = f.per.unwrap_or(4096);
-        let workers = f.workers.unwrap_or(2);
+        let workers = f.workers.unwrap_or(Workers::Fixed(2)).resolve()?;
         let receive = f.receive.unwrap_or(32 << 20);
         let stream = f.stream.unwrap_or(16 << 20);
         if !(1..=1024).contains(&sessions)
             || !(1..=sessions).contains(&floor)
             || !(1..=65536).contains(&max)
             || !(1..=65536).contains(&per)
-            || !(1..=128).contains(&workers)
         {
-            return Err("invalid sessions, pool, limit, per or workers".into());
+            return Err("invalid sessions, pool, limit or per".into());
         }
         if stream == 0 || stream > receive || receive > i32::MAX as u32 {
             return Err("require 0 < stream <= receive <= 2147483647".into());
@@ -394,6 +419,31 @@ fn addresses(primary: SocketAddr, backups: &str) -> Result<Vec<SocketAddr>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn auto_respects_available_cpus_and_caps_the_pool() {
+        for (cpus, expected) in [(1, 1), (2, 2), (3, 3), (4, 4), (8, 4), (256, 4)] {
+            assert_eq!(auto_workers(cpus), expected);
+        }
+    }
+
+    #[test]
+    fn workers_support_auto_and_explicit_counts() {
+        let parse = |value: &str| -> Result<usize> {
+            let config =
+                format!("role='client'\nhub='127.0.0.1:8443'\ntoken_file='token'\n{value}");
+            let file: File = toml::from_str(&config)?;
+            file.workers.unwrap_or(Workers::Fixed(2)).resolve()
+        };
+        assert_eq!(parse("").unwrap(), 2);
+        for n in [1, 2, 4, 6, 8, 128] {
+            assert_eq!(parse(&format!("workers={n}")).unwrap(), n);
+        }
+        assert!(parse("workers='auto'").is_ok());
+        for v in ["0", "129", "-1", "'4'", "'other'", "true", "1.5"] {
+            assert!(parse(&format!("workers={v}")).is_err());
+        }
+    }
+
     #[test]
     fn reject_invalid_inputs() {
         assert_eq!(parse_pin(&"aa".repeat(32)).unwrap(), [170; 32]);

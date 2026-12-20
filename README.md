@@ -68,6 +68,8 @@ Mapped connections hold an effective user slot until the relay finishes, includi
 
 For high RTT or packet loss, see the [WAN settings and reproducible comparison](docs/WAN.md). See also [download rates with automatic carrier growth](docs/SPEED.md). The early response window requires smux v2. Auto negotiation still prefers v1.
 
+Set `workers = "auto"` on either endpoint to use the available CPU count at startup, capped at four workers. If CPU detection fails the service uses one worker. The status snapshot reports the selected count in `workers`. An explicit integer from 1 to 128 overrides automatic sizing. Omitting the key retains the two-worker default. Restart the process after changing this setting.
+
 For small hosts, workers=1 runs the service on one Tokio thread. The two-worker default kept memory and tail latency lower at 10,000 streams in the [worker comparison](docs/PERFORMANCE.md). The default connection limit is 4096. The stress lab sets limit=16384, per=1024 and sessions=16 at both ends.
 
 When status_file is configured, the process keeps one extra file descriptor open for a lock beside the snapshot. Do not remove the .lock file while the service is running. An existing snapshot must belong to WSSMux and match the role. A second process using the same status path fails before it can connect or bind. This does not prevent replacement by a client with a different status path.

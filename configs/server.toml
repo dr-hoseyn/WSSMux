@@ -8,6 +8,7 @@ proxy = false
 sessions = 4
 per = 1024
 limit = 4096
+workers = "auto"
 version = "auto"
 tls = "both"
 status_file = "/run/wssmux-server/status.json"

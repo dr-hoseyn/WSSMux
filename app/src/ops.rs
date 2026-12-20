@@ -84,7 +84,7 @@ impl Metrics {
           "fd_soft_limit":app.budget.soft,"fd_open":descriptors::open_count(),
           "queue_full":self.queue_full.load(Relaxed),"control_timeout":self.control_timeout.load(Relaxed),
           "data_timeout":self.data_timeout.load(Relaxed),"capacity_rejected":self.rejected_users.load(Relaxed),
-          "configured_limit":app.cfg.max,"effective_limit":app.budget.users,
+          "workers":app.cfg.workers,"configured_limit":app.cfg.max,"effective_limit":app.budget.users,
           "fd_accept_errors":self.fd_errors.load(Relaxed),"rejected_users":self.rejected_users.load(Relaxed),
           "connections":app.budget.users-app.users.available_permits(),"sent":self.sent.load(Relaxed),
           "received":self.received.load(Relaxed),"reconnects":self.established.load(Relaxed).saturating_sub(1),
