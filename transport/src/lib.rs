@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 //! Ordered TCP and verified TLS. No background driver or application queue.
+mod records;
 pub mod tls;
 use std::{future::Future, io, net::SocketAddr};
 use tokio::{
@@ -109,7 +110,7 @@ impl Tcp {
 
 /// One operation touches at most one plaintext record's worth of caller storage.
 pub const STEP: usize = 16 * 1024;
-type Secure = TlsStream<TcpStream>;
+type Secure = TlsStream<records::RecordIo>;
 fn split_secure(stream: Secure) -> (Rx, Tx) {
     let (r, w) = tokio::io::split(stream);
     (Rx(Input::Tls(r)), Tx::new(Output::Tls(w)))
@@ -145,9 +146,6 @@ fn is_cubic(name: &[u8]) -> bool {
 #[cfg(target_os = "linux")]
 pub fn tune_data_carrier(rx: Rx, tx: Tx) -> (Rx, Tx) {
     use socket2::SockRef;
-    if !bbr_available(|path| std::fs::read_to_string(path)) {
-        return (rx, tx);
-    }
     match (rx, tx) {
         (
             Rx(Input::Tls(r)),
@@ -156,9 +154,13 @@ pub fn tune_data_carrier(rx: Rx, tx: Tx) -> (Rx, Tx) {
                 state: State::Open,
             },
         ) if r.is_pair_of(&w) => {
-            let tls = r.unsplit(w);
-            let socket = SockRef::from(tls.get_ref().0);
-            if socket.tcp_congestion().is_ok_and(|name| is_cubic(&name)) {
+            let mut tls = r.unsplit(w);
+            let io = tls.get_mut().0;
+            io.managed = true;
+            let socket = SockRef::from(&io.socket);
+            if bbr_available(|path| std::fs::read_to_string(path))
+                && socket.tcp_congestion().is_ok_and(|name| is_cubic(&name))
+            {
                 // A denied or unsupported option must not fail the tunnel.
                 let _ = socket.set_tcp_congestion(b"bbr");
             }

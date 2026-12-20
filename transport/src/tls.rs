@@ -91,7 +91,9 @@ impl Client {
         let io = ctx
             .run(
                 self.0
-                    .connect_with(name, socket.0, |c| c.set_buffer_limit(Some(OUTPUT_LIMIT))),
+                    .connect_with(name, socket.0.into(), |c| {
+                        c.set_buffer_limit(Some(OUTPUT_LIMIT))
+                    }),
             )
             .await?;
         Ok(Tls(io.into()))
@@ -126,7 +128,9 @@ impl Server {
         let io = ctx
             .run(
                 self.0
-                    .accept_with(socket.0, |c| c.set_buffer_limit(Some(OUTPUT_LIMIT))),
+                    .accept_with(socket.0.into(), |c| {
+                        c.set_buffer_limit(Some(OUTPUT_LIMIT))
+                    }),
             )
             .await?;
         Ok(Tls(io.into()))

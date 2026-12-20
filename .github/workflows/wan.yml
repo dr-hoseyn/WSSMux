@@ -1,5 +1,8 @@
 name: WAN builds
 on:
+  push:
+    branches: [codex/long-haul]
+    paths: [transport/src/records.rs]
   workflow_dispatch:
     inputs:
       baseline:
@@ -18,7 +21,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - env:
-          BASE: ${{ inputs.baseline }}
+          BASE: ${{ inputs.baseline || '9907fde87a200124da1a922882c511683330db5e' }}
         run: |
           [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] || exit 1
           git merge-base --is-ancestor "$BASE" HEAD

@@ -154,7 +154,9 @@ impl Pool {
                     // Match a burst to at most four independent TCP queues.
                     // Only scan small pools and never count an older epoch.
                     let slow = |e: &Entry| e.slow_setup && Arc::ptr_eq(&e.link.epoch, epoch);
-                    let burst = if entries.len() < 4 && entries.iter().any(slow) {
+                    let parallel = entries.len() < 4 && entries.iter().any(slow);
+                    let paired = entries.len() >= 2 && entries.len() < 4 && !parallel;
+                    let burst = if parallel {
                         let users: usize = entries
                             .iter()
                             .filter(|e| Arc::ptr_eq(&e.link.epoch, epoch))
@@ -195,7 +197,7 @@ impl Pool {
                             // warm another for subsequent users without making
                             // this one wait for a handshake. Only peers with
                             // idle retirement may grow speculatively.
-                            if can_spread && load != 0 && entry.can_expand {
+                            if can_spread && load != 0 && entry.can_expand && !(paired && load == 1) {
                                 let now = Instant::now();
                                 if warm_retry.is_none_or(|due| now >= due)
                                     && epoch.capacity.available_permits() != 0
