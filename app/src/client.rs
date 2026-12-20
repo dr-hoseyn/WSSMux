@@ -200,7 +200,11 @@ async fn data(app: Arc<App>, mut stop: Stop, retry: &Mutex<Retry>) -> Result<()>
 async fn generation(app: Arc<App>, first: &mut usize, delay: &mut u64) -> Result<()> {
     let (up, active) = dial(&app, "/channel", app.halt.token(), *first).await?;
     // Only advance after losing this control generation (BackPack #324).
-    *first = (active + 1) % app.cfg.hubs.len();
+    *first = if app.cfg.primary_first {
+        0
+    } else {
+        (active + 1) % app.cfg.hubs.len()
+    };
     let peer = control::Peer::Server {
         heartbeat_3s: up.info.heartbeat_3s,
     };

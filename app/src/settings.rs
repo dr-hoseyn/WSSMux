@@ -13,6 +13,7 @@ pub struct File {
     hub: SocketAddr,
     #[serde(default)]
     backups: Vec<String>,
+    primary_first: Option<bool>,
     name: Option<String>,
     token_file: String,
     cert: Option<String>,
@@ -162,6 +163,7 @@ pub struct Config {
     pub security: Security,
     pub pin: Option<[u8; 32]>,
     pub hubs: Vec<SocketAddr>,
+    pub primary_first: bool,
     pub opts: ws::Options,
     pub maps: Vec<(SocketAddr, String)>,
     pub allowed: Option<Vec<String>>,
@@ -185,6 +187,9 @@ impl Config {
             return Err("expected server or client role".into());
         }
         let server = role == "server";
+        if server && f.primary_first.is_some() {
+            return Err("primary_first is a client option".into());
+        }
         let hub = f.hub;
         if !server && hub.ip().is_unspecified() {
             return Err("client requires a specific hub IP".into());
@@ -331,6 +336,7 @@ impl Config {
             security,
             pin,
             hubs,
+            primary_first: f.primary_first.unwrap_or(false),
             opts,
             maps,
             allowed,
