@@ -117,6 +117,23 @@ impl ReceiveWindow {
             adaptive,
         })
     }
+    /// Advertise response credit before the first read on a managed stream.
+    /// Keep the first consumption threshold for the normal pressure check.
+    pub fn early_credit(&mut self, free: i64) -> Option<Update> {
+        if !self.adaptive || self.since != 0 || free < i64::from(self.bucket / 2) {
+            return None;
+        }
+        let window = self.ceiling.min(2 << 20);
+        if window <= self.grant {
+            return None;
+        }
+        self.grant = window;
+        Some(Update {
+            consumed: self.consumed,
+            window,
+        })
+    }
+
     /// Supply the free bucket sampled immediately before returning this read.
     pub fn consume(&mut self, n: u32, free_before: i64) -> Result<Option<Update>, Error> {
         if n == 0 || self.version == Version::V1 {

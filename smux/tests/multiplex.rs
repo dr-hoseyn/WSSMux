@@ -606,9 +606,13 @@ fn short_first_write_shares_a_message_with_syn() {
         let first = [42; 512];
         stream.write_relay(&first).await.unwrap();
         let mut expected = Vec::new();
-        for header in [[2, 0, 0, 0], [2, 2, 0, 2]] {
+        for header in [[2, 0, 0, 0], [2, 4, 8, 0], [2, 2, 0, 2]] {
             expected.extend_from_slice(&header);
             expected.extend_from_slice(&stream.id().to_le_bytes());
+            if header[1] == 4 {
+                expected.extend_from_slice(&0u32.to_le_bytes());
+                expected.extend_from_slice(&(2u32 << 20).to_le_bytes());
+            }
         }
         expected.extend_from_slice(&first);
         let mut received = Vec::new();

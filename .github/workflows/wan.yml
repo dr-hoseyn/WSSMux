@@ -1,0 +1,33 @@
+name: WAN builds
+on:
+  push:
+    branches: ['codex/long-haul']
+    paths: ['smux/src/**', 'protocol/src/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  builds:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: |
+          base=$(git merge-base HEAD origin/main)
+          echo "Baseline $base"
+          git worktree add --detach ../baseline "$base"
+          export CARGO_TARGET_DIR="$PWD/target"
+          cargo build --manifest-path ../baseline/Cargo.toml --release --locked -p wssmux
+          mkdir pair
+          cp target/release/wssmux pair/before
+          cargo clean -p wssmux --release
+          cargo build --release --locked -p wssmux
+          cp target/release/wssmux pair/after
+          sha256sum pair/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wan-pair
+          path: pair/

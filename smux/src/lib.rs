@@ -544,6 +544,13 @@ impl Session {
         h.check()?;
         let id = h.alloc()?;
         let sig = h.register(id, self.core.cfg, true)?;
+        // The target follows SYN immediately. Let a fast backend send its
+        // response without waiting a round trip for the first read update.
+        if !enqueue && self.core.hints && self.core.cfg.secure && h.slots.len() <= 4 {
+            let free = h.budget.remaining();
+            let slot = h.slots.get_mut(&id).unwrap();
+            slot.update = slot.grant.early_credit(free);
+        }
         if enqueue {
             h.enqueue(id, &self.core);
         }
