@@ -8,10 +8,10 @@ Standalone reverse TCP over authenticated WebSocket, TLS and smux. A single Rust
 
 ## Linux setup
 
-Install [WSSMux v0.1.0](https://github.com/dr-hoseyn/WSSMux/releases/tag/v0.1.0) on Linux with systemd (x86_64 or ARM64).
+Install [WSSMux v0.1.0](https://github.com/dr-hoseyn/WSSMux/releases/tag/v0.1.0) from Bash on Linux with systemd (x86_64 or ARM64).
 
 ```sh
-(tmp="$(mktemp -d)" && trap 'rm -rf "$tmp"' 0 && curl -fsSLo "$tmp/install.sh" https://github.com/dr-hoseyn/WSSMux/releases/download/v0.1.0/install.sh && sh "$tmp/install.sh" v0.1.0)
+bash <(curl -fsSL https://raw.githubusercontent.com/dr-hoseyn/WSSMux/main/install.sh)
 ```
 
 The command downloads and checks the prebuilt binary before calling the installer with `sudo`. Install the same version on both endpoints.
