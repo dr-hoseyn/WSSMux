@@ -153,8 +153,8 @@ The prior PR (`old`, 9907fde) and updated code (`final`, 89b7ff2) were
 [built together](https://github.com/dr-hoseyn/WSSMux/actions/runs/50665736497).
 The method and commands below apply, including loss in both directions.
 
-The 20 ms trials ran serially with seeds 43â€“48. The 160 ms trials ran
-concurrently in two groups of nine seeds (51â€“59 and 60â€“68) on the same
+The 20 ms trials ran serially with seeds 43–48. The 160 ms trials ran
+concurrently in two groups of nine seeds (51–59 and 60–68) on the same
 host, overlapping the 20 ms tests. The starting version rotated across
 seeds. Each loss setting has 18 trials per build and three measured
 downloads per trial. Each clean trial has four measured batches.
@@ -268,10 +268,10 @@ sudo bash tests/speed.sh /path/to/binary 80 3 43 4 2 3
 Zero delay and zero loss use plain loopback. Shaped trials set MTU 1500
 and disable segmentation and receive offload on the private loopback.
 Only the hub port gets delay and loss. For 0 and 20 ms RTT the lab used
-seeds 43â€“46 with the two versions alternating first place. For 160 ms
-and 1 MiB it used seeds 43â€“45, with 51â€“56 added for single-user loss
-trials. The 16 MiB test used seeds 47â€“50. The 160 ms trials ran in
+seeds 43–46 with the two versions alternating first place. For 160 ms
+and 1 MiB it used seeds 43–45, with 51–56 added for single-user loss
+trials. The 16 MiB test used seeds 47–50. The 160 ms trials ran in
 parallel, with independent fixture directories. Initial baseline runs
 started first. Runs shared a host, and TCP timing and observed drops
 varied even with the same seed. These are short transfer benchmarks,
-not a real Iranâ€“Germany route or an upload test.
+not a real Iran–Germany route or an upload test.
