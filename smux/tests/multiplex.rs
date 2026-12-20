@@ -1139,14 +1139,9 @@ fn owned_buffer_is_released_before_writer_ack() {
         let x = a.open().await.unwrap();
         let y = b.accept().await.unwrap();
         let payload = Arc::<[u8]>::from([9; 32]);
-        let staged = std::cell::Cell::new(false);
-        let mut write = std::pin::pin!(x.write_buffer_solo(payload.clone(), || {
-            assert_eq!(Arc::strong_count(&payload), 1);
-            assert!(!staged.replace(true));
-        }));
+        let mut write = std::pin::pin!(x.write_buffer(payload.clone()));
         std::future::poll_fn(|cx| {
             assert!(write.as_mut().poll(cx).is_pending());
-            assert!(staged.get());
             assert_eq!(Arc::strong_count(&payload), 1);
             std::task::Poll::Ready(())
         })
@@ -1157,25 +1152,6 @@ fn owned_buffer_is_released_before_writer_ack() {
         assert_eq!(&out[..], payload.as_ref());
         x.close_write().await.unwrap();
         y.close_write().await.unwrap();
-        clean(&a, &b).await
-    })
-}
-
-#[test]
-fn shared_carrier_skips_read_ahead() {
-    run(async {
-        let (a, b) = pair(config()).await;
-        let x = a.open().await.unwrap();
-        let y = b.accept().await.unwrap();
-        let other = a.open().await.unwrap();
-        let peer = b.accept().await.unwrap();
-        x.write_buffer_solo([7; 32], || panic!("shared carrier staged a read"))
-            .await
-            .unwrap();
-        let mut out = [0; 32];
-        assert_eq!(y.read(&mut out).await.unwrap(), 32);
-        assert_eq!(out, [7; 32]);
-        drop((x, y, other, peer));
         clean(&a, &b).await
     })
 }

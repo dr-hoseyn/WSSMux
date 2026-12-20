@@ -154,11 +154,11 @@ impl Pool {
                     // Match a burst to at most four independent TCP queues.
                     // Only scan small pools and never count an older epoch.
                     let slow = |e: &Entry| e.slow_setup && Arc::ptr_eq(&e.link.epoch, epoch);
+                    // On fast links let the first pair handle three users.
+                    // A fourth can warm the remaining two queues together.
                     let parallel = entries.len() < 4 && entries.iter().any(slow);
-                    // On fast links let each warm carrier take a second
-                    // user before opening another cold congestion window.
-                    let paired = entries.len() >= 2 && entries.len() < 4 && !parallel;
-                    let burst = if parallel {
+                    let paired = entries.len() == 2 && !parallel;
+                    let burst = if parallel || paired {
                         let users: usize = entries
                             .iter()
                             .filter(|e| Arc::ptr_eq(&e.link.epoch, epoch))
@@ -199,7 +199,10 @@ impl Pool {
                             // warm another for subsequent users without making
                             // this one wait for a handshake. Only peers with
                             // idle retirement may grow speculatively.
-                            if can_spread && load != 0 && entry.can_expand && !(paired && load == 1)
+                            if can_spread
+                                && load != 0
+                                && entry.can_expand
+                                && (!paired || burst >= 2 || load >= 2)
                             {
                                 let now = Instant::now();
                                 if warm_retry.is_none_or(|due| now >= due)
@@ -605,7 +608,7 @@ mod tests {
     }
 
     #[test]
-    fn fast_pair_stays_warm_until_each_has_two_users() {
+    fn fast_pair_warms_two_more_on_fourth_user() {
         runtime(RuntimeConfig::new(2, 8).unwrap())
             .unwrap()
             .block_on(async {
@@ -627,13 +630,16 @@ mod tests {
                     state.entries.extend([a, b]);
                 }
                 let mut held = Vec::new();
-                for _ in 0..4 {
+                for _ in 0..3 {
                     held.push(pool.acquire(8).await);
                 }
                 assert!(requests.try_recv().is_err());
-                assert!(links.iter().all(|l| l.assigned.load(Relaxed) == 2));
                 held.push(pool.acquire(8).await);
+                assert!(links.iter().all(|l| l.assigned.load(Relaxed) == 2));
                 assert!(requests.try_recv().is_ok());
+                assert!(requests.try_recv().is_ok());
+                held.push(pool.acquire(8).await);
+                assert!(requests.try_recv().is_err());
                 drop(held);
                 for link in links {
                     link.session.shutdown().await.unwrap();
