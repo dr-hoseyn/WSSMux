@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-tag=${1:-v0.1.0}
+tag=${1:-v0.2.0}
 if [ "$(uname -s)" != Linux ]; then
   echo "WSSMux release packages require Linux with systemd." >&2
   exit 1
