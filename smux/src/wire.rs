@@ -469,9 +469,16 @@ impl Hub {
             }
         }
         let id = self.choose(c.cfg)?;
+        let solo = self.slots.len() == 1;
         let st = self.slots.get_mut(&id).unwrap();
         st.queued = false;
         let item = if std::mem::take(&mut st.syn) {
+            // Decide at dispatch, after competing opens have had a chance to
+            // register. Never give several new responses a head start on the
+            // same TCP queue, or grant credit for a cancelled reservation.
+            if solo && c.hints && c.cfg.secure && st.packet.is_some() && !st.sealed && !st.remote {
+                st.update = st.grant.early_credit(self.budget.remaining());
+            }
             Item::control(c.cfg, id, Command::Syn, None)
         } else if st.update.is_some()
             && (!st.credit_last || (st.packet.is_none() && !st.fin_pending))
