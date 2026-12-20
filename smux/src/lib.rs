@@ -656,6 +656,15 @@ impl Stream {
         if out.is_empty() {
             return Ok(0);
         }
+        Ok(self.read_when_ready(|| out).await?.map_or(0, |(_, n)| n))
+    }
+
+    /// Acquire a destination only when bytes are present. The supplier
+    /// runs under the session lock and must not block or re-enter smux.
+    pub async fn read_when_ready<B: AsMut<[u8]>>(
+        &self,
+        buffer: impl FnOnce() -> B,
+    ) -> Result<Option<(B, usize)>> {
         loop {
             let wake = self.sig.read.notified();
             {
@@ -664,12 +673,17 @@ impl Stream {
                     return Err(Error::Reset);
                 }
                 if self.sig.eof.load(Ordering::Acquire) {
-                    return Ok(0);
+                    return Ok(None);
                 }
                 let free = h.budget.remaining();
                 let st = self.slot(&mut h)?;
-                let n = out.len().min(st.rx.len());
-                if n > 0 {
+                if !st.rx.is_empty() {
+                    let mut buf = buffer();
+                    let out = buf.as_mut();
+                    let n = out.len().min(st.rx.len());
+                    if n == 0 {
+                        return Err(Error::Config);
+                    }
                     let (a, b) = st.rx.as_slices();
                     let k = n.min(a.len());
                     out[..k].copy_from_slice(&a[..k]);
@@ -709,10 +723,10 @@ impl Stream {
                     if drained {
                         h.reap(self.id);
                     }
-                    return Ok(n);
+                    return Ok(Some((buf, n)));
                 }
                 if st.remote {
-                    return Ok(0);
+                    return Ok(None);
                 }
             }
             wake.await
@@ -859,11 +873,19 @@ impl Stream {
     /// The bridge has exactly one producer per stream. Wait for the
     /// serial reserved by its last admission, without a second hub lookup.
     /// General writers retain write_all's shared flush semantics.
-    pub async fn write_relay(&self, mut src: &[u8]) -> Result<()> {
+    pub async fn write_relay(&self, src: &[u8]) -> Result<()> {
+        self.write_buffer(src).await
+    }
+
+    /// Release the caller's scratch space immediately after copying the
+    /// last byte. The original ACK remains the completion boundary.
+    pub async fn write_buffer(&self, buffer: impl AsRef<[u8]>) -> Result<()> {
+        let mut src = buffer.as_ref();
         while !src.is_empty() {
             let (n, serial) = self.admit_tagged(src).await?;
             src = &src[n..];
             if src.is_empty() {
+                drop(buffer);
                 return self
                     .wait_for(|s| s.ack.load(Ordering::Acquire) >= serial)
                     .await;

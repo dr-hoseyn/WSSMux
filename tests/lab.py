@@ -279,6 +279,7 @@ async def bench(label, pair, count):
     for i in range(0,count,1024):
         links.extend(await a.gather(*(connect() for _ in range(min(count-i,1024)))))
     setup = NOW()-start_time
+    idle=stats()[1]
     rounds = max(4, 4096//count)
     payload = os.urandom(16384)
     times = []
@@ -296,7 +297,7 @@ async def bench(label, pair, count):
     times.sort()
     print("BENCH",json.dumps(dict(pair=label,n=count,setup_s=round(setup,3),
         setup_p95_ms=round(sorted(t for r,w,t in links)[int(.95*count)]*1000,3),
-        mbps=round(len(payload)*len(times)*8/elapsed/1e6,2),
+        idle_mib=round(idle/1048576,2),mbps=round(len(payload)*len(times)*8/elapsed/1e6,2),
         p50_ms=round(statistics.median(times),3),p95_ms=round(times[int(.95*len(times))],3),
         p99_ms=round(times[int(.99*len(times))],3),cpu_s=round(cpu-before[0],3),
         rss_mib=round(rss/1048576,2),fds=fds,threads=threads)),flush=True)
@@ -366,4 +367,5 @@ async def main():
         else:
             await a.wait_for(pairs() if BASE else faults(), 600 + int(os.getenv("SOAK","65")))
 
-a.run(main())
+if __name__ == "__main__":
+    a.run(main())

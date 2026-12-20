@@ -275,96 +275,97 @@ pub async fn prelude(
     st.write_relay(&bytes).await?;
     Ok(bytes.len() - header)
 }
-// A full 2 KiB read qualifies for 8 KiB. Only a full 8 KiB read
-// competes for the bulk tier. Grants are per direction and never block.
-const BASE: usize = 2048;
-const STEP: usize = 8192;
-const STEPS: usize = 4096;
-const MEDIUM: usize = 1024;
-const LARGE: usize = 8;
-
+// No parked stream owns a scratch buffer. Cache only one per worker
+// and size tier. A blocked socket may keep its own bounded lease.
+const SMALL: usize = 2048;
+const NORMAL: usize = 32768;
+const BULK: usize = 131072;
+thread_local! {
+    static CACHE:std::cell::RefCell<[Vec<u8>;3]>=const{std::cell::RefCell::new([Vec::new(),Vec::new(),Vec::new()])};
+}
 pub(super) struct Grants {
-    step: Semaphore,
-    medium: Semaphore,
-    large: Semaphore,
+    normal: Semaphore,
+    bulk: Semaphore,
+}
+struct Buffer<'a> {
+    bytes: Vec<u8>,
+    len: usize,
+    tier: usize,
+    _lease: Option<tokio::sync::SemaphorePermit<'a>>,
 }
 impl Grants {
     pub(super) fn new() -> Self {
         Self {
-            step: Semaphore::new(STEPS),
-            medium: Semaphore::new(MEDIUM),
-            large: Semaphore::new(LARGE),
+            normal: Semaphore::new(1024),
+            bulk: Semaphore::new(8),
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn used(&self) -> [usize; 3] {
-        [
-            LARGE - self.large.available_permits(),
-            MEDIUM - self.medium.available_permits(),
-            STEPS - self.step.available_permits(),
-        ]
-    }
-
-    fn grow<'a>(&'a self, buf: &mut Vec<u8>, held: &mut Option<tokio::sync::SemaphorePermit<'a>>) {
-        let (grant, len) = match buf.len() {
-            BASE => (self.step.try_acquire(), STEP),
-            STEP => match self.large.try_acquire() {
-                Ok(grant) => (Ok(grant), 131072),
-                Err(_) => (self.medium.try_acquire(), 32768),
-            },
-            _ => return,
+    fn take(&self, bulk: bool) -> Buffer<'_> {
+        let (tier, len, lease) = if bulk && let Ok(g) = self.bulk.try_acquire() {
+            (2, BULK, Some(g))
+        } else if let Ok(g) = self.normal.try_acquire() {
+            (1, NORMAL, Some(g))
+        } else {
+            (0, SMALL, None)
         };
-        if let Ok(permit) = grant {
-            // Keep the old grant if the next tier is full. Replacing the
-            // guard returns the old permit after the new buffer is ready.
-            buf.resize(len, 0);
-            *held = Some(permit);
+        let mut bytes = CACHE.with(|pool| std::mem::take(&mut pool.borrow_mut()[tier]));
+        bytes.resize(len, 0);
+        Buffer {
+            bytes,
+            len,
+            tier,
+            _lease: lease,
         }
     }
 }
-
+impl AsRef<[u8]> for Buffer<'_> {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+impl AsMut<[u8]> for Buffer<'_> {
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes[..self.len]
+    }
+}
+impl Drop for Buffer<'_> {
+    fn drop(&mut self) {
+        let _ = CACHE.try_with(|pool| {
+            let mut cached = pool.borrow_mut();
+            if cached[self.tier].is_empty() {
+                cached[self.tier] = std::mem::take(&mut self.bytes);
+            }
+        });
+    }
+}
 #[cfg(test)]
 mod grant_tests {
     use super::*;
-
     #[test]
-    fn promote_and_release() {
+    fn bounded_fallback_and_release() {
         let grants = Grants::new();
-        let mut buf = vec![3; BASE];
-        let mut held = None;
-        grants.grow(&mut buf, &mut held);
-        assert_eq!((buf.len(), grants.used()), (STEP, [0, 0, 1]));
-        grants.grow(&mut buf, &mut held);
-        assert_eq!((buf.len(), grants.used()), (131072, [1, 0, 0]));
-        grants.grow(&mut buf, &mut held);
-        assert_eq!(grants.used(), [1, 0, 0]);
-        assert!(buf[..BASE].iter().all(|v| *v == 3));
-        drop(held);
-        assert_eq!(grants.used(), [0; 3]);
+        let big = grants.bulk.try_acquire_many(8).unwrap();
+        let normal = grants.take(true);
+        assert_eq!(normal.len, NORMAL);
+        let rest = grants.normal.try_acquire_many(1023).unwrap();
+        assert_eq!(grants.take(true).len, SMALL);
+        drop((normal, big, rest));
+        assert_eq!(grants.take(true).len, BULK);
+        assert_eq!(grants.normal.available_permits(), 1024);
+        assert_eq!(grants.bulk.available_permits(), 8);
     }
-
     #[test]
-    fn exhausted_grants_do_not_block_or_drop_existing_capacity() {
+    fn reused_buffer_exposes_only_filled_prefix() {
         let grants = Grants::new();
-        let mut buf = vec![0; BASE];
-        let mut held = None;
-        let small = grants.step.try_acquire_many(STEPS as u32).unwrap();
-        grants.grow(&mut buf, &mut held);
-        assert_eq!(buf.len(), BASE);
-        assert!(held.is_none());
-        drop(small);
-        grants.grow(&mut buf, &mut held);
-        let large = grants.large.try_acquire_many(LARGE as u32).unwrap();
-        let medium = grants.medium.try_acquire_many(MEDIUM as u32).unwrap();
-        grants.grow(&mut buf, &mut held);
-        assert_eq!(buf.len(), STEP);
-        assert_eq!(grants.used(), [LARGE, MEDIUM, 1]);
-        drop(medium);
-        grants.grow(&mut buf, &mut held);
-        assert_eq!((buf.len(), grants.used()), (32768, [LARGE, 1, 0]));
-        drop((large, held));
-        assert_eq!(grants.used(), [0; 3]);
+        let mut b = grants.take(false);
+        b.bytes.fill(42);
+        let ptr = b.bytes.as_ptr();
+        drop(b);
+        let mut next = grants.take(false);
+        assert_eq!(next.bytes.as_ptr(), ptr);
+        next.bytes[0] = 7;
+        next.len = 1;
+        assert_eq!(next.as_ref(), &[7]);
     }
 }
 
@@ -400,8 +401,8 @@ pub(super) async fn bridge(
     app: &App,
 ) -> Result<()> {
     let half = app.cfg.half;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let (mut r, mut writer) = endpoint.tcp.relay_halves();
+    use tokio::io::AsyncWriteExt;
+    let (r, mut writer) = endpoint.tcp.relay_halves();
     let check = || -> Result<()> {
         if stop.requested() {
             return Err("relay stopped".into());
@@ -416,47 +417,46 @@ pub(super) async fn bridge(
         }
     };
     let mut up = pin!(async {
-        let mut b = vec![0; BASE];
-        let mut lease = None;
+        let mut bulk = false;
         loop {
             check()?;
-            let n = r.read(&mut b).await?;
+            r.readable().await?;
+            let mut b = app.grants.take(bulk);
+            let n = match r.try_read(b.as_mut()) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                other => other?,
+            };
             if n == 0 {
                 stream.close_write().await?;
                 return Result::Ok(());
             }
-            stream.write_relay(&b[..n]).await?;
+            bulk = n >= NORMAL;
+            b.len = n;
+            stream.write_buffer(b).await?;
             app.metrics.sent.fetch_add(n as u64, Relaxed);
-            if n == b.len() && n <= STEP {
-                app.grants.grow(&mut b, &mut lease);
-            }
             progress()
         }
     });
     let mut down = pin!(async {
-        let mut b = vec![0; BASE];
-        let mut lease = None;
+        let mut bulk = false;
         loop {
-            let n = stream.read(&mut b).await?;
-            if n == 0 {
+            let Some((b, n)) = stream.read_when_ready(|| app.grants.take(bulk)).await? else {
                 check()?;
                 writer.shutdown().await?;
                 endpoint.incomplete = false;
                 return Result::Ok(());
-            }
+            };
+            bulk = n >= NORMAL;
             let mut off = 0;
             while off < n {
                 check()?;
-                let sent = writer.write(&b[off..n]).await?;
+                let sent = writer.write(&b.as_ref()[off..n]).await?;
                 if sent == 0 {
                     return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
                 }
                 app.metrics.received.fetch_add(sent as u64, Relaxed);
                 off += sent;
                 progress()
-            }
-            if n == b.len() && n <= STEP {
-                app.grants.grow(&mut b, &mut lease);
             }
         }
     });

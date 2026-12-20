@@ -51,7 +51,17 @@ impl Scope {
 pub struct Listener(TcpListener);
 impl Listener {
     pub async fn bind(addr: SocketAddr) -> io::Result<Self> {
-        TcpListener::bind(addr).await.map(Self)
+        // Mio defaults to 128. A burst can otherwise cause SYN retransmits
+        // before application-level admission gets a chance to run.
+        let socket = if addr.is_ipv4() {
+            tokio::net::TcpSocket::new_v4()?
+        } else {
+            tokio::net::TcpSocket::new_v6()?
+        };
+        #[cfg(unix)]
+        socket.set_reuseaddr(true)?;
+        socket.bind(addr)?;
+        socket.listen(4096).map(Self)
     }
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.0.local_addr()

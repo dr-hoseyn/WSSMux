@@ -1,0 +1,38 @@
+name: Compare
+on:
+  push:
+    branches: ['codex/relay-performance']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: dr-hoseyn/BackPack
+          ref: 76fa9611fe4fedd8b5ce4f5575cb9008f9440ba9
+          path: stock
+          sparse-checkout: experimental/wssmux
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 8e9ef8cc20218c188fe49e50bfca8ba36c659379
+          path: before
+          persist-credentials: false
+      - run: |
+          sh fixtures/generate.sh
+          cargo build --locked --release -p wssmux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: target/release/wssmux
+      - run: |
+          cargo build --locked --release -p wssmux --manifest-path before/Cargo.toml
+          cargo build --locked --release -p wssmux --manifest-path stock/experimental/wssmux/Cargo.toml
+      - run: |
+          ulimit -n 65536
+          BASELINE=stock/experimental/wssmux/target/release/wssmux python3 -u tests/compare.py
