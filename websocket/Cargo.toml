@@ -9,7 +9,7 @@ publish.workspace = true
 wssmux-transport = { path = "../transport" }
 wssmux-protocol.workspace = true
 ring = "=0.17.14"
-base64 = "=0.22.1"
+base64 = "=0.23.1"
 httparse = "=1.10.1"
 
 [dev-dependencies]
