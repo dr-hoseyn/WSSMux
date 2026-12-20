@@ -209,6 +209,11 @@ impl Pool {
                                     && epoch.capacity.available_permits() != 0
                                 {
                                     demand.request(now, burst.max(1), 1, epoch);
+                                    // Demand enqueues at most one request per call.
+                                    // Recheck headroom and the queue for the other.
+                                    if paired && burst == 2 {
+                                        demand.request(now, burst, 1, epoch);
+                                    }
                                     // The client may have a lower session cap.
                                     *warm_retry = Some(now + Duration::from_secs(10));
                                 } else if burst > 1
