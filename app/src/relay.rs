@@ -72,8 +72,9 @@ pub async fn backend(
     stop: Stop,
     len: [u8; 2],
     second: Option<&Stream>,
+    limit: Instant,
 ) -> Result<()> {
-    let target = timeout(Duration::from_secs(15), async {
+    let target = tokio::time::timeout_at(limit, async {
         let mut bytes = vec![0; u16::from_be_bytes(len) as usize];
         exact(stream, &mut bytes).await?;
         Result::Ok(String::from_utf8(bytes)?)

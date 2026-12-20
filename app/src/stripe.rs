@@ -2,6 +2,7 @@
 use super::*;
 use std::collections::HashMap;
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
+use tokio::time::{Instant, timeout_at};
 
 type Key = [u8; 16];
 type Lane = (Stream, OwnedSemaphorePermit, u8);
@@ -44,17 +45,17 @@ pub(super) async fn serve(
     pairs: &Pairs,
     enabled: bool,
 ) -> Result<()> {
-    let limit = Duration::from_secs(15);
+    let limit = Instant::now() + Duration::from_secs(15);
     let mut len = [0; 2];
-    timeout(limit, relay::exact(&stream, &mut len)).await??;
+    timeout_at(limit, relay::exact(&stream, &mut len)).await??;
     if len != [0; 2] {
-        return relay::backend(app, &stream, stop, len, None).await;
+        return relay::backend(app, &stream, stop, len, None, limit).await;
     }
     if !enabled {
         return Err("unnegotiated stripe".into());
     }
     let mut header = [0; 17];
-    timeout(limit, relay::exact(&stream, &mut header)).await??;
+    timeout_at(limit, relay::exact(&stream, &mut header)).await??;
     let role = header[0];
     if role > 1 {
         return Err("unknown stripe lane".into());
@@ -73,7 +74,7 @@ pub(super) async fn serve(
         rx
     };
     let _pending = Pending { pairs, key };
-    let (other, _other_permit, other_role) = timeout(limit, rx).await??;
+    let (other, _other_permit, other_role) = timeout_at(limit, rx).await??;
     if role == other_role {
         return Err("duplicate stripe lane".into());
     }
@@ -82,11 +83,11 @@ pub(super) async fn serve(
     } else {
         (other, stream)
     };
-    if timeout(limit, second.read(&mut [0])).await?? != 0 {
+    if timeout_at(limit, second.read(&mut [0])).await?? != 0 {
         return Err("unexpected secondary upload".into());
     }
-    timeout(limit, relay::exact(&first, &mut len)).await??;
-    relay::backend(app, &first, stop, len, Some(&second)).await
+    timeout_at(limit, relay::exact(&first, &mut len)).await??;
+    relay::backend(app, &first, stop, len, Some(&second), limit).await
 }
 
 // Alternate fixed-size runs, independent of application read boundaries.

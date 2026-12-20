@@ -1,7 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 loss=$1
-count=$2
+count=${2:-1}
+if ((loss == 0)); then count=4; fi
 mode=${STRIPE_TEST:-false}
 mkdir trials
 tc -V
@@ -19,8 +20,8 @@ run() {
             pool=$((users * 2))
             if [[ $tag == after ]]; then stripe=1; fi
         fi
-        sudo WSSMUX_STRIPE="$stripe" WSSMUX_POOL="$pool" bash tests/speed.sh "../../pair/$tag" "$delay" "$loss" "$i" \
-            "$users" "$blocks" "$rounds"
+        sudo WSSMUX_STRIPE="$stripe" WSSMUX_POOL="$pool" bash tests/speed.sh \
+            "../../pair/$tag" "$delay" "$loss" "$i" "$users" "$blocks" "$rounds"
     ) > "trials/$name.log" 2>&1 || {
         tail "trials/$name.log"
         return 1
