@@ -8,14 +8,7 @@ exec unshare --net bash --noprofile --norc -euc '
     ip link set lo mtu 1500
     ethtool -K lo tso off gso off gro off
     tc qdisc add dev lo root handle 1: prio
-    options=(limit 8192 delay "${2}ms" loss random "$3%")
-    help=$(tc qdisc add dev lo root netem help 2>&1 || true)
-    if grep -qw seed <<< "$help"; then
-      options+=(seed "$4")
-    else
-      echo "netem seed unavailable, trial ID only"
-    fi
-    tc qdisc add dev lo parent 1:3 handle 30: netem "${options[@]}"
+    tc qdisc add dev lo parent 1:3 handle 30: netem limit 8192 delay "${2}ms" loss random "$3%" seed "$4"
     for field in src_port dst_port; do
       tc filter add dev lo protocol ip parent 1: prio 1 flower ip_proto tcp "$field" 18443 flowid 1:3
     done
