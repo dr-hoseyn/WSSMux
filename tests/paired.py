@@ -11,7 +11,8 @@ def analyze(folder, output):
     rng = random.Random(134)
     writer = csv.writer(output, lineterminator="\n")
     writer.writerow(["rtt_ms", "loss_pct", "users", "trial", "variant", "batch",
-                     "MiB_each", "seconds", "Mbps", "carriers", "trial_drops", "netem_seed"])
+                     "MiB_each", "seconds", "Mbps", "carriers", "trial_drops", "netem_seed",
+                     "trial_paired_setups"])
     extended = (folder / "trials-0-4").is_dir()
     cases = [(0, 4), (3, 1), (5, 1)]
     if extended:
@@ -36,6 +37,7 @@ def analyze(folder, output):
                 carriers = re.findall(r"^carriers (\d+)", text, re.M)
                 drops = int(re.findall(r"dropped (\d+)", text)[-1])
                 seed = re.search(r"^qdisc netem .*? seed (\d+)", text, re.M)
+                paired = re.search(r"^paired (\d+)", text, re.M)
                 if extended:
                     assert seed and int(seed.group(1)) == trial
                 assert len(batches) - 1 == len(carriers) == rounds
@@ -46,7 +48,8 @@ def analyze(folder, output):
                     writer.writerow([delay * 2, loss, users, trial, variant, i,
                                      batch["blocks"] / 2, batch["seconds"], batch["mbps"],
                                      carriers[i-1] if i else "", drops,
-                                     seed.group(1) if seed else ""])
+                                     seed.group(1) if seed else "",
+                                     paired.group(1) if paired else ""])
                 elapsed.append(sum(b["seconds"] for b in batches[1:]))
         before, after = times.values()
         bits = 524288 * blocks * users * 8 * rounds * len(before)

@@ -9,7 +9,8 @@ settings on both ends to roll back. Automatic negotiation prefers v1.
 For concurrent users try `pool = 4` on the client and `sessions = 4` on both
 ends. The extra TCP/TLS connections cost sockets, memory and heartbeats.
 Independent carriers allow other users to make progress while TCP repairs
-a loss on one carrier. A single stream stays on its original carrier.
+a loss on one carrier. With default settings a single stream stays on its original carrier.
+See [striped downloads](STRIPE.md) for the experimental two-carrier mode.
 Keep the smaller floor if traffic is mostly sequential.
 
 The [throughput comparison](SPEED.md) starts with one ready carrier and
