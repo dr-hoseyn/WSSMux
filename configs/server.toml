@@ -1,0 +1,14 @@
+role = "server"
+hub = "0.0.0.0:8443"
+token_file = "/etc/wssmux/token"
+cert = "/etc/wssmux/fullchain.pem"
+key = "/etc/wssmux/private.key"
+map = ["127.0.0.1:8080=127.0.0.1:9000"]
+proxy = false
+sessions = 4
+per = 1024
+limit = 4096
+version = "auto"
+tls = "both"
+status_file = "/run/wssmux-server/status.json"
+log = true

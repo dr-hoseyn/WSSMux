@@ -1,0 +1,35 @@
+[Unit]
+Description=WSSMux reverse TCP tunnel (%i)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=8
+
+[Service]
+Type=simple
+User=wssmux
+Group=wssmux
+RuntimeDirectory=wssmux-%i
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStartPre=/usr/local/bin/wssmux check --config /etc/wssmux/%i.toml
+ExecStart=/usr/local/bin/wssmux %i --config /etc/wssmux/%i.toml
+ExecReload=/usr/local/bin/wssmux check --config /etc/wssmux/%i.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=25
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
