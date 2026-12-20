@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 mod client;
 mod control;
+mod ops;
 mod relay;
 mod server;
 mod settings;
@@ -63,6 +64,7 @@ async fn finish(tasks: &mut JoinSet<()>) {
 }
 struct App {
     cfg: Config,
+    metrics: ops::Metrics,
     halt: Supervisor,
     users: Arc<Semaphore>,
     grants: relay::Grants,
@@ -73,10 +75,7 @@ struct App {
 }
 impl App {
     fn report_peer(&self, peer: Option<std::net::SocketAddr>) {
-        match peer {
-            Some(addr) => eprintln!("Connected to {addr}"),
-            None => eprintln!("Disconnected"),
-        }
+        self.metrics.peer(peer, self);
     }
 
     fn start(&self, up: ws::Upgraded, role: Role) -> Result<Arc<Session>> {
@@ -97,11 +96,6 @@ impl App {
     }
 }
 async fn run(app: Arc<App>) -> Result<()> {
-    if app.cfg.role == "probe" {
-        client::dial(&app, "/probe", app.halt.token(), 0).await?;
-        println!("PROBE OK");
-        return Ok(());
-    }
     if app.cfg.role == "server" {
         server::serve(app).await
     } else {
@@ -109,17 +103,61 @@ async fn run(app: Arc<App>) -> Result<()> {
     }
 }
 fn main() -> Result<()> {
-    let cfg = Config::parse()?;
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args == ["version"] || args == ["--version"] {
+        println!("wssmux {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if args == ["--help"] || args.is_empty() {
+        println!("wssmux server|client|check|status|probe --config FILE\nwssmux version");
+        return Ok(());
+    }
+    let [cmd, flag, path] = args.as_slice() else {
+        return Err("expected COMMAND --config FILE".into());
+    };
+    if flag != "--config" {
+        return Err("expected --config".into());
+    }
+    let f = settings::read(path)?;
+    if cmd == "status" {
+        let path = f.status_file.ok_or("no status_file configured")?;
+        if !path.ends_with(".json") {
+            return Err("invalid status path".into());
+        }
+        let data = std::fs::read_to_string(path)?;
+        let v: serde_json::Value = serde_json::from_str(&data)?;
+        if v["wssmux"] != true {
+            return Err("invalid status".into());
+        }
+        println!("{data}");
+        return Ok(());
+    }
+    let cfg = Config::parse(f)?;
+    if cmd == "check" {
+        println!("valid {}", cfg.role);
+        return Ok(());
+    }
+    if cmd != &cfg.role && !(cmd == "probe" && cfg.role == "client") {
+        return Err("command and config role mismatch".into());
+    }
     let rt = runtime(RuntimeConfig::new(cfg.workers, cfg.max)?)?;
     let app = Arc::new(App {
+        metrics: ops::Metrics::default(),
         grants: relay::Grants::new(),
         backends: relay::Backends::default(),
         #[cfg(feature = "diagnostics")]
-        trace: settings::value("TRACE_CARRIERS", "0") == "1",
+        trace: false,
         users: Arc::new(Semaphore::new(cfg.max)),
         cfg,
         halt: owner(),
         sessions: Mutex::new(Vec::new()),
     });
-    rt.block_on(run(app))
+    rt.block_on(async {
+        if cmd == "probe" {
+            let (_, index) = client::dial(&app, "/probe", app.halt.token(), 0).await?;
+            println!("verified {}", app.cfg.hubs[index]);
+            return Ok(());
+        }
+        ops::serve(app).await
+    })
 }

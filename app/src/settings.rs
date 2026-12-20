@@ -3,33 +3,103 @@ use rustls::{
     RootCertStore,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
-use std::{env, fs, net::SocketAddr};
+use std::{fs, net::SocketAddr};
 use wssmux_transport::tls::{Client, Server, Versions};
 
-pub fn value(name: &str, default: &str) -> String {
-    env::var(format!("W7_{name}")).unwrap_or_else(|_| default.into())
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct File {
+    pub role: String,
+    hub: SocketAddr,
+    #[serde(default)]
+    backups: Vec<String>,
+    name: Option<String>,
+    token_file: String,
+    cert: Option<String>,
+    key: Option<String>,
+    ca: Option<String>,
+    tls: Option<String>,
+    version: Option<String>,
+    sessions: Option<usize>,
+    pool: Option<usize>,
+    limit: Option<usize>,
+    per: Option<usize>,
+    workers: Option<usize>,
+    #[serde(default)]
+    map: Vec<String>,
+    #[serde(default)]
+    allow: Vec<String>,
+    frame: Option<u32>,
+    receive: Option<u32>,
+    stream: Option<u32>,
+    dial: Option<u64>,
+    half: Option<u64>,
+    proxy: Option<bool>,
+    health: Option<bool>,
+    interval: Option<u64>,
+    probe_timeout: Option<u64>,
+    improvement: Option<u32>,
+    streak: Option<usize>,
+    pub status_file: Option<String>,
+    log: Option<bool>,
 }
-fn required(name: &str) -> Result<String> {
-    let s = value(name, "");
-    if s.trim().is_empty() {
-        return Err(format!("missing W7_{name}").into());
+
+pub fn read(path: &str) -> Result<File> {
+    let source = fs::read_to_string(path)?;
+    if source.len() > 1048576 {
+        return Err("configuration too large".into());
     }
-    Ok(s)
+    toml::from_str(&source).map_err(|e| {
+        format!(
+            "invalid TOML at byte {}: {}",
+            e.span().map_or(0, |v| v.start),
+            e.message()
+        )
+        .into()
+    })
 }
-fn number(name: &str, default: usize, max: usize) -> Result<usize> {
-    let v = value(name, &default.to_string()).parse::<usize>()?;
-    if v > max {
-        return Err(format!("W7_{name} too large").into());
+
+fn secret(path: &str) -> Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > 1048576 {
+        return Err("invalid secret file".into());
     }
-    Ok(v)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err("key and token require mode 0600 or 0400".into());
+        }
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut &file, &mut bytes)?;
+    Ok(bytes)
 }
-fn certs(name: &str) -> Result<Vec<CertificateDer<'static>>> {
-    let b = fs::read(required(name)?)?;
+fn certs(path: &str) -> Result<Vec<CertificateDer<'static>>> {
+    let b = fs::read(path)?;
     if b.starts_with(b"-----") {
         Ok(CertificateDer::pem_slice_iter(&b).collect::<std::result::Result<_, _>>()?)
     } else {
         Ok(vec![CertificateDer::from(b)])
     }
+}
+fn valid_target(t: &str) -> bool {
+    !t.is_empty()
+        && t.len() <= 65535
+        && t.split('|').count() <= 32
+        && t.split('|').all(|addr| {
+            if let Ok(a) = addr.parse::<SocketAddr>() {
+                return a.port() != 0;
+            }
+            addr.rsplit_once(':').is_some_and(|(host, port)| {
+                !host.is_empty()
+                    && host
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c))
+                    && port.parse::<u16>().is_ok_and(|v| v > 0)
+            })
+        })
 }
 pub enum Security {
     Listen(Server),
@@ -38,6 +108,13 @@ pub enum Security {
 pub struct Config {
     pub hub: SocketAddr,
     pub role: String,
+    pub health: bool,
+    pub interval: u64,
+    pub probe_timeout: u64,
+    pub improvement: u32,
+    pub streak: usize,
+    pub status_file: Option<String>,
+    pub log: bool,
     pub name: String,
     pub token: String,
     pub security: Security,
@@ -58,78 +135,124 @@ pub struct Config {
     pub workers: usize,
 }
 impl Config {
-    pub fn parse() -> Result<Self> {
-        let role = env::args()
-            .nth(1)
-            .ok_or("usage: wssmux server|client|probe")?;
-        if !matches!(role.as_str(), "server" | "client" | "probe") {
-            return Err("invalid role".into());
+    pub fn parse(f: File) -> Result<Self> {
+        let role = f.role;
+        if !matches!(role.as_str(), "server" | "client") {
+            return Err("expected server or client role".into());
         }
         let server = role == "server";
-        let hub: SocketAddr = required("HUB")?.parse()?;
-        let hubs = addresses(hub, &value("BACKUPS", ""))?;
-        if server && hubs.len() != 1 {
-            return Err("W7_BACKUPS is client-only".into());
+        let hub = f.hub;
+        if !server && hub.ip().is_unspecified() {
+            return Err("client requires a specific hub IP".into());
         }
-        let token = required("TOKEN")?;
+        if f.backups
+            .iter()
+            .any(|a| a.trim().is_empty() || a.contains(','))
+        {
+            return Err("one IP per backup required".into());
+        }
+        let hubs = addresses(hub, &f.backups.join(","))?;
+        let health = f.health.unwrap_or(false);
+        if server
+            && (!f.backups.is_empty()
+                || health
+                || !f.allow.is_empty()
+                || f.ca.is_some()
+                || f.name.is_some())
+        {
+            return Err("client-only option on server".into());
+        }
+        if !server
+            && (!f.map.is_empty() || f.key.is_some() || f.cert.is_some() || f.proxy.is_some())
+        {
+            return Err("server-only option on client".into());
+        }
+        let name = f.name.unwrap_or_else(|| hub.ip().to_string());
+        rustls::pki_types::ServerName::try_from(name.clone())?;
+        let token =
+            String::from_utf8(secret(&f.token_file)?).map_err(|_| "invalid token encoding")?;
+        let token = token.trim_end_matches(['\r', '\n']).to_string();
+        if token.is_empty() {
+            return Err("empty token".into());
+        }
         if token.len() > 4096 || !token.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("invalid token".into());
         }
-        let version = match value("VERSION", "auto").as_str() {
+        let version = match f.version.as_deref().unwrap_or("auto") {
             "1" => Some(Version::V1),
             "2" => Some(Version::V2),
             "auto" => None,
             _ => return Err("bad mux version".into()),
         };
-        let tls = match value("TLS", "both").as_str() {
+        let tls = match f.tls.as_deref().unwrap_or("both") {
             "12" => Versions::V12,
             "13" => Versions::V13,
             "both" => Versions::Both,
             _ => return Err("bad TLS version".into()),
         };
         let security = if server {
-            let b = fs::read(required("KEY")?)?;
+            let b = secret(&f.key.ok_or("missing key")?)?;
             let key = if b.starts_with(b"-----") {
                 PrivateKeyDer::from_pem_slice(&b)?
             } else {
                 PrivateKeyDer::try_from(b)?
             };
-            Security::Listen(Server::new(certs("CERT")?, key, tls, false)?)
+            Security::Listen(Server::new(
+                certs(&f.cert.ok_or("missing cert")?)?,
+                key,
+                tls,
+                false,
+            )?)
         } else {
             let mut store = RootCertStore::empty();
-            for ca in certs("CA")? {
+            for ca in certs(&f.ca.ok_or("missing ca")?)? {
                 store.add(ca)?
             }
             Security::Dial(Client::new(store, tls, false)?)
         };
-        let sessions = number("SESSIONS", 4, 1024)?;
-        let floor = number("POOL", 1, sessions)?;
-        let max = number("LIMIT", 4096, 65536)?;
-        let per = number("PER", 4096, 65536)?;
-        let workers = number("WORKERS", 2, 128)?;
-        if floor == 0 || max == 0 || per == 0 || workers == 0 {
-            return Err("limits must be positive".into());
+        let sessions = f.sessions.unwrap_or(4);
+        let floor = f.pool.unwrap_or(1);
+        let max = f.limit.unwrap_or(4096);
+        let per = f.per.unwrap_or(4096);
+        let workers = f.workers.unwrap_or(2);
+        let receive = f.receive.unwrap_or(32 << 20);
+        let stream = f.stream.unwrap_or(16 << 20);
+        if !(1..=1024).contains(&sessions)
+            || !(1..=sessions).contains(&floor)
+            || !(1..=65536).contains(&max)
+            || !(1..=65536).contains(&per)
+            || !(1..=128).contains(&workers)
+        {
+            return Err("invalid sessions, pool, limit, per or workers".into());
+        }
+        if stream == 0 || stream > receive || receive > i32::MAX as u32 {
+            return Err("require 0 < stream <= receive <= 2147483647".into());
         }
         let mut maps = Vec::new();
         if server {
-            for rule in required("MAP")?.split(';') {
-                let (addr, target) = rule
-                    .split_once('=')
-                    .ok_or("mapping must be listener=target")?;
-                if target.is_empty()
-                    || target.len() > 65535
-                    || maps.len() >= 256
-                    || target.contains("://")
+            if !(1..=256).contains(&f.map.len()) {
+                return Err("require 1 to 256 mappings".into());
+            }
+            for rule in f.map {
+                let (addr, target) = rule.split_once('=').ok_or("map must be listener=target")?;
+                let addr: SocketAddr = addr.parse()?;
+                if !valid_target(target)
+                    || addr.port() == 0
+                    || addr == hub
+                    || maps.iter().any(|(a, _)| *a == addr)
                 {
-                    return Err("invalid mapping".into());
+                    return Err("invalid target or duplicate listener".into());
                 }
-                maps.push((addr.parse()?, target.into()))
+                maps.push((addr, target.to_owned()))
             }
         }
-        let allowed = if role == "client" {
-            Some(required("ALLOW")?.split(';').map(String::from).collect())
-        } else {
+        let allowed = if server {
             None
+        } else {
+            if f.allow.is_empty() || !f.allow.iter().all(|t| valid_target(t)) {
+                return Err("require valid allow list".into());
+            }
+            Some(f.allow)
         };
         let opts = ws::Options {
             version,
@@ -142,30 +265,53 @@ impl Config {
             allow_raw: false,
             ..Default::default()
         };
-        let dial = number("DIAL", 10, 86400)?;
-        if dial == 0 {
-            return Err("W7_DIAL must be positive".into());
+        let dial = f.dial.unwrap_or(10);
+        let half = f.half.unwrap_or(0);
+        let interval = f.interval.unwrap_or(5);
+        let probe_timeout = f.probe_timeout.unwrap_or(3);
+        let improvement = f.improvement.unwrap_or(15);
+        let streak = f.streak.unwrap_or(3);
+        if !(1..=86400).contains(&dial)
+            || half > 86400
+            || !(1..=3600).contains(&interval)
+            || !(1..=60).contains(&probe_timeout)
+            || !(1..=99).contains(&improvement)
+            || !(1..=100).contains(&streak)
+        {
+            return Err("invalid timeout or health threshold".into());
+        }
+        if let Some(ref path) = f.status_file
+            && !path.ends_with(".json")
+        {
+            return Err("status_file must end in .json".into());
         }
         Ok(Self {
             role,
             hub,
-            name: value("NAME", &hub.ip().to_string()),
+            name,
+            health,
+            interval,
+            probe_timeout,
+            improvement,
+            streak,
+            status_file: f.status_file,
+            log: f.log.unwrap_or(true),
             token,
             security,
             hubs,
             opts,
             maps,
             allowed,
-            frame: MuxConfig::frame_size(number("FRAME", 32768, 65536)? as u32, true)?,
-            receive: number("RECV", 32 << 20, i32::MAX as usize)? as u32,
-            stream: number("STREAM", 16 << 20, i32::MAX as usize)? as u32,
-            dial: dial as u64,
+            frame: MuxConfig::frame_size(f.frame.unwrap_or(32768), true)?,
+            receive,
+            stream,
+            dial,
             max,
             sessions,
             per,
             floor,
-            half: Duration::from_secs(number("HALF", 0, 86400)? as u64),
-            proxy: number("PROXY", 0, 1)? == 1,
+            half: Duration::from_secs(half),
+            proxy: f.proxy.unwrap_or(false),
             workers,
         })
     }

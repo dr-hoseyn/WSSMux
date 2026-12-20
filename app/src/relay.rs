@@ -425,6 +425,7 @@ pub(super) async fn bridge(
                 return Result::Ok(());
             }
             stream.write_relay(&b[..n]).await?;
+            app.metrics.sent.fetch_add(n as u64, Relaxed);
             if n == b.len() && n <= STEP {
                 app.grants.grow(&mut b, &mut lease);
             }
@@ -449,6 +450,7 @@ pub(super) async fn bridge(
                 if sent == 0 {
                     return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
                 }
+                app.metrics.received.fetch_add(sent as u64, Relaxed);
                 off += sent;
                 progress()
             }

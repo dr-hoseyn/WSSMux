@@ -447,7 +447,9 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
     for (socket, target) in sockets {
         tasks.spawn(listen(app.clone(), pool.clone(), socket, target));
     }
-    println!("LISTEN");
+    if app.cfg.log {
+        eprintln!(r#"{{"event":"listening"}}"#);
+    }
     let mut halt = app.halt.token();
     while timeout(Duration::from_secs(5), halt.cancelled())
         .await

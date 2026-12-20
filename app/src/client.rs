@@ -180,11 +180,17 @@ async fn generation(app: Arc<App>, first: &mut usize) -> Result<()> {
 pub async fn connect(app: Arc<App>) -> Result<()> {
     let mut stop = app.halt.token();
     let mut first = 0;
+    let mut delay = 400;
     while !stop.requested() {
-        if generation(app.clone(), &mut first).await.is_err() && !stop.requested() {
-            eprintln!("WSSMux control unavailable, retrying");
+        let start = tokio::time::Instant::now();
+        if generation(app.clone(), &mut first).await.is_err() && !stop.requested() && app.cfg.log {
+            eprintln!(r#"{{"event":"control_retry"}}"#);
         }
-        let _ = stop.until(sleep(Duration::from_millis(400))).await;
+        if start.elapsed() >= Duration::from_secs(30) {
+            delay = 400
+        }
+        let _ = stop.until(sleep(Duration::from_millis(delay))).await;
+        delay = (delay * 2).min(10000);
     }
     Ok(())
 }
