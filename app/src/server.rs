@@ -418,7 +418,16 @@ async fn forward(
     let mut stop = assignment.link.epoch.end.token();
     let extra = side.as_ref().map(|(_, lane)| lane);
     let work = relay::bridge(endpoint, &stream, stop.clone(), app, None, extra);
-    stop.until(work).await??;
+    if let Some((other, _)) = &side {
+        // A read on one carrier cannot detect loss of the idle partner.
+        let lost = either(assignment.link.session.closed(), other.link.session.closed());
+        match stop.until(either(work, lost)).await? {
+            Side::First(result) => result?,
+            Side::Second(_) => return Err("stripe carrier lost".into()),
+        }
+    } else {
+        stop.until(work).await??;
+    }
     Ok(())
 }
 async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Option<Arc<str>>) {

@@ -5,7 +5,7 @@ use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use tokio::time::{Instant, timeout_at};
 
 type Key = [u8; 16];
-type Lane = (Stream, OwnedSemaphorePermit, u8);
+type Lane = (Stream, OwnedSemaphorePermit, u8, Stop);
 type Waiters = HashMap<Key, Option<oneshot::Sender<Lane>>>;
 
 // Shared only by authenticated carriers of one control generation.
@@ -66,7 +66,7 @@ pub(super) async fn serve(
         if let Some(slot) = map.get_mut(&key) {
             let tx = slot.take().ok_or("stripe already joined")?;
             return tx
-                .send((stream, permit, role))
+                .send((stream, permit, role, stop))
                 .map_err(|_| "stripe expired".into());
         }
         let (tx, rx) = oneshot::channel();
@@ -74,7 +74,7 @@ pub(super) async fn serve(
         rx
     };
     let _pending = Pending { pairs, key };
-    let (other, _other_permit, other_role) = timeout_at(limit, rx).await??;
+    let (other, _other_permit, other_role, mut partner) = timeout_at(limit, rx).await??;
     if role == other_role {
         return Err("duplicate stripe lane".into());
     }
@@ -83,11 +83,15 @@ pub(super) async fn serve(
     } else {
         (other, stream)
     };
-    if timeout_at(limit, second.read(&mut [0])).await?? != 0 {
-        return Err("unexpected secondary upload".into());
-    }
-    timeout_at(limit, relay::exact(&first, &mut len)).await??;
-    relay::backend(app, &first, stop, len, Some(&second), limit).await
+    partner
+        .until(async {
+            if timeout_at(limit, second.read(&mut [0])).await?? != 0 {
+                return Err("unexpected secondary upload".into());
+            }
+            timeout_at(limit, relay::exact(&first, &mut len)).await??;
+            relay::backend(app, &first, stop, len, Some(&second), limit).await
+        })
+        .await?
 }
 
 // Alternate fixed-size runs, independent of application read boundaries.

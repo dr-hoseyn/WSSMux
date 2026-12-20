@@ -40,11 +40,48 @@ async def exercise(server_offer, client_offer, pool):
         await lab.stop(server)
 
 
+async def cut_carrier():
+    os.environ["WSSMUX_STRIPE"] = "1"
+    route = lab.Route()
+    async with await a.start_server(route.accept, lab.HOST, 0) as proxy:
+        address = f"{lab.HOST}:{proxy.sockets[0].getsockname()[1]}"
+        server = lab.start("server", version="2", sessions=2)
+        try:
+            await a.sleep(.2)
+            client = lab.start("client", hub=address, version="2", sessions=2, pool=2)
+            try:
+                status = lab.ROOT / "server.json"
+                await lab.wait_for(lambda: status.exists() and
+                                   json.loads(status.read_text())["carriers"] == 2)
+                reader, writer = await a.open_connection(lab.HOST, lab.USER)
+                try:
+                    writer.write(b"hello")
+                    await writer.drain()
+                    assert await a.wait_for(reader.readexactly(5), 5) == b"hello"
+                    await lab.wait_for(lambda: json.loads(status.read_text())["striped"] == 1)
+                    assert len(route.links) == 3
+                    route.links[-1].close()
+                    try:
+                        data = await a.wait_for(reader.read(1), 5)
+                    except ConnectionError:
+                        pass
+                    else:
+                        raise AssertionError(f"carrier failure looked like clean data: {data}")
+                finally:
+                    writer.close()
+                await lab.ready("striped carrier loss")
+            finally:
+                await lab.stop(client)
+        finally:
+            await lab.stop(server)
+
+
 async def main():
     async with await a.start_server(lab.echo, lab.HOST, lab.TARGET):
         for case in [(True, True, 2), (True, False, 2), (False, True, 2), (True, True, 1)]:
             await exercise(*case)
             print("ok", case)
+        await cut_carrier()
 
 
 if __name__ == "__main__":
