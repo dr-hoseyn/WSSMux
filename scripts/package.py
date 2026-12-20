@@ -1,0 +1,77 @@
+"""Package an already built musl executable and its corresponding Git sources."""
+import argparse
+import gzip
+import hashlib
+import io
+from pathlib import Path
+import struct
+import subprocess
+import tarfile
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+MACHINES = {"x86_64": 62, "aarch64": 183}
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], cwd=ROOT)
+
+
+def validate(binary, arch):
+    if len(binary) < 64 or binary[:7] != b"\x7fELF\x02\x01\x01":
+        raise ValueError("expected a 64-bit little-endian ELF executable")
+    kind, machine = struct.unpack_from("<HH", binary, 16)
+    if kind not in (2, 3) or machine != MACHINES[arch]:
+        raise ValueError(f"expected a Linux {arch} executable")
+    offset, = struct.unpack_from("<Q", binary, 32)
+    width, count = struct.unpack_from("<HH", binary, 54)
+    if width != 56 or not count or offset + width * count > len(binary):
+        raise ValueError("invalid ELF program header table")
+    headers = [struct.unpack_from("<I", binary, offset + width * i)[0] for i in range(count)]
+    if 1 not in headers or 3 in headers:
+        raise ValueError("expected loadable segments and no dynamic interpreter")
+
+
+def checksum(path):
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    path.with_name(path.name + ".sha256").write_bytes(f"{digest}  {path.name}\n".encode())
+
+
+def package(arch, binary, dest):
+    validate(binary, arch)
+    commit = git("rev-parse", "HEAD").decode().strip()
+    git("diff", "--quiet", commit, "--")
+    stamp = int(git("show", "-s", "--format=%ct", commit))
+    source = git("archive", "--format=zip", "--prefix=WSSMux/", commit)
+    files = {"wssmux": binary, "REVISION": (commit + "\n").encode()}
+    with zipfile.ZipFile(io.BytesIO(source)) as repo:
+        for name in ("LICENSE", "README.md", "scripts/install.sh", "scripts/wssmux@.service",
+                     "configs/server.toml", "configs/client.toml", "docs/cargo-audit.json"):
+            files[name] = repo.read("WSSMux/" + name)
+        for name in sorted(repo.namelist()):
+            if name.startswith("WSSMux/docs/") and name.endswith(".md"):
+                files[name.removeprefix("WSSMux/")] = repo.read(name)
+    dest.mkdir(parents=True, exist_ok=True)
+    src = dest / "WSSMux-source.zip"
+    src.write_bytes(source)
+    checksum(src)
+    archive = dest / f"wssmux-linux-{arch}.tar.gz"
+    with archive.open("wb") as raw, gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w") as tar:
+            for name, content in files.items():
+                entry = tarfile.TarInfo(name)
+                entry.mtime = stamp
+                entry.size = len(content)
+                entry.mode = 0o755 if name in ("wssmux", "scripts/install.sh") else 0o644
+                tar.addfile(entry, io.BytesIO(content))
+    checksum(archive)
+    print(f"Packaged {commit} for {arch}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("arch", choices=MACHINES)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("destination", type=Path)
+    args = parser.parse_args()
+    package(args.arch, args.binary.read_bytes(), args.destination)

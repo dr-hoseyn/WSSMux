@@ -39,14 +39,14 @@ jobs:
           WSSMUX_BIN="$PWD/target/$target/release/wssmux" python3 -B tests/readiness.py
       - name: Package and verify installation
         run: |
-          mkdir package dist
-          install -m 0755 "target/$ARCH-unknown-linux-musl/release/wssmux" package/wssmux
-          cp --parents LICENSE scripts/install.sh scripts/wssmux@.service configs/{client,server}.toml package/
+          python3 scripts/package.py "$ARCH" "target/$ARCH-unknown-linux-musl/release/wssmux" dist
           archive="wssmux-linux-$ARCH.tar.gz"
-          tar -czf "dist/$archive" -C package wssmux LICENSE scripts configs
-          (cd dist && sha256sum "$archive" > "$archive.sha256" && sha256sum -c "$archive.sha256")
+          (cd dist && sha256sum -c "$archive.sha256" && sha256sum -c WSSMux-source.zip.sha256)
+          unzip -tq dist/WSSMux-source.zip
           unpacked=$(mktemp -d)
           tar -xzf "dist/$archive" -C "$unpacked"
+          test "$(cat "$unpacked/REVISION")" = "$(git rev-parse HEAD)"
+          cmp "target/$ARCH-unknown-linux-musl/release/wssmux" "$unpacked/wssmux"
           sudo sh "$unpacked/scripts/install.sh" "$unpacked/wssmux"
           version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "wssmux") | .version')
           test "$(/usr/local/bin/wssmux version)" = "wssmux $version"
@@ -59,6 +59,7 @@ jobs:
           sudo cmp "$unpacked/wssmux" /usr/local/bin/wssmux
           sudo cmp "$unpacked/scripts/wssmux@.service" /etc/systemd/system/wssmux@.service
           sudo systemd-analyze verify /etc/systemd/system/wssmux@.service
+          sudo timeout 240 bash tests/systemd.sh
       - uses: actions/upload-artifact@v7
         with:
           name: wssmux-linux-${{ matrix.arch }}

@@ -8,7 +8,7 @@ Standalone reverse TCP over authenticated WebSocket, TLS and smux. A single Rust
 
 ## Linux setup
 
-This branch builds **0.1.1-rc.1** for staging. The upstream download script defaults to [0.1.0](https://github.com/dr-hoseyn/WSSMux/releases/tag/v0.1.0) and will not install these changes. Install matching builds on both endpoints. For a local Linux package, verify its checksum against the supplied manifest, extract it to a new directory, confirm `./wssmux version` and run `sudo sh scripts/install.sh ./wssmux` there.
+This branch builds **0.1.1-rc.1** for staging. The upstream download script defaults to [0.1.0](https://github.com/dr-hoseyn/WSSMux/releases/tag/v0.1.0) and will not install these changes. Install matching builds on both endpoints. For a local Linux package, match the archive to the architecture reported by `uname -m` (`x86_64` or `aarch64`). Verify the checksum against the supplied manifest and extract it to a new directory. Check `./wssmux version` and the source commit in `REVISION` before running `sudo sh scripts/install.sh ./wssmux` there. A checksum delivered with the archive is not a publisher signature.
 
 To build from source, use rustup, a C toolchain and the toolchain pinned in rust-toolchain.toml. The runtime needs no OpenSSL command or Python.
 
@@ -84,3 +84,19 @@ Use a dedicated Linux runner. Test certificates are short-lived. The optional [L
 After generating fixtures and building the release executable, run `python3 -B tests/soak.py --connections 128 --seconds 180` on an isolated loopback host. Each round verifies an 8 KiB echo per persistent stream and a 32 KiB transfer on a new stream. The test checks both endpoints for released streams and connections, rejection counters and reconnects. Its byte count excludes warmup and counts each echoed payload once. Run only one fixture-based integration script at a time.
 
 The Linux lifecycle test exercises secret permissions, reload, probes, admission and graceful shutdown. It runs under `cargo test --workspace --locked`. The `muxalloc` example uses the instrumented system allocator on stable Rust. Measure timing separately with `muxmeasure`, which uses mimalloc on musl like the server.
+
+On an isolated systemd release runner after package installation and fixture generation, `sudo timeout 240 bash tests/systemd.sh` exercises the installed service template with temporary unit names, loopback listeners and private test credentials. It verifies reload, rejection of an invalid edit, recovery after killing the test client, traffic in each state and runtime directory cleanup. The test reloads the system manager and is intended for disposable runners.
+
+### Local package builds
+
+From a clean checkout, build the release for the intended musl target and use Python 3.9+ to assemble the archive. For example, on a Linux x86_64 build host with the Rust target and musl toolchain installed, run
+
+```sh
+arch=x86_64
+target="$arch-unknown-linux-musl"
+CC=musl-gcc RUSTFLAGS="-C linker=musl-gcc" cargo build --locked --release -p wssmux --target "$target"
+python3 scripts/package.py "$arch" "target/$target/release/wssmux" target/dist
+(cd target/dist && sha256sum -c "wssmux-linux-$arch.tar.gz.sha256" && sha256sum -c WSSMux-source.zip.sha256)
+```
+
+The packager checks the ELF architecture and interpreter, records the current Git commit and exports its tracked sources. Always supply the executable just built from that commit. These checks cannot establish the provenance of an arbitrary binary.
