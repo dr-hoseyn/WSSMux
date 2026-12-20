@@ -398,7 +398,7 @@ async fn forward(
 }
 async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Option<Arc<str>>) {
     let mut tasks = JoinSet::new();
-    let pending = Arc::new(Semaphore::new(app.cfg.sessions + 64));
+    let pending = Arc::new(Semaphore::new(app.budget.pending));
     let halt = app.halt.token();
     loop {
         let mut ctx = scope(app.halt.token(), 31536000);
@@ -415,12 +415,23 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
                 Side::Second(v) => v,
             }
         };
-        let Ok(tcp) = socket else {
-            if halt.requested() {
-                break;
+        let tcp = match socket {
+            Ok(tcp) => tcp,
+            Err(_) if halt.requested() => break,
+            Err(e) => {
+                if cfg!(target_os = "linux") && matches!(e.raw_os_error(), Some(23 | 24)) {
+                    let errors = app.metrics.fd_errors.fetch_add(1, Relaxed) + 1;
+                    if errors.is_power_of_two() {
+                        eprintln!(
+                            "{}",
+                            serde_json::json!({"event":"fd_accept_error","count":errors,
+                                "errno":e.raw_os_error(),"hub":target.is_none()})
+                        );
+                    }
+                }
+                sleep(Duration::from_millis(50)).await;
+                continue;
             }
-            sleep(Duration::from_millis(50)).await;
-            continue;
         };
         enum Connection {
             User(relay::Endpoint, Arc<str>),
@@ -434,6 +445,9 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
             None => (pending.clone(), Connection::Carrier(tcp)),
         };
         let Ok(permit) = resource.try_acquire_owned() else {
+            if target.is_some() {
+                app.metrics.rejected_users.fetch_add(1, Relaxed);
+            }
             continue;
         };
         let (cfg, pool) = (app.clone(), pool.clone());

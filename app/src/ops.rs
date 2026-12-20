@@ -15,6 +15,8 @@ pub struct Attempts {
 pub struct Metrics {
     pub routes: Mutex<std::collections::BTreeMap<SocketAddr, Attempts>>,
     pub data_fallbacks: AtomicU64,
+    pub fd_errors: AtomicU64,
+    pub rejected_users: AtomicU64,
     pub sent: AtomicU64,
     pub received: AtomicU64,
     pub preferred: AtomicUsize,
@@ -76,7 +78,10 @@ impl Metrics {
           "unix":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
           "peer":*self.peer.lock().unwrap(),"preferred":app.cfg.hubs[self.preferred.load(Relaxed)],
           "policy":*app.cfg.policy.borrow(),"allocations":allocations,"cpu_ticks":cpu,"rss_kib":rss,"carriers":carriers,"streams":streams,
-          "connections":app.cfg.max-app.users.available_permits(),"sent":self.sent.load(Relaxed),
+          "fd_soft_limit":app.budget.soft,"fd_open":descriptors::open_count(),
+          "configured_limit":app.cfg.max,"effective_limit":app.budget.users,
+          "fd_accept_errors":self.fd_errors.load(Relaxed),"rejected_users":self.rejected_users.load(Relaxed),
+          "connections":app.budget.users-app.users.available_permits(),"sent":self.sent.load(Relaxed),
           "received":self.received.load(Relaxed),"reconnects":self.established.load(Relaxed).saturating_sub(1),
           "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),
           "switches":self.switches.load(Relaxed),"health":*self.health.lock().unwrap()})
@@ -210,7 +215,7 @@ pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<(
         Side::Second(event) => {
             app.users.close();
             let drain = async {
-                while app.users.available_permits() != app.cfg.max {
+                while app.users.available_permits() != app.budget.users {
                     sleep(Duration::from_millis(25)).await;
                 }
             };
