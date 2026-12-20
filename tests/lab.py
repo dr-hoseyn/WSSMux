@@ -96,6 +96,7 @@ class Route:
         self.open = True
         self.delay = 0
         self.links = []
+        self.silent = False
 
     async def accept(self, r, w):
         if not self.open:
@@ -106,6 +107,8 @@ class Route:
             rr, ww = await a.open_connection(HOST, HUB)
             async def pipe(src, dst):
                 while data := await src.read(65536):
+                    if self.silent:
+                        continue
                     if self.delay:
                         await a.sleep(self.delay)
                     dst.write(data)
@@ -223,6 +226,25 @@ async def faults():
                 print("HEALTH_CLIENT_CPU_S",sample(client)[0]-idle_cpu,"ELAPSED",NOW()-idle_start)
             finally:
                 await stop(client)
+            # Stop forwarding bytes without closing TCP. Observe the first
+            # backup dial separately from the verified application echo.
+            if os.getenv("SILENT"):
+                primary.delay = 0
+                spare.open = True
+                client = start("client", False, v4, [v6])
+                try:
+                    await ready("before-silence")
+                    await a.sleep(.5)
+                    began = NOW()
+                    primary.silent = True
+                    await wait_for(lambda: len(spare.links) >= 1)
+                    print("SILENT_FIRST_BACKUP_S",NOW()-began)
+                    await ready("after-silence")
+                    print("SILENT_RECOVERY_S",NOW()-began)
+                    await wait_for(lambda: status()["peer"] == v6)
+                finally:
+                    await stop(client)
+                    primary.silent = False
             primary.cut()
             spare.open = True
             client = start("client", False, v4, [v6])
@@ -342,6 +364,6 @@ async def main():
         if os.getenv("PROFILE"):
             await a.wait_for(allocation_run(), 120)
         else:
-            await a.wait_for(pairs() if BASE else faults(), 3600)
+            await a.wait_for(pairs() if BASE else faults(), 600 + int(os.getenv("SOAK","65")))
 
 a.run(main())

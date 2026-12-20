@@ -1,11 +1,18 @@
 name: Lab
-on: [workflow_dispatch]
+on:
+  workflow_dispatch:
+    inputs:
+      soak:
+        description: Seconds of mixed traffic and one idle connection (1 to 18000)
+        default: "120"
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:
   compare:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 340
     steps:
       - uses: actions/checkout@v4
       - run: sh fixtures/generate.sh
@@ -28,9 +35,12 @@ jobs:
           sparse-checkout: experimental/wssmux
           persist-credentials: false
       - run: cargo build --manifest-path stock/experimental/wssmux/Cargo.toml --release -p wssmux --locked
-      - run: |
+      - env:
+          SOAK: ${{ inputs.soak }}
+        run: |
+          [[ "$SOAK" =~ ^[0-9]{1,5}$ ]] && (( SOAK >= 1 && SOAK <= 18000 )) || exit 2
           ulimit -n 65536
-          LEVELS=1,100,1024,10000 SOAK=120 BASELINE=stock/experimental/wssmux/target/release/wssmux python3 -u tests/lab.py
+          LEVELS=1,100,1024,10000 BASELINE=stock/experimental/wssmux/target/release/wssmux python3 -u tests/lab.py
       - run: cargo build --locked --release -p wssmux --features profile-alloc
       - run: PROFILE=1 python3 -u tests/lab.py
       - if: steps.faults.outcome == 'failure' || steps.loss.outcome == 'failure'
