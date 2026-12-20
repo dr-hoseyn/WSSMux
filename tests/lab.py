@@ -7,7 +7,8 @@ import os
 import secrets
 import statistics
 import subprocess
-import sys
+import socket
+from contextlib import ExitStack
 import time
 from pathlib import Path
 
@@ -16,7 +17,24 @@ BASE = os.getenv("BASELINE")
 ROOT = Path("fixtures/pki")
 NOW = time.monotonic
 HOST = "127.0.0.1"
-HUB, USER, TARGET = 33180, 33181, 33182
+# Avoid collisions with sockets left in TIME_WAIT by the Rust tests.
+# Select a free block below the usual Linux ephemeral range.
+def reserve_range():
+    for _ in range(32):
+        base = 20000 + secrets.randbelow(10000)
+        with ExitStack() as stack:
+            try:
+                for i in range(8):
+                    ipv6 = i == 4
+                    sock = stack.enter_context(socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET))
+                    sock.bind(("::1" if ipv6 else HOST, base + i))
+                return range(base, base + 8)
+            except OSError:
+                continue
+    raise RuntimeError("no free loopback ports for the lab")
+
+
+HUB, USER, TARGET, V4, V6, DEAD, FIRST, SECOND = reserve_range()
 TOKEN = secrets.token_hex(32)
 KEY = ROOT / "token"
 KEY.write_text(TOKEN)
@@ -35,7 +53,7 @@ async def echo(r, w):
         w.close()
 
 
-def start(role, legacy=False, hub="127.0.0.1:33180", backups=(), health=False, workers=2, interval=1):
+def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, workers=2, interval=1):
     cfg = ROOT / (role + ".toml")
     status = ROOT / (role + ".json")
     status.unlink(missing_ok=True)
@@ -171,13 +189,13 @@ async def rejection_tests(client):
 
 async def faults():
     primary, spare = Route(), Route()
-    v4, v6 = "127.0.0.1:33183", "[::1]:33184"
-    async with await a.start_server(primary.accept, HOST, 33183), \
-               await a.start_server(spare.accept, "::1", 33184):
+    v4, v6 = f"{HOST}:{V4}", f"[::1]:{V6}"
+    async with await a.start_server(primary.accept, HOST, V4), \
+               await a.start_server(spare.accept, "::1", V6):
         server = start("server")
         try:
             await a.sleep(.25)
-            client = start("client", False, v4, ["127.0.0.1:33185", v6])
+            client = start("client", False, v4, [f"{HOST}:{DEAD}", v6])
             try:
                 await ready("primary")
                 await wait_for(lambda: len(primary.links) >= 2)

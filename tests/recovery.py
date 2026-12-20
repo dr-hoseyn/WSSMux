@@ -3,8 +3,8 @@ import asyncio as a
 import signal
 import lab
 
-PRIMARY = "127.0.0.1:33186"
-BACKUP = "127.0.0.1:33187"
+PRIMARY = f"{lab.HOST}:{lab.FIRST}"
+BACKUP = f"{lab.HOST}:{lab.SECOND}"
 
 
 class CountingRoute(lab.Route):
@@ -75,6 +75,23 @@ async def verify(primary, backup):
         print("RELIABILITY", dict(refreshed=refreshed, cleared=cleared,
                                   attempts=attempts), flush=True)
         assert refreshed and cleared and 1 <= attempts <= 7
+        # The same client must survive repeated control replacement.
+        await a.sleep(.3)
+        fds = lab.sample(client)[2]
+        for count, (old, new, addr) in enumerate([
+            (primary, backup, BACKUP), (backup, primary, PRIMARY),
+            (primary, backup, BACKUP), (backup, primary, PRIMARY),
+        ], 1):
+            new.open = True
+            old.cut()
+            await lab.wait_for(lambda: lab.status()["peer"] == addr)
+            await lab.ready(f"replacement-{count}")
+            assert lab.status()["reconnects"] == count
+        await lab.wait_for(lambda: not backup.links and len(primary.links) == 2)
+        await a.sleep(.3)
+        end_fds = lab.sample(client)[2]
+        print("CLIENT_FDS", fds, end_fds)
+        assert end_fds <= fds + 1
     finally:
         await lab.stop(client)
 
@@ -82,8 +99,8 @@ async def verify(primary, backup):
 async def main():
     primary, backup = CountingRoute(), CountingRoute()
     async with await a.start_server(lab.echo, lab.HOST, lab.TARGET), \
-               await a.start_server(primary.accept, lab.HOST, 33186), \
-               await a.start_server(backup.accept, lab.HOST, 33187):
+               await a.start_server(primary.accept, lab.HOST, lab.FIRST), \
+               await a.start_server(backup.accept, lab.HOST, lab.SECOND):
         server = lab.start("server", workers=1)
         try:
             await a.sleep(.25)
