@@ -126,7 +126,10 @@ fn snapshot(path: &str, role: &str) -> Result<Option<Value>> {
 }
 
 pub fn check_status_path(path: &str, role: &str) -> Result<()> {
-    snapshot(path, role).map(drop)
+    snapshot(path, role)?;
+    guard_path(path, "lock")?;
+    guard_path(path, "ready")?;
+    Ok(())
 }
 
 fn ready(v: &Value, now: u64) -> Result<()> {
@@ -146,27 +149,59 @@ fn ready(v: &Value, now: u64) -> Result<()> {
     Ok(())
 }
 
-pub fn status(path: &str, role: &str, require_ready: bool) -> Result<Value> {
-    let v = snapshot(path, role)?.ok_or("missing status snapshot")?;
-    if require_ready {
-        let lock = fs::File::open(format!("{path}.lock"))?;
-        match lock.try_lock_shared() {
-            Err(fs::TryLockError::WouldBlock) => {}
-            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
-            Ok(()) => return Err("status file has no active writer".into()),
-        }
-        ready(
-            &v,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_secs(),
-        )?;
+// Keep startup exclusion separate from readiness. During a restart a
+// previous snapshot can be fresh even after a new process claims .lock.
+fn check_live(writer: &fs::File) -> Result<()> {
+    match writer.try_lock_shared() {
+        Err(fs::TryLockError::WouldBlock) => Ok(()),
+        Err(fs::TryLockError::Error(e)) => Err(e.into()),
+        Ok(()) => Err("status file has no live publisher".into()),
     }
+}
+
+pub fn status(path: &str, role: &str, require_ready: bool) -> Result<Value> {
+    let read = || snapshot(path, role)?.ok_or_else(|| "missing status snapshot".into());
+    if !require_ready {
+        return read();
+    }
+    let writer = fs::File::open(guard_path(path, "ready")?)?;
+    check_live(&writer)?;
+    let owner = fs::File::open(guard_path(path, "lock")?)?;
+    check_live(&owner)?;
+    let v = read()?;
+    ready(
+        &v,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs(),
+    )?;
+    check_live(&writer)?;
     Ok(v)
 }
 
+fn guard_path(path: &str, suffix: &str) -> Result<String> {
+    if !path.ends_with(".json") {
+        return Err("status_file must end in .json".into());
+    }
+    let guard = format!("{path}.{suffix}");
+    match fs::symlink_metadata(&guard) {
+        Ok(meta) if !meta.is_file() => return Err("status guard must be a regular file".into()),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    Ok(guard)
+}
+
+fn live_guard(path: &str) -> Result<fs::File> {
+    let writer = open_private(&guard_path(path, "ready")?, false)?;
+    writer
+        .try_lock()
+        .map_err(|e| format!("cannot lock readiness file: {e}"))?;
+    Ok(writer)
+}
+
 fn claim_status(path: &str, role: &str) -> Result<fs::File> {
-    let lock = open_private(&format!("{path}.lock"), false)?;
+    let lock = open_private(&guard_path(path, "lock")?, false)?;
     lock.try_lock()
         .map_err(|e| format!("cannot lock status_file: {e}"))?;
     check_status_path(path, role)?;
@@ -242,9 +277,21 @@ pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<(
         .map(|path| claim_status(path, &app.cfg.role))
         .transpose()?;
     publish(&app, "starting")?;
+    // This future owns the readiness lock. Dropping it stops readiness
+    // before drain, even when the next JSON write fails.
     let monitor = async {
+        let mut live = None;
         loop {
-            if let Err(e) = publish(&app, "running") {
+            let result = publish(&app, "running").and_then(|_| {
+                if live.is_none()
+                    && let Some(path) = &app.cfg.status_file
+                {
+                    live = Some(live_guard(path)?);
+                }
+                Ok(())
+            });
+            if let Err(e) = result {
+                live = None;
                 eprintln!("{}", json!({"event":"status_error","error":e.to_string()}));
             }
             sleep(Duration::from_secs(1)).await;
@@ -324,19 +371,43 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs();
         fs::write(&path,json!({"wssmux":true,"role":"client","state":"running","peer":"127.0.0.1:443","carriers":1,"unix":now}).to_string())?;
+        assert!(status(&path, "client", true).is_err());
+        let live = live_guard(&path)?;
         assert!(status(&path, "client", true).is_ok());
         assert!(status(&path, "server", false).is_err());
+        drop(live);
+        assert!(status(&path, "client", true).is_err());
         drop(lock);
         assert!(status(&path, "client", true).is_err());
         assert!(status(&path, "client", false).is_ok());
+        // The replacement owns the write path, but the only snapshot
+        // still belongs to the previous (crashed) service.
+        let replacement = claim_status(&path, "client")?;
+        assert!(
+            status(&path, "client", true).is_err(),
+            "reused a previous writer's readiness"
+        );
+        assert!(status(&path, "client", false).is_ok());
+        drop(replacement);
         fs::write(&path, r#"{"wssmux":true,"role":"client"}"#)?;
         assert!(claim_status(&path, "client").is_ok());
         assert!(claim_status(&path, "server").is_err());
         fs::write(&path, "{}")?;
         assert!(claim_status(&path, "client").is_err());
-        for name in [tmp, stale, format!("{path}.lock"), path] {
+        for name in [
+            tmp,
+            stale,
+            format!("{path}.lock"),
+            format!("{path}.ready"),
+            path,
+        ] {
             fs::remove_file(name)?;
         }
+        let guard = dir.join("status.json.ready");
+        fs::create_dir(&guard)?;
+        let name = dir.join("status.json");
+        assert!(check_status_path(name.to_str().unwrap(), "client").is_err());
+        fs::remove_dir(guard)?;
         fs::remove_dir(dir)?;
         Ok(())
     }

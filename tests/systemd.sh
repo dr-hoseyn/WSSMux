@@ -129,6 +129,20 @@ for role in client server; do
   test "$(stat -c '%U:%a' "/run/$name-$role/status.json")" = wssmux:600
 done
 before=$(pid)
+# Make one publisher temporarily unable to replace its JSON. Traffic
+# should still flow, while monitoring must fail closed until recovery.
+chmod 0500 "/run/$name-client"
+sleep 2
+if runuser -u wssmux -- "$bin" ready --config "$base/client.toml" >/dev/null; then
+  echo "unexpected readiness during snapshot write failure" >&2
+  exit 1
+fi
+runuser -u wssmux -- "$bin" status --config "$base/client.toml" >/dev/null
+transfer
+chmod 0700 "/run/$name-client"
+ready
+test "$before" = "$(pid)"
+transfer
 sed -i 's/^interval = 5$/interval = 11/' "$base/client.toml"
 systemctl reload "$client"
 for _ in {1..20}; do
