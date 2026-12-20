@@ -83,7 +83,28 @@ python3 tests/lab.py
 
 Use a dedicated Linux runner. Test certificates are short-lived. The optional [Lab workflow](.github/workflows/lab.yml) fetches only a pinned stock Rust workspace for comparison. [Original benchmark notes](BENCHMARKS.md), patches and CSVs are archived evidence. Paths and Go commands in those notes refer to the upstream lab.
 
+### Lossy links
+
+For bursts of independent connections, [client-loss.toml](configs/client-loss.toml)
+keeps four data carriers open. The normal client starts with one and can expand
+on demand. A lost TCP segment can hold up all streams assigned to the same
+carrier. Keeping more ready before a burst lets the server spread new streams
+across separate TCP connections. Existing streams stay on their original carrier.
+This does not remove retransmissions or speed up a single stream by splitting it.
+
+For an existing deployment, preserve the current addresses, credentials and allow
+list. Set only `pool = 4` on the client after verifying `sessions >= 4` on both
+ends. Keep at least four available data sessions on the server. Validate the
+configuration and schedule a client restart because changing the pool interrupts
+streams and cannot be hot reloaded. Check `carriers` in both status reports.
+Readiness requires only one carrier. Wait for all four before benchmarking.
+The installer leaves this sample in the archive and keeps the normal default.
+Extra carriers cost sockets, memory, handshakes and heartbeat traffic. Compare
+tail latency under your traffic and restore the old pool if it regresses.
+
 ### Additional validation
+
+The [two-guest outage test](docs/TWO-GUESTS.md) runs separate Linux guests over a delayed, isolated Ethernet link. It checks both endpoints lose and recover readiness and verifies fresh transfers after a complete interruption.
 
 After generating fixtures and building the release executable, run `python3 -B tests/soak.py --connections 128 --seconds 180 --samples soak.csv` on an isolated loopback host. Each round verifies an 8 KiB echo per persistent stream and a 32 KiB transfer on a new stream. The test checks both endpoints for released streams and connections, rejection counters and reconnects. The optional CSV records counters at warmup, about every five seconds and after connections drain. Linux procfs provides resident memory, cumulative CPU seconds, file descriptors and thread counts. Unavailable resource fields are blank. Use a new filename for each run. Its byte count excludes warmup and counts each echoed payload once. Run only one fixture-based integration script at a time.
 

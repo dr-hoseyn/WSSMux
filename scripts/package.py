@@ -74,7 +74,8 @@ def package(arch, binary, dest):
     files = {"wssmux": binary, "REVISION": (commit + "\n").encode()}
     with zipfile.ZipFile(io.BytesIO(source)) as repo:
         for name in ("LICENSE", "README.md", "scripts/install.sh", "scripts/wssmux@.service",
-                     "configs/server.toml", "configs/client.toml", "docs/cargo-audit.json"):
+                     "configs/server.toml", "configs/client.toml", "configs/client-loss.toml",
+                     "docs/cargo-audit.json"):
             files[name] = repo.read("WSSMux/" + name)
         for name in sorted(repo.namelist()):
             if name.startswith("WSSMux/docs/") and name.endswith(".md"):
