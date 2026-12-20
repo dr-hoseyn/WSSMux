@@ -420,7 +420,10 @@ async fn forward(
     let work = relay::bridge(endpoint, &stream, stop.clone(), app, None, extra);
     if let Some((other, _)) = &side {
         // A read on one carrier cannot detect loss of the idle partner.
-        let lost = either(assignment.link.session.closed(), other.link.session.closed());
+        let lost = either(
+            assignment.link.session.closed(),
+            other.link.session.closed(),
+        );
         match stop.until(either(work, lost)).await? {
             Side::First(result) => result?,
             Side::Second(_) => return Err("stripe carrier lost".into()),

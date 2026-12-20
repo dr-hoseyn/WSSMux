@@ -20,9 +20,15 @@ def analyze(folder, output):
         times = {"before": [], "after": []}
         delay, blocks, rounds = (80, 2, 3) if loss else (10, 64, 4)
         suffix = f"-{users}" if extended else ""
-        for trial in range(81, 93):
+        directory = folder / f"trials-{loss}{suffix}"
+        ids = sorted(int(p.stem.split("-")[1]) for p in directory.glob("before-*.log"))
+        assert len(ids) == 12 and ids == list(range(ids[0], ids[0] + 12))
+        if loss == 0:
+            initial = ids
+        assert ids == initial
+        for trial in ids:
             for variant, elapsed in times.items():
-                path = folder / f"trials-{loss}{suffix}" / f"{variant}-{trial}.log"
+                path = directory / f"{variant}-{trial}.log"
                 text = path.read_text()
                 assert f"/{variant} delay {delay} loss {loss} " in text
                 assert "Traceback" not in text and "panicked" not in text
@@ -30,6 +36,8 @@ def analyze(folder, output):
                 carriers = re.findall(r"^carriers (\d+)", text, re.M)
                 drops = int(re.findall(r"dropped (\d+)", text)[-1])
                 seed = re.search(r"^qdisc netem .*? seed (\d+)", text, re.M)
+                if extended:
+                    assert seed and int(seed.group(1)) == trial
                 assert len(batches) - 1 == len(carriers) == rounds
                 for i, batch in enumerate(batches):
                     assert len(batch["latency_ms"]) == batch["users"] == users

@@ -36,7 +36,9 @@ run() {
     fi
     echo "$name complete"
 }
-for i in {81..92}; do
+first=${FIRST_SEED:-81}
+[[ $first =~ ^[1-9][0-9]{0,7}$ ]] || exit 2
+for ((i=first; i<first+12; i++)); do
     order="before after"
     if ((i%2 == 0)); then order="after before"; fi
     for tag in $order; do

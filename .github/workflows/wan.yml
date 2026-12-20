@@ -6,6 +6,10 @@ on:
         description: Full baseline commit SHA
         required: true
         type: string
+      first_seed:
+        description: First of twelve consecutive netem seeds
+        type: string
+        default: "81"
       stripe:
         description: Compare striping with equal warm pools, including four users under loss
         type: boolean
@@ -75,7 +79,9 @@ jobs:
         with:
           name: wan-pair
           path: pair
-      - run: |
+      - env:
+          FIRST_SEED: ${{ inputs.first_seed }}
+        run: |
           chmod +x pair/*
           sh fixtures/generate.sh
           STRIPE_TEST=${{ inputs.stripe }} bash tests/paired.sh ${{ matrix.loss }} ${{ matrix.users }}
