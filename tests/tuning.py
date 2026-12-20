@@ -54,7 +54,7 @@ async def exercise():
                 assert server["agreed_sessions"] == 1 and server["agreed_limit"] == 8
                 await asyncio.gather(*(connect() for _ in range(8)))
                 try:
-                    await lab.transfer(1)
+                    await connect()
                 except (ConnectionError, EOFError):
                     pass
                 else:
