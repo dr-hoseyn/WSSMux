@@ -315,8 +315,33 @@ async def pairs():
             await stop(server)
 
 
+async def allocation_run():
+    server = start("server")
+    try:
+        await a.sleep(.25)
+        client = start("client")
+        try:
+            await ready("allocations")
+            await a.sleep(1.2)
+            def allocated():
+                return sum(json.loads((ROOT/(role+".json")).read_text())["allocations"]
+                           for role in ["client", "server"])
+            before = allocated()
+            for _ in range(10):
+                await a.gather(*(transfer(16384) for _ in range(100)))
+            await a.sleep(1.2)
+            print("ALLOCATIONS_1000",allocated()-before)
+        finally:
+            await stop(client)
+    finally:
+        await stop(server)
+
+
 async def main():
     async with await a.start_server(echo,HOST,TARGET):
-        await a.wait_for(pairs() if BASE else faults(), 3600)
+        if os.getenv("PROFILE"):
+            await a.wait_for(allocation_run(), 120)
+        else:
+            await a.wait_for(pairs() if BASE else faults(), 3600)
 
 a.run(main())

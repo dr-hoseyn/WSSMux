@@ -249,7 +249,7 @@ pub async fn prelude(
     target: &str,
     with_proxy: bool,
     compact: bool,
-) -> Result<()> {
+) -> Result<usize> {
     let len = u16::try_from(target.len())?;
     let capacity = 2 + target.len() + if with_proxy { 52 } else { 0 };
     let mut bytes = Vec::with_capacity(if compact { capacity.max(512) } else { capacity });
@@ -261,6 +261,7 @@ pub async fn prelude(
     // A compact PSH fits beside SYN in the existing short-frame batch.
     // Never wait on a server-first protocol or read before committing to
     // this carrier. The peer consumes the exact target length before relay.
+    let header = bytes.len();
     if compact && bytes.len() < 512 {
         let start = bytes.len();
         bytes.resize(512, 0);
@@ -272,7 +273,7 @@ pub async fn prelude(
         bytes.truncate(start + n);
     }
     st.write_relay(&bytes).await?;
-    Ok(())
+    Ok(bytes.len() - header)
 }
 // A full 2 KiB read qualifies for 8 KiB. Only a full 8 KiB read
 // competes for the bulk tier. Grants are per direction and never block.
@@ -296,7 +297,7 @@ impl Grants {
         }
     }
 
-    #[cfg(any(test, feature = "diagnostics"))]
+    #[cfg(test)]
     pub(super) fn used(&self) -> [usize; 3] {
         [
             LARGE - self.large.available_permits(),

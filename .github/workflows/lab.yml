@@ -17,6 +17,9 @@ jobs:
       - run: python3 -u tests/lab.py
         id: faults
         continue-on-error: true
+      - run: bash tests/netem.sh
+        id: loss
+        continue-on-error: true
       - uses: actions/checkout@v4
         with:
           repository: dr-hoseyn/BackPack
@@ -28,5 +31,7 @@ jobs:
       - run: |
           ulimit -n 65536
           LEVELS=1,100,1024,10000 SOAK=120 BASELINE=stock/experimental/wssmux/target/release/wssmux python3 -u tests/lab.py
-      - if: steps.faults.outcome == 'failure'
+      - run: cargo build --locked --release -p wssmux --features profile-alloc
+      - run: PROFILE=1 python3 -u tests/lab.py
+      - if: steps.faults.outcome == 'failure' || steps.loss.outcome == 'failure'
         run: exit 1

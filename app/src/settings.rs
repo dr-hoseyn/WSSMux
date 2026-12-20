@@ -131,6 +131,9 @@ fn valid_target(t: &str) -> bool {
         && t.len() <= 65535
         && t.split('|').count() <= 32
         && t.split('|').all(|addr| {
+            if let Ok(port) = addr.parse::<u16>() {
+                return port > 0;
+            }
             if let Ok(a) = addr.parse::<SocketAddr>() {
                 return a.port() != 0;
             }
@@ -391,6 +394,7 @@ mod tests {
     fn reject_invalid_inputs() {
         assert_eq!(parse_pin(&"aa".repeat(32)).unwrap(), [170; 32]);
         assert!(parse_pin(&"zz".repeat(32)).is_err());
+        assert!(valid_target("8080"));
         assert!(!valid_target("example.org:0"));
         assert!(!valid_target("udp://127.0.0.1:53"));
         assert!(!valid_target("localhost:80|"));

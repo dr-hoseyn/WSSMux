@@ -41,6 +41,10 @@ impl Metrics {
             .iter()
             .filter_map(Weak::upgrade)
             .collect();
+        #[cfg(all(feature = "profile-alloc", not(target_env = "musl")))]
+        let allocations = Some(COUNTS.stats().allocations);
+        #[cfg(not(all(feature = "profile-alloc", not(target_env = "musl"))))]
+        let allocations: Option<usize> = None;
         let mut streams = 0;
         let mut carriers = 0;
         for session in sessions {
@@ -71,7 +75,7 @@ impl Metrics {
         json!({"wssmux":true,"state":state,"pid":std::process::id(),"role":app.cfg.role,
           "unix":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
           "peer":*self.peer.lock().unwrap(),"preferred":app.cfg.hubs[self.preferred.load(Relaxed)],
-          "policy":*app.cfg.policy.lock().unwrap(),"cpu_ticks":cpu,"rss_kib":rss,"carriers":carriers,"streams":streams,
+          "policy":*app.cfg.policy.lock().unwrap(),"allocations":allocations,"cpu_ticks":cpu,"rss_kib":rss,"carriers":carriers,"streams":streams,
           "connections":app.cfg.max-app.users.available_permits(),"sent":self.sent.load(Relaxed),
           "received":self.received.load(Relaxed),"reconnects":self.established.load(Relaxed).saturating_sub(1),
           "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),

@@ -343,7 +343,11 @@ async fn forward(
                     continue;
                 }
                 // Never replay an uncertain target or user bytes.
-                relay::prelude(&st, &mut endpoint.tcp, target, app.cfg.proxy, compact).await?;
+                let early =
+                    relay::prelude(&st, &mut endpoint.tcp, target, app.cfg.proxy, compact).await?;
+                if early != 0 {
+                    app.metrics.sent.fetch_add(early as u64, Relaxed);
+                }
                 return Result::Ok((a, st));
             }
             drop(a);

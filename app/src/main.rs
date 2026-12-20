@@ -27,6 +27,9 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 #[cfg(all(target_os = "linux", target_env = "musl"))]
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+#[cfg(all(feature = "profile-alloc", not(target_env = "musl")))]
+#[global_allocator]
+static COUNTS: &stats_alloc::StatsAlloc<std::alloc::System> = &stats_alloc::INSTRUMENTED_SYSTEM;
 enum Side<A, B> {
     First(A),
     Second(B),
@@ -147,7 +150,7 @@ fn main() -> Result<()> {
         grants: relay::Grants::new(),
         backends: relay::Backends::default(),
         #[cfg(feature = "diagnostics")]
-        trace: false,
+        trace: std::env::var("WSSMUX_TRACE").as_deref() == Ok("1"),
         users: Arc::new(Semaphore::new(cfg.max)),
         cfg,
         halt: owner(),
