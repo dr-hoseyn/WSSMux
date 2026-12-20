@@ -56,3 +56,25 @@ rounds of 512 KiB responses. Each sample covers local connect through verified
 payload receipt. EOF is checked separately. Compare the printed netem drop
 counts too. Loss settings are targets and a fixed seed does not guarantee
 the same TCP timing or drops across runs.
+
+## One user on a warm carrier
+
+[Release build comparison](https://github.com/dr-hoseyn/WSSMux/actions/runs/50660152700)
+of d4731c8 and 99b7e1d on one Linux x86-64 VPS with independent network
+namespaces, 160 ms simulated RTT, CUBIC and smux v2 on both ends. Each cell
+pools three runs of seven responses with one carrier, seed 42. The baseline
+series began first. Runs for different conditions overlapped on a shared
+host. [Raw timings and qdisc counters](../results/wan-single.txt) include
+warm-up and control traffic in the drop counts only.
+
+| Target loss per direction | Median before (ms) | Median after (ms) | Total drops before / after |
+|---|---:|---:|---:|
+| 0% | 330.6 | 174.1 | 0 / 0 |
+| 0.1% | 332.7 | 174.3 | 6 / 6 |
+| 1% | 694.4 | 535.8 | 70 / 61 |
+
+The light-loss results are consistent with saving one credit round trip.
+At 1% the individual run medians ranged from 332 to 2091 ms before and
+176 to 1769 ms after. The first run regressed. Actual drop counts differed,
+so the change at 1% cannot be attributed to early credit alone. These
+measurements do not predict sustained throughput or an international route.

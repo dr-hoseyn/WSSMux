@@ -1,0 +1,54 @@
+RTT 160ms loss 0.1%
+../after ms [174.9, 177.2, 173.6, 174.2, 698.3, 172.8, 174.6] median 174.6
+ Sent 6107994 bytes 4838 pkt (dropped 2, overlimits 0 requeues 0)
+RTT 160ms loss 0.1%
+../after ms [174.1, 173.9, 176.9, 172.6, 171.9, 174.3, 174.8] median 174.1
+ Sent 6155670 bytes 5573 pkt (dropped 2, overlimits 0 requeues 0)
+RTT 160ms loss 0.1%
+../after ms [174.4, 171.6, 173.8, 174.8, 174.7, 175.7, 173.2] median 174.4
+ Sent 6165904 bytes 5695 pkt (dropped 2, overlimits 0 requeues 0)
+RTT 160ms loss 0%
+../after ms [177.4, 173.9, 171.5, 174.9, 177.6, 177.3, 174.4] median 174.9
+ Sent 6158011 bytes 5650 pkt (dropped 0, overlimits 0 requeues 0)
+RTT 160ms loss 0%
+../after ms [177.3, 172.2, 175.7, 174.7, 175.8, 173.8, 173.7] median 174.7
+ Sent 6129832 bytes 5225 pkt (dropped 0, overlimits 0 requeues 0)
+RTT 160ms loss 0%
+../after ms [177.0, 173.1, 174.1, 172.1, 171.8, 173.9, 173.5] median 173.5
+ Sent 6141030 bytes 5310 pkt (dropped 0, overlimits 0 requeues 0)
+RTT 160ms loss 1%
+../after ms [329.3, 1038.7, 974.4, 1769.2, 1930.3, 2090.1, 2410.3] median 1769.2
+ Sent 6090739 bytes 4606 pkt (dropped 21, overlimits 0 requeues 0)
+RTT 160ms loss 1%
+../after ms [177.9, 177.5, 177.6, 697.1, 175.3, 538.0, 691.0] median 177.9
+ Sent 6139844 bytes 5322 pkt (dropped 21, overlimits 0 requeues 0)
+RTT 160ms loss 1%
+../after ms [176.0, 172.7, 171.2, 376.8, 172.9, 696.0, 535.8] median 176.0
+ Sent 6132639 bytes 5189 pkt (dropped 19, overlimits 0 requeues 0)
+RTT 160ms loss 0.1%
+../before ms [332.8, 335.2, 333.4, 332.6, 331.6, 334.4, 331.8] median 332.8
+ Sent 6155712 bytes 5602 pkt (dropped 2, overlimits 0 requeues 0)
+RTT 160ms loss 0.1%
+../before ms [333.0, 331.3, 335.0, 330.5, 332.7, 329.8, 331.6] median 331.6
+ Sent 6129281 bytes 5180 pkt (dropped 2, overlimits 0 requeues 0)
+RTT 160ms loss 0.1%
+../before ms [336.7, 331.3, 330.8, 331.4, 333.0, 337.8, 533.7] median 333.0
+ Sent 6102606 bytes 4767 pkt (dropped 2, overlimits 0 requeues 0)
+RTT 160ms loss 0%
+../before ms [330.6, 330.9, 330.4, 330.0, 329.8, 331.6, 332.4] median 330.6
+ Sent 6117267 bytes 5003 pkt (dropped 0, overlimits 0 requeues 0)
+RTT 160ms loss 0%
+../before ms [331.2, 330.5, 332.1, 334.7, 329.1, 330.3, 331.3] median 331.2
+ Sent 6085663 bytes 4544 pkt (dropped 0, overlimits 0 requeues 0)
+RTT 160ms loss 0%
+../before ms [332.2, 329.2, 329.3, 330.7, 330.6, 328.6, 329.1] median 329.3
+ Sent 6143638 bytes 5293 pkt (dropped 0, overlimits 0 requeues 0)
+RTT 160ms loss 1%
+../before ms [331.6, 330.8, 1014.1, 854.0, 327.3, 330.3, 531.4] median 331.6
+ Sent 6152934 bytes 5467 pkt (dropped 21, overlimits 0 requeues 0)
+RTT 160ms loss 1%
+../before ms [331.7, 532.6, 328.4, 694.0, 694.4, 694.5, 1012.0] median 694.0
+ Sent 6139873 bytes 5292 pkt (dropped 23, overlimits 0 requeues 0)
+RTT 160ms loss 1%
+../before ms [578.4, 1087.0, 4012.0, 3459.1, 3052.0, 2091.0, 1854.6] median 2091.0
+ Sent 6214225 bytes 5441 pkt (dropped 26, overlimits 0 requeues 0)
