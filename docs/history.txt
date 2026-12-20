@@ -1,0 +1,25 @@
+11284b710bb77402b2010e93ad8bd4cfa8ad385d Preserve IPv4 wildcard reachability and additive WSSMux CA trust
+37e674f40cc4d725176aac52ceeb717936e0a7bb WSSMux: prefer permitted Linux BBR on negotiated Rust data sockets
+4ec4071407799bd32d45ee4c4981ba725007e24c WSSMux: batch Rust stream setup and spread concurrent traffic on lossy links
+9abf2f03e90b155be4ed72de2bc8454464ef85ac WSSMux: request a spare Rust carrier on missed data heartbeats
+4984395e0d38ca84dbc3802f403276d7ab13d332 Signal truncated Rust WSSMux streams and reset rejected TCP users
+7899d9a0bc478ef96bb657f62c7dbdeee1113610 Spread simultaneous Rust backend retries within the existing dial budget
+9fe30107d1cae0068d349537bef4142fe2a1d207 Stagger IPv4 and IPv6 TCP dials for dual-stack Rust backends
+f4be0c3dc06bfe5e6587cde4a696e46a1f02327a Reserve TCP dial time for fallback targets and learn from concurrent successes
+67af4509c1c30eee8b74c1d60983807af441967f Steer new Rust WSS streams away from silent and backpressured carriers
+404bc3c572b322b52bc9aa7fdca6a174b92c7fa5 Negotiate independent liveness checks on managed Rust WSS data carriers
+1e2614be803070091d3471dbe9d7bbd43cfdd480 Exercise interleaved WebSocket ping inside maximum-size Rust smux payload
+7621817f103b02a400bd95419ec44bdfb185b127 Release unused smux buffer pools after a full idle ping interval
+3020abf3e3425a3859a711515e9c9c53936dcbd2 Allocate Rust WSSMux staging buffers only when a frame needs them
+ee3c0bf41891a77614f592e084ff3d75b49e6d4d Reset incomplete supervised TCP replies on WSSMux interruption and preserve clean EOF
+4198dd33a39cc7e4920d8cfebe7ceba741a2c221 Assert live WSSMux peer snapshots across data carrier retirement
+a89f9556ac7c7f6bbe72b69b427e486784ab924f Mask client WebSocket payloads as they are copied and skip redundant smux lookups on read
+b8a83976e520847f1de0d4c6ccf46c0fe9f7715c Report authenticated Rust WSSMux control peers to engine status and clear on disconnect
+bfc1768bbd8190aee130025e7da6a3eae2649025 Coalesce WSSMux capacity requests and remove per-I/O year-long timers
+d856af8c7307c25808b4235f6df688dd15bc3edf Retire surplus idle WSSMux carriers without dropping quiet users
+c7322364a0f12ad3ed6f7b26796ede05d00de323 Negotiate 3s WSSMux heartbeats and release embedded worker pages after launch
+36407eba0796173d7b849b12bf63355a6c66cbdb Treat established WSSMux peer disconnects as reconnects while surfacing setup failures
+ea0b2dc0f8806c55ab0ac07b469b272b6aaecd76 Fix WSSMux worker fallback, control errors and backend rotation
+270ae82fc0f959f734109638f4a418037277ede9 feat(wssmux): default Linux reverse TCP tunnels to the embedded Rust engine
+dcccffd24d2231d00405584a610b4a5afcea4d04 test(wssmux): package paired Linux workloads and loopback measurements
+6a020da210e0c06c4d46834a24f229027b8efe8b feat(wssmux): add standalone Rust reverse TCP service and compatibility tests
