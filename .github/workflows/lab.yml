@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 340
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: sh fixtures/generate.sh
       - run: cargo build --locked --release -p wssmux
       - uses: actions/upload-artifact@v4
@@ -27,7 +27,7 @@ jobs:
       - run: bash tests/netem.sh
         id: loss
         continue-on-error: true
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: dr-hoseyn/BackPack
           ref: 76fa9611fe4fedd8b5ce4f5575cb9008f9440ba9
