@@ -1,6 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 loss=$1
+count=$2
+mode=${STRIPE_TEST:-false}
 mkdir trials
 tc -V
 pids=()
@@ -12,9 +14,12 @@ run() {
     cp -r fixtures/pki "trials/$name/fixtures/"
     (
         cd "trials/$name" || exit 1
-        local stripe=0
-        if [[ $tag == after ]]; then stripe=1; fi
-        sudo WSSMUX_STRIPE="$stripe" WSSMUX_POOL="$((users * 2))" bash tests/speed.sh "../../pair/$tag" "$delay" "$loss" "$i" \
+        local stripe=0 pool=1
+        if [[ $mode == true ]]; then
+            pool=$((users * 2))
+            if [[ $tag == after ]]; then stripe=1; fi
+        fi
+        sudo WSSMUX_STRIPE="$stripe" WSSMUX_POOL="$pool" bash tests/speed.sh "../../pair/$tag" "$delay" "$loss" "$i" \
             "$users" "$blocks" "$rounds"
     ) > "trials/$name.log" 2>&1 || {
         tail "trials/$name.log"
@@ -35,9 +40,9 @@ for i in {81..92}; do
     if ((i%2 == 0)); then order="after before"; fi
     for tag in $order; do
         if ((loss == 0)); then
-            run "$tag" "$i" 10 4 64 4
+            run "$tag" "$i" 10 "$count" 64 4
         else
-            run "$tag" "$i" 80 1 2 3 &
+            run "$tag" "$i" 80 "$count" 2 3 &
             pids+=("$!")
         fi
     done

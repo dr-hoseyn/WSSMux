@@ -12,12 +12,17 @@ def analyze(folder, output):
     writer = csv.writer(output, lineterminator="\n")
     writer.writerow(["rtt_ms", "loss_pct", "users", "trial", "variant", "batch",
                      "MiB_each", "seconds", "Mbps", "carriers", "trial_drops", "netem_seed"])
-    for loss in (0, 3, 5):
+    extended = (folder / "trials-0-4").is_dir()
+    cases = [(0, 4), (3, 1), (5, 1)]
+    if extended:
+        cases += [(3, 4), (5, 4)]
+    for loss, users in cases:
         times = {"before": [], "after": []}
-        users, delay, blocks, rounds = (1, 80, 2, 3) if loss else (4, 10, 64, 4)
+        delay, blocks, rounds = (80, 2, 3) if loss else (10, 64, 4)
+        suffix = f"-{users}" if extended else ""
         for trial in range(81, 93):
             for variant, elapsed in times.items():
-                path = folder / f"trials-{loss}" / f"{variant}-{trial}.log"
+                path = folder / f"trials-{loss}{suffix}" / f"{variant}-{trial}.log"
                 text = path.read_text()
                 assert f"/{variant} delay {delay} loss {loss} " in text
                 assert "Traceback" not in text and "panicked" not in text
@@ -43,7 +48,7 @@ def analyze(folder, output):
 
         trials = range(len(before))
         samples = sorted(delta(rng.choices(trials, k=len(before))) for _ in range(10000))
-        print(loss, bits / sum(before) / 1e6, bits / sum(after) / 1e6,
+        print(loss, users, bits / sum(before) / 1e6, bits / sum(after) / 1e6,
               delta(trials), samples[250], samples[9749])
 
 

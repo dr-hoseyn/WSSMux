@@ -45,6 +45,14 @@ async def main(binary, users, blocks, rounds):
                 for _ in range(rounds):
                     print("carriers", json.loads(status.read_text())["carriers"], flush=True)
                     await batch(users, blocks)
+                if os.getenv("WSSMUX_STRIPE") == "1":
+                    for _ in range(50):
+                        stripes = json.loads(status.read_text())["striped"]
+                        if stripes >= users * (rounds + 1):
+                            break
+                        await a.sleep(.1)
+                    print("paired", stripes, flush=True)
+                    assert stripes > 0
             finally:
                 await lab.stop(client)
         finally:
