@@ -36,16 +36,19 @@ async def download(count):
         writer.close()
 
 
-async def trial(binary):
+async def trial(binary, pool, users):
     lab.BIN = binary
-    server = lab.start("server", hub=HUB, version="2")
+    server = lab.start("server", hub=HUB, version="2", sessions=pool)
     try:
         await a.sleep(.2)
-        client = lab.start("client", hub=HUB, version="2")
+        client = lab.start("client", hub=HUB, version="2", sessions=pool, pool=pool)
         try:
             await a.sleep(2)
-            await a.wait_for(download(4), 90)
-            samples = [await a.wait_for(download(1), 30) for _ in range(7)]
+            await a.wait_for(a.gather(*(download(4) for _ in range(pool))), 90)
+            samples = []
+            for _ in range(7):
+                batch = a.gather(*(download(1) for _ in range(users)))
+                samples.extend(await a.wait_for(batch, 90))
             print(binary, "ms", samples, "median", statistics.median(samples), flush=True)
         finally:
             await lab.stop(client)
@@ -55,7 +58,7 @@ async def trial(binary):
 
 async def main():
     async with await a.start_server(serve, lab.HOST, lab.TARGET):
-        await trial(sys.argv[1])
+        await trial(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]))
 
 
 if __name__ == "__main__":

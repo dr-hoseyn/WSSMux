@@ -1,9 +1,11 @@
 name: WAN builds
 on:
-  push:
-    branches: ['codex/long-haul']
-    paths: ['smux/src/**', 'protocol/src/**']
   workflow_dispatch:
+    inputs:
+      baseline:
+        description: Full baseline commit SHA
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:
@@ -15,10 +17,12 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - run: |
-          base=$(git merge-base HEAD origin/main)
-          echo "Baseline $base"
-          git worktree add --detach ../baseline "$base"
+      - env:
+          BASE: ${{ inputs.baseline }}
+        run: |
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          git merge-base --is-ancestor "$BASE" HEAD
+          git worktree add --detach ../baseline "$BASE"
           cargo build --manifest-path ../baseline/Cargo.toml --release --locked -p wssmux
           mkdir pair
           cp ../baseline/target/release/wssmux pair/before
