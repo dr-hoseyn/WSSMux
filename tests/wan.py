@@ -44,11 +44,12 @@ async def trial(binary, pool, users):
         client = lab.start("client", hub=HUB, version="2", sessions=pool, pool=pool)
         try:
             await a.sleep(2)
-            await a.wait_for(a.gather(*(download(4) for _ in range(pool))), 90)
+            await a.wait_for(a.gather(*(download(4) for _ in range(pool))), 240)
             samples = []
-            for _ in range(7):
+            for i in range(7):
                 batch = a.gather(*(download(1) for _ in range(users)))
-                samples.extend(await a.wait_for(batch, 90))
+                samples.extend(await a.wait_for(batch, 240))
+                print("round", i + 1, samples[-users:], flush=True)
             print(binary, "ms", samples, "median", statistics.median(samples), flush=True)
         finally:
             await lab.stop(client)

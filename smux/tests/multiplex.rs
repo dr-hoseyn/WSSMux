@@ -615,42 +615,59 @@ fn managed_response_can_cross_initial_window_before_first_read() {
     })
 }
 
+async fn check_first_batch(shared: bool) {
+    let mut cfg = config();
+    cfg.policy = Policy::Short;
+    let (a, b) = negotiated_links(cfg, true, true).await;
+    let mut peer = a.framed().unwrap();
+    let session = Session::start(b, Role::Server, cfg).unwrap();
+    assert!(session.supports_hints());
+    let stream = session.open_for_write().unwrap();
+    // Register competitors after the first reservation, before dispatch.
+    let mut others = Vec::new();
+    if shared {
+        for _ in 0..3 {
+            others.push(session.open_for_write().unwrap());
+        }
+    }
+    let first = [42; 512];
+    stream.write_relay(&first).await.unwrap();
+    let mut expected = Vec::new();
+    for header in [[2, 0, 0, 0], [2, 4, 8, 0], [2, 2, 0, 2]] {
+        if shared && header[1] == 4 {
+            continue;
+        }
+        expected.extend_from_slice(&header);
+        expected.extend_from_slice(&stream.id().to_le_bytes());
+        if header[1] == 4 {
+            expected.extend_from_slice(&0u32.to_le_bytes());
+            expected.extend_from_slice(&(2u32 << 20).to_le_bytes());
+        }
+    }
+    expected.extend_from_slice(&first);
+    let mut received = Vec::new();
+    let g = Supervisor::new(runtime_config());
+    let mut t = scope(&g, 3000);
+    let mut buf = [0; 1024];
+    loop {
+        let chunk = peer.next(&mut buf, &mut t).await.unwrap();
+        received.extend_from_slice(&buf[..chunk.len]);
+        if chunk.message_end {
+            break;
+        }
+    }
+    assert_eq!(received, expected);
+    session.shutdown().await.unwrap()
+}
+
 #[test]
 fn short_first_write_shares_a_message_with_syn() {
-    run(async {
-        let mut cfg = config();
-        cfg.policy = Policy::Short;
-        let (a, b) = negotiated_links(cfg, true, true).await;
-        let mut peer = a.framed().unwrap();
-        let session = Session::start(b, Role::Server, cfg).unwrap();
-        assert!(session.supports_hints());
-        let stream = session.open_for_write().unwrap();
-        let first = [42; 512];
-        stream.write_relay(&first).await.unwrap();
-        let mut expected = Vec::new();
-        for header in [[2, 0, 0, 0], [2, 4, 8, 0], [2, 2, 0, 2]] {
-            expected.extend_from_slice(&header);
-            expected.extend_from_slice(&stream.id().to_le_bytes());
-            if header[1] == 4 {
-                expected.extend_from_slice(&0u32.to_le_bytes());
-                expected.extend_from_slice(&(2u32 << 20).to_le_bytes());
-            }
-        }
-        expected.extend_from_slice(&first);
-        let mut received = Vec::new();
-        let g = Supervisor::new(runtime_config());
-        let mut t = scope(&g, 3000);
-        let mut buf = [0; 1024];
-        loop {
-            let chunk = peer.next(&mut buf, &mut t).await.unwrap();
-            received.extend_from_slice(&buf[..chunk.len]);
-            if chunk.message_end {
-                break;
-            }
-        }
-        assert_eq!(received, expected);
-        session.shutdown().await.unwrap()
-    })
+    run(check_first_batch(false))
+}
+
+#[test]
+fn shared_carrier_skips_early_credit_even_for_first_reservation() {
+    run(check_first_batch(true))
 }
 
 #[test]

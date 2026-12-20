@@ -19,8 +19,11 @@ UPDATE immediately after SYN, before the target. For a fast backend this can
 remove one credit round trip from a response larger than 256 KiB. It neither
 acknowledges unread bytes nor changes the protocol's implicit starting window.
 The grant is limited to 2 MiB and the ordinary receive ceiling. The opener
-skips it above four live slots per carrier or below half the receive budget
-free. The shared receive bucket still gates actual buffering. The first
+checks the live stream count when the writer takes SYN. It skips early
+credit if another stream has registered or less than half the receive budget
+is free. This preserves the ordinary 256 KiB starting window for shared
+opens. An UPDATE already sent while alone remains valid if a second user
+arrives later. No stream waits for other users to arrive. The shared receive bucket still gates actual buffering. The first
 read-based update can grow the window normally. More data may arrive before
 a slow consumer reads it. TCP congestion control, retransmissions and backend
 delays can dominate the result.
@@ -40,8 +43,12 @@ for bin in /path/to/before /path/to/after; do
   for loss in 0 0.1 1; do
     sudo bash tests/wan.sh "$bin" "$loss" 1 1 42
   done
-  for pool in 1 4; do
-    sudo bash tests/wan.sh "$bin" 1 "$pool" 4 43
+  for loss in 1 3 5; do
+    for pool in 1 4; do
+      for seed in 43 44 45; do
+        sudo bash tests/wan.sh "$bin" "$loss" "$pool" 4 "$seed"
+      done
+    done
   done
 done
 ```
@@ -57,7 +64,7 @@ payload receipt. EOF is checked separately. Compare the printed netem drop
 counts too. Loss settings are targets and a fixed seed does not guarantee
 the same TCP timing or drops across runs.
 
-## One user on a warm carrier
+## Original single-user measurements before the contention fix
 
 [Release build comparison](https://github.com/dr-hoseyn/WSSMux/actions/runs/50660152700)
 of d4731c8 and 99b7e1d on one Linux x86-64 VPS with independent network
