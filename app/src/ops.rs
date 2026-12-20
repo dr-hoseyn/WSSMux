@@ -15,6 +15,10 @@ pub struct Attempts {
 pub struct Metrics {
     pub routes: Mutex<std::collections::BTreeMap<SocketAddr, Attempts>>,
     pub data_fallbacks: AtomicU64,
+    pub backend_connected: AtomicU64,
+    pub backend_failed: AtomicU64,
+    pub target_denied: AtomicU64,
+    pub user_rejected: AtomicU64,
     pub sent: AtomicU64,
     pub received: AtomicU64,
     pub preferred: AtomicUsize,
@@ -76,6 +80,10 @@ impl Metrics {
           "unix":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
           "peer":*self.peer.lock().unwrap(),"preferred":app.cfg.hubs[self.preferred.load(Relaxed)],
           "policy":*app.cfg.policy.borrow(),"allocations":allocations,"cpu_ticks":cpu,"rss_kib":rss,"carriers":carriers,"streams":streams,
+          "backend_connected":self.backend_connected.load(Relaxed),
+          "backend_failed":self.backend_failed.load(Relaxed),
+          "target_denied":self.target_denied.load(Relaxed),
+          "user_rejected":self.user_rejected.load(Relaxed),
           "connections":app.cfg.max-app.users.available_permits(),"sent":self.sent.load(Relaxed),
           "received":self.received.load(Relaxed),"reconnects":self.established.load(Relaxed).saturating_sub(1),
           "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),
@@ -99,24 +107,62 @@ fn open_private(path: &str, exclusive: bool) -> std::io::Result<fs::File> {
     options.open(path)
 }
 
-pub fn check_status_path(path: &str, role: &str) -> Result<()> {
-    if !path.ends_with(".json") {
-        return Err("status_file must end in .json".into());
+fn snapshot(path: &str, role: &str) -> Result<Option<Value>> {
+    if !path.ends_with(".json") || !matches!(role, "client" | "server") {
+        return Err("invalid status role or .json path".into());
     }
     match fs::symlink_metadata(path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err.into()),
-        Ok(meta) => {
-            if !meta.is_file() || meta.len() > 1024 * 1024 {
-                return Err("status_file must be a regular WSSMux snapshot".into());
-            }
-            let old = serde_json::from_slice::<Value>(&fs::read(path)?).ok();
-            if !old.is_some_and(|v| v["wssmux"] == true && v["role"] == role) {
-                return Err("refusing to overwrite an unrelated status_file".into());
-            }
-            Ok(())
-        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+        Ok(meta) if !meta.is_file() => return Err("expected regular status file".into()),
+        Ok(_) => {}
     }
+    let bytes = settings::read_limited(fs::File::open(path)?, 1024 * 1024)?;
+    let v: Value = serde_json::from_slice(&bytes)?;
+    if v["wssmux"] != true || v["role"] != role {
+        return Err("unrelated status_file or role mismatch".into());
+    }
+    Ok(Some(v))
+}
+
+pub fn check_status_path(path: &str, role: &str) -> Result<()> {
+    snapshot(path, role).map(drop)
+}
+
+fn ready(v: &Value, now: u64) -> Result<()> {
+    let age = v["unix"].as_u64().and_then(|t| now.checked_sub(t));
+    if !matches!(age, Some(0..=5)) {
+        return Err("stale or invalid snapshot time".into());
+    }
+    if v["state"] != "running"
+        || v["peer"]
+            .as_str()
+            .and_then(|p| p.parse::<SocketAddr>().ok())
+            .is_none()
+        || v["carriers"].as_u64().unwrap_or_default() == 0
+    {
+        return Err("tunnel is not ready".into());
+    }
+    Ok(())
+}
+
+pub fn status(path: &str, role: &str, require_ready: bool) -> Result<Value> {
+    let v = snapshot(path, role)?.ok_or("missing status snapshot")?;
+    if require_ready {
+        let lock = fs::File::open(format!("{path}.lock"))?;
+        match lock.try_lock_shared() {
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+            Ok(()) => return Err("status file has no active writer".into()),
+        }
+        ready(
+            &v,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs(),
+        )?;
+    }
+    Ok(v)
 }
 
 fn claim_status(path: &str, role: &str) -> Result<fs::File> {
@@ -209,6 +255,9 @@ pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<(
         Side::First(r) => r,
         Side::Second(event) => {
             app.users.close();
+            if let Err(e) = publish(&app, "draining") {
+                eprintln!("{}", json!({"event":"status_error","error":e.to_string()}));
+            }
             let drain = async {
                 while app.users.available_permits() != app.cfg.max {
                     sleep(Duration::from_millis(25)).await;
@@ -235,6 +284,24 @@ pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<(
 mod tests {
     use super::*;
     #[test]
+    fn readiness_requires_fresh_connected_snapshot() {
+        let v = json!({"state":"running","unix":100,"peer":"127.0.0.1:443","carriers":1});
+        assert!(ready(&v, 105).is_ok());
+        assert!(ready(&v, 106).is_err());
+        assert!(ready(&v, 99).is_err());
+        for (key, value) in [
+            ("state", json!("draining")),
+            ("state", json!("stopped")),
+            ("peer", Value::Null),
+            ("carriers", json!(0)),
+        ] {
+            let mut bad = v.clone();
+            bad[key] = value;
+            assert!(ready(&bad, 100).is_err());
+        }
+    }
+
+    #[test]
     fn exclusive_snapshot_and_stale_temporary_file() -> Result<()> {
         let dir = std::env::temp_dir().join(format!(
             "wssmux-test-{}-{}",
@@ -253,7 +320,15 @@ mod tests {
         drop(file);
         assert_ne!(tmp, stale);
         assert_eq!(fs::read_to_string(&stale)?, "prior");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        fs::write(&path,json!({"wssmux":true,"role":"client","state":"running","peer":"127.0.0.1:443","carriers":1,"unix":now}).to_string())?;
+        assert!(status(&path, "client", true).is_ok());
+        assert!(status(&path, "server", false).is_err());
         drop(lock);
+        assert!(status(&path, "client", true).is_err());
+        assert!(status(&path, "client", false).is_ok());
         fs::write(&path, r#"{"wssmux":true,"role":"client"}"#)?;
         assert!(claim_status(&path, "client").is_ok());
         assert!(claim_status(&path, "server").is_err());

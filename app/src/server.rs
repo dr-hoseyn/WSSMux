@@ -410,6 +410,9 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
             None => (pending.clone(), Connection::Carrier(tcp)),
         };
         let Ok(permit) = resource.try_acquire_owned() else {
+            if target.is_some() {
+                app.metrics.user_rejected.fetch_add(1, Relaxed);
+            }
             continue;
         };
         let (cfg, pool) = (app.clone(), pool.clone());
@@ -454,20 +457,68 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
     if app.cfg.log {
         eprintln!(r#"{{"event":"listening"}}"#);
     }
-    let mut halt = app.halt.token();
-    while timeout(Duration::from_secs(5), halt.cancelled())
+    supervise(&app.halt, &pool, tasks).await
+}
+
+// Losing even one mapped listener leaves a partially functioning service.
+// Surface the failure so the service manager can restart the whole instance.
+async fn supervise(owner: &Supervisor, pool: &Pool, mut tasks: JoinSet<()>) -> Result<()> {
+    let mut halt = owner.token();
+    let result = loop {
+        match timeout(
+            Duration::from_secs(5),
+            either(halt.cancelled(), tasks.join_next()),
+        )
         .await
-        .is_err()
-    {
-        pool.retire_idle(Instant::now());
-    }
+        {
+            Err(_) => pool.retire_idle(Instant::now()),
+            Ok(Side::First(_)) => break Ok(()),
+            Ok(Side::Second(Some(Err(e)))) => {
+                break Err(format!("listener task failed: {e}").into());
+            }
+            Ok(Side::Second(_)) if halt.requested() => break Ok(()),
+            Ok(Side::Second(_)) => break Err("listener exited unexpectedly".into()),
+        }
+    };
+    owner.request_stop();
     finish(&mut tasks).await;
-    Ok(())
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listener_loss_stops_siblings_and_fails_service() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let halt = owner();
+                let mut tasks = JoinSet::new();
+                let mut stop = halt.token();
+                tasks.spawn(async move {
+                    stop.cancelled().await;
+                });
+                tasks.spawn(async {});
+                let result = timeout(
+                    Duration::from_secs(2),
+                    supervise(&halt, &Pool::default(), tasks),
+                )
+                .await
+                .unwrap();
+                assert!(result.is_err());
+                assert!(halt.token().requested());
+
+                let halt = owner();
+                halt.request_stop();
+                assert!(
+                    supervise(&halt, &Pool::default(), JoinSet::new())
+                        .await
+                        .is_ok()
+                );
+            });
+    }
 
     // Leave the remote socket open without starting its smux driver.
     async fn quiet_link(epoch: &Arc<Epoch>, timed: bool) -> (Entry, ws::Upgraded) {

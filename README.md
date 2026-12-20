@@ -62,7 +62,13 @@ For small hosts, workers=1 runs the service on one Tokio thread. The two-worker 
 
 When status_file is configured, the process keeps one extra file descriptor open for a lock beside the snapshot. Do not remove the .lock file while the service is running. An existing snapshot must belong to WSSMux and match the role. A second process using the same status path fails before it can connect or bind. This does not prevent replacement by a client with a different status path.
 
+For monitoring, build this branch from source and run `wssmux ready --config /etc/wssmux/client.toml` as the service user on each host with the corresponding role file. Exit zero requires a matching snapshot at most five seconds old, a held writer lock, running state, a control peer and at least one data carrier. The check uses local observations and can lag a disconnect. Monitor the backend through a separate application request. During graceful shutdown the service publishes `draining` before `stopped`.
+
+Keep the snapshot and lock in a private local directory. Configuration, status, token and key files are limited to 1 MiB each. Certificate and CA files are limited to 16 MiB each. On Unix set the key and token mode to exactly 0400 or 0600. The configuration check rejects wildcard listeners sharing a port with another listener in the same address family.
+
 The status command reads the last snapshot. Check state, timestamp and PID for staleness. Linux CPU ticks are cumulative user plus system, memory is RSS in KiB. Traffic counts successful relay writes in each direction and excludes framing. Optional GNU build `--features profile-alloc` enables allocation counters. SIGINT and SIGTERM close admissions and allow up to five seconds for draining before cancellation and task cleanup.
+
+Use deltas of the cumulative counters between snapshots of the same process. On the client, `backend_connected` counts successful TCP connections and `backend_failed` counts requests that exhausted their destination choices. `target_denied` counts rejected destination strings. On either side `user_rejected` counts admissions refused due to capacity or shutdown. Counters do not include destination names. A failed listener task now stops the server with an error so systemd can restart it.
 
 Only interval, probe_timeout, improvement and streak can reload via SIGHUP or `systemctl reload wssmux@client`. Check the reload event and reported policy. Changed policy settings interrupt the old probe interval immediately. Unsupported changes reject the whole update. Credential file contents, listener changes, health enablement and all other settings require validated restart. Keep the previous configuration, key pair and binary together for rollback. Restart interrupts streams.
 

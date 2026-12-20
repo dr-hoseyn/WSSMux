@@ -113,7 +113,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if args == ["--help"] || args.is_empty() {
-        println!("wssmux server|client|check|status|probe --config FILE\nwssmux version");
+        println!("wssmux server|client|check|status|ready|probe --config FILE\nwssmux version");
         return Ok(());
     }
     let [cmd, flag, path] = args.as_slice() else {
@@ -123,17 +123,12 @@ fn main() -> Result<()> {
         return Err("expected --config".into());
     }
     let f = settings::read(path)?;
-    if cmd == "status" {
-        let path = f.status_file.ok_or("no status_file configured")?;
-        if !path.ends_with(".json") {
-            return Err("invalid status path".into());
-        }
-        let data = std::fs::read_to_string(path)?;
-        let v: serde_json::Value = serde_json::from_str(&data)?;
-        if v["wssmux"] != true {
-            return Err("invalid status".into());
-        }
-        println!("{data}");
+    if cmd == "status" || cmd == "ready" {
+        let path = f
+            .status_file
+            .as_deref()
+            .ok_or("no status_file configured")?;
+        println!("{}", ops::status(path, &f.role, cmd == "ready")?);
         return Ok(());
     }
     let cfg = Config::parse(f.clone())?;

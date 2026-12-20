@@ -87,10 +87,7 @@ impl File {
     }
 }
 pub fn read(path: &str) -> Result<File> {
-    let source = fs::read_to_string(path)?;
-    if source.len() > 1048576 {
-        return Err("configuration too large".into());
-    }
+    let source = String::from_utf8(read_limited(fs::File::open(path)?, 1024 * 1024)?)?;
     toml::from_str(&source).map_err(|e| {
         format!(
             "invalid TOML at byte {}: {}",
@@ -101,31 +98,50 @@ pub fn read(path: &str) -> Result<File> {
     })
 }
 
+pub fn read_limited(file: fs::File, limit: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err("expected a regular file within the size limit".into());
+    }
+    // A concurrent writer may extend the file after the metadata check.
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err("file too large".into());
+    }
+    Ok(bytes)
+}
+
 fn secret(path: &str) -> Result<Vec<u8>> {
     let file = fs::File::open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > 1048576 {
-        return Err("invalid secret file".into());
-    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o077 != 0 {
+        if !matches!(
+            file.metadata()?.permissions().mode() & 0o7777,
+            0o400 | 0o600
+        ) {
             return Err("key and token require mode 0600 or 0400".into());
         }
     }
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut &file, &mut bytes)?;
-    Ok(bytes)
+    read_limited(file, 1024 * 1024)
 }
 fn certs(path: &str) -> Result<Vec<CertificateDer<'static>>> {
-    let b = fs::read(path)?;
+    let b = read_limited(fs::File::open(path)?, 16 * 1024 * 1024)?;
     if b.starts_with(b"-----") {
         Ok(CertificateDer::pem_slice_iter(&b).collect::<std::result::Result<_, _>>()?)
     } else {
         Ok(vec![CertificateDer::from(b)])
     }
 }
+fn overlaps(a: SocketAddr, b: SocketAddr) -> bool {
+    a.port() == b.port()
+        && a.is_ipv4() == b.is_ipv4()
+        && (a.ip().is_unspecified() || b.ip().is_unspecified() || a == b)
+}
+
 fn valid_target(t: &str) -> bool {
     !t.is_empty()
         && t.len() <= 65535
@@ -284,8 +300,8 @@ impl Config {
                 let addr: SocketAddr = addr.parse()?;
                 if !valid_target(target)
                     || addr.port() == 0
-                    || addr == hub
-                    || maps.iter().any(|(a, _)| *a == addr)
+                    || overlaps(addr, hub)
+                    || maps.iter().any(|(a, _)| overlaps(*a, addr))
                 {
                     return Err("invalid target or duplicate listener".into());
                 }
@@ -350,7 +366,7 @@ impl Config {
 }
 
 fn parse_pin(s: &str) -> Result<[u8; 32]> {
-    if s.len() != 64 || !s.is_ascii() {
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("leaf_sha256 must be 64 hex digits".into());
     }
     let mut pin = [0; 32];
@@ -391,12 +407,24 @@ mod tests {
     #[test]
     fn reject_invalid_inputs() {
         assert_eq!(parse_pin(&"aa".repeat(32)).unwrap(), [170; 32]);
+        assert!(parse_pin(&"+0".repeat(32)).is_err());
         assert!(parse_pin(&"zz".repeat(32)).is_err());
         assert!(valid_target("8080"));
         assert!(!valid_target("example.org:0"));
         assert!(!valid_target("udp://127.0.0.1:53"));
         assert!(!valid_target("localhost:80|"));
         assert!(valid_target("localhost:80|[::1]:80"));
+    }
+    #[test]
+    fn wildcard_listener_conflicts() {
+        let local = "127.0.0.1:8080".parse().unwrap();
+        assert!(overlaps(local, "0.0.0.0:8080".parse().unwrap()));
+        assert!(overlaps(
+            "[::]:80".parse().unwrap(),
+            "[::1]:80".parse().unwrap()
+        ));
+        assert!(!overlaps(local, "127.0.0.2:8080".parse().unwrap()));
+        assert!(!overlaps(local, "0.0.0.0:8081".parse().unwrap()));
     }
     #[test]
     fn backup_order_ports_and_validation() {

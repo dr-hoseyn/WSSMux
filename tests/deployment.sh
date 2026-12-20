@@ -16,3 +16,9 @@ for role in client server; do
 done
 chmod 0644 "$tmp/token"
 if target/debug/wssmux check --config "$tmp/client.toml"; then exit 1; fi
+chmod 0700 "$tmp/token"
+if target/debug/wssmux check --config "$tmp/client.toml"; then exit 1; fi
+chmod 0400 "$tmp/token"
+target/debug/wssmux check --config "$tmp/client.toml"
+sed 's/127.0.0.1:8080=/127.0.0.1:8443=/' "$tmp/server.toml" > "$tmp/conflict.toml"
+if target/debug/wssmux check --config "$tmp/conflict.toml"; then exit 1; fi

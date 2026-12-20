@@ -84,6 +84,7 @@ pub async fn backend(app: &App, stream: &Stream, stop: Stop) -> Result<()> {
         || target.is_empty()
         || target.chars().any(char::is_control)
     {
+        app.metrics.target_denied.fetch_add(1, Relaxed);
         return Err("target not allowed".into());
     }
     let budget =
@@ -100,10 +101,16 @@ pub async fn backend(app: &App, stream: &Stream, stop: Stop) -> Result<()> {
             .connect(&target, entries.len(), budget, |index, limit| {
                 dial_backend(entries[index], &stop, limit)
             })
-            .await?
+            .await
     } else {
-        dial_backend(first, &stop, budget).await?
+        dial_backend(first, &stop, budget).await
     };
+    let tcp = tcp.inspect_err(|_| {
+        if !stop.requested() {
+            app.metrics.backend_failed.fetch_add(1, Relaxed);
+        }
+    })?;
+    app.metrics.backend_connected.fetch_add(1, Relaxed);
     bridge(Endpoint::new(tcp, true), stream, stop, app).await
 }
 
