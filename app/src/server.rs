@@ -155,6 +155,8 @@ impl Pool {
                     // Only scan small pools and never count an older epoch.
                     let slow = |e: &Entry| e.slow_setup && Arc::ptr_eq(&e.link.epoch, epoch);
                     let parallel = entries.len() < 4 && entries.iter().any(slow);
+                    // On fast links let each warm carrier take a second
+                    // user before opening another cold congestion window.
                     let paired = entries.len() >= 2 && entries.len() < 4 && !parallel;
                     let burst = if parallel {
                         let users: usize = entries
@@ -600,6 +602,43 @@ mod tests {
                 slow_link.session.shutdown().await.unwrap();
                 other_link.session.shutdown().await.unwrap();
             })
+    }
+
+    #[test]
+    fn fast_pair_stays_warm_until_each_has_two_users() {
+        runtime(RuntimeConfig::new(2, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (ask, mut requests) = mpsc::channel(4);
+                let epoch = Arc::new(Epoch {
+                    ask,
+                    end: owner(),
+                    capacity: Arc::new(Semaphore::new(2)),
+                });
+                let (mut a, _first) = quiet_link(&epoch, false).await;
+                let (mut b, _second) = quiet_link(&epoch, false).await;
+                a.can_expand = true;
+                b.can_expand = true;
+                let links = [a.link.clone(), b.link.clone()];
+                let pool = Pool::default();
+                {
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(epoch);
+                    state.entries.extend([a, b]);
+                }
+                let mut held = Vec::new();
+                for _ in 0..4 {
+                    held.push(pool.acquire(8).await);
+                }
+                assert!(requests.try_recv().is_err());
+                assert!(links.iter().all(|l| l.assigned.load(Relaxed) == 2));
+                held.push(pool.acquire(8).await);
+                assert!(requests.try_recv().is_ok());
+                drop(held);
+                for link in links {
+                    link.session.shutdown().await.unwrap();
+                }
+            });
     }
 
     fn check_burst(slow_setup: bool) {
