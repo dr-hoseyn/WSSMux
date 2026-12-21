@@ -116,3 +116,31 @@ Both snapshots after a two-second settling period showed eight carriers per side
 The 82-carrier run with soft limit 256 admitted 109 users at 205 FDs on the server and 69 at 163 FDs on the client. Each rejected eight excess users while the probe and held connections survived. The client now reserves eight extra FDs for overlapping generations, reducing its worst-case dual-stack user allowance by four. CI observed data-only recovery in 83 ms, a control recovery upper bound of 567 ms and a silent-path echo in 12.20 s. These CI timings and the original VPS timings come from different environments.
 
 The production service was not deployed. Sustained host-wide exhaustion, correlated fleet outages, long-term retention, mixed-version drain behavior and the full 60-second drain expiry remain NOT TESTED.
+
+## Follow-up on backpressure and consecutive control loss
+
+After integrating main at `6b4deb7`, the tests below exercised the merged runtime from `5a3e8ae`. The high-ramp VPS measurements above belong to the earlier runtime revision `63f2355`.
+
+### Refusal delivery under a blocked writer
+
+The Rust test `stalled_writer_answers_every_excess_syn_in_order` runs the smux receive and send drivers with in-memory duplex I/O. It fills the only slot, queues 1,024 excess SYNs with one payload byte each, and permits just one eight-byte output frame to fit. With the writer blocked on its second response, ID 9 remains pending for 25 ms and the existing slot receives no later payload. Once reads resume, every rejected ID gets exactly one response in order. A final byte on the live stream arrives intact and only that byte remains charged. All four combinations of v1/v2 and FIN/negotiated reset passed locally, totaling 4,096 checked responses.
+
+The one-element field backpressures the sole reader. It waits inside incoming on the current SYN until capacity is signaled. Later frames on the same carrier wait too. This test assumes eventual writer progress. A permanent transport failure can end the carrier before the replies are delivered.
+
+### Consecutive control cuts and mixed peers
+
+The Windows loopback run used two data carriers per generation, smux v2, eight active user sockets, and verified echo bytes. Server and client status counters agreed at each settled sample. The test proxies control independently from data. After recovery every pairing completed a fresh 131,073-byte round trip and EOF check. The Windows runner used process termination for teardown.
+
+| Server / client | Cut | Live original users | Data carriers per peer |
+|---|---:|---:|---:|
+| Current / current | Before | 8 | 2 |
+| Current / current | First | 8 | 4 |
+| Current / current | Second, 1.032 s after first | 0 | 2 |
+| Base 6b4deb7 / current | First | 0 | 2 |
+| Current / base 6b4deb7 | First | 0 | 2 |
+| v0.2.0 db0db7d / current | First | 0 | 2 |
+| Current / v0.2.0 db0db7d | First | 0 | 2 |
+
+In `app/src/client.rs::generation`, assigning a new retiring JoinSet drops the older set and cancels all remaining relays in it. The second cut therefore lost all eight generation-one streams before the 60-second allowance expired. A mixed pair can establish and re-establish service. The older peer still tears down its data sessions on the first control loss. Upgrade both ends for one-generation drain protection.
+
+Run `WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/generations.py /path/to/previous/wssmux` on Linux with the generated PKI. Additional binary arguments repeat both role directions. CI builds the previous published tag separately.

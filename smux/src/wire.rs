@@ -3,16 +3,34 @@ use std::future::Future;
 use wssmux_websocket as ws;
 
 enum Reader {
+    #[cfg(test)]
+    Test(tokio::io::DuplexStream),
     Framed(ws::Reader),
     Raw(ws::Input),
 }
 enum Writer {
+    #[cfg(test)]
+    Test(tokio::io::DuplexStream),
     Framed(ws::Writer),
     Raw(wssmux_transport::Tx),
 }
 impl Reader {
     async fn receive(&mut self, buf: &mut [u8], s: &mut Scope) -> ws::Result<ws::Chunk> {
         match self {
+            #[cfg(test)]
+            Self::Test(input) => {
+                use tokio::io::AsyncReadExt;
+                let len = input.read(buf).await.map_err(|_| ws::Error::Closed)?;
+                if len == 0 {
+                    return Err(ws::Error::Closed);
+                }
+                Ok(ws::Chunk {
+                    kind: Kind::Binary,
+                    len,
+                    frame_end: true,
+                    message_end: true,
+                })
+            }
             Self::Framed(r) => r.receive(buf, s).await,
             Self::Raw(r) => {
                 let len = r.read(buf, s).await?;
@@ -32,12 +50,19 @@ impl Reader {
 impl Writer {
     async fn respond(&mut self, k: Kind, b: &[u8], s: &mut Scope) -> ws::Result<()> {
         match self {
+            #[cfg(test)]
+            Self::Test(_) => unreachable!(),
             Self::Framed(w) => w.respond(k, b, s).await,
             Self::Raw(_) => Err(ws::Error::Closed),
         }
     }
     async fn payload(&mut self, mut b: &[u8], s: &mut Scope) -> ws::Result<()> {
         match self {
+            #[cfg(test)]
+            Self::Test(output) => {
+                use tokio::io::AsyncWriteExt;
+                output.write_all(b).await.map_err(|_| ws::Error::Closed)
+            }
             Self::Framed(w) => w.send(Kind::Binary, true, b, s).await,
             Self::Raw(w) => {
                 while !b.is_empty() {
@@ -674,6 +699,104 @@ async fn send(c: Arc<Core>, mut writer: Writer) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stalled_writer_answers_every_excess_syn_in_order() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                for version in [Version::V1, Version::V2] {
+                    for reset in [false, true] {
+                        timeout(Duration::from_secs(5), stalled_writer(version, reset))
+                            .await
+                            .unwrap();
+                    }
+                }
+            });
+    }
+
+    async fn stalled_writer(version: Version, reset: bool) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+        let mut cfg = Config::new(version, true);
+        cfg.max_streams = 1;
+        cfg.keepalive = None;
+        let mut hub = super::super::tests::hub(0);
+        hub.register(3, cfg, false).unwrap();
+        let core = Arc::new(Core {
+            deprioritized: AtomicBool::new(false),
+            peer_stalled: AtomicBool::new(false),
+            hints: false,
+            stream_reset: reset,
+            cfg,
+            hub: Mutex::new(hub),
+            writer: Notify::new(),
+            capacity: Notify::new(),
+            incoming: Notify::new(),
+            space: Notify::new(),
+            stop: Supervisor::new(RuntimeConfig::new(1, 3).unwrap()),
+        });
+        let (mut input, reader) = duplex(32768);
+        // Exactly one response fits. A second write cannot complete before a read.
+        let (writer, mut output) = duplex(8);
+        let mut drivers = JoinSet::new();
+        drivers.spawn(drive(
+            core.clone(),
+            receive(core.clone(), Reader::Test(reader)),
+        ));
+        drivers.spawn(drive(
+            core.clone(),
+            send(core.clone(), Writer::Test(writer)),
+        ));
+        let header = |id, op, len| {
+            Header::new(version, op, StreamId(id), len)
+                .unwrap()
+                .encode()
+        };
+        let ids = (5..2053).step_by(2);
+        let mut burst = Vec::new();
+        for id in ids.clone() {
+            burst.extend(header(id, Command::Syn, 0));
+            burst.extend(header(id, Command::Push, 1));
+            burst.push(42);
+        }
+        // The last byte proves the reader consumed all discarded bodies.
+        burst.extend(header(3, Command::Push, 1));
+        burst.push(73);
+        input.write_all(&burst).await.unwrap();
+        while core.lock().refusal != Some(9) {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        {
+            let h = core.lock();
+            assert_eq!(h.refusal, Some(9));
+            assert_eq!(h.slots.len(), 1);
+            assert!(h.slots[&3].rx.is_empty());
+        }
+        let expected = if reset { Command::Push } else { Command::Fin };
+        let mut response = [0; 8];
+        for id in ids {
+            output.read_exact(&mut response).await.unwrap();
+            assert_eq!(response, header(id, expected, 0));
+        }
+        while core.lock().slots[&3].rx.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        {
+            let h = core.lock();
+            assert_eq!(h.slots[&3].rx.front(), Some(&73));
+            assert_eq!(h.budget.used(), 1);
+            assert!(h.refusal.is_none() && h.accept.is_empty());
+        }
+        assert!(
+            timeout(Duration::from_millis(10), output.read(&mut response))
+                .await
+                .is_err()
+        );
+        drivers.shutdown().await;
+    }
+
     #[test]
     fn compact_turn_is_bounded_even_with_pending_control() {
         let mut h = super::super::tests::hub(1);
