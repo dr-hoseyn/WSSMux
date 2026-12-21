@@ -35,8 +35,19 @@ async def peers(hub, backups=(), pool=1):
 
 async def wan():
     lab.HUB = 18443
-    hub = f"{lab.HOST}:{lab.HUB}"
-    async with await a.start_server(lab.echo, lab.HOST, lab.TARGET), peers(hub):
+    routes = lab.Route(), lab.Route()
+    opened = 0
+
+    async def backend(reader, writer):
+        nonlocal opened
+        opened += 1
+        await lab.echo(reader, writer)
+
+    async with await a.start_server(backend, lab.HOST, lab.TARGET), \
+               await a.start_server(routes[0].accept, lab.HOST, lab.FIRST), \
+               await a.start_server(routes[1].accept, lab.HOST, lab.SECOND), \
+               peers(f"{lab.HOST}:{lab.FIRST}", [f"{lab.HOST}:{lab.SECOND}"]):
+        control = routes[0].links[0]
         pair = await a.open_connection(lab.HOST, lab.USER)
         try:
             await echo(pair, b"ready")
@@ -47,15 +58,32 @@ async def wan():
                 t = time.monotonic()
                 await echo(pair, i.to_bytes(8, "big"))
                 samples.append(round((time.monotonic() - t) * 1000, 1))
-            payload = os.urandom(32768)
+            # Give low loss profiles enough packets to exercise retransmission.
+            payload = os.urandom(1048576 if int(sys.argv[2]) <= 2 else 262144)
             t = time.monotonic()
             await echo(pair, payload)
             elapsed = time.monotonic() - t
+            before = lab.status()["carrier_resumes"]
+            switches = []
+            for i in range(3):
+                old, new = routes[i % 2], routes[1 - i % 2]
+                data, = [link for link in old.links if link is not control]
+                old.open = False
+                t = time.monotonic()
+                pending = a.create_task(echo(pair, os.urandom(8192)))
+                await a.sleep(.01)
+                data.transport.abort()
+                await a.wait_for(pending, 40)
+                switches.append(round(time.monotonic() - t, 3))
+                old.open = True
+                assert any(link is not control for link in new.links)
+                assert opened == 1
             await lab.transfer(4096)
-            await a.sleep(1.2)
+            await lab.wait_for(lambda: lab.status()["carrier_resumes"] >= before + 3)
             status = lab.status()
             print("WAN", json.dumps(dict(rtt_ms=statistics.median(samples),
                   max_ms=max(samples), bulk_s=round(elapsed, 3),
+                  bytes=len(payload), switches_s=switches, before=before,
                   resumes=status["carrier_resumes"], failures=status["resume_failures"],
                   reconnects=status["reconnects"])), flush=True)
             assert status["resume_failures"] == 0
@@ -115,7 +143,7 @@ async def load(users):
 
 async def main():
     if len(sys.argv) > 1 and sys.argv[1] == "wan":
-        await a.wait_for(wan(), 150)
+        await a.wait_for(wan(), 180)
     else:
         for users in (100, 500, 1000):
             await a.wait_for(load(users), 240)

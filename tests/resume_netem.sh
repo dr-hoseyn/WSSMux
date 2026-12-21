@@ -9,12 +9,13 @@ sudo unshare --net bash -euc '
     failed=0
     for loss in {0..10}; do
         echo "PROFILE rtt=$1 loss=$loss"
-        coproc PEERS { runuser -u "$2" -- python3 -B -u tests/resume_stress.py wan; }
+        coproc PEERS { runuser -u "$2" -- python3 -B -u tests/resume_stress.py wan "$loss"; }
         pid=$PEERS_PID
         exec 3<&"${PEERS[0]}" 4>&"${PEERS[1]}"
-        until read -r line <&3 && [[ "$line" == READY ]]; do
-            kill -0 "$pid" 2>/dev/null || exit 1
+        while read -r line <&3; do
+            [[ "$line" != READY ]] || break
         done
+        [[ "$line" == READY ]] || exit 1
         tc qdisc add dev lo root handle 1: prio
         tc qdisc add dev lo parent 1:3 handle 30: netem limit 8192 delay "$(($1 / 2))ms" loss random "$loss%" seed "$((1000 + $1 + loss))"
         for field in src_port dst_port; do
