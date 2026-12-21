@@ -502,12 +502,14 @@ mod grant_tests {
 pub(super) struct Endpoint {
     pub(super) tcp: Tcp,
     incomplete: bool,
+    pub(super) history: Option<Arc<stripe::History>>,
 }
 impl Endpoint {
     pub(super) fn new(tcp: Tcp, managed: bool) -> Self {
         Self {
             tcp,
             incomplete: managed,
+            history: None,
         }
     }
 }
@@ -574,6 +576,8 @@ pub(super) async fn bridge(
         }
     });
     let mut down = pin!(async {
+        let mut download_bytes = 0u64;
+        let mut first_byte = None;
         let mut rx = stripe::Cursor::new(stream, extra_rx);
         let mut bulk = false;
         loop {
@@ -590,10 +594,20 @@ pub(super) async fn bridge(
                 check()?;
                 writer.shutdown().await?;
                 endpoint.incomplete = false;
+                if let Some(history) = &endpoint.history {
+                    history.record(
+                        download_bytes,
+                        first_byte.map_or(Duration::ZERO, |t: Instant| t.elapsed()),
+                    );
+                }
                 return Result::Ok(());
             };
             bulk = n >= relay_limit(NORMAL, app.cfg.frame);
             rx.advance(n);
+            if endpoint.history.is_some() {
+                first_byte.get_or_insert_with(Instant::now);
+                download_bytes = download_bytes.saturating_add(n as u64);
+            }
             let mut off = 0;
             while off < n {
                 check()?;

@@ -103,7 +103,11 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
         let link = &entries[i].link;
         let assigned = link.assigned.load(Relaxed);
         (Arc::ptr_eq(&link.epoch, epoch) && assigned < per).then(|| {
-            (link.session.deprioritized(), link.session.queue_delay_band(), assigned)
+            (
+                link.session.deprioritized(),
+                link.session.queue_delay_band(),
+                assigned,
+            )
         })
     };
     if entries.len() >= 32 {
@@ -119,7 +123,10 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
             return Some(i);
         }
     }
-    (0..entries.len()).filter_map(|i| rank(i).map(|key| (key, i))).min().map(|(_, i)| i)
+    (0..entries.len())
+        .filter_map(|i| rank(i).map(|key| (key, i)))
+        .min()
+        .map(|(_, i)| i)
 }
 
 impl Pool {
@@ -147,10 +154,14 @@ impl Pool {
         {
             return None;
         }
-        if adaptive && (self.waiting.load(Relaxed) != 0
-            || first.session.deprioritized()
-            || first.session.queue_delay_band() != 0
-            || epoch.agreed.is_some_and(|c| c.users.saturating_sub(epoch.assigned.load(Relaxed)) < 2)) {
+        if adaptive
+            && (self.waiting.load(Relaxed) != 0
+                || first.session.deprioritized()
+                || first.session.queue_delay_band() != 0
+                || epoch
+                    .agreed
+                    .is_some_and(|c| c.users.saturating_sub(epoch.assigned.load(Relaxed)) < 2))
+        {
             return None;
         }
         let primary_rate = first.session.recent_receive_rate();
@@ -159,19 +170,34 @@ impl Pool {
         let mut best = None;
         for (i, entry) in state.entries.iter().enumerate() {
             let link = &entry.link;
-            if !Arc::ptr_eq(&link.epoch, &first.epoch) { continue; }
+            if !Arc::ptr_eq(&link.epoch, &first.epoch) {
+                continue;
+            }
             live += 1;
-            if link.assigned.load(Relaxed) != 0 || link.session.deprioritized() { continue; }
+            if link.assigned.load(Relaxed) != 0 || link.session.deprioritized() {
+                continue;
+            }
             let delay = link.session.queue_delay_band();
-            if adaptive && delay != 0 { continue; }
+            if adaptive && delay != 0 {
+                continue;
+            }
             idle += 1;
-            if !link.stripe { continue; }
+            if !link.stripe {
+                continue;
+            }
             let rate = link.session.recent_receive_rate();
             // Idle throughput is unknown. Only compare two substantive samples.
-            if adaptive && rate >= 65536 && primary_rate >= 65536
-                && rate.max(primary_rate) / rate.min(primary_rate) >= 4 { continue; }
+            if adaptive
+                && rate >= 65536
+                && primary_rate >= 65536
+                && rate.max(primary_rate) / rate.min(primary_rate) >= 4
+            {
+                continue;
+            }
             let key = (delay, std::cmp::Reverse(rate), i);
-            if best.is_none_or(|old| key < old) { best = Some(key); }
+            if best.is_none_or(|old| key < old) {
+                best = Some(key);
+            }
         }
         if adaptive && (idle < 2 || self.paired.load(Relaxed) >= (live / 4).max(1)) {
             return None;
@@ -566,10 +592,17 @@ async fn forward(
             && pool.owns(&assignment.link.epoch)
         {
             // Once the prelude starts, never replay a target or user bytes.
-            let side = pool.companion(&assignment.link).and_then(|other| {
-                let lane = other.link.session.open_for_write().ok()?;
-                Some((other, lane))
-            });
+            let adaptive = endpoint.history.is_some();
+            let side = endpoint
+                .history
+                .as_ref()
+                .is_none_or(|h| h.expects_bulk())
+                .then(|| pool.companion(&assignment.link, adaptive))
+                .flatten()
+                .and_then(|other| {
+                    let lane = other.link.session.open_for_write().ok()?;
+                    Some((other, lane))
+                });
             let early = tokio::time::timeout(Duration::from_secs(3), async {
                 if let Some((_, lane)) = &side {
                     stripe::prefix(&st, lane).await?;
@@ -620,6 +653,8 @@ async fn forward(
 }
 async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Option<Arc<str>>) {
     let mut tasks = JoinSet::new();
+    let history =
+        (target.is_some() && app.cfg.stripe_adaptive).then(|| Arc::new(stripe::History::default()));
     let pending = Arc::new(Semaphore::new(app.budget.pending));
     let halt = app.halt.token();
     let mut pressure = app.pressure.subscribe();
@@ -679,10 +714,11 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
             Carrier(Tcp),
         }
         let (resource, connection) = match target.clone() {
-            Some(addr) => (
-                app.users.clone(),
-                Connection::User(relay::Endpoint::new(tcp, true), addr),
-            ),
+            Some(addr) => {
+                let mut endpoint = relay::Endpoint::new(tcp, true);
+                endpoint.history = history.clone();
+                (app.users.clone(), Connection::User(endpoint, addr))
+            }
             None => (pending.clone(), Connection::Carrier(tcp)),
         };
         let Ok(permit) = resource.try_acquire_owned() else {

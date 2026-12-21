@@ -154,7 +154,11 @@ async fn heartbeat(c: Arc<Core>, ping: Duration, check: Duration) -> Result<()> 
             let previous = c.rates.load(Ordering::Relaxed);
             let smooth = |bytes: u64, old: u32| {
                 let rate = (u128::from(bytes) * 1000 / ms).min(u128::from(u32::MAX)) as u64;
-                if old == 0 { rate } else { (rate + u64::from(old)) / 2 }
+                if old == 0 {
+                    rate
+                } else {
+                    (rate + u64::from(old)) / 2
+                }
             };
             let tx = smooth(h.tx_completed, (previous >> 32) as u32);
             let rx = smooth(h.rx_delivered, previous as u32);

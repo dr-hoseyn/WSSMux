@@ -564,8 +564,7 @@ impl Session {
         let delay = |bytes: u32, rate: u32| {
             (u64::from(bytes) / 65536 * 65536 * 32) / u64::from(rate.max(1 << 20))
         };
-        delay((q >> 32) as u32, (rates >> 32) as u32)
-            .max(delay(q as u32, rates as u32))
+        delay((q >> 32) as u32, (rates >> 32) as u32).max(delay(q as u32, rates as u32))
             + u64::from(self.core.writer_stalled.load(Ordering::Relaxed)) * 128
     }
 

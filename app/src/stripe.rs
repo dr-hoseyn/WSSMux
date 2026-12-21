@@ -4,6 +4,25 @@ use std::collections::HashMap;
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use tokio::time::{Instant, timeout_at};
 
+// One bounded history per mapped listener. Learn only from clean downloads.
+#[derive(Default)]
+pub(super) struct History(std::sync::atomic::AtomicU8);
+
+impl History {
+    pub fn expects_bulk(&self) -> bool {
+        let recent = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        recent & 1 != 0 && recent.count_ones() >= 2
+    }
+
+    pub fn record(&self, bytes: u64, elapsed: Duration) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let bulk = bytes >= 1024 * 1024 && elapsed >= Duration::from_millis(200);
+        let _ = self
+            .0
+            .fetch_update(Relaxed, Relaxed, |v| Some((v << 1 | u8::from(bulk)) & 7));
+    }
+}
+
 type Key = [u8; 16];
 type Lane = (Stream, OwnedSemaphorePermit, u8, Stop);
 type Waiters = HashMap<Key, Option<oneshot::Sender<Lane>>>;

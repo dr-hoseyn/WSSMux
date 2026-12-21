@@ -25,6 +25,7 @@ pub struct File {
     sessions: Option<usize>,
     pool: Option<usize>,
     stripe: Option<bool>,
+    stripe_adaptive: Option<bool>,
     limit: Option<usize>,
     per: Option<usize>,
     workers: Option<tuning::Setting>,
@@ -169,6 +170,7 @@ pub struct Config {
     pub hubs: Vec<SocketAddr>,
     pub primary_first: bool,
     pub opts: ws::Options,
+    pub stripe_adaptive: bool,
     pub maps: Vec<(SocketAddr, String)>,
     pub allowed: Option<Vec<String>>,
     pub frame: u16,
@@ -335,6 +337,10 @@ impl Config {
             }
             Some(f.allow)
         };
+        let stripe_adaptive = f.stripe_adaptive.unwrap_or(false);
+        if stripe_adaptive && !(server && f.stripe == Some(true)) {
+            return Err("stripe_adaptive requires server role and stripe = true".into());
+        }
         let opts = ws::Options {
             version,
             floor: Some(floor as u32),
@@ -369,6 +375,7 @@ impl Config {
             hubs,
             primary_first: f.primary_first.unwrap_or(false),
             opts,
+            stripe_adaptive,
             maps,
             allowed,
             frame: MuxConfig::frame_size(f.frame.unwrap_or(32768), true)?,
