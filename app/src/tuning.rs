@@ -35,7 +35,7 @@ pub struct Plan {
     pub per: usize,
     pub max: usize,
     pub negotiate: bool,
-    pub scale: bool,
+    pub growth_target: Option<usize>,
 }
 
 fn memory_bytes() -> Option<u64> {
@@ -123,6 +123,10 @@ impl Settings {
         if sessions_auto && max > capacity {
             return Err("limit requires more than 1024 sessions at this per value".into());
         }
+        // Spread the first wave before long-lived streams concentrate on the
+        // initial pool. Extra CPU headroom helps absorb the TLS handshakes.
+        let spread = if cpus >= 8 && workers >= 4 { 32 } else { 128 };
+        let growth_target = sessions_auto.then_some((per / 2).clamp(1, spread));
         Ok(Plan {
             workers,
             sessions,
@@ -130,7 +134,7 @@ impl Settings {
             per,
             max,
             negotiate: sessions_auto || limit.is_none() || self.per.is_none(),
-            scale: sessions_auto,
+            growth_target,
         })
     }
 }
@@ -153,6 +157,22 @@ mod tests {
         assert_eq!(defaults.plan(8, None).unwrap().max, 4096);
         let tiny = defaults.plan(8, Some(256 << 20)).unwrap();
         assert_eq!((tiny.max, tiny.sessions, tiny.floor), (682, 1, 1));
+    }
+
+    #[test]
+    fn early_growth_requires_cpu_headroom_and_respects_limits() {
+        let mut settings = Settings::default();
+        for (cpus, target) in [(4, 128), (7, 128), (8, 32), (16, 32)] {
+            let plan = settings.plan(cpus, Some(16 << 30)).unwrap();
+            assert_eq!(plan.growth_target, Some(target));
+            assert_eq!((plan.floor, plan.sessions, plan.workers), (8, 32, 4));
+        }
+        settings.workers = Some(Setting::Fixed(2));
+        assert_eq!(settings.plan(8, None).unwrap().growth_target, Some(128));
+        settings.per = Some(16);
+        assert_eq!(settings.plan(8, None).unwrap().growth_target, Some(8));
+        settings.sessions = Some(4);
+        assert_eq!(settings.plan(8, None).unwrap().growth_target, None);
     }
 
     #[test]

@@ -178,7 +178,7 @@ pub struct Config {
     pub half: Duration,
     pub proxy: bool,
     pub workers: usize,
-    pub scale: bool,
+    pub growth_target: Option<usize>,
     pub negotiate: bool,
 }
 impl Config {
@@ -269,7 +269,7 @@ impl Config {
             floor,
             per,
             max,
-            scale,
+            growth_target,
             negotiate,
         } = tuning::Settings {
             workers: f.workers,
@@ -356,7 +356,7 @@ impl Config {
             half: Duration::from_secs(half),
             proxy: f.proxy.unwrap_or(false),
             workers,
-            scale,
+            growth_target,
             negotiate,
         })
     }

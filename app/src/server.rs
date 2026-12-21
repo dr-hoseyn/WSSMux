@@ -6,7 +6,7 @@ use tokio::{sync::Notify, time::Instant};
 struct Epoch {
     agreed: Option<ws::Capacity>,
     assigned: AtomicUsize,
-    scale: bool,
+    growth_target: Option<usize>,
     end: Supervisor,
     ask: mpsc::Sender<()>,
     capacity: Arc<Semaphore>,
@@ -85,8 +85,7 @@ enum Refusal {
 
 // Start another carrier ahead of hard saturation. Bound speculative demand
 // even when handshakes are slow or the peer has a lower ceiling.
-fn spare_count(users: usize, carriers: usize, per: usize) -> usize {
-    let target = (per / 2).clamp(1, 128);
+fn spare_count(users: usize, carriers: usize, target: usize) -> usize {
     users.div_ceil(target).saturating_sub(carriers).min(4)
 }
 
@@ -177,12 +176,14 @@ impl Pool {
                         return Err(Refusal::Capacity);
                     }
                     let can_spread = entries.len() < 8;
-                    if epoch.scale && epoch.capacity.available_permits() > 0 {
+                    if let Some(target) = epoch.growth_target
+                        && epoch.capacity.available_permits() > 0
+                    {
                         let ready = entries
                             .iter()
                             .filter(|e| Arc::ptr_eq(&e.link.epoch, epoch) && e.can_expand)
                             .count();
-                        let extra = spare_count(active + 1, ready, per);
+                        let extra = spare_count(active + 1, ready, target);
                         if ready > 0 && extra > 0 {
                             demand.request(Instant::now(), extra, 1, epoch);
                         }
@@ -302,7 +303,7 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
                 ask,
                 capacity: Arc::new(Semaphore::new(sessions)),
                 agreed,
-                scale: app.cfg.scale,
+                growth_target: app.cfg.growth_target,
                 assigned: AtomicUsize::new(0),
             });
             let previous = {
@@ -594,11 +595,12 @@ mod tests {
 
     #[test]
     fn growth_is_bounded_and_precedes_saturation() {
-        assert_eq!(spare_count(1024, 8, 1024), 0);
-        assert_eq!(spare_count(1025, 8, 1024), 1);
-        assert_eq!(spare_count(4096, 8, 1024), 4);
-        assert_eq!(spare_count(4096, 32, 1024), 0);
-        assert_eq!(spare_count(5, 2, 4), 1);
+        for target in [32, 128] {
+            assert_eq!(spare_count(8 * target, 8, target), 0);
+            assert_eq!(spare_count(8 * target + 1, 8, target), 1);
+            assert_eq!(spare_count(32 * target, 8, target), 4);
+            assert_eq!(spare_count(32 * target, 32, target), 0);
+        }
     }
 
     // Leave the remote socket open without starting its smux driver.
@@ -660,7 +662,7 @@ mod tests {
             .block_on(async {
                 let epoch = Arc::new(Epoch {
                     agreed: None,
-                    scale: false,
+                    growth_target: None,
                     assigned: AtomicUsize::new(0),
                     ask: mpsc::channel(1).0,
                     end: owner(),
@@ -706,7 +708,7 @@ mod tests {
                 let (ask, mut requests) = mpsc::channel(4);
                 let epoch = Arc::new(Epoch {
                     agreed: None,
-                    scale: false,
+                    growth_target: None,
                     assigned: AtomicUsize::new(0),
                     ask,
                     end: owner(),
@@ -768,7 +770,7 @@ mod tests {
                 let (ask, mut requests) = mpsc::channel(4);
                 let epoch = Arc::new(Epoch {
                     agreed: None,
-                    scale: false,
+                    growth_target: None,
                     assigned: AtomicUsize::new(0),
                     ask,
                     end: owner(),
@@ -838,7 +840,7 @@ mod tests {
         let (ask, mut rx) = mpsc::channel(2);
         let epoch = Epoch {
             agreed: None,
-            scale: false,
+            growth_target: None,
             assigned: AtomicUsize::new(0),
             ask,
             end: owner(),
@@ -872,7 +874,7 @@ mod tests {
                 let (ask, mut requests) = mpsc::channel(4);
                 let epoch = Arc::new(Epoch {
                     agreed: None,
-                    scale: false,
+                    growth_target: None,
                     assigned: AtomicUsize::new(0),
                     ask,
                     end: owner(),
