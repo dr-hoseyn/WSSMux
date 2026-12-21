@@ -218,7 +218,7 @@ impl Pool {
         }
         let primary_rate = first.session.recent_receive_rate();
         let mut idle = 0;
-        let mut live = 0;
+        let mut live = 0usize;
         let mut best = None;
         for (i, entry) in state.entries.iter().enumerate() {
             let link = &entry.link;
