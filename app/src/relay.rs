@@ -13,7 +13,7 @@ pub(super) async fn exact(stream: &Stream, mut buf: &mut [u8]) -> Result<()> {
     }
     Ok(())
 }
-// Keep the single-target path free of locks. Bound both the number of
+// Bound both the number of
 // peer-supplied lists and the number of members, as in the Go client.
 #[derive(Default)]
 pub(super) struct Backends(Mutex<std::collections::HashMap<String, Group>>);
@@ -100,12 +100,46 @@ pub async fn backend(app: &App, stream: &Stream, stop: Stop) -> Result<()> {
         })
 }
 
+// Limit starts as well as concurrent connects. Fast local handshakes
+// can fill a slow accept queue before any connect starts to block.
+#[derive(Default)]
+pub(super) struct Pacer(Mutex<Option<Instant>>);
+
+impl Pacer {
+    fn reserve(&self, rate: u32, now: Instant, remaining: Duration) -> Option<Instant> {
+        if rate == 0 {
+            return Some(now);
+        }
+        let interval = Duration::from_nanos(1_000_000_000u64.div_ceil(u64::from(rate)));
+        let burst = interval * (rate.min(32) - 1);
+        let mut next = self.0.lock().unwrap();
+        let slot = next.unwrap_or(now).max(now);
+        let due = slot.checked_sub(burst).unwrap_or(now).max(now);
+        if due.duration_since(now) >= remaining {
+            return None;
+        }
+        *next = Some(slot + interval);
+        Some(due)
+    }
+}
+
 async fn connect_target(app: &App, target: &str, stop: &Stop, budget: Deadline) -> Result<Tcp> {
     let Ok(permit) = budget.run(app.backend_dials.acquire()).await else {
         app.metrics.backend_timeouts.fetch_add(1, Relaxed);
         return Err("backend dial queue expired".into());
     };
     let _permit = permit?;
+    let now = Instant::now();
+    let Some(due) = app
+        .backend_pacer
+        .reserve(app.cfg.backend_rate, now, budget.remaining())
+    else {
+        app.metrics.backend_timeouts.fetch_add(1, Relaxed);
+        return Err("backend start exceeds dial deadline".into());
+    };
+    if due > now {
+        tokio::time::sleep_until(due).await;
+    }
     let mut choices = target
         .split('|')
         .map(str::trim)
@@ -184,20 +218,29 @@ async fn dial_backend(
         .or_else(|_| entry.parse::<SocketAddr>());
     if let Ok(dst) = literal {
         let limit = budget.capped(Duration::from_secs(3));
-        return Ok(Tcp::connect(dst, &mut Scope::new(stop.clone(), limit))
-            .await
-            .inspect_err(|e| match e.kind() {
-                std::io::ErrorKind::ConnectionRefused => {
-                    metrics.backend_refused.fetch_add(1, Relaxed);
-                }
-                std::io::ErrorKind::TimedOut => {
-                    metrics.backend_timeouts.fetch_add(1, Relaxed);
-                }
-                _ => {}
-            })?);
+        return connect_address(dst, stop, limit, metrics).await;
     }
     // Keep resolver and dual-stack state off numeric connections.
     Box::pin(dial_hostname(entry, stop, budget, metrics)).await
+}
+
+async fn connect_address(
+    dst: SocketAddr,
+    stop: &Stop,
+    limit: Deadline,
+    metrics: &ops::Metrics,
+) -> Result<Tcp> {
+    Ok(Tcp::connect(dst, &mut Scope::new(stop.clone(), limit))
+        .await
+        .inspect_err(|e| match e.kind() {
+            std::io::ErrorKind::ConnectionRefused => {
+                metrics.backend_refused.fetch_add(1, Relaxed);
+            }
+            std::io::ErrorKind::TimedOut => {
+                metrics.backend_timeouts.fetch_add(1, Relaxed);
+            }
+            _ => {}
+        })?)
 }
 
 async fn dial_hostname(
@@ -218,12 +261,17 @@ async fn dial_hostname(
         .take(8)
         .collect();
     let ipv4 = addrs.first().ok_or("no backend addresses")?.is_ipv4();
-    let primary = dial_family(&addrs, ipv4, stop, budget);
+    let primary = dial_family(&addrs, ipv4, stop, budget, metrics);
     if addrs.iter().all(|addr| addr.is_ipv4() == ipv4) {
         return primary.await;
     }
     let delay = Duration::from_millis(250).min(budget.remaining() / 2);
-    race_families(primary, dial_family(&addrs, !ipv4, stop, budget), delay).await
+    race_families(
+        primary,
+        dial_family(&addrs, !ipv4, stop, budget, metrics),
+        delay,
+    )
+    .await
 }
 
 // Only race addresses for the same hostname. The winning TCP connection
@@ -252,6 +300,7 @@ async fn dial_family(
     ipv4: bool,
     stop: &Stop,
     budget: Deadline,
+    metrics: &ops::Metrics,
 ) -> Result<Tcp> {
     let choices = addrs.iter().filter(|addr| addr.is_ipv4() == ipv4);
     let count = choices.clone().count();
@@ -260,8 +309,7 @@ async fn dial_family(
         if share.is_zero() || stop.requested() {
             break;
         }
-        let mut ctx = Scope::new(stop.clone(), budget.capped(share));
-        if let Ok(tcp) = Tcp::connect(dst, &mut ctx).await {
+        if let Ok(tcp) = connect_address(dst, stop, budget.capped(share), metrics).await {
             return Ok(tcp);
         }
     }
@@ -645,6 +693,24 @@ mod tests {
                     1
                 );
             });
+    }
+
+    #[test]
+    fn pacing_allows_a_burst_and_skips_expired_reservations() {
+        use super::{Duration, Instant, Pacer};
+        let pacer = Pacer::default();
+        let now = Instant::now();
+        let second = Duration::from_secs(1);
+        for _ in 0..32 {
+            assert_eq!(pacer.reserve(100, now, second), Some(now));
+        }
+        assert_eq!(pacer.reserve(100, now, Duration::from_millis(5)), None);
+        assert_eq!(
+            pacer.reserve(100, now, second),
+            Some(now + Duration::from_millis(10))
+        );
+        assert_eq!(pacer.reserve(0, now, second), Some(now));
+        assert_eq!(pacer.reserve(100, now + second, second), Some(now + second));
     }
 
     #[test]

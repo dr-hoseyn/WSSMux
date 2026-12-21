@@ -24,7 +24,7 @@ pub fn current_limit() -> Option<usize> {
 }
 
 // Newer Linux kernels expose the count without a walk of every open FD.
-// On older kernels only enumerate at startup, never on a relay worker.
+// Fallback enumeration is confined to startup and pressure checks.
 pub fn open_count() -> Option<usize> {
     let count = fs::metadata("/proc/self/fd").ok()?.len() as usize;
     (count != 0).then_some(count)
@@ -37,12 +37,15 @@ fn refresh(app: &App) {
     let next = match fs::read_to_string("/proc/self/limits") {
         Ok(limits) => {
             let Some(limit) = soft_limit(&limits) else {
+                set_pressure(app, false);
                 return;
             };
             let count = open_count().or_else(|| {
-                paused
-                    .then(|| fs::read_dir("/proc/self/fd").ok().map(Iterator::count))
-                    .flatten()
+                if paused || Some(limit) != app.budget.soft {
+                    fs::read_dir("/proc/self/fd").ok().map(Iterator::count)
+                } else {
+                    None
+                }
             });
             count.is_some_and(|open| limit.saturating_sub(open) < if paused { 12 } else { 8 })
         }

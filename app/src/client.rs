@@ -115,14 +115,20 @@ fn jitter(ms: u64) -> u64 {
 struct Retry {
     delay_ms: u64,
     next: Option<tokio::time::Instant>,
+    stable_after: Option<tokio::time::Instant>,
 }
 impl Retry {
     fn failed(&mut self, now: tokio::time::Instant) {
+        self.stable_after = None;
         self.delay_ms = (self.delay_ms * 2).clamp(250, 2000);
         self.next = Some(now + Duration::from_millis(jitter(self.delay_ms)));
     }
     fn reserve(&mut self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
         let at = self.next?;
+        if self.stable_after.is_some_and(|due| now >= due) {
+            *self = Self::default();
+            return None;
+        }
         if at > now {
             return Some(at);
         }
@@ -161,6 +167,13 @@ async fn data(app: Arc<App>, mut stop: Stop, retry: &Mutex<Retry>) -> Result<()>
     #[cfg(feature = "diagnostics")]
     let init = std::time::Instant::now();
     let sess = app.start(up, Role::Server)?;
+    // A successful upgrade alone is insufficient during rapid flapping.
+    // Reopen the gate after two seconds without a new setup failure.
+    retry
+        .lock()
+        .unwrap()
+        .stable_after
+        .get_or_insert(established + Duration::from_secs(2));
     #[cfg(feature = "diagnostics")]
     if app.trace {
         println!("SESSION {}", init.elapsed().as_nanos());
@@ -204,13 +217,8 @@ async fn data(app: Arc<App>, mut stop: Stop, retry: &Mutex<Retry>) -> Result<()>
             }
         });
     }
-    if !stop.requested() {
-        let mut gate = retry.lock().unwrap();
-        if established.elapsed() < Duration::from_secs(2) {
-            gate.failed(tokio::time::Instant::now());
-        } else {
-            *gate = Retry::default();
-        }
+    if !stop.requested() && established.elapsed() < Duration::from_secs(2) {
+        retry.lock().unwrap().failed(tokio::time::Instant::now());
     }
     if stop.requested() && !tasks.is_empty() {
         let drain = async {
@@ -328,6 +336,20 @@ pub async fn connect(app: Arc<App>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stable_upgrade_restores_parallelism_but_flapping_does_not() {
+        let mut gate = Retry::default();
+        let now = tokio::time::Instant::now();
+        gate.failed(now);
+        gate.stable_after = Some(now + Duration::from_secs(2));
+        gate.failed(now + Duration::from_secs(1));
+        assert!(gate.stable_after.is_none());
+        let stable = now + Duration::from_secs(4);
+        gate.stable_after = Some(stable);
+        assert!(gate.reserve(stable).is_none());
+        assert!(gate.next.is_none());
+    }
+
     #[test]
     fn failure_gate_caps_and_spaces_competing_dials() {
         let mut retry = Retry::default();

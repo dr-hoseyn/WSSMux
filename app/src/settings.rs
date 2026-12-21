@@ -35,6 +35,7 @@ pub struct File {
     receive: Option<u32>,
     receive_total: Option<u64>,
     backend_parallel: Option<usize>,
+    backend_rate: Option<u32>,
     stream: Option<u32>,
     dial: Option<u64>,
     half: Option<u64>,
@@ -172,6 +173,7 @@ pub struct Config {
     pub frame: u16,
     pub receive: u32,
     pub backend_parallel: usize,
+    pub backend_rate: u32,
     pub stream: u32,
     pub dial: u64,
     pub max: usize,
@@ -293,6 +295,10 @@ impl Config {
         }
         let receive = share.min(u64::from(receive)) as u32;
         let stream = stream.min(receive);
+        let backend_rate = f.backend_rate.unwrap_or(2048);
+        if backend_rate > 1_000_000 {
+            return Err("backend_rate must be in 0..=1000000".into());
+        }
         let backend_parallel = f.backend_parallel.unwrap_or(64);
         if !(1..=65536).contains(&backend_parallel) {
             return Err("backend_parallel must be in 1..=65536".into());
@@ -361,6 +367,7 @@ impl Config {
             frame: MuxConfig::frame_size(f.frame.unwrap_or(32768), true)?,
             receive,
             backend_parallel,
+            backend_rate,
             stream,
             dial,
             max,
