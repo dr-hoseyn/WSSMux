@@ -54,7 +54,7 @@ async def echo(r, w):
 
 
 def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, workers=2, interval=1,
-          version="auto", sessions=16, pool=1, limit=16384, binary=None):
+          version="auto", sessions=16, pool=1, limit=16384, binary=None, per=1024):
     binary = binary or BIN
     cfg = ROOT / (role + ".toml")
     status = ROOT / (role + ".json")
@@ -63,7 +63,7 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
                W7_PER="1024", W7_SESSIONS="16", W7_DIAL="3")
     env["W7_WORKERS"]=str(workers)
     opts = dict(role=role, version=version, workers=workers, hub=hub, token_file=str(KEY), limit=limit,
-                per=1024, sessions=sessions, dial=3, status_file=str(status))
+                per=per, sessions=sessions, dial=3, status_file=str(status))
     if os.getenv("WSSMUX_STRIPE") == "1":
         opts["stripe"] = True
     if role == "server":
@@ -86,7 +86,7 @@ async def stop(p):
     assert p.poll() is None, p.returncode
     p.terminate()
     rc = await a.to_thread(p.wait, 15)
-    assert rc in (0, -15), rc
+    assert rc in ((0, 1) if os.name == 'nt' else (0, -15)), rc
 
 
 async def transfer(n=1024):

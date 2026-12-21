@@ -22,6 +22,7 @@ jobs:
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/generations.py previous/target/debug/wssmux
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B tests/tuning.py
       - run: bash tests/deployment.sh
+      - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/stream_capacity.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/descriptors.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/recovery.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/reliability.py

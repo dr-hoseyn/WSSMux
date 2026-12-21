@@ -1169,19 +1169,21 @@ fn excess_syn_refuses_only_the_new_stream() {
         for reset in [false, true] {
             let cfg = config();
             let (a, b) = negotiated_links(cfg, reset, reset).await;
-            let tx = Session::start(a, Role::Client, cfg).unwrap();
+            let tx = Arc::new(Session::start(a, Role::Client, cfg).unwrap());
             let rx = Session::start(
                 b,
                 Role::Server,
                 Config {
-                    max_streams: 1,
+                    max_streams: 2,
                     ..cfg
                 },
             )
             .unwrap();
             let live = tx.open().await.unwrap();
             let peer = rx.accept().await.unwrap();
-            for _ in 0..8 {
+            let second = tx.open().await.unwrap();
+            let second_peer = rx.accept().await.unwrap();
+            let refuse = |tx: Arc<Session>| async move {
                 let extra = tx.open_for_write().unwrap();
                 let _ = extra.write_all(b"discard").await;
                 let end = extra.read(&mut [0]).await;
@@ -1190,12 +1192,21 @@ fn excess_syn_refuses_only_the_new_stream() {
                 } else {
                     assert_eq!(end, Ok(0));
                 }
+            };
+            for _ in 0..4 {
+                let first = tokio::spawn(refuse(tx.clone()));
+                refuse(tx.clone()).await;
+                first.await.unwrap();
+                second.write_all(b"b").await.unwrap();
+                let mut payload = [0];
+                assert_eq!(second_peer.read(&mut payload).await, Ok(1));
+                assert_eq!(&payload, b"b");
                 live.write_all(b"x").await.unwrap();
                 assert_eq!(peer.read(&mut [0]).await, Ok(1));
-                assert_eq!(rx.status().active, 1);
+                assert_eq!(rx.status().active, 2);
                 assert_eq!(rx.status().buffered, 0);
             }
-            drop((peer, live));
+            drop((peer, live, second, second_peer));
             until(|| rx.status().active == 0).await;
             let next = tx.open().await.unwrap();
             let accepted = rx.accept().await.unwrap();

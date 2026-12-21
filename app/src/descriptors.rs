@@ -34,25 +34,48 @@ pub fn open_count() -> Option<usize> {
 // failed status-file write to prevent admission from resuming.
 fn refresh(app: &App) {
     let paused = *app.pressure.borrow();
-    let next = match fs::read_to_string("/proc/self/limits") {
-        Ok(limits) => {
-            let Some(limit) = soft_limit(&limits) else {
-                set_pressure(app, false);
-                return;
-            };
-            let count = open_count().or_else(|| {
-                if paused || Some(limit) != app.budget.soft {
-                    fs::read_dir("/proc/self/fd").ok().map(Iterator::count)
-                } else {
-                    None
-                }
-            });
-            count.is_some_and(|open| limit.saturating_sub(open) < if paused { 12 } else { 8 })
-        }
-        Err(e) if matches!(e.raw_os_error(), Some(23 | 24)) => true,
-        Err(_) => false,
+    let limits = fs::read_to_string("/proc/self/limits");
+    if let Some(next) = pressure_sample(
+        limits.as_deref(),
+        paused,
+        app.budget.soft,
+        open_count,
+        || {
+            fs::read_dir("/proc/self/fd")
+                .ok()?
+                .try_fold(0usize, |n, entry| entry.map(|_| n + 1))
+                .ok()
+        },
+    ) && next != paused
+    {
+        set_pressure(app, next);
+    }
+}
+
+fn pressure_sample(
+    limits: std::result::Result<&str, &std::io::Error>,
+    paused: bool,
+    startup: Option<usize>,
+    count: impl FnOnce() -> Option<usize>,
+    enumerate: impl FnOnce() -> Option<usize>,
+) -> Option<bool> {
+    let limits = match limits {
+        Ok(text) => text,
+        Err(e) if matches!(e.raw_os_error(), Some(23 | 24)) => return Some(true),
+        Err(_) => return None,
     };
-    set_pressure(app, next);
+    let limit = soft_limit(limits).or_else(|| {
+        limits
+            .lines()
+            .any(|line| {
+                line.strip_prefix("Max open files")
+                    .and_then(|s| s.split_whitespace().next())
+                    == Some("unlimited")
+            })
+            .then_some(usize::MAX)
+    })?;
+    let open = count().or_else(|| (paused || Some(limit) != startup).then(enumerate).flatten())?;
+    Some(limit.saturating_sub(open) < if paused { 12 } else { 8 })
 }
 
 pub fn set_pressure(app: &App, next: bool) {
@@ -142,6 +165,26 @@ impl Budget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_headroom_cannot_signal_recovery() {
+        let limits = "Max open files 64 64 files";
+        for (used, expected) in [
+            (None, None),
+            (Some(53), Some(true)),
+            (Some(52), Some(false)),
+        ] {
+            assert_eq!(
+                pressure_sample(Ok(limits), true, Some(64), || None, || used),
+                expected
+            );
+        }
+        let error = std::io::Error::from_raw_os_error(24);
+        assert_eq!(
+            pressure_sample(Err(&error), false, None, || None, || None),
+            Some(true)
+        );
+    }
 
     #[test]
     fn use_soft_limit_and_protect_control_capacity() {

@@ -6,6 +6,14 @@
 
 Reviewed dr-hoseyn/WSSMux main at `bb36ba0b17e7fbf9f280bc0849988179d56fca38`, 21 December 2026. The starting directory was empty, so this audit uses a fresh checkout. Scope covered the 145-file inventory, all six Rust crates, runtime paths, configuration, service template, fixtures, CI and relevant tests. Static review focused on live code. Historical measurements, optional variant patches and deployment scripts received inventory or targeted review. See [measurements and limitations](STAGE1_TEST_RESULTS.md). This stage changed documentation only. The first two failures involve session ownership and peer compatibility. Correcting them safely requires dedicated regression coverage.
 
+## Stage 1.1 disposition against bb36ba0
+
+**Open P1 on the VPS.** At fixed asyncio accept batch size and backend backlog 100, the updated development build lost 1,014 and 1,250 transfers out of 3,904 in two runs. The baseline lost 178 and 138. All four trials at 4,096 succeeded. The updated client classified all 1,250 repeat failures as backend timeouts. The counter combines permit wait, start pacing and connect deadlines. Production sign-off remains on hold.
+
+A fresh baseline build reconfirmed both control-only teardown and the third-user failure. The later checkout preserved all eight original users through three control cuts and isolated the excess TCP user on a two-slot receiver. Mixed peers still lose established users when the older role retires the epoch. A forced Linux EMFILE now has separate tests for an already-relaying user and a new connection waiting in the kernel queue. Missing FD measurements preserve the current admission gate. Fresh status publication and immediate rejection both require kernel resources at hard exhaustion.
+
+The silent-path measurement mainly reflects the negotiated 12-second liveness deadline. The backlog A/B also changed the original asyncio accept batch size. A follow-up held the batch size constant and sampled the backend queue and Linux listen overflows. [Measurements and implementation](STAGE1_1_FIX_REPORT.md)
+
 ## How traffic and resources move
 
 1. **Startup and ingress.** `app/src/main.rs::main` parses settings, builds the Tokio runtime, detects FD capacity and creates one shared user semaphore. The engine provides budgets, deadlines and cancellation primitives. The executable uses `transport/src/lib.rs::runtime` and the smux wire drivers. `app/src/server.rs::serve` binds a hub and mapped TCP listeners. `Listener::bind` requests backlog 4096. Each `listen` loop multiplexes child completion and accept. Accepted sockets get TCP_NODELAY. **The OS accepts before the application tries the user or pending-carrier permit.** Excess managed users get zero linger on drop. A task owns each successful permit.

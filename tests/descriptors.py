@@ -4,6 +4,7 @@ import json
 import os
 import resource
 import subprocess
+from pathlib import Path
 
 import lab
 
@@ -73,25 +74,42 @@ async def exercise(limited, server):
     if limited == "server":
         # Force the kernel error separately from ordinary overload. Never
         # lower the hard limit or touch any process outside this test.
-        limits = resource.prlimit(server.pid, NOFILE)
+        live_r, live_w = await a.open_connection(lab.HOST, lab.USER)
         try:
-            resource.prlimit(server.pid, NOFILE, (3, limits[1]))
-            r, w = await a.open_connection(lab.HOST, lab.USER)
-            w.write(b"ok")
-            probe = await a.create_subprocess_exec(
-                lab.BIN, "probe", "--config", lab.ROOT / "client.toml"
-            )
-            await a.sleep(.4)
+            live_w.write(b"before")
+            assert await a.wait_for(live_r.readexactly(6), 2) == b"before"
+            before = await snapshot("server", lambda s: s["connections"] == 1)
+            fd_dir = Path(f"/proc/{server.pid}/fd")
+            initial_fds = len(list(fd_dir.iterdir()))
+            limits = resource.prlimit(server.pid, NOFILE)
+            began = a.get_running_loop().time()
+            try:
+                resource.prlimit(server.pid, NOFILE, (3, limits[1]))
+                queued = a.create_task(lab.transfer(64))
+                probe = await a.create_subprocess_exec(
+                    lab.BIN, "probe", "--config", lab.ROOT / "client.toml"
+                )
+                await a.sleep(.4)
+                live_w.write(b"during")
+                assert await a.wait_for(live_r.readexactly(6), 2) == b"during"
+                assert not queued.done()
+            finally:
+                resource.prlimit(server.pid, NOFILE, limits)
+            await a.wait_for(queued, 5)
+            assert await a.wait_for(probe.wait(), 10) == 0
+            recovered = await snapshot("server", lambda s: not s["fd_paused"]
+                                       and s["fd_accept_errors"] > before["fd_accept_errors"])
+            assert recovered["pid"] == server.pid
+            elapsed = a.get_running_loop().time() - began
+            # One mapped listener and one hub, each backing off 50 ms per error.
+            errors = recovered["fd_accept_errors"] - before["fd_accept_errors"]
+            assert errors <= 2 * (1 + elapsed / .05)
+            async with a.timeout(5):
+                while len(list(fd_dir.iterdir())) > initial_fds:
+                    await a.sleep(.05)
+            print("EMFILE recovered in same process", recovered["fd_accept_errors"])
         finally:
-            resource.prlimit(server.pid, NOFILE, limits)
-        try:
-            assert await a.wait_for(r.readexactly(2), 5) == b"ok"
-        finally:
-            w.close()
-        assert await a.wait_for(probe.wait(), 10) == 0
-        recovered = await snapshot("server", lambda s: s["fd_accept_errors"] > 0)
-        assert recovered["pid"] == server.pid
-        print("EMFILE recovered in same process", recovered["fd_accept_errors"])
+            live_w.close()
 
 
 async def main():
