@@ -48,6 +48,8 @@ pub struct File {
     stream: Option<u32>,
     dial: Option<u64>,
     drain_seconds: Option<u64>,
+    queue_limit: Option<usize>,
+    route_timeout: Option<u64>,
     half: Option<u64>,
     proxy: Option<bool>,
     health: Option<bool>,
@@ -215,6 +217,8 @@ pub struct Config {
     pub per: usize,
     pub floor: usize,
     pub drain: Duration,
+    pub queue_limit: usize,
+    pub route_timeout: Duration,
     pub half: Duration,
     pub proxy: bool,
     pub workers: usize,
@@ -408,8 +412,16 @@ impl Config {
             ..Default::default()
         };
         let drain = f.drain_seconds.unwrap_or(60);
-        if !(1..=86400).contains(&drain) {
-            return Err("drain_seconds must be 1..86400".into());
+        if drain > 86400 {
+            return Err("drain_seconds must be 0..86400".into());
+        }
+        if !server && (f.queue_limit.is_some() || f.route_timeout.is_some()) {
+            return Err("queue_limit and route_timeout require server role".into());
+        }
+        let queue_limit = f.queue_limit.unwrap_or(512);
+        let route_timeout = f.route_timeout.unwrap_or(12);
+        if !(1..=65536).contains(&queue_limit) || !(1..=300).contains(&route_timeout) {
+            return Err("queue_limit must be 1..65536 and route_timeout 1..300".into());
         }
         let dial = f.dial.unwrap_or(10);
         let half = f.half.unwrap_or(300);
@@ -451,6 +463,8 @@ impl Config {
             per,
             floor,
             drain: Duration::from_secs(drain),
+            queue_limit,
+            route_timeout: Duration::from_secs(route_timeout),
             half: Duration::from_secs(half),
             proxy: f.proxy.unwrap_or(false),
             workers,

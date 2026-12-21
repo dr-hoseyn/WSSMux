@@ -20,6 +20,8 @@ async def routes():
             try:
                 await lab.wait_for(lambda: len(primary.links) == 2 and len(backup.links) == 1)
                 await lab.ready("split warm pool")
+                await lab.wait_for(lambda: len(lab.status()["route_load"]) == 2)
+                assert all(r["carriers"] == 1 for r in lab.status()["route_load"])
                 await a.gather(*(lab.transfer(65536) for _ in range(12)))
                 await lab.stop(server)
                 server = start()

@@ -56,7 +56,7 @@ async def echo(r, w):
 def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, workers=2, interval=1,
           version="auto", sessions=16, pool=1, limit=16384, binary=None, per=1024, stripe_adaptive=False,
           load_aware=False, stripe_upload=False, probe_payload=None, stripe_first=False,
-          spread_routes=None, control_silence=None, dial=3, probe_timeout=1):
+          spread_routes=None, control_silence=None, dial=3, probe_timeout=1, drain_seconds=None):
     binary = binary or BIN
     cfg = ROOT / (role + ".toml")
     status = ROOT / (role + ".json")
@@ -66,6 +66,8 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
     env["W7_WORKERS"]=str(workers)
     opts = dict(role=role, version=version, workers=workers, hub=hub, token_file=str(KEY), limit=limit,
                 per=per, sessions=sessions, dial=dial, status_file=str(status))
+    if drain_seconds is not None:
+        opts["drain_seconds"] = drain_seconds
     if spread_routes is not None:
         opts["spread_routes"] = spread_routes
     if control_silence is not None:
@@ -205,6 +207,7 @@ async def rejection_tests(client):
     client.send_signal(signal.SIGHUP)
     await a.sleep(1.2)
     assert status()["policy"]["streak"] == 4
+    await wait_for(lambda: status()["reload_rejected"] >= 1 and status()["reload_ok"] >= 1)
     path.write_text(original)
     print("NEGATIVE token pin name root and reload passed")
 

@@ -1,6 +1,6 @@
 """Exercise live reload and repeated carrier failures on isolated loopback."""
 import asyncio as a
-import signal
+import os
 import lab
 
 PRIMARY = f"{lab.HOST}:{lab.FIRST}"
@@ -38,13 +38,25 @@ async def verify(primary, backup):
             if duplicate.returncode is None:
                 duplicate.kill()
                 await duplicate.wait()
-        client.send_signal(signal.SIGHUP)
+        async def command(name, success):
+            proc = await a.create_subprocess_exec(
+                lab.BIN, name, "--config", cfg, env={**os.environ, "MAINPID": str(client.pid)},
+                stdout=a.subprocess.DEVNULL)
+            assert (await a.wait_for(proc.wait(), 9) == 0) == success
+        await command("ready", True)
+        await command("systemd-reload", True)
         await lab.wait_for(lambda: lab.status()["policy"]["interval"] == 1)
         await a.sleep(2.2)
         refreshed = not lab.status()["health"][1]["sample"]["reachable"]
+        saved = cfg.read_text()
+        cfg.write_text(saved + "\ncontrol_silence = 9\n")
+        await command("systemd-reload", False)
+        assert lab.status()["reload_rejected"] == 1
+        cfg.write_text(saved)
         primary.cut()
         await lab.wait_for(lambda: lab.status()["peer"] is None)
         cleared = lab.status()["health"] is None
+        await command("ready", False)
         backup.open = True
         await lab.wait_for(lambda: lab.status()["peer"] == BACKUP)
         await lab.ready("after-reload-disconnect")

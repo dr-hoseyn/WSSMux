@@ -626,9 +626,9 @@ async fn forward(
     mut endpoint: relay::Endpoint,
     target: &str,
 ) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + app.cfg.route_timeout;
     let (assignment, stream, side, duplex) = loop {
-        let acquire = pool.acquire(app.cfg.per, app.budget.users.min(128));
+        let acquire = pool.acquire(app.cfg.per, app.budget.users.min(app.cfg.queue_limit));
         let assignment = match tokio::time::timeout_at(deadline, acquire).await {
             Ok(Ok(a)) => a,
             Ok(Err(Refusal::Capacity)) => {

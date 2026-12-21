@@ -265,7 +265,8 @@ async fn data(
     pairs: Arc<stripe::Pairs>,
 ) -> Result<()> {
     let mut stop = epoch.end.token();
-    let setup = stop.until(app.handshakes.acquire()).await??;
+    // Bound refill tasks independently of the handshake permits used by resume.
+    let fresh = stop.until(app.fresh_handshakes.acquire()).await??;
     loop {
         let until = retry.lock().unwrap().reserve(tokio::time::Instant::now());
         let Some(until) = until else { break };
@@ -305,6 +306,7 @@ async fn data(
         .iter()
         .map(|x| format!("{x:02x}"))
         .collect::<String>();
+    let setup = stop.until(app.handshakes.acquire()).await??;
     let attempt = dial(&app, &format!("/tunnel/{name}"), stop.clone(), first).await;
     if !stop.requested() {
         let mut gate = retry.lock().unwrap();
@@ -320,6 +322,7 @@ async fn data(
         return Ok(());
     }
     drop(setup);
+    drop(fresh);
     let established = tokio::time::Instant::now();
     #[cfg(feature = "diagnostics")]
     let init = std::time::Instant::now();

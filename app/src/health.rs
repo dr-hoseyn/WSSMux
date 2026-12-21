@@ -14,19 +14,59 @@ struct History {
 #[derive(Default)]
 pub(super) struct Rotation {
     next: Option<usize>,
-    reachable: Vec<bool>,
+    weights: Vec<f64>,
+    credit: Vec<f64>,
 }
 impl Rotation {
+    fn update(&mut self, samples: &[Sample]) {
+        self.credit.resize(samples.len(), 0.);
+        let best = samples
+            .iter()
+            .filter(|s| s.reachable)
+            .map(|s| s.score.max(1.))
+            .fold(f64::INFINITY, f64::min);
+        self.weights = samples
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                if s.reachable {
+                    (best / s.score.max(1.)).max(0.125)
+                } else {
+                    self.credit[i] = 0.;
+                    0.
+                }
+            })
+            .collect();
+    }
+
     pub(super) fn pick(&mut self, preferred: usize, count: usize) -> usize {
         let start = self.next.unwrap_or(preferred);
-        for offset in 0..count {
-            let i = (start + offset) % count;
-            if self.reachable.is_empty() || self.reachable[i] {
+        // Smooth weighted round robin. Retain residual credit across probes.
+        if self.weights.len() == count {
+            let mut winner = None;
+            let mut highest = f64::NEG_INFINITY;
+            let mut total = 0.;
+            for offset in 0..count {
+                let i = (start + offset) % count;
+                let weight = self.weights[i];
+                if weight > 0. {
+                    total += weight;
+                    self.credit[i] += weight;
+                    if self.credit[i] > highest {
+                        highest = self.credit[i];
+                        winner = Some(i);
+                    }
+                }
+            }
+            if let Some(i) = winner {
+                self.credit[i] -= total;
                 self.next = Some((i + 1) % count);
                 return i;
             }
+            return preferred;
         }
-        preferred
+        self.next = Some((start + 1) % count);
+        start
     }
 }
 
@@ -309,8 +349,7 @@ pub async fn monitor(app: &Arc<App>, stop: Stop) {
             .collect();
         observe(app, &mut scores);
         if cfg.spread_routes {
-            app.metrics.rotation.lock().unwrap().reachable =
-                scores.iter().map(|s| s.reachable).collect();
+            app.metrics.rotation.lock().unwrap().update(&scores);
         }
         let current = app.metrics.preferred.load(Relaxed);
         let next = choice.choose(&scores, current, policy.improvement, policy.streak);
@@ -343,13 +382,28 @@ mod tests {
         let mut routes = Rotation::default();
         assert_eq!(routes.pick(2, 3), 2);
         assert_eq!(routes.pick(2, 3), 0);
-        routes.reachable = vec![true, false, true];
+        let down = History::default().record(None);
+        routes.update(&[sample(10.), down, sample(10.)]);
         assert_eq!(routes.pick(0, 3), 2);
-        routes.reachable.fill(false);
+        routes.update(&[down; 3]);
         assert_eq!(routes.pick(1, 3), 1);
-        routes.reachable[1] = true;
+        routes.update(&[down, sample(10.), down]);
         assert_eq!(routes.pick(0, 3), 1);
         assert_eq!(routes.pick(0, 3), 1);
+    }
+
+    #[test]
+    fn weighted_routes_preserve_credit_between_probes() {
+        let mut r = Rotation::default();
+        let down = History::default().record(None);
+        let mut counts = [0; 3];
+        for _ in 0..50 {
+            r.update(&[sample(10.), sample(40.), down]);
+            counts[r.pick(0, 3)] += 1;
+        }
+        assert_eq!(counts, [40, 10, 0]);
+        r.update(&[down, down, down]);
+        assert_eq!(r.pick(2, 3), 2);
     }
 
     fn sample(t: f64) -> Sample {
