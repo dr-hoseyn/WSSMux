@@ -85,18 +85,25 @@ impl Metrics {
         let mut buffered = 0u64;
         let mut streams = 0;
         let mut carriers = 0;
+        let mut recovering = 0;
         let mut retiring = 0;
         let mut generations = std::collections::HashSet::new();
         for (session, generation) in sessions {
             let status = session.status();
             if status.error.is_none() {
+                // A retained session still owns its streams and memory,
+                // but cannot carry traffic until offset exchange completes.
+                streams += status.active;
+                buffered += u64::from(status.buffered);
+                if session.recovering() {
+                    recovering += 1;
+                    continue;
+                }
                 carriers += 1;
                 if generation.deadline.get().is_some() {
                     retiring += 1;
                     generations.insert(Arc::as_ptr(&generation));
                 }
-                streams += status.active;
-                buffered += u64::from(status.buffered);
             }
         }
         self.buffered_peak.fetch_max(buffered, Relaxed);
@@ -136,6 +143,7 @@ impl Metrics {
           "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),
           "switches":self.switches.load(Relaxed),"health":*self.health.lock().unwrap()});
         let resources = json!({
+          "recovering_carriers":recovering,
           "carrier_resumes":self.resumed.load(Relaxed),"resume_failures":self.resume_failed.load(Relaxed),
           "current_carriers":carriers-retiring,"retiring_carriers":retiring,
           "retiring_generations":generations.len(),"carrier_limit":carrier_limit(app.cfg.sessions),

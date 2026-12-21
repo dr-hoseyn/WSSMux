@@ -60,6 +60,11 @@ endpoint can end a stream. There is no persistent replay store. A successful
 resume acknowledges bytes accepted into the peer's mux input, not an
 application transaction or durable storage.
 
+Status counts only connected transports in the carriers, current_carriers
+and retiring_carriers fields. Disconnected sessions appear separately as
+recovering_carriers. Their slots, streams and buffered bytes still count
+toward the same limits until recovery or expiry.
+
 Status reports `carrier_resumes` for successful replacements and
 `resume_failures` for drivers ending in an unrecovered error. Control
 reconnects are counted independently. See `tests/resume.py` for multi-stream
