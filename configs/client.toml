@@ -5,7 +5,6 @@ name = "tunnel.example.org"
 ca = "/etc/wssmux/ca.pem"
 token_file = "/etc/wssmux/token"
 allow = ["127.0.0.1:9000"]
-health = true
 interval = 5
 probe_timeout = 3
 improvement = 15

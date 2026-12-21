@@ -55,7 +55,7 @@ async def echo(r, w):
 
 def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, workers=2, interval=1,
           version="auto", sessions=16, pool=1, limit=16384, binary=None, per=1024, stripe_adaptive=False,
-          load_aware=False, stripe_upload=False, probe_payload=False, stripe_first=False):
+          load_aware=False, stripe_upload=False, probe_payload=None, stripe_first=False):
     binary = binary or BIN
     cfg = ROOT / (role + ".toml")
     status = ROOT / (role + ".json")
@@ -71,8 +71,8 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
         opts["stripe_first"] = True
     if stripe_upload:
         opts["stripe_upload"] = True
-    if probe_payload:
-        opts["probe_payload"] = True
+    if probe_payload is not None:
+        opts["probe_payload"] = probe_payload
     if load_aware:
         opts["load_aware"] = True
     if stripe_adaptive:
@@ -84,8 +84,10 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
     else:
         env.update(W7_CA=str(ROOT/"root.der"), W7_ALLOW=TARGET_ADDR)
         opts.update(pool=pool, ca=env["W7_CA"], allow=[TARGET_ADDR], backups=backups,
-                    name="test.local", health=health, interval=interval, probe_timeout=1,
+                    name="test.local", interval=interval, probe_timeout=1,
                     leaf_sha256=hashlib.sha256((ROOT/"valid.der").read_bytes()).hexdigest())
+    if role == "client" and health is not None:
+        opts["health"] = health
     if legacy:
         return subprocess.Popen([BASE, role], env={**os.environ, **env})
     cfg.write_text("".join(f"{k} = {json.dumps(v)}\n" for k, v in opts.items()))
@@ -394,6 +396,44 @@ async def allocation_run():
         await stop(server)
 
 
+async def paired_routes():
+    # Four addresses in a three-second budget trigger staggered pairs.
+    async def stalled(reader, writer):
+        try:
+            await reader.read()
+        except ConnectionError:
+            pass
+        finally:
+            writer.close()
+
+    async with await a.start_server(stalled, HOST, V4):
+        server = start("server")
+        try:
+            await wait_for(lambda: (ROOT / "server.json").exists())
+            client = start("client", hub=f"{HOST}:{V4}",
+                           backups=[f"{HOST}:{port}" for port in (HUB, DEAD, SECOND)],
+                           health=None)
+            try:
+                def sampled(expected):
+                    if not (ROOT / "client.json").exists():
+                        return False
+                    state = status()
+                    if not state["carriers"] or not state["health"]:
+                        return False
+                    sample = state["health"][1]["sample"]
+                    return (sample["reachable"] and sample["probe_transfer_ms"] is not None
+                            and sample["probe_transfer_fresh"] == expected)
+
+                for expected in (True, False):
+                    await wait_for(lambda: sampled(expected))
+                    await a.wait_for(transfer(32768), 5)
+                print("Verified stalled TLS fallback and payload cadence", flush=True)
+            finally:
+                await stop(client)
+        finally:
+            await stop(server)
+
+
 async def slow_first_route():
     # 1.8 s exceeds half of dial=3 but fits after the other route refuses.
     # Delay each TCP connection once, including the first data carrier.
@@ -426,6 +466,7 @@ async def slow_first_route():
 async def main():
     async with await a.start_server(echo,HOST,TARGET):
         if os.getenv("WSSMUX_SLOW_FIRST"):
+            await paired_routes()
             await slow_first_route()
         elif os.getenv("PROFILE"):
             await a.wait_for(allocation_run(), 120)

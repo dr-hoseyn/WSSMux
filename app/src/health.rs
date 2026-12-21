@@ -4,15 +4,21 @@ use std::collections::VecDeque;
 use std::sync::atomic::Ordering::Relaxed;
 
 #[derive(Default)]
-struct History(VecDeque<Option<f64>>);
+struct History {
+    rtts: VecDeque<Option<f64>>,
+    transfer: Option<f64>,
+}
+
+const PAYLOAD_ROUNDS: u32 = 12;
 
 #[derive(Clone, Copy, serde::Serialize)]
 struct Sample {
     reachable: bool,
-    tx_bytes_per_sec: u32,
-    rx_bytes_per_sec: u32,
+    tx_bytes_per_sec: u64,
+    rx_bytes_per_sec: u64,
     queue_ms: u64,
     probe_transfer_ms: Option<f64>,
+    probe_transfer_fresh: bool,
     rtt_ms: f64,
     jitter_ms: f64,
     loss_pct: f64,
@@ -20,31 +26,50 @@ struct Sample {
     score: f64,
 }
 
+impl Sample {
+    fn add_rates(&mut self, tx: u32, rx: u32) {
+        self.tx_bytes_per_sec += u64::from(tx);
+        self.rx_bytes_per_sec += u64::from(rx);
+    }
+}
+
 impl History {
-    fn record(&mut self, ms: Option<f64>) -> Sample {
-        if self.0.len() == 5 {
-            self.0.pop_front();
+    fn probe(&mut self, result: Option<(f64, Option<f64>)>, payload: bool) -> Sample {
+        // Keep scores comparable between payload rounds. Never reuse a
+        // measurement across a failure or a change in peer capabilities.
+        if payload || result.is_none() {
+            self.transfer = result.and_then(|(_, transfer)| transfer);
         }
-        self.0.push_back(ms);
-        let count = self.0.iter().flatten().count();
+        let mut sample = self.record(result.map(|(ms, _)| ms));
+        sample.probe_transfer_fresh = payload && self.transfer.is_some();
+        sample
+    }
+
+    fn record(&mut self, ms: Option<f64>) -> Sample {
+        if self.rtts.len() == 5 {
+            self.rtts.pop_front();
+        }
+        self.rtts.push_back(ms);
+        let count = self.rtts.iter().flatten().count();
         let n = count.max(1) as f64;
-        let rtt_ms = self.0.iter().flatten().sum::<f64>() / n;
+        let rtt_ms = self.rtts.iter().flatten().sum::<f64>() / n;
         let jitter_ms = (self
-            .0
+            .rtts
             .iter()
             .flatten()
             .map(|x| (x - rtt_ms).powi(2))
             .sum::<f64>()
             / n)
             .sqrt();
-        let success_pct = 100. * count as f64 / self.0.len() as f64;
+        let success_pct = 100. * count as f64 / self.rtts.len() as f64;
         let loss_pct = 100. - success_pct;
         Sample {
             reachable: ms.is_some(),
             tx_bytes_per_sec: 0,
             rx_bytes_per_sec: 0,
             queue_ms: 0,
-            probe_transfer_ms: None,
+            probe_transfer_ms: self.transfer,
+            probe_transfer_fresh: false,
             rtt_ms,
             jitter_ms,
             loss_pct,
@@ -73,7 +98,7 @@ fn adjust(scores: &mut [Sample]) {
         for s in scores.iter_mut() {
             let r = rate(s);
             if s.reachable && r >= 65536 && best > r {
-                s.score += (65536000.0 / f64::from(r) - 65536000.0 / f64::from(best)).min(100.);
+                s.score += (65536000.0 / r as f64 - 65536000.0 / best as f64).min(100.);
             }
         }
     }
@@ -108,8 +133,7 @@ fn observe(app: &App, scores: &mut [Sample]) {
             continue;
         }
         let sample = &mut scores[i];
-        sample.tx_bytes_per_sec = sample.tx_bytes_per_sec.max(session.recent_send_rate());
-        sample.rx_bytes_per_sec = sample.rx_bytes_per_sec.max(session.recent_receive_rate());
+        sample.add_rates(session.recent_send_rate(), session.recent_receive_rate());
         sample.queue_ms = sample
             .queue_ms
             .max(session.queue_delay_band().saturating_mul(32));
@@ -209,16 +233,28 @@ pub async fn monitor(app: &Arc<App>, stop: Stop) {
     }
     let mut history: Vec<_> = cfg.hubs.iter().map(|_| History::default()).collect();
     let mut choice = Choice::default();
+    let mut round = 0;
     let mut updates = cfg.policy.subscribe();
     loop {
         let policy = *updates.borrow_and_update();
+        let payload = round == 0 && cfg.opts.probe_payload;
         let mut probes = JoinSet::new();
         for (i, &addr) in cfg.hubs.iter().enumerate() {
             let (app, stop) = (app.clone(), stop.clone());
             probes.spawn(async move {
                 let start = tokio::time::Instant::now();
                 let result = timeout(Duration::from_secs(policy.probe_timeout), async {
-                    let up = client::dial_peer(&app, "/probe", stop.clone(), addr).await?;
+                    let mut stage = "tcp";
+                    let up = client::dial_peer(
+                        &app,
+                        "/probe",
+                        stop.clone(),
+                        addr,
+                        payload,
+                        &tokio::sync::Mutex::new(None),
+                        &mut stage,
+                    )
+                    .await?;
                     let ms = start.elapsed().as_secs_f64() * 1000.;
                     let sample = measure(up, stop, policy.probe_timeout).await?;
                     Result::Ok((ms, sample))
@@ -241,14 +277,11 @@ pub async fn monitor(app: &Arc<App>, stop: Stop) {
             choice = Choice::default();
             continue;
         }
+        round = (round + 1) % PAYLOAD_ROUNDS;
         let mut scores: Vec<_> = history
             .iter_mut()
             .zip(times)
-            .map(|(h, t)| {
-                let mut sample = h.record(t.map(|(ms, _)| ms));
-                sample.probe_transfer_ms = t.and_then(|(_, transfer)| transfer);
-                sample
-            })
+            .map(|(h, t)| h.probe(t, payload))
             .collect();
         observe(app, &mut scores);
         let current = app.metrics.preferred.load(Relaxed);
@@ -279,6 +312,27 @@ mod tests {
     use super::*;
     fn sample(t: f64) -> Sample {
         History::default().record(Some(t))
+    }
+    #[test]
+    fn aggregate_rates_do_not_clip_at_one_carrier() {
+        let mut s = sample(10.);
+        s.add_rates(u32::MAX, 10);
+        s.add_rates(1, 25);
+        assert_eq!((s.tx_bytes_per_sec, s.rx_bytes_per_sec), (1u64 << 32, 35));
+    }
+    #[test]
+    fn transfer_survives_light_probes_but_clears_on_failure_or_legacy_peer() {
+        let mut h = History::default();
+        let full = Some((10., Some(20.)));
+        let light = Some((10., None));
+        assert!(h.probe(full, true).probe_transfer_fresh);
+        let cached = h.probe(light, false);
+        assert_eq!(cached.probe_transfer_ms, Some(20.));
+        assert!(!cached.probe_transfer_fresh);
+        assert_eq!(h.probe(None, false).probe_transfer_ms, None);
+        assert_eq!(h.probe(light, false).probe_transfer_ms, None);
+        h.probe(full, true);
+        assert_eq!(h.probe(light, true).probe_transfer_ms, None);
     }
     #[test]
     fn history_loss_jitter_and_recovery() {

@@ -156,11 +156,6 @@ async fn connect_target(app: &App, target: &str, stop: &Stop, budget: Deadline) 
         return Err("backend dial queue expired".into());
     };
     let _permit = permit?;
-    if !app.backend_pacer.wait(app.cfg.backend_rate, budget).await {
-        app.metrics.backend_pacing_timeouts.fetch_add(1, Relaxed);
-        app.metrics.backend_timeouts.fetch_add(1, Relaxed);
-        return Err("backend start exceeds dial deadline".into());
-    }
     let mut choices = target
         .split('|')
         .map(str::trim)
@@ -171,11 +166,11 @@ async fn connect_target(app: &App, target: &str, stop: &Stop, budget: Deadline) 
         let entries: Vec<_> = [first, second].into_iter().chain(choices).collect();
         app.backends
             .connect(target, entries.len(), budget, |index, limit| {
-                dial_backend(entries[index], stop, limit, &app.metrics)
+                dial_backend(entries[index], stop, limit, app)
             })
             .await
     } else {
-        dial_backend(first, stop, budget, &app.metrics).await
+        dial_backend(first, stop, budget, app).await
     }
 }
 
@@ -226,12 +221,7 @@ impl Backends {
     }
 }
 
-async fn dial_backend(
-    entry: &str,
-    stop: &Stop,
-    budget: Deadline,
-    metrics: &ops::Metrics,
-) -> Result<Tcp> {
+async fn dial_backend(entry: &str, stop: &Stop, budget: Deadline, app: &App) -> Result<Tcp> {
     // The usual single IP or local port needs neither DNS nor a String.
     let literal = entry
         .parse::<u16>()
@@ -239,67 +229,74 @@ async fn dial_backend(
         .or_else(|_| entry.parse::<SocketAddr>());
     if let Ok(dst) = literal {
         let limit = budget.capped(Duration::from_secs(3));
-        return connect_address(dst, stop, limit, metrics).await;
+        return connect_address(dst, stop, limit, app).await;
     }
     // Keep resolver and dual-stack state off numeric connections.
-    Box::pin(dial_hostname(entry, stop, budget, metrics)).await
+    Box::pin(dial_hostname(entry, stop, budget, app)).await
 }
 
-async fn connect_address(
-    dst: SocketAddr,
-    stop: &Stop,
-    limit: Deadline,
-    metrics: &ops::Metrics,
-) -> Result<Tcp> {
+async fn connect_address(dst: SocketAddr, stop: &Stop, limit: Deadline, app: &App) -> Result<Tcp> {
+    if !app.backend_pacer.wait(app.cfg.backend_rate, limit).await {
+        app.metrics.backend_pacing_timeouts.fetch_add(1, Relaxed);
+        app.metrics.backend_timeouts.fetch_add(1, Relaxed);
+        return Err("backend start exceeds dial deadline".into());
+    }
     Ok(Tcp::connect(dst, &mut Scope::new(stop.clone(), limit))
         .await
         .inspect_err(|e| match e.kind() {
             std::io::ErrorKind::ConnectionRefused => {
-                metrics.backend_refused.fetch_add(1, Relaxed);
+                app.metrics.backend_refused.fetch_add(1, Relaxed);
             }
             std::io::ErrorKind::TimedOut => {
-                metrics.backend_connect_timeouts.fetch_add(1, Relaxed);
-                metrics.backend_timeouts.fetch_add(1, Relaxed);
+                app.metrics.backend_connect_timeouts.fetch_add(1, Relaxed);
+                app.metrics.backend_timeouts.fetch_add(1, Relaxed);
             }
             _ => {}
         })?)
 }
 
-async fn dial_hostname(
-    entry: &str,
-    stop: &Stop,
-    budget: Deadline,
-    metrics: &ops::Metrics,
-) -> Result<Tcp> {
-    let addrs: Vec<_> = budget
+// Keep resolver order, reserving the last slot for a late second family.
+fn select_addresses(mut resolved: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut addrs: Vec<_> = resolved.by_ref().take(8).collect();
+    if addrs.len() == 8 {
+        let v4 = addrs[0].is_ipv4();
+        if addrs.iter().all(|a| a.is_ipv4() == v4)
+            && let Some(other) = resolved.find(|a| a.is_ipv4() != v4)
+        {
+            addrs[7] = other;
+        }
+    }
+    addrs
+}
+
+async fn dial_hostname(entry: &str, stop: &Stop, budget: Deadline, app: &App) -> Result<Tcp> {
+    let resolved = budget
         .run(tokio::net::lookup_host(entry))
         .await
         .inspect_err(|_| {
-            metrics.backend_dns_timeouts.fetch_add(1, Relaxed);
-            metrics.backend_timeouts.fetch_add(1, Relaxed);
+            app.metrics.backend_dns_timeouts.fetch_add(1, Relaxed);
+            app.metrics.backend_timeouts.fetch_add(1, Relaxed);
         })?
         .inspect_err(|_| {
-            metrics.dns_failures.fetch_add(1, Relaxed);
-        })?
-        .take(8)
-        .collect();
+            app.metrics.dns_failures.fetch_add(1, Relaxed);
+        })?;
+    let addrs = select_addresses(resolved);
     let ipv4 = addrs.first().ok_or("no backend addresses")?.is_ipv4();
-    let primary = dial_family(&addrs, ipv4, stop, budget, metrics);
+    let primary = dial_family(&addrs, ipv4, stop, budget, app);
     if addrs.iter().all(|addr| addr.is_ipv4() == ipv4) {
         return primary.await;
     }
     let delay = Duration::from_millis(250).min(budget.remaining() / 2);
-    race_families(
+    staggered(
         primary,
-        dial_family(&addrs, !ipv4, stop, budget, metrics),
+        dial_family(&addrs, !ipv4, stop, budget, app),
         delay,
     )
     .await
 }
 
-// Only race addresses for the same hostname. The winning TCP connection
-// receives application bytes after both dial futures have been dropped.
-async fn race_families<T>(
+// Start the fallback on failure or delay. Drop the loser before returning.
+pub(super) async fn staggered<T>(
     primary: impl Future<Output = Result<T>>,
     fallback: impl Future<Output = Result<T>>,
     delay: Duration,
@@ -323,7 +320,7 @@ async fn dial_family(
     ipv4: bool,
     stop: &Stop,
     budget: Deadline,
-    metrics: &ops::Metrics,
+    app: &App,
 ) -> Result<Tcp> {
     let choices = addrs.iter().filter(|addr| addr.is_ipv4() == ipv4);
     let count = choices.clone().count();
@@ -332,7 +329,7 @@ async fn dial_family(
         if share.is_zero() || stop.requested() {
             break;
         }
-        if let Ok(tcp) = connect_address(dst, stop, budget.capped(share), metrics).await {
+        if let Ok(tcp) = connect_address(dst, stop, budget.capped(share), app).await {
             return Ok(tcp);
         }
     }
@@ -721,6 +718,20 @@ pub(super) async fn bridge(
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn late_dns_family_survives_address_cap() {
+        use super::{SocketAddr, select_addresses};
+        let v4: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        let v6: SocketAddr = "[::1]:80".parse().unwrap();
+        for (first, last) in [(v4, v6), (v6, v4)] {
+            let answers = std::iter::repeat_n(first, 9);
+            assert_eq!(select_addresses(answers.clone()), vec![first; 8]);
+            let picked = select_addresses(answers.chain([last]));
+            assert_eq!(&picked[..7], &[first; 7]);
+            assert_eq!(picked[7], last);
+        }
+    }
+
     #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn rejected_managed_user_observes_reset_even_before_a_carrier_is_assigned() {
@@ -749,13 +760,13 @@ mod tests {
             .unwrap()
             .block_on(async {
                 let delay = Duration::from_millis(10);
-                let first = race_families(
+                let first = staggered(
                     async { Ok(1) },
                     async { panic!("unnecessary fallback") },
                     delay,
                 );
                 assert_eq!(first.await.unwrap(), 1);
-                let early = race_families(
+                let early = staggered(
                     async { Err("refused".into()) },
                     async { Ok(2) },
                     Duration::from_secs(30),
@@ -768,7 +779,7 @@ mod tests {
                     2
                 );
                 let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
-                let stalled = race_families(
+                let stalled = staggered(
                     async move {
                         receiver.await?;
                         Ok(1)
@@ -785,7 +796,7 @@ mod tests {
                 );
                 assert!(sender.is_closed());
                 let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
-                let recovered = race_families(
+                let recovered = staggered(
                     async move {
                         receiver.await?;
                         Ok(1)

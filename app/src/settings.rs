@@ -240,7 +240,7 @@ impl Config {
             return Err("one IP per backup required".into());
         }
         let hubs = addresses(hub, &f.backups.join(","))?;
-        let health = f.health.unwrap_or(false);
+        let health = f.health.unwrap_or(!server);
         if server
             && (!f.backups.is_empty()
                 || health
@@ -383,7 +383,7 @@ impl Config {
         }
         let opts = ws::Options {
             stripe_upload: f.stripe_upload.unwrap_or(false),
-            probe_payload: f.probe_payload.unwrap_or(false),
+            probe_payload: f.probe_payload.unwrap_or(true),
             version,
             floor: Some(floor as u32),
             idle: true,
