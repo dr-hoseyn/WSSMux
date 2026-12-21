@@ -119,7 +119,7 @@ fn observe(app: &App, scores: &mut [Sample]) {
     let sessions = app.sessions.lock().unwrap();
     for entry in sessions.iter() {
         let (Some(i), Some(session), Some(generation)) = (
-            entry.route,
+            entry.route.as_ref().map(|i| i.load(Relaxed)),
             entry.session.upgrade(),
             entry.generation.upgrade(),
         ) else {
@@ -250,7 +250,10 @@ pub async fn monitor(app: &Arc<App>, stop: Stop) {
                         "/probe",
                         stop.clone(),
                         addr,
-                        payload,
+                        ws::Options {
+                            probe_payload: payload,
+                            ..app.cfg.opts
+                        },
                         &tokio::sync::Mutex::new(None),
                         &mut stage,
                     )

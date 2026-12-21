@@ -403,6 +403,7 @@ struct Core {
     write_stall_ms: AtomicU32,
     deprioritized: AtomicBool,
     peer_stalled: AtomicBool,
+    recovering: Arc<AtomicBool>,
     hints: bool,
     stream_reset: bool,
     cfg: Config,
@@ -470,6 +471,18 @@ impl Core {
         Scope::new(self.stop.token(), Deadline::after(d).unwrap())
     }
 }
+/// One ordered output batch. The driver signals completion only after
+/// sending it, including a replacement transport when necessary.
+pub struct Outbound {
+    pub bytes: Vec<u8>,
+    pub sent: Option<tokio::sync::oneshot::Sender<()>>,
+}
+pub struct Port {
+    pub recovering: Arc<AtomicBool>,
+    pub inbound: tokio::io::DuplexStream,
+    pub outbound: tokio::sync::mpsc::Receiver<Outbound>,
+}
+
 /// Keep the session alive while using its streams. Drop is a forced cancellation.
 pub struct Session {
     core: Arc<Core>,
@@ -487,11 +500,14 @@ impl Session {
         cfg: Config,
         track_load: bool,
     ) -> Result<Self> {
-        if up.info.route != Route::Data || up.info.version != cfg.version {
+        if up.info.route != Route::Data
+            || up.info.version != cfg.version
+            || up.info.ticket.is_some()
+        {
             return Err(Error::Config);
         }
         Self::attach(
-            up.carrier,
+            |c| wire::spawn(c, up.carrier),
             role,
             cfg,
             up.info.data_heartbeat_4s,
@@ -499,8 +515,25 @@ impl Session {
             track_load,
         )
     }
+    /// The session owns the driver task and cancels it on shutdown.
+    pub fn start_managed<F: std::future::Future<Output = ()> + Send + 'static>(
+        role: Role,
+        cfg: Config,
+        stream_reset: bool,
+        track_load: bool,
+        driver: impl FnOnce(Port) -> F,
+    ) -> Result<Self> {
+        Self::attach(
+            |c| wire::managed(c, driver),
+            role,
+            cfg,
+            true,
+            stream_reset,
+            track_load,
+        )
+    }
     fn attach(
-        socket: Carrier,
+        spawn: impl FnOnce(&Arc<Core>) -> JoinSet<()>,
         role: Role,
         cfg: Config,
         hints: bool,
@@ -541,6 +574,7 @@ impl Session {
             write_stall_ms: AtomicU32::new(0),
             deprioritized: AtomicBool::new(false),
             peer_stalled: AtomicBool::new(false),
+            recovering: Arc::default(),
             hints,
             stream_reset,
             cfg,
@@ -551,7 +585,7 @@ impl Session {
             space: Notify::new(),
             stop: Supervisor::new(RuntimeConfig::new(1, 3).unwrap()),
         });
-        let jobs = wire::spawn(&core, socket);
+        let jobs = spawn(&core);
         Ok(Self {
             core,
             tasks: tokio::sync::Mutex::new(jobs),
@@ -561,10 +595,14 @@ impl Session {
     pub fn supports_hints(&self) -> bool {
         self.core.hints
     }
+    pub fn recovering(&self) -> bool {
+        self.core.recovering.load(Ordering::Relaxed)
+    }
     /// Advisory only. Prefer another carrier for new streams when possible.
     /// No hub lock is needed while scanning the pool.
     pub fn deprioritized(&self) -> bool {
-        self.core.deprioritized.load(Ordering::Relaxed)
+        self.recovering()
+            || self.core.deprioritized.load(Ordering::Relaxed)
             || self.core.peer_stalled.load(Ordering::Relaxed)
     }
     /// Approximate queued data in 64 KiB bands, for ranking eligible sessions.

@@ -15,6 +15,8 @@ pub struct Attempts {
 pub struct Metrics {
     pub agreed: Mutex<Option<ws::Capacity>>,
     pub routes: Mutex<std::collections::BTreeMap<SocketAddr, Attempts>>,
+    pub resumed: AtomicU64,
+    pub resume_failed: AtomicU64,
     pub data_fallbacks: AtomicU64,
     pub fd_errors: AtomicU64,
     pub fd_pauses: AtomicU64,
@@ -134,6 +136,7 @@ impl Metrics {
           "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),
           "switches":self.switches.load(Relaxed),"health":*self.health.lock().unwrap()});
         let resources = json!({
+          "carrier_resumes":self.resumed.load(Relaxed),"resume_failures":self.resume_failed.load(Relaxed),
           "current_carriers":carriers-retiring,"retiring_carriers":retiring,
           "retiring_generations":generations.len(),"carrier_limit":carrier_limit(app.cfg.sessions),
           "carrier_slots_used":carrier_limit(app.cfg.sessions)-app.carriers.available_permits(),

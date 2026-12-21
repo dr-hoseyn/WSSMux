@@ -3,22 +3,21 @@ use std::future::Future;
 use wssmux_websocket as ws;
 
 enum Reader {
-    #[cfg(test)]
-    Test(tokio::io::DuplexStream),
+    Pipe(tokio::io::DuplexStream),
     Framed(ws::Reader),
     Raw(ws::Input),
 }
 enum Writer {
     #[cfg(test)]
     Test(tokio::io::DuplexStream),
+    Managed(tokio::sync::mpsc::Sender<Outbound>),
     Framed(ws::Writer),
     Raw(wssmux_transport::Tx),
 }
 impl Reader {
     async fn receive(&mut self, buf: &mut [u8], s: &mut Scope) -> ws::Result<ws::Chunk> {
         match self {
-            #[cfg(test)]
-            Self::Test(input) => {
+            Self::Pipe(input) => {
                 use tokio::io::AsyncReadExt;
                 let len = input.read(buf).await.map_err(|_| ws::Error::Closed)?;
                 if len == 0 {
@@ -53,7 +52,7 @@ impl Writer {
             #[cfg(test)]
             Self::Test(_) => unreachable!(),
             Self::Framed(w) => w.respond(k, b, s).await,
-            Self::Raw(_) => Err(ws::Error::Closed),
+            Self::Raw(_) | Self::Managed(_) => Err(ws::Error::Closed),
         }
     }
     async fn payload(&mut self, mut b: &[u8], s: &mut Scope) -> ws::Result<()> {
@@ -62,6 +61,17 @@ impl Writer {
             Self::Test(output) => {
                 use tokio::io::AsyncWriteExt;
                 output.write_all(b).await.map_err(|_| ws::Error::Closed)
+            }
+            Self::Managed(queue) => {
+                let (sent, wait) = tokio::sync::oneshot::channel();
+                queue
+                    .send(Outbound {
+                        bytes: b.to_vec(),
+                        sent: Some(sent),
+                    })
+                    .await
+                    .map_err(|_| ws::Error::Closed)?;
+                wait.await.map_err(|_| ws::Error::Closed)
             }
             Self::Framed(w) => w.send(Kind::Binary, true, b, s).await,
             Self::Raw(w) => {
@@ -87,7 +97,6 @@ async fn drive(c: Arc<Core>, job: impl Future<Output = Result<()>>) {
     guard.0.fail(result.err().unwrap_or(Error::Closed))
 }
 pub(super) fn spawn(c: &Arc<Core>, socket: Carrier) -> JoinSet<()> {
-    let mut jobs = JoinSet::new();
     let (r, w) = match socket {
         Carrier::Framed(s) => {
             let (r, mut w) = s.split();
@@ -98,6 +107,30 @@ pub(super) fn spawn(c: &Arc<Core>, socket: Carrier) -> JoinSet<()> {
         }
         Carrier::Raw(r, w) => (Reader::Raw(r), Writer::Raw(w)),
     };
+    drivers(c, r, w)
+}
+
+pub(super) fn managed<F: Future<Output = ()> + Send + 'static>(
+    c: &Arc<Core>,
+    driver: impl FnOnce(Port) -> F,
+) -> JoinSet<()> {
+    let (inbound, reader) = tokio::io::duplex(65536);
+    let (writer, outbound) = tokio::sync::mpsc::channel(1);
+    let mut jobs = drivers(c, Reader::Pipe(reader), Writer::Managed(writer));
+    let mut stop = c.stop.token();
+    let job = driver(Port {
+        inbound,
+        outbound,
+        recovering: c.recovering.clone(),
+    });
+    jobs.spawn(drive(c.clone(), async move {
+        let _ = stop.until(job).await;
+        Err(Error::Carrier)
+    }));
+    jobs
+}
+fn drivers(c: &Arc<Core>, r: Reader, w: Writer) -> JoinSet<()> {
+    let mut jobs = JoinSet::new();
     jobs.spawn(drive(c.clone(), receive(c.clone(), r)));
     jobs.spawn(drive(c.clone(), send(c.clone(), w)));
     if let Some((ping, check)) = c.cfg.keepalive {
@@ -767,6 +800,7 @@ mod tests {
             write_stall_ms: AtomicU32::new(0),
             deprioritized: AtomicBool::new(false),
             peer_stalled: AtomicBool::new(false),
+            recovering: Arc::default(),
             hints: false,
             stream_reset: reset,
             cfg,
@@ -783,7 +817,7 @@ mod tests {
         let mut drivers = JoinSet::new();
         drivers.spawn(drive(
             core.clone(),
-            receive(core.clone(), Reader::Test(reader)),
+            receive(core.clone(), Reader::Pipe(reader)),
         ));
         drivers.spawn(drive(
             core.clone(),

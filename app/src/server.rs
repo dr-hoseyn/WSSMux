@@ -138,16 +138,18 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
     let rank = |i: usize| {
         let link = &entries[i].link;
         let assigned = link.assigned.load(Relaxed);
-        (Arc::ptr_eq(&link.epoch, epoch) && assigned < per).then(|| {
-            (
-                link.session.deprioritized(),
-                link.session.queue_delay_band(),
-                // Prefer a quiet connection even when its assignment count
-                // is slightly higher. Cap the penalty for long-lived streams.
-                assigned + 4 * link.downloads.load(Relaxed).min(1),
-                link.session.backlog_band(),
-            )
-        })
+        (Arc::ptr_eq(&link.epoch, epoch) && assigned < per && !link.session.recovering()).then(
+            || {
+                (
+                    link.session.deprioritized(),
+                    link.session.queue_delay_band(),
+                    // Prefer a quiet connection even when its assignment count
+                    // is slightly higher. Cap the penalty for long-lived streams.
+                    assigned + 4 * link.downloads.load(Relaxed).min(1),
+                    link.session.backlog_band(),
+                )
+            },
+        )
     };
     // At low occupancy an exact tie-break reuses a compact working set.
     // Rotating idle winners warms buffers on otherwise unused sessions.
@@ -384,7 +386,7 @@ impl Pool {
                             .iter_mut()
                             .filter(|e| Arc::ptr_eq(&e.link.epoch, epoch))
                             .map(|e| (e.link.assigned.load(Relaxed), e))
-                            .filter(|(load, _)| *load < per)
+                            .filter(|(load, e)| *load < per && !e.link.session.recovering())
                             .min_by_key(|(load, e)| (e.link.session.deprioritized(), *load))
                     };
                     if let Some((load, entry)) = choice {
@@ -453,7 +455,7 @@ impl Pool {
         }
     }
 }
-async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
+async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp) -> Result<()> {
     let mut ctx = scope(app.halt.token(), 15);
     let peer = tcp.peer_addr().ok();
     let started = Instant::now();
@@ -463,7 +465,7 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
     };
     let mut candidate = None;
     let pending = ws::accept_if(link, &app.cfg.token, app.cfg.opts, &mut ctx, |info| {
-        if info.route != Route::Data {
+        if info.route != Route::Data || info.rejoining {
             return true;
         }
         candidate = pool.state.lock().unwrap().current.clone();
@@ -528,6 +530,7 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
             pool.changed.notify_waiters();
             result
         }
+        Route::Data if pending.info().rejoining => resume::replace(app, pending, &mut ctx).await,
         Route::Data => {
             let epoch = candidate.ok_or("no control")?;
             if !pool.owns(&epoch) {

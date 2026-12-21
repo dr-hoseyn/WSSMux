@@ -5,6 +5,7 @@ mod descriptors;
 mod health;
 mod ops;
 mod relay;
+mod resume;
 mod server;
 mod settings;
 mod stripe;
@@ -104,7 +105,7 @@ impl Generation {
 }
 
 struct Tracked {
-    route: Option<usize>,
+    route: Option<Arc<std::sync::atomic::AtomicUsize>>,
     session: Weak<Session>,
     generation: Weak<Generation>,
 }
@@ -127,6 +128,7 @@ fn carrier_limit(sessions: usize) -> usize {
 }
 
 struct App {
+    registry: resume::Registry,
     carriers: Semaphore,
     handshakes: Semaphore,
     backend_dials: Semaphore,
@@ -194,7 +196,7 @@ impl App {
     }
 
     fn start(
-        &self,
+        self: &Arc<Self>,
         up: ws::Upgraded,
         role: Role,
         generation: &Arc<Generation>,
@@ -209,12 +211,13 @@ impl App {
         cfg.receive = self.cfg.receive;
         cfg.stream = self.cfg.stream;
         cfg.policy = wssmux_smux::Policy::Short;
-        let s = Arc::new(Session::start_with_load_tracking(
-            up,
-            role,
-            cfg,
-            self.cfg.load_aware || self.cfg.stripe_adaptive || self.cfg.health,
-        )?);
+        let route = route.map(|i| Arc::new(std::sync::atomic::AtomicUsize::new(i)));
+        let track = self.cfg.load_aware || self.cfg.stripe_adaptive || self.cfg.health;
+        let s = Arc::new(if up.info.ticket.is_some() {
+            resume::start(self.clone(), up, role, cfg, route.clone(), track)?
+        } else {
+            Session::start_with_load_tracking(up, role, cfg, track)?
+        });
         let mut all = self.sessions.lock().unwrap();
         all.retain(|v| v.session.strong_count() > 0);
         all.push(Tracked {
@@ -286,6 +289,7 @@ fn main() -> Result<()> {
         );
     }
     let app = Arc::new(App {
+        registry: resume::Registry::default(),
         carriers: Semaphore::new(carrier_limit(cfg.sessions)),
         handshakes: Semaphore::new(8),
         backend_dials: Semaphore::new(cfg.backend_parallel),
