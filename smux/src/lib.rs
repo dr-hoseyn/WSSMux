@@ -380,7 +380,9 @@ impl Hub {
     fn publish_backlog(&self, core: &Core) {
         // Count encoded writes through completion and unread receive payload.
         // Ignore small fluctuations when ranking otherwise healthy carriers.
-        let bytes = self.output_bytes.saturating_add(self.budget.used() as usize);
+        let bytes = self
+            .output_bytes
+            .saturating_add(self.budget.used() as usize);
         core.backlog.store(bytes / (64 * 1024), Ordering::Relaxed);
     }
 
