@@ -12,6 +12,7 @@ jobs:
       - run: sh fixtures/generate.sh
       - run: cargo test --workspace --locked -- --test-threads=1
       - run: cargo build --locked
+      - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/continuity.py
       - uses: actions/checkout@v7
         with:
           # Previous published v0.2.0, used as each role in a mixed pair.
