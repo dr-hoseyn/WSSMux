@@ -69,6 +69,7 @@ async fn finish(tasks: &mut JoinSet<()>) {
         tasks.shutdown().await
     }
 }
+const SLOT_GRACE: Duration = Duration::from_millis(250);
 const DRAIN_LIMIT: Duration = Duration::from_secs(60);
 
 // A deadline is assigned once, at control loss. Reconnecting cannot

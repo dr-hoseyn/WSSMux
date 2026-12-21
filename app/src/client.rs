@@ -153,10 +153,7 @@ async fn data(
     // Give idle carriers time to return their permits. Keep the same
     // semaphore waiter so a floor refill cannot jump ahead in the queue.
     let mut permit = pin!(app.carriers.acquire());
-    let _carrier = match stop
-        .until(timeout(Duration::from_millis(250), &mut permit))
-        .await?
-    {
+    let _carrier = match stop.until(timeout(SLOT_GRACE, &mut permit)).await? {
         Ok(result) => result?,
         Err(_) => {
             app.make_room();

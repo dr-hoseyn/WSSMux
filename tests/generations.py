@@ -83,16 +83,29 @@ class Route(lab.Route):
             self.backends.remove(w)
 
 
+def start(role, **opts):
+    if sys.platform != "linux":
+        return lab.start(role, **opts)
+    # Only the test children inherit the reduced soft limit.
+    import resource
+    old = resource.getrlimit(resource.RLIMIT_NOFILE)
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (128, old[1]))
+        return lab.start(role, **opts)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, old)
+
+
 @asynccontextmanager
 async def peers(label, server_binary=lab.BIN, client_binary=lab.BIN):
     print("PAIR", label, flush=True)
     route = Route()
     async with await a.start_server(route.backend, lab.HOST, lab.TARGET), \
                await a.start_server(route.accept, lab.HOST, lab.V4):
-        server = lab.start("server", sessions=2, pool=2, version="2", binary=server_binary)
+        server = start("server", sessions=2, pool=2, version="2", binary=server_binary)
         try:
-            client = lab.start("client", hub=f"{lab.HOST}:{lab.V4}", sessions=2, pool=2,
-                               version="2", binary=client_binary)
+            client = start("client", hub=f"{lab.HOST}:{lab.V4}", sessions=2, pool=2,
+                           version="2", binary=client_binary)
             try:
                 await lab.ready(label)
                 route.base = await settled(1, 0)
@@ -206,7 +219,7 @@ def sample(states):
         assert s["pressure_retirements"] == 0
         if sys.platform == "linux":
             fd = len(list(Path(f"/proc/{s['pid']}/fd").iterdir()))
-            assert fd < s["fd_current_limit"]
+            assert fd < s["fd_current_limit"] == s["fd_soft_limit"] == 128
             values.append((fd, s["runtime_tasks"], s["rss_kib"], s["carrier_slots_peak"]))
     print("server/client FD tasks RSS_KiB peak_slots", values, flush=True)
     return values
@@ -237,26 +250,31 @@ async def expiry():
         baseline = sample(route.base)
         async with users(1) as pairs:
             await settled(1, 1)
-            start = time.monotonic()
+            began = time.monotonic()
             route.cut_control()
             await settled(2, 1, 1, 1)
+            replaced = False
             while await echo(pairs[0], b"still active"):
-                assert time.monotonic() - start < 65
+                assert time.monotonic() - began < 65
+                if not replaced and time.monotonic() - began >= 10:
+                    route.cut_control()
+                    await settled(3, 1, 1, 1)
+                    replaced = True
                 await a.sleep(.1)
-            elapsed = time.monotonic() - start
+            elapsed = time.monotonic() - began
             print("expired after", round(elapsed, 3), flush=True)
-            assert 59 <= elapsed <= 65
-        for base, now in zip(baseline, sample(await settled(2, 0))):
+            assert replaced and 59 <= elapsed <= 65
+        for base, now in zip(baseline, sample(await settled(3, 0))):
             assert now[0] <= base[0] + 1 and now[1] <= base[1] + 1
         # Leave live users from two retiring epochs through SIGTERM.
         first = await a.open_connection(lab.HOST, lab.USER)
         assert await echo(first, b"one")
         route.cut_control()
-        await settled(3, 1, 1, 1)
+        await settled(4, 1, 1, 1)
         second = await a.open_connection(lab.HOST, lab.USER)
         assert await echo(second, b"two")
         route.cut_control()
-        await settled(4, 2, 2, 2)
+        await settled(5, 2, 2, 2)
         assert await survivors([first, second], "before shutdown") == 2
     for pair in (first, second):
         assert not await echo(pair, b"closed")

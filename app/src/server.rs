@@ -379,14 +379,22 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
                 let _ = pending.admit(false, &mut ctx).await;
                 return Err("capacity".into());
             };
-            let Ok(_carrier) = app.carriers.try_acquire() else {
+            // A replacement may race the FIN of a carrier already displaced
+            // by the client. Allow that slot to return before selecting a
+            // second victim. Waiters are bounded by epoch and hub permits.
+            let slot = timeout(SLOT_GRACE, app.carriers.acquire());
+            let Ok(acquired) = epoch.generation.end.token().until(slot).await? else {
                 if pool.owns(&epoch) {
                     app.make_room();
                 }
                 let _ = pending.admit(false, &mut ctx).await;
                 return Err("carrier overlap limit".into());
             };
+            let _carrier = acquired?;
             app.record_slots();
+            if !pool.owns(&epoch) {
+                return Err("stale admission".into());
+            }
             let ready = pending.admit(true, &mut ctx).await?;
             let floor = ready
                 .info
