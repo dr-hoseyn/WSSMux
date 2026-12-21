@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -266,6 +266,7 @@ struct Hub {
     refusal: Option<u32>,
     budget: Bucket,
     payloads: usize,
+    output_bytes: usize,
     pool: Vec<Vec<u8>>,
     rx_pool: Vec<VecDeque<u8>>,
     empty_since_ping: bool,
@@ -376,13 +377,22 @@ impl Hub {
         core.space.notify_waiters();
         core.capacity.notify_one();
     }
+    fn publish_backlog(&self, core: &Core) {
+        // Count encoded writes through completion and unread receive payload.
+        // Ignore small fluctuations when ranking otherwise healthy carriers.
+        let bytes = self.output_bytes.saturating_add(self.budget.used() as usize);
+        core.backlog.store(bytes / (64 * 1024), Ordering::Relaxed);
+    }
+
     fn release(&mut self, n: usize, core: &Core) {
         if self.budget.release(n as u32).expect("charged payload") {
             core.capacity.notify_one()
         }
+        self.publish_backlog(core);
     }
 }
 struct Core {
+    backlog: AtomicUsize,
     deprioritized: AtomicBool,
     peer_stalled: AtomicBool,
     hints: bool,
@@ -432,6 +442,8 @@ impl Core {
         h.pool.clear();
         h.rx_pool.clear();
         h.payloads = 0;
+        h.output_bytes = 0;
+        self.backlog.store(0, Ordering::Relaxed);
         h.pressured = false;
         h.pong = None;
         h.peer_close = None;
@@ -485,6 +497,7 @@ impl Session {
             refusal: None,
             budget: Bucket::new(cfg.receive).unwrap(),
             payloads: 0,
+            output_bytes: 0,
             pool: Vec::new(),
             rx_pool: Vec::new(),
             empty_since_ping: false,
@@ -500,6 +513,7 @@ impl Session {
             stats: Counters::default(),
         };
         let core = Arc::new(Core {
+            backlog: AtomicUsize::new(0),
             deprioritized: AtomicBool::new(false),
             peer_stalled: AtomicBool::new(false),
             hints,
@@ -527,6 +541,10 @@ impl Session {
     pub fn deprioritized(&self) -> bool {
         self.core.deprioritized.load(Ordering::Relaxed)
             || self.core.peer_stalled.load(Ordering::Relaxed)
+    }
+    /// Approximate queued data in 64 KiB bands, for ranking eligible sessions.
+    pub fn backlog_band(&self) -> usize {
+        self.core.backlog.load(Ordering::Relaxed)
     }
     pub fn status(&self) -> Status {
         let h = self.core.lock();
@@ -798,6 +816,7 @@ impl Stream {
                     st.busy = true;
                     st.serial += 1;
                     let serial = st.serial;
+                    let encoded = buf.len();
                     st.packet = Some(buf);
                     #[cfg(feature = "diagnostics")]
                     {
@@ -808,6 +827,8 @@ impl Stream {
                         h.stats.payload_bytes += n as u64;
                     }
                     h.payloads += 1;
+                    h.output_bytes += encoded;
+                    h.publish_backlog(&self.core);
                     h.enqueue(self.id, &self.core);
                     return Ok((n, serial));
                 }
@@ -951,6 +972,7 @@ mod tests {
             refusal: None,
             budget: Bucket::new(1 << 20).unwrap(),
             payloads: 0,
+            output_bytes: 0,
             pool: Vec::new(),
             rx_pool: Vec::new(),
             empty_since_ping: false,

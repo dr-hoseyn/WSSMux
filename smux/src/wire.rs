@@ -422,6 +422,7 @@ async fn receive(c: Arc<Core>, reader: Reader) -> Result<()> {
                     st.rx.extend(payload);
                     st.sig.read.notify_waiters();
                     h.budget.admit(n as u16).map_err(|_| Error::Protocol)?;
+                    h.publish_backlog(&c);
                     #[cfg(feature = "diagnostics")]
                     {
                         h.stats.grows += u64::from(grow);
@@ -579,6 +580,8 @@ impl Hub {
     fn complete(&mut self, item: Item, c: &Core) {
         let id = match item {
             Item::Data(id, buf) => {
+                self.output_bytes -= buf.len();
+                self.publish_backlog(c);
                 if c.cfg.reuse && self.pool.len() < 32 {
                     self.pool.push(buf)
                 }
@@ -724,6 +727,7 @@ mod tests {
         let mut hub = super::super::tests::hub(0);
         hub.register(3, cfg, false).unwrap();
         let core = Arc::new(Core {
+            backlog: AtomicUsize::new(0),
             deprioritized: AtomicBool::new(false),
             peer_stalled: AtomicBool::new(false),
             hints: false,

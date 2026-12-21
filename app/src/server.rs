@@ -232,7 +232,10 @@ impl Pool {
                         .filter(|e| Arc::ptr_eq(&e.link.epoch, epoch))
                         .map(|e| (e.link.assigned.load(Relaxed), e))
                         .filter(|(load, _)| *load < per)
-                        .min_by_key(|(load, e)| (e.link.session.deprioritized(), *load))
+                        .min_by_key(|(load, e)| {
+                            let session = &e.link.session;
+                            (session.deprioritized(), session.backlog_band(), *load)
+                        })
                     {
                         // Only negotiated Rust peers can report stalls and retire
                         // the spare. Coalesce requests and bound the wait even if
@@ -760,6 +763,59 @@ mod tests {
             },
             peer.await.unwrap(),
         )
+    }
+
+    #[test]
+    fn buffered_carrier_yields_new_users_until_its_writer_drains() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let epoch = Arc::new(Epoch {
+                    agreed: None,
+                    growth_target: None,
+                    assigned: AtomicUsize::new(0),
+                    ask: mpsc::channel(1).0,
+                    generation: Generation::new(),
+                    capacity: Arc::new(Semaphore::new(2)),
+                });
+                let (busy, _peer_a) = quiet_link(&epoch, false).await;
+                let (quiet, _peer_b) = quiet_link(&epoch, false).await;
+                let busy_link = busy.link.clone();
+                let quiet_link = quiet.link.clone();
+                let pool = Pool::default();
+                {
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(epoch);
+                    state.entries.extend([busy, quiet]);
+                }
+                let first = pool.acquire(4, 8).await.unwrap();
+                let second = pool.acquire(4, 8).await.unwrap();
+                let third = pool.acquire(4, 8).await.unwrap();
+                drop(first);
+                // One assignment on each. Give the quiet carrier one more
+                // while the first has a real write awaiting its driver.
+                let stream = busy_link.session.open_for_write().unwrap();
+                assert_eq!(stream.admit(&vec![0; 65536]).await.unwrap(), 65536);
+                assert!(busy_link.session.backlog_band() > 0);
+                let fourth = pool.acquire(4, 8).await.unwrap();
+                let fifth = pool.acquire(4, 8).await.unwrap();
+                assert!(Arc::ptr_eq(&fourth.link, &quiet_link));
+                assert!(Arc::ptr_eq(&fifth.link, &quiet_link));
+                timeout(Duration::from_secs(3), stream.flush())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(busy_link.session.backlog_band(), 0);
+                assert!(Arc::ptr_eq(
+                    &pool.acquire(4, 8).await.unwrap().link,
+                    &busy_link
+                ));
+                drop((second, third, fourth, fifth));
+                busy_link.session.shutdown().await.unwrap();
+                quiet_link.session.shutdown().await.unwrap();
+            })
     }
 
     #[test]
