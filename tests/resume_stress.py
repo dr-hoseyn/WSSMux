@@ -91,6 +91,14 @@ async def wan():
             pair[1].close()
 
 
+def resources():
+    result = {}
+    for role in ("client", "server"):
+        status = json.loads((lab.ROOT / f"{role}.json").read_text())
+        result[role] = {key: status[key] for key in ("cpu_ticks", "rss_kib", "fd_open")}
+    return result
+
+
 async def load(users):
     routes = lab.Route(), lab.Route()
     opened = 0
@@ -114,6 +122,7 @@ async def load(users):
                 await a.gather(*(echo(p, b"open") for p in batch))
             await lab.wait_for(lambda: lab.status()["connections"] == users)
             print("CONNECTED", users, round(time.monotonic() - start, 3), flush=True)
+            print("RESOURCES connected", users, json.dumps(resources()), flush=True)
             for i in range(10):
                 old, new = routes[i % 2], routes[1 - i % 2]
                 links = [link for link in old.links if link is not control]
@@ -133,6 +142,7 @@ async def load(users):
                 print("SWITCH", users, i + 1, round(time.monotonic() - t, 3), flush=True)
             await lab.wait_for(lambda: lab.status()["carrier_resumes"] >= 40)
             assert lab.status()["resume_failures"] == 0
+            print("RESOURCES recovered", users, json.dumps(resources()), flush=True)
             print("LOAD", users, opened, lab.status()["carrier_resumes"], flush=True)
         finally:
             for _, w in pairs:

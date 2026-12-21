@@ -76,15 +76,18 @@ async def last_permit():
         await lab.stop(server)
 
 
-async def cut_carrier():
+async def cut_carrier(spread=False):
     os.environ["WSSMUX_STRIPE"] = "1"
-    route = lab.Route()
-    async with await a.start_server(route.accept, lab.HOST, 0) as proxy:
+    route, alternate = lab.Route(), lab.Route()
+    async with await a.start_server(route.accept, lab.HOST, 0) as proxy, \
+               await a.start_server(alternate.accept, lab.HOST, 0) as backup:
         address = f"{lab.HOST}:{proxy.sockets[0].getsockname()[1]}"
         server = lab.start("server", version="2", sessions=2)
         try:
             await a.sleep(.2)
-            client = lab.start("client", hub=address, version="2", sessions=2, pool=2)
+            other = f"{lab.HOST}:{backup.sockets[0].getsockname()[1]}"
+            client = lab.start("client", hub=address, version="2", sessions=2, pool=2,
+                               backups=[other] if spread else [], spread_routes=spread)
             try:
                 status = lab.ROOT / "server.json"
                 await lab.wait_for(lambda: status.exists() and
@@ -95,8 +98,12 @@ async def cut_carrier():
                     await writer.drain()
                     assert await a.wait_for(reader.readexactly(5), 5) == b"hello"
                     await lab.wait_for(lambda: json.loads(status.read_text())["striped"] == 1)
-                    assert len(route.links) == 3
-                    route.links[-1].close()
+                    if spread:
+                        assert len(route.links) == 2 and len(alternate.links) == 1
+                        alternate.cut()
+                    else:
+                        assert len(route.links) == 3
+                        route.links[-1].close()
                     # Cross several stripe boundaries on the same TCP endpoints.
                     data = os.urandom(524289)
                     writer.write(data)
@@ -212,6 +219,7 @@ async def main():
             print("upload and probe", offers)
         await last_permit()
         await cut_carrier()
+        await cut_carrier(spread=True)
     for pool in (2, 4):
         await adaptive(pool)
     await adaptive(4, load_aware=True)

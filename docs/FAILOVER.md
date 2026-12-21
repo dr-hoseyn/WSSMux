@@ -1,6 +1,29 @@
 # IP backup and recovery
 
-All IPs must terminate on the same logical WSSMux server and share its certificate identity, token and control state. A backup can specify a port or inherit the primary port. Use brackets around IPv6 with a port. Up to 32 unique socket addresses including the primary are retained in order. There is no load balancing.
+All IPs must terminate on the same logical WSSMux server and share its certificate identity, token and control state. A backup can specify a port or inherit the primary port. Use brackets around IPv6 with a port. Up to 32 unique socket addresses including the primary are retained in order. Ordered dialing is the default.
+
+## Spreading new data carriers
+
+With two independent paths to one process, try this client configuration in addition to the existing hub and backup addresses.
+
+```toml
+sessions = 2
+pool = 2
+spread_routes = true
+health = true
+```
+
+Allow at least two sessions on the server. Its existing `load_aware = true` option can distribute new streams using observed carrier load. A smaller `per` limits how many streams can share one TCP connection at the cost of reduced total admission capacity. A single carrier can still stall all its streams during loss.
+
+The first warm dial starts on the control address. Subsequent dials rotate across addresses, skipping failed probes after the first complete round. With health disabled all addresses participate. If none respond, the preferred address starts the next attempt. A failed dial round still advances the retry route. Ordered fallback can use any configured address. Established carriers stay in place, so equal traffic shares are not guaranteed. A failed resume round preserves a rejected ticket even if another address times out. Any successful replacement wins.
+
+All state and open TCP sockets remain local to the owning process. After a restart clients reconnect and applications must open fresh streams. Use application-level checkpoints for long transfers that must survive restart. No data is automatically replayed to a fresh backend.
+
+## Detection and validation
+
+`control_silence` changes only the local receive deadline with negotiated 3-second control heartbeats. It accepts 7–12 seconds and defaults to 12. Try 9 on stable paths and monitor reconnects. Legacy deadlines, data heartbeats and resume timers stay unchanged. Background probes use `probe_timeout` independently of `dial`, even when the latter is shorter.
+
+The Linux CI suite exercises independent probe budgets, warm pool placement, fresh traffic after a server restart and striped transfer recovery over separate routes. The manual Lab workflow with `resume=true` reports cumulative CPU ticks, RSS in KiB and open descriptors at 100, 500 and 1000 users, then samples both processes during a soak. The soak input for that mode is 1–900 seconds. For a longer local run use `python3 tests/resume_soak.py 3600` with test fixtures, a release build and psutil installed.
 
 ## Ordered mode
 
@@ -37,4 +60,4 @@ Base score = mean RTT + 2 times jitter + 20 times loss percentage. Active data c
 |improvement in percent|15|1 to 99|
 |streak of qualifying wins|3|1 to 100|
 
-Read peer for control, preferred for the next data dial, attempts for ordered handshakes, data_fallbacks for successful alternative data dials and health for active probe samples. Health is null during disconnection and until the next complete probe round. Reloading a changed policy wakes the monitor, cancels incomplete probes, resets the streak and starts a fresh round. Completed samples in the rolling history are retained for the same control generation. Control reconnects and preference switches are separate counters. When health=false, there are no background probes and no RTT history. The tests use real IPv4 and IPv6 loopback relay paths and synthetic scoring sequences.
+Read peer for control, preferred for the ordered policy, attempts for ordered handshakes, data_fallbacks for successful alternative data dials and health for active probe samples. Health is null during disconnection and until the next complete probe round. Reloading a changed policy wakes the monitor, cancels incomplete probes, resets the streak and starts a fresh round. Completed samples in the rolling history are retained for the same control generation. Control reconnects and preference switches are separate counters. When health=false, there are no background probes and no RTT history. The tests use real IPv4 and IPv6 loopback relay paths and synthetic scoring sequences.

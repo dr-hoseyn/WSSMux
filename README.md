@@ -72,6 +72,9 @@ Unknown keys fail validation. Times are seconds. Server map entries use listener
 |backend_parallel, backend_rate|Client defaults to 64 concurrent backend setups and 2,048 TCP attempts/s including address retries and dual-stack fallback with an initial burst of 32. Set backend_rate=0 to disable pacing|
 |receive_total|512 MiB nominal payload credit per process in bytes, divided over sessions plus up to eight retiring carriers|
 |primary_first|Client only. False by default. True starts each control reconnect at the configured hub.|
+|spread_routes|Client only, off by default. Rotate new data carriers across reachable addresses of the same server. Start with pool=2 and sessions=2 for two routes.|
+|control_silence|7–12 seconds, default 12. Local receive deadline for negotiated 3-second control heartbeats. Shorter deadlines increase false reconnects under jitter.|
+|probe_timeout|1–60 seconds, default 3. Independent budget for each background health check, including TCP, TLS, upgrade and optional payload.|
 |backups, health|Empty backup list. Client health monitoring is enabled by default. See [policy](docs/FAILOVER.md).|
 |log, status_file|Lifecycle events on by default. Optional private JSON file refreshed each second. Use a separate path per process.|
 

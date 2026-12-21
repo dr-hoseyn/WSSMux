@@ -7,7 +7,7 @@ on:
         type: boolean
         default: false
       soak:
-        description: Seconds of mixed traffic and one idle connection (1 to 18000)
+        description: Soak seconds (1 to 18000 for comparison, 1 to 900 for resume)
         default: "120"
         required: true
         type: string
@@ -30,10 +30,14 @@ jobs:
       - run: cargo build --release --locked -p wssmux
       - env:
           PROFILE: ${{ matrix.profile }}
+          SOAK: ${{ inputs.soak }}
         run: |
           if [[ "$PROFILE" == load ]]; then
             ulimit -n 65536
+            [[ "$SOAK" =~ ^[1-9][0-9]{0,2}$ ]] && (( SOAK <= 900 )) || exit 2
             python3 -B -u tests/resume_stress.py
+            python3 -m pip install psutil==7.2.2
+            python3 -B -u tests/resume_soak.py "$SOAK"
           else
             bash tests/resume_netem.sh "$PROFILE"
           fi
