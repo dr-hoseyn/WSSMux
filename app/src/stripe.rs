@@ -4,6 +4,51 @@ use std::collections::HashMap;
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use tokio::time::{Instant, timeout_at};
 
+// One bounded history per mapped listener. Learn only from clean downloads.
+#[derive(Default)]
+pub(super) struct History {
+    recent: std::sync::atomic::AtomicU8,
+    trials: std::sync::atomic::AtomicU8,
+    single_rate: std::sync::atomic::AtomicU32,
+    paired_rate: std::sync::atomic::AtomicU32,
+}
+
+impl History {
+    pub fn expects_bulk(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let recent = self.recent.load(Relaxed);
+        if recent != 7 {
+            return false;
+        }
+        let ticket = self.trials.fetch_add(1, Relaxed) % 8;
+        let single = u64::from(self.single_rate.load(Relaxed));
+        let paired = u64::from(self.paired_rate.load(Relaxed));
+        // Keep a single-lane control sample, and occasionally retry a pair
+        // after an unfavorable comparison to follow changing routes.
+        ticket == 0 || (ticket < 4 && single > 0 && paired * 4 >= single * 5)
+    }
+
+    pub fn record(&self, bytes: u64, elapsed: Duration, paired: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let bulk = bytes >= 2 * 1024 * 1024 && elapsed >= Duration::from_millis(300);
+        let _ = self
+            .recent
+            .try_update(Relaxed, Relaxed, |v| Some((v << 1 | u8::from(bulk)) & 7));
+        if bytes >= 2 * 1024 * 1024 && !elapsed.is_zero() {
+            let rate = (u128::from(bytes) * 1000 / elapsed.as_millis().max(1))
+                .min(u128::from(u32::MAX)) as u32;
+            let sample = if paired {
+                &self.paired_rate
+            } else {
+                &self.single_rate
+            };
+            let _ = sample.try_update(Relaxed, Relaxed, |v| {
+                Some(if v == 0 { rate } else { v.midpoint(rate) })
+            });
+        }
+    }
+}
+
 type Key = [u8; 16];
 type Lane = (Stream, OwnedSemaphorePermit, u8, Stop);
 type Waiters = HashMap<Key, Option<oneshot::Sender<Lane>>>;
@@ -138,5 +183,36 @@ impl<'a> Cursor<'a> {
             return Err("unexpected stripe tail".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn require_streak_and_rate_gain_before_frequent_pairing() {
+        let history = History::default();
+        for _ in 0..3 {
+            assert!(!history.expects_bulk());
+            history.record(2 << 20, Duration::from_secs(1), false);
+        }
+        assert_eq!((0..8).filter(|_| history.expects_bulk()).count(), 1);
+        history.record(2 << 20, Duration::from_millis(500), true);
+        assert_eq!((0..8).filter(|_| history.expects_bulk()).count(), 4);
+        history.record(1 << 20, Duration::from_secs(2), false);
+        assert!(!history.expects_bulk());
+    }
+
+    #[test]
+    fn slow_pairs_get_only_probe_traffic() {
+        let history = History::default();
+        for _ in 0..2 {
+            history.record(2 << 20, Duration::from_secs(1), false);
+        }
+        history.record(2 << 20, Duration::from_secs(2), true);
+        assert_eq!((0..16).filter(|_| history.expects_bulk()).count(), 2);
+        history.record(200, Duration::from_secs(1), false);
+        assert!(!history.expects_bulk());
     }
 }

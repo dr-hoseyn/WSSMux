@@ -32,6 +32,86 @@ but still has a single backend TCP connection. Account for the extra
 carrier sockets, per-stream credit, TLS work and idle heartbeats when
 setting capacity. At the client limit a missing permit can abort setup.
 
+## Adaptive admission
+
+For mixed traffic leave striping disabled initially. To trial adaptive pairing
+enable `stripe = true` on both peers and set `stripe_adaptive = true` on the
+server. Provision at least three established, healthy carriers for a primary,
+a companion and an ordinary spare. Size the pool within the existing FD,
+user and receive-memory budgets. Omitting the new setting keeps the original
+setup policy. Older binaries reject the new TOML key; remove it before
+rollback. A current server can apply this policy to an older stripe-capable
+client.
+
+The server cannot see the response size before sending the target. Each mapped
+listener keeps the last three clean download outcomes. Three consecutive sustained downloads
+(at least 2 MiB and 300 ms from first data to EOF)
+qualify a subsequent request for a trial. A short response can therefore pair
+after a bulk streak. Large first responses use one lane. Histories use constant
+space per listener, are local to the process, and reset on restart. The server
+smooths single and paired delivery rates for completed downloads of at least
+2 MiB. With unknown rates or less than 25% observed improvement, only one
+of eight eligible decisions may try a pair. With sufficient improvement up
+to four of eight may pair, keeping fresh single-lane samples. Different payload sizes, application pacing and destination read
+speed can bias this comparison. For future validation, compare single and
+paired samples within response-size bands on the same backend, controlling
+backend pacing and client read rate before changing the online policy.
+
+Pair setup requires zero ordinary waiters, a healthy primary without measured
+queue delay and at least half the live generation idle and healthy (minimum
+two idle carriers including the companion).
+The per-pool pair cap is one per four live carriers (rounded down, minimum
+one). When negotiated user capacity is available the check reserves one
+user slot after allocating the second lane. The assignment guard releases
+the budget on completion, cancellation or failed setup. The policy rejects a
+fourfold difference between two substantive receive-rate samples; idle or
+unknown rates are inconclusive. The hub probe measures endpoint health,
+not per-data-socket RTT. No new RTT probe is sent.
+
+### Scheduling and ordering
+
+By default admission uses the established health and least-assigned policy.
+Set `load_aware = true` on the server to opt into the alternative ranking.
+This works independently of `stripe` and `stripe_adaptive`. Only servers
+using load-aware placement or adaptive pairing collect load snapshots.
+The status file exposes both switches. Changing either requires a restart.
+Remove both new keys before rolling back to older binaries.
+
+Load-aware admission ranks health first, estimated drain delay second and active
+assignments third. After 256 KiB of a download, each participating carrier
+gets a placement penalty equivalent to four assignments until download EOF
+or cancellation. The penalty applies once per carrier, even with multiple
+bulk streams. It does not consume admission slots. Outbound encoded bytes awaiting writer completion and unread
+inbound payload are counted separately. On the existing heartbeat, each session
+samples completed TX and delivered RX bytes divided by elapsed time and smooths
+each rate with the previous sample. A pending writer with no completions across
+samples accumulates a stall penalty. These are service-rate and progress
+estimates, not measurements of TCP congestion windows or socket RTT.
+
+Each direction estimates drain delay from its queue rounded down to 64 KiB,
+with a 1 MiB/s rate floor for cold or demand-limited sessions. The worse
+direction sets the score, with sampled stall time applied to pending writes.
+Delay is quantized to approximately 32 ms. For fewer than 32 entries admission
+scans all eligible carriers. Larger pools also scan while assignments are fewer than pool entries; this
+reuses a compact working set under light load. At higher occupancy they
+rotate two probes and fall back to
+the full scan if neither is eligible, healthy and free of measured delay.
+This bounds the usual selection work; growth bookkeeping and fallback can
+still take linear time. Static connection weights cannot track transient
+pressure. Queue delay remains advisory and a guard still commits admission
+under the pool mutex. Broadcast wakeups also serve drain observers; replacing
+them with a single wake would require separating waiter classes.
+
+Both admission policies use the same alternating 64 KiB cursor. Fixed runs
+preserve implicit ordering with existing peers. Weighted round robin would
+need both endpoints to agree on changing weights and the exact boundary at
+which they apply. Independently choosing lanes by throughput or estimated
+arrival would require explicit offsets, bounded reorder credit and a FIN
+offset. Recovery after losing a lane would additionally require delivery
+acknowledgments, a bounded replay window and duplicate suppression. Slow
+or overloaded lanes can delay the paired transfer until flow control or a
+timeout applies. This release adapts future admissions only.
+
 ## Wire behavior
 
 Both authenticated endpoints must negotiate framed WSS, smux v2,

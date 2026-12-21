@@ -9,3 +9,7 @@ version = "auto"
 tls = "both"
 status_file = "/run/wssmux-server/status.json"
 log = true
+
+# Optional server policies. Restart after changing. See docs/STRIPE.md.
+# load_aware = true
+# stripe_adaptive = true  # requires stripe = true on both peers

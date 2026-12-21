@@ -18,6 +18,10 @@ on:
         description: Require byte-identical releases for a timing control
         type: boolean
         default: false
+      scheduler:
+        description: Compare mixed short requests and bulk downloads on loopback
+        type: boolean
+        default: false
       retest:
         description: Run paired 20 ms and lossy download tests
         type: boolean
@@ -53,6 +57,10 @@ jobs:
             echo "Unexpected identical builds" >&2
             exit 1
           fi
+      - if: inputs.scheduler
+        run: |
+          cargo build --release --locked -p wssmux --features scheduler-profile
+          cp target/release/wssmux pair/profiled
       - uses: actions/upload-artifact@v7
         with:
           name: wan-pair
@@ -90,3 +98,25 @@ jobs:
         with:
           name: trials-${{ matrix.loss }}-${{ matrix.users }}
           path: trials/*.log
+
+  scheduler:
+    if: inputs.scheduler
+    needs: builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        users: [16, 48, 128]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: wan-pair
+          path: pair
+      - run: |
+          chmod +x pair/*
+          sh fixtures/generate.sh
+          python3 -Bu tests/carrier_bench.py pair/before pair/after pair/profiled ${{ matrix.users }}

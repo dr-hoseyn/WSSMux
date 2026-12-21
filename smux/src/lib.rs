@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -266,6 +266,9 @@ struct Hub {
     refusal: Option<u32>,
     budget: Bucket,
     payloads: usize,
+    output_bytes: usize,
+    tx_completed: u64,
+    rx_delivered: u64,
     pool: Vec<Vec<u8>>,
     rx_pool: Vec<VecDeque<u8>>,
     empty_since_ping: bool,
@@ -376,13 +379,28 @@ impl Hub {
         core.space.notify_waiters();
         core.capacity.notify_one();
     }
+    fn publish_backlog(&self, core: &Core) {
+        let tx = self.output_bytes as u32;
+        core.backlog.store(
+            (u64::from(tx) << 32) | u64::from(self.budget.used()),
+            Ordering::Relaxed,
+        );
+    }
+
     fn release(&mut self, n: usize, core: &Core) {
         if self.budget.release(n as u32).expect("charged payload") {
             core.capacity.notify_one()
         }
+        if core.track_load {
+            self.publish_backlog(core);
+        }
     }
 }
 struct Core {
+    track_load: bool,
+    backlog: AtomicU64,
+    rates: AtomicU64,
+    write_stall_ms: AtomicU32,
     deprioritized: AtomicBool,
     peer_stalled: AtomicBool,
     hints: bool,
@@ -432,6 +450,8 @@ impl Core {
         h.pool.clear();
         h.rx_pool.clear();
         h.payloads = 0;
+        h.output_bytes = 0;
+        self.backlog.store(0, Ordering::Relaxed);
         h.pressured = false;
         h.pong = None;
         h.peer_close = None;
@@ -457,6 +477,16 @@ pub struct Session {
 }
 impl Session {
     pub fn start(up: Upgraded, role: Role, cfg: Config) -> Result<Self> {
+        Self::start_with_load_tracking(up, role, cfg, false)
+    }
+
+    /// Enable directional load snapshots only for consumers that use them.
+    pub fn start_with_load_tracking(
+        up: Upgraded,
+        role: Role,
+        cfg: Config,
+        track_load: bool,
+    ) -> Result<Self> {
         if up.info.route != Route::Data || up.info.version != cfg.version {
             return Err(Error::Config);
         }
@@ -466,6 +496,7 @@ impl Session {
             cfg,
             up.info.data_heartbeat_4s,
             up.info.stream_reset,
+            track_load,
         )
     }
     fn attach(
@@ -474,6 +505,7 @@ impl Session {
         cfg: Config,
         hints: bool,
         stream_reset: bool,
+        track_load: bool,
     ) -> Result<Self> {
         cfg.validate()?;
         tokio::runtime::Handle::try_current().map_err(|_| Error::Driver)?;
@@ -485,6 +517,9 @@ impl Session {
             refusal: None,
             budget: Bucket::new(cfg.receive).unwrap(),
             payloads: 0,
+            output_bytes: 0,
+            tx_completed: 0,
+            rx_delivered: 0,
             pool: Vec::new(),
             rx_pool: Vec::new(),
             empty_since_ping: false,
@@ -500,6 +535,10 @@ impl Session {
             stats: Counters::default(),
         };
         let core = Arc::new(Core {
+            track_load,
+            backlog: AtomicU64::new(0),
+            rates: AtomicU64::new(0),
+            write_stall_ms: AtomicU32::new(0),
             deprioritized: AtomicBool::new(false),
             peer_stalled: AtomicBool::new(false),
             hints,
@@ -527,6 +566,35 @@ impl Session {
     pub fn deprioritized(&self) -> bool {
         self.core.deprioritized.load(Ordering::Relaxed)
             || self.core.peer_stalled.load(Ordering::Relaxed)
+    }
+    /// Approximate queued data in 64 KiB bands, for ranking eligible sessions.
+    pub fn backlog_band(&self) -> usize {
+        let q = self.core.backlog.load(Ordering::Relaxed);
+        (((q >> 32) + u64::from(q as u32)) >> 16) as usize
+    }
+    /// Queue drain time in coarse 32 ms bands. Low rates use a conservative
+    /// prior because observed application throughput is demand-limited.
+    pub fn queue_delay_band(&self) -> u64 {
+        let q = self.core.backlog.load(Ordering::Relaxed);
+        if q == 0 {
+            return 0;
+        }
+        let rates = self.core.rates.load(Ordering::Relaxed);
+        let delay = |bytes: u32, rate: u32| {
+            (u64::from(bytes) / 65536 * 65536 * 32) / u64::from(rate.max(1 << 20))
+        };
+        let tx = (q >> 32) as u32;
+        let stall = if tx == 0 {
+            0
+        } else {
+            self.core.write_stall_ms.load(Ordering::Relaxed) / 32
+        };
+        (delay(tx, (rates >> 32) as u32) + u64::from(stall)).max(delay(q as u32, rates as u32))
+    }
+
+    /// Recent delivered receive bytes per second. Zero includes unknown/idle.
+    pub fn recent_receive_rate(&self) -> u32 {
+        self.core.rates.load(Ordering::Relaxed) as u32
     }
     pub fn status(&self) -> Status {
         let h = self.core.lock();
@@ -719,6 +787,9 @@ impl Stream {
                     {
                         h.rx_pool.push(buf)
                     }
+                    if self.core.track_load {
+                        h.rx_delivered = h.rx_delivered.saturating_add(n as u64);
+                    }
                     h.release(n, &self.core);
                     if update.is_some() {
                         h.enqueue(self.id, &self.core);
@@ -798,6 +869,7 @@ impl Stream {
                     st.busy = true;
                     st.serial += 1;
                     let serial = st.serial;
+                    let encoded = buf.len();
                     st.packet = Some(buf);
                     #[cfg(feature = "diagnostics")]
                     {
@@ -808,6 +880,10 @@ impl Stream {
                         h.stats.payload_bytes += n as u64;
                     }
                     h.payloads += 1;
+                    if self.core.track_load {
+                        h.output_bytes += encoded;
+                        h.publish_backlog(&self.core);
+                    }
                     h.enqueue(self.id, &self.core);
                     return Ok((n, serial));
                 }
@@ -951,6 +1027,9 @@ mod tests {
             refusal: None,
             budget: Bucket::new(1 << 20).unwrap(),
             payloads: 0,
+            output_bytes: 0,
+            tx_completed: 0,
+            rx_delivered: 0,
             pool: Vec::new(),
             rx_pool: Vec::new(),
             empty_since_ping: false,

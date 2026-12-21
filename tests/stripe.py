@@ -24,6 +24,8 @@ async def exercise(server_offer, client_offer, pool):
                 raise AssertionError(status.read_text())
 
             await wait_for(lambda s: s["carriers"] >= pool)
+            config = json.loads(status.read_text())
+            assert not config['load_aware'] and not config['stripe_adaptive']
             for size in (1, 65535, 65536, 65537, 131072, 131073, 1048591):
                 await a.wait_for(lab.transfer(size), 10)
             expected = server_offer and client_offer and pool > 1
@@ -96,6 +98,53 @@ async def cut_carrier():
             await lab.stop(server)
 
 
+async def adaptive(pool, load_aware=False):
+    os.environ["WSSMUX_STRIPE"] = "1"
+
+    async def download(reader, writer):
+        try:
+            bulk = await reader.readexactly(1) == b"B"
+            writer.write(b"a")
+            await writer.drain()
+            if bulk:
+                await a.sleep(.35)
+                writer.write(b"b" * (2 << 20))
+                await writer.drain()
+        finally:
+            writer.close()
+
+    async with await a.start_server(download, lab.HOST, lab.TARGET):
+        server = lab.start("server", version="2", sessions=pool, stripe_adaptive=True,
+                           load_aware=load_aware)
+        try:
+            await a.sleep(.2)
+            client = lab.start("client", version="2", sessions=pool, pool=pool)
+            try:
+                status = lab.ROOT / "server.json"
+                await lab.wait_for(lambda: status.exists() and
+                                   json.loads(status.read_text())["carriers"] == pool)
+                config = json.loads(status.read_text())
+                assert config["load_aware"] is load_aware and config["stripe_adaptive"]
+                for command in (b"s", b"B", b"B", b"B", b"B", b"s", b"s"):
+                    reader, writer = await a.open_connection(lab.HOST, lab.USER)
+                    try:
+                        writer.write(command)
+                        writer.write_eof()
+                        expected = b"a" + (b"b" * (2 << 20) if command == b"B" else b"")
+                        assert await a.wait_for(reader.read(), 10) == expected
+                    finally:
+                        writer.close()
+                        await writer.wait_closed()
+                await a.sleep(1.3)
+                # After three sustained responses the next request can pair.
+                # A short response clears eligibility. Keep one spare idle.
+                assert json.loads(status.read_text())["striped"] == int(pool >= 3)
+            finally:
+                await lab.stop(client)
+        finally:
+            await lab.stop(server)
+
+
 async def main():
     async with await a.start_server(lab.echo, lab.HOST, lab.TARGET):
         for case in [(True, True, 2), (True, False, 2), (False, True, 2), (True, True, 1)]:
@@ -103,6 +152,9 @@ async def main():
             print("ok", case)
         await last_permit()
         await cut_carrier()
+    for pool in (2, 4):
+        await adaptive(pool)
+    await adaptive(4, load_aware=True)
 
 
 if __name__ == "__main__":

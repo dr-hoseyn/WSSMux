@@ -145,6 +145,13 @@ impl Metrics {
         });
         if let (Value::Object(snapshot), Value::Object(extra)) = (&mut status, resources) {
             snapshot.extend(extra);
+            snapshot.insert("load_aware".into(), app.cfg.load_aware.into());
+            snapshot.insert("stripe_adaptive".into(), app.cfg.stripe_adaptive.into());
+            #[cfg(feature = "scheduler-profile")]
+            snapshot.insert(
+                "scheduler_profile".into(),
+                server::scheduler_profile::snapshot(),
+            );
             #[cfg(all(feature = "profile-alloc", not(target_env = "musl")))]
             snapshot.insert(
                 "live_heap_bytes".into(),

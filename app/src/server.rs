@@ -12,6 +12,7 @@ struct Epoch {
     capacity: Arc<Semaphore>,
 }
 struct Carrier {
+    downloads: AtomicUsize,
     stripe: bool,
     session: Arc<Session>,
     epoch: Arc<Epoch>,
@@ -60,19 +61,26 @@ struct State {
     entries: Vec<Entry>,
     demand: Demand,
     warm_retry: Option<Instant>,
+    turn: usize,
 }
 #[derive(Default)]
 struct Pool {
+    load_aware: bool,
     state: Mutex<State>,
     changed: Notify,
     waiting: AtomicUsize,
+    paired: AtomicUsize,
 }
 struct Assignment<'a> {
     pool: &'a Pool,
+    budgeted_pair: bool,
     link: Arc<Carrier>,
 }
 impl Drop for Assignment<'_> {
     fn drop(&mut self) {
+        if self.budgeted_pair {
+            self.pool.paired.fetch_sub(1, Relaxed);
+        }
         self.link.epoch.assigned.fetch_sub(1, Relaxed);
         self.link.assigned.fetch_sub(1, Relaxed);
         self.pool.changed.notify_waiters()
@@ -90,6 +98,88 @@ fn spare_count(users: usize, carriers: usize, target: usize) -> usize {
     users.div_ceil(target).saturating_sub(carriers).min(4)
 }
 
+#[cfg(feature = "scheduler-profile")]
+pub(super) mod scheduler_profile {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    pub enum Path {
+        Exact,
+        Probe,
+        Fallback,
+    }
+    static SAMPLES: [(AtomicU64, AtomicU64); 3] =
+        [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 3];
+
+    pub fn record(path: Path, start: Instant) {
+        let nanos = start.elapsed().as_nanos() as u64;
+        let (calls, elapsed) = &SAMPLES[path as usize];
+        elapsed.fetch_add(nanos, Relaxed);
+        calls.fetch_add(1, Relaxed);
+    }
+
+    pub fn snapshot() -> serde_json::Value {
+        let read = |path: Path| {
+            let (calls, elapsed) = &SAMPLES[path as usize];
+            [calls.load(Relaxed), elapsed.load(Relaxed)]
+        };
+        serde_json::json!({
+            "exact": read(Path::Exact), "probe": read(Path::Probe), "fallback": read(Path::Fallback)
+        })
+    }
+}
+
+// Small pools benefit from an exact choice. In larger pools rotate two
+// probes so every entry gets sampled. Fall back before waiting or growing.
+fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> Option<usize> {
+    #[cfg(feature = "scheduler-profile")]
+    let started = std::time::Instant::now();
+    let rank = |i: usize| {
+        let link = &entries[i].link;
+        let assigned = link.assigned.load(Relaxed);
+        (Arc::ptr_eq(&link.epoch, epoch) && assigned < per).then(|| {
+            (
+                link.session.deprioritized(),
+                link.session.queue_delay_band(),
+                // Prefer a quiet connection even when its assignment count
+                // is slightly higher. Cap the penalty for long-lived streams.
+                assigned + 4 * link.downloads.load(Relaxed).min(1),
+            )
+        })
+    };
+    // At low occupancy an exact tie-break reuses a compact working set.
+    // Rotating idle winners warms buffers on otherwise unused sessions.
+    let probe = entries.len() >= 32 && epoch.assigned.load(Relaxed) >= entries.len();
+    if probe {
+        let n = entries.len();
+        let a = turn % n;
+        let b = (a + 1 + (n / 2 + turn / n) % (n - 1)) % n;
+        if let Some(((false, 0, _), i)) = [a, b]
+            .into_iter()
+            .filter_map(|i| rank(i).map(|key| (key, i)))
+            .min()
+        {
+            #[cfg(feature = "scheduler-profile")]
+            scheduler_profile::record(scheduler_profile::Path::Probe, started);
+            return Some(i);
+        }
+    }
+    let selected = (0..entries.len())
+        .filter_map(|i| rank(i).map(|key| (key, i)))
+        .min()
+        .map(|(_, i)| i);
+    #[cfg(feature = "scheduler-profile")]
+    scheduler_profile::record(
+        if probe {
+            scheduler_profile::Path::Fallback
+        } else {
+            scheduler_profile::Path::Exact
+        },
+        started,
+    );
+    selected
+}
+
 impl Pool {
     fn owns(&self, epoch: &Arc<Epoch>) -> bool {
         self.state
@@ -99,7 +189,7 @@ impl Pool {
             .as_ref()
             .is_some_and(|v| Arc::ptr_eq(v, epoch))
     }
-    fn companion(&self, first: &Carrier) -> Option<Assignment<'_>> {
+    fn companion(&self, first: &Carrier, adaptive: bool) -> Option<Assignment<'_>> {
         if !first.stripe {
             return None;
         }
@@ -115,13 +205,65 @@ impl Pool {
         {
             return None;
         }
-        let other = state.entries.iter_mut().find(|e| {
-            e.link.stripe
-                && Arc::ptr_eq(&e.link.epoch, &first.epoch)
-                && e.link.assigned.load(Relaxed) == 0
-                && !e.link.session.deprioritized()
-        })?;
-        Some(self.assign(other))
+        if !adaptive {
+            let other = state.entries.iter_mut().find(|e| {
+                e.link.stripe
+                    && Arc::ptr_eq(&e.link.epoch, &first.epoch)
+                    && e.link.assigned.load(Relaxed) == 0
+                    && !e.link.session.deprioritized()
+            })?;
+            return Some(self.assign(other));
+        }
+        if self.waiting.load(Relaxed) != 0
+            || first.session.deprioritized()
+            || first.session.queue_delay_band() != 0
+            || epoch
+                .agreed
+                .is_some_and(|c| c.users.saturating_sub(epoch.assigned.load(Relaxed)) < 2)
+        {
+            return None;
+        }
+        let primary_rate = first.session.recent_receive_rate();
+        let mut idle = 0;
+        let mut live = 0usize;
+        let mut best = None;
+        for (i, entry) in state.entries.iter().enumerate() {
+            let link = &entry.link;
+            if !Arc::ptr_eq(&link.epoch, &first.epoch) {
+                continue;
+            }
+            live += 1;
+            if link.assigned.load(Relaxed) != 0 || link.session.deprioritized() {
+                continue;
+            }
+            let delay = link.session.queue_delay_band();
+            if delay != 0 {
+                continue;
+            }
+            idle += 1;
+            if !link.stripe {
+                continue;
+            }
+            let rate = link.session.recent_receive_rate();
+            // Idle throughput is unknown. Only compare two substantive samples.
+            if rate >= 65536
+                && primary_rate >= 65536
+                && rate.max(primary_rate) / rate.min(primary_rate) >= 4
+            {
+                continue;
+            }
+            let key = (delay, std::cmp::Reverse(rate), i);
+            if best.is_none_or(|old| key < old) {
+                best = Some(key);
+            }
+        }
+        if idle < live.div_ceil(2).max(2) || self.paired.load(Relaxed) >= (live / 4).max(1) {
+            return None;
+        }
+        let mut assignment = self.assign(&mut state.entries[best?.2]);
+        self.paired.fetch_add(1, Relaxed);
+        assignment.budgeted_pair = true;
+        Some(assignment)
     }
 
     fn retire_idle(&self, now: Instant) {
@@ -174,6 +316,7 @@ impl Pool {
         entry.link.assigned.fetch_add(1, Relaxed);
         Assignment {
             pool: self,
+            budgeted_pair: false,
             link: entry.link.clone(),
         }
     }
@@ -195,6 +338,7 @@ impl Pool {
                     entries,
                     demand,
                     warm_retry,
+                    turn,
                 } = &mut *state;
                 if let Some(epoch) = current {
                     let active = epoch.assigned.load(Relaxed);
@@ -227,13 +371,21 @@ impl Pool {
                     } else {
                         0
                     };
-                    if let Some((load, entry)) = entries
-                        .iter_mut()
-                        .filter(|e| Arc::ptr_eq(&e.link.epoch, epoch))
-                        .map(|e| (e.link.assigned.load(Relaxed), e))
-                        .filter(|(load, _)| *load < per)
-                        .min_by_key(|(load, e)| (e.link.session.deprioritized(), *load))
-                    {
+                    let choice = if self.load_aware {
+                        *turn = turn.wrapping_add(1);
+                        candidate(entries, epoch, per, *turn).map(|i| {
+                            let entry = &mut entries[i];
+                            (entry.link.assigned.load(Relaxed), entry)
+                        })
+                    } else {
+                        entries
+                            .iter_mut()
+                            .filter(|e| Arc::ptr_eq(&e.link.epoch, epoch))
+                            .map(|e| (e.link.assigned.load(Relaxed), e))
+                            .filter(|(load, _)| *load < per)
+                            .min_by_key(|(load, e)| (e.link.session.deprioritized(), *load))
+                    };
+                    if let Some((load, entry)) = choice {
                         // Only negotiated Rust peers can report stalls and retire
                         // the spare. Coalesce requests and bound the wait even if
                         // other assignments repeatedly wake us. No stream is open yet.
@@ -403,6 +555,7 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
                 .map(|n| n as usize);
             let can_expand = ready.info.data_heartbeat_4s && floor.is_some();
             let carrier = Arc::new(Carrier {
+                downloads: AtomicUsize::new(0),
                 stripe: ready.info.stripe,
                 session: app.start(ready, Role::Client, &epoch.generation)?,
                 epoch: epoch.clone(),
@@ -507,10 +660,17 @@ async fn forward(
             && pool.owns(&assignment.link.epoch)
         {
             // Once the prelude starts, never replay a target or user bytes.
-            let side = pool.companion(&assignment.link).and_then(|other| {
-                let lane = other.link.session.open_for_write().ok()?;
-                Some((other, lane))
-            });
+            let adaptive = endpoint.history.is_some();
+            let side = endpoint
+                .history
+                .as_ref()
+                .is_none_or(|h| h.expects_bulk())
+                .then(|| pool.companion(&assignment.link, adaptive))
+                .flatten()
+                .and_then(|other| {
+                    let lane = other.link.session.open_for_write().ok()?;
+                    Some((other, lane))
+                });
             let early = tokio::time::timeout(Duration::from_secs(3), async {
                 if let Some((_, lane)) = &side {
                     stripe::prefix(&st, lane).await?;
@@ -543,7 +703,11 @@ async fn forward(
     }
     let mut stop = app.halt.token();
     let extra = side.as_ref().map(|(_, lane)| lane);
-    let work = relay::bridge(endpoint, &stream, stop.clone(), app, None, extra);
+    let lanes = [
+        pool.load_aware.then_some(&assignment.link.downloads),
+        side.as_ref().map(|(other, _)| &other.link.downloads),
+    ];
+    let work = relay::bridge(endpoint, &stream, stop.clone(), app, None, extra, lanes);
     if let Some((other, _)) = &side {
         // A read on one carrier cannot detect loss of the idle partner.
         let lost = either(
@@ -561,6 +725,8 @@ async fn forward(
 }
 async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Option<Arc<str>>) {
     let mut tasks = JoinSet::new();
+    let history =
+        (target.is_some() && app.cfg.stripe_adaptive).then(|| Arc::new(stripe::History::default()));
     let pending = Arc::new(Semaphore::new(app.budget.pending));
     let halt = app.halt.token();
     let mut pressure = app.pressure.subscribe();
@@ -620,10 +786,11 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
             Carrier(Tcp),
         }
         let (resource, connection) = match target.clone() {
-            Some(addr) => (
-                app.users.clone(),
-                Connection::User(relay::Endpoint::new(tcp, true), addr),
-            ),
+            Some(addr) => {
+                let mut endpoint = relay::Endpoint::new(tcp, true);
+                endpoint.history = history.clone();
+                (app.users.clone(), Connection::User(endpoint, addr))
+            }
             None => (pending.clone(), Connection::Carrier(tcp)),
         };
         let Ok(permit) = resource.try_acquire_owned() else {
@@ -666,7 +833,10 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
             Some(Arc::<str>::from(target.as_str())),
         ))
     }
-    let pool = Arc::new(Pool::default());
+    let pool = Arc::new(Pool {
+        load_aware: app.cfg.load_aware,
+        ..Pool::default()
+    });
     let mut tasks = JoinSet::new();
     if cfg!(target_os = "linux") {
         let monitored = app.clone();
@@ -745,8 +915,11 @@ mod tests {
         let mut cfg = MuxConfig::new(Version::V2, false);
         cfg.keepalive = timed.then_some((Duration::from_millis(40), Duration::from_secs(10)));
         let link = Arc::new(Carrier {
+            downloads: AtomicUsize::new(0),
             stripe: false,
-            session: Arc::new(Session::start(up, Role::Client, cfg).unwrap()),
+            session: Arc::new(
+                Session::start_with_load_tracking(up, Role::Client, cfg, true).unwrap(),
+            ),
             epoch: epoch.clone(),
             assigned: AtomicUsize::new(0),
         });
@@ -760,6 +933,70 @@ mod tests {
             },
             peer.await.unwrap(),
         )
+    }
+
+    #[test]
+    fn buffered_carrier_yields_new_users_until_its_writer_drains() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let epoch = Arc::new(Epoch {
+                    agreed: None,
+                    growth_target: None,
+                    assigned: AtomicUsize::new(0),
+                    ask: mpsc::channel(1).0,
+                    generation: Generation::new(),
+                    capacity: Arc::new(Semaphore::new(2)),
+                });
+                let (busy, _peer_a) = quiet_link(&epoch, false).await;
+                let (quiet, _peer_b) = quiet_link(&epoch, false).await;
+                let busy_link = busy.link.clone();
+                let quiet_link = quiet.link.clone();
+                let pool = Pool {
+                    load_aware: true,
+                    ..Pool::default()
+                };
+                {
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(epoch);
+                    state.entries.extend([busy, quiet]);
+                }
+                let first = pool.acquire(4, 8).await.unwrap();
+                let second = pool.acquire(4, 8).await.unwrap();
+                let third = pool.acquire(4, 8).await.unwrap();
+                drop(first);
+                // One assignment on each. Give the quiet carrier one more
+                // while the first has a real write awaiting its driver.
+                let stream = busy_link.session.open_for_write().unwrap();
+                assert_eq!(stream.admit(&vec![0; 65536]).await.unwrap(), 65536);
+                assert!(busy_link.session.backlog_band() > 0);
+                let fourth = pool.acquire(4, 8).await.unwrap();
+                let fifth = pool.acquire(4, 8).await.unwrap();
+                assert!(Arc::ptr_eq(&fourth.link, &quiet_link));
+                assert!(Arc::ptr_eq(&fifth.link, &quiet_link));
+                timeout(Duration::from_secs(3), stream.flush())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(busy_link.session.backlog_band(), 0);
+                let mark = relay::BulkDownload::mark([Some(&busy_link.downloads), None]);
+                let sixth = pool.acquire(4, 8).await.unwrap();
+                assert!(Arc::ptr_eq(&sixth.link, &quiet_link));
+                // The ordinary cap still wins over the bulk penalty.
+                assert!(Arc::ptr_eq(
+                    &pool.acquire(4, 8).await.unwrap().link,
+                    &busy_link
+                ));
+                drop((sixth, mark));
+                assert_eq!(busy_link.downloads.load(Relaxed), 0);
+                assert!(Arc::ptr_eq(
+                    &pool.acquire(4, 8).await.unwrap().link,
+                    &busy_link
+                ));
+                drop((second, third, fourth, fifth));
+                busy_link.session.shutdown().await.unwrap();
+                quiet_link.session.shutdown().await.unwrap();
+            })
     }
 
     #[test]

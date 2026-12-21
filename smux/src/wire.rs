@@ -121,6 +121,8 @@ const STALLED: u32 = u32::from_le_bytes(*b"SLOW");
 async fn heartbeat(c: Arc<Core>, ping: Duration, check: Duration) -> Result<()> {
     let now = Instant::now();
     let trim_interval = Duration::from_secs(20);
+    let mut sampled = now;
+    let mut pending = false;
     let mut trim_at = now + trim_interval;
     let mut recheck = None;
     let (mut p, mut t) = (now + ping, now + check);
@@ -147,6 +149,33 @@ async fn heartbeat(c: Arc<Core>, ping: Duration, check: Duration) -> Result<()> 
             continue;
         }
         let ping_due = now >= p;
+        if ping_due && c.track_load {
+            let ms = (now - sampled).as_millis().max(1);
+            let previous = c.rates.load(Ordering::Relaxed);
+            let smooth = |bytes: u64, old: u32| {
+                let rate = (u128::from(bytes) * 1000 / ms).min(u128::from(u32::MAX)) as u64;
+                if old == 0 {
+                    rate
+                } else {
+                    (rate + u64::from(old)) / 2
+                }
+            };
+            let tx = smooth(h.tx_completed, (previous >> 32) as u32);
+            let rx = smooth(h.rx_delivered, previous as u32);
+            c.rates.store((tx << 32) | rx, Ordering::Relaxed);
+            let stalled = if pending && h.output_bytes > 0 && h.tx_completed == 0 {
+                c.write_stall_ms
+                    .load(Ordering::Relaxed)
+                    .saturating_add(ms.min(u128::from(u32::MAX)) as u32)
+            } else {
+                0
+            };
+            c.write_stall_ms.store(stalled, Ordering::Relaxed);
+            pending = h.output_bytes > 0;
+            h.tx_completed = 0;
+            h.rx_delivered = 0;
+            sampled = now;
+        }
         if ping_due {
             p = now + ping;
             h.nop = true;
@@ -422,6 +451,9 @@ async fn receive(c: Arc<Core>, reader: Reader) -> Result<()> {
                     st.rx.extend(payload);
                     st.sig.read.notify_waiters();
                     h.budget.admit(n as u16).map_err(|_| Error::Protocol)?;
+                    if c.track_load {
+                        h.publish_backlog(&c);
+                    }
                     #[cfg(feature = "diagnostics")]
                     {
                         h.stats.grows += u64::from(grow);
@@ -579,6 +611,11 @@ impl Hub {
     fn complete(&mut self, item: Item, c: &Core) {
         let id = match item {
             Item::Data(id, buf) => {
+                if c.track_load {
+                    self.tx_completed = self.tx_completed.saturating_add(buf.len() as u64);
+                    self.output_bytes -= buf.len();
+                    self.publish_backlog(c);
+                }
                 if c.cfg.reuse && self.pool.len() < 32 {
                     self.pool.push(buf)
                 }
@@ -724,6 +761,10 @@ mod tests {
         let mut hub = super::super::tests::hub(0);
         hub.register(3, cfg, false).unwrap();
         let core = Arc::new(Core {
+            track_load: false,
+            backlog: AtomicU64::new(0),
+            rates: AtomicU64::new(0),
+            write_stall_ms: AtomicU32::new(0),
             deprioritized: AtomicBool::new(false),
             peer_stalled: AtomicBool::new(false),
             hints: false,

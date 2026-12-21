@@ -1,6 +1,6 @@
 use super::*;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use tokio::time::Instant;
 
 pub(super) async fn exact(stream: &Stream, mut buf: &mut [u8]) -> Result<()> {
@@ -98,11 +98,19 @@ pub async fn backend(
         .inspect_err(|_| {
             app.metrics.backend_failures.fetch_add(1, Relaxed);
         })?;
-    bridge(Endpoint::new(tcp, true), stream, stop, app, second, None)
-        .await
-        .inspect_err(|_| {
-            app.metrics.relay_failures.fetch_add(1, Relaxed);
-        })
+    bridge(
+        Endpoint::new(tcp, true),
+        stream,
+        stop,
+        app,
+        second,
+        None,
+        [None; 2],
+    )
+    .await
+    .inspect_err(|_| {
+        app.metrics.relay_failures.fetch_add(1, Relaxed);
+    })
 }
 
 // Limit starts as well as concurrent connects. Fast local handshakes
@@ -502,12 +510,14 @@ mod grant_tests {
 pub(super) struct Endpoint {
     pub(super) tcp: Tcp,
     incomplete: bool,
+    pub(super) history: Option<Arc<stripe::History>>,
 }
 impl Endpoint {
     pub(super) fn new(tcp: Tcp, managed: bool) -> Self {
         Self {
             tcp,
             incomplete: managed,
+            history: None,
         }
     }
 }
@@ -515,6 +525,27 @@ impl Drop for Endpoint {
     fn drop(&mut self) {
         if self.incomplete {
             let _ = self.tcp.relay_halves().1.as_ref().set_zero_linger();
+        }
+    }
+}
+
+// Keep a bounded placement penalty through gaps between TCP bursts.
+// Dropping the download future releases both lanes even on cancellation.
+pub(super) struct BulkDownload<'a>([Option<&'a AtomicUsize>; 2]);
+
+impl<'a> BulkDownload<'a> {
+    pub(super) fn mark(lanes: [Option<&'a AtomicUsize>; 2]) -> Self {
+        for lane in lanes.into_iter().flatten() {
+            lane.fetch_add(1, Relaxed);
+        }
+        Self(lanes)
+    }
+}
+
+impl Drop for BulkDownload<'_> {
+    fn drop(&mut self) {
+        for lane in self.0.into_iter().flatten() {
+            lane.fetch_sub(1, Relaxed);
         }
     }
 }
@@ -528,6 +559,7 @@ pub(super) async fn bridge(
     app: &App,
     extra_tx: Option<&Stream>,
     extra_rx: Option<&Stream>,
+    download_lanes: [Option<&AtomicUsize>; 2],
 ) -> Result<()> {
     let half = app.cfg.half;
     use tokio::io::AsyncWriteExt;
@@ -574,6 +606,9 @@ pub(super) async fn bridge(
         }
     });
     let mut down = pin!(async {
+        let mut download_bytes = 0u64;
+        let mut _bulk_guard = None;
+        let mut first_byte = None;
         let mut rx = stripe::Cursor::new(stream, extra_rx);
         let mut bulk = false;
         loop {
@@ -590,10 +625,31 @@ pub(super) async fn bridge(
                 check()?;
                 writer.shutdown().await?;
                 endpoint.incomplete = false;
+                if let Some(history) = &endpoint.history {
+                    history.record(
+                        download_bytes,
+                        first_byte.map_or(Duration::ZERO, |t: Instant| t.elapsed()),
+                        extra_rx.is_some(),
+                    );
+                }
                 return Result::Ok(());
             };
             bulk = n >= relay_limit(NORMAL, app.cfg.frame);
             rx.advance(n);
+            if download_lanes[0].is_some() || endpoint.history.is_some() {
+                const THRESHOLD: u64 = 256 * 1024;
+                let previous = download_bytes;
+                download_bytes = download_bytes.saturating_add(n as u64);
+                if previous == 0 && endpoint.history.is_some() {
+                    first_byte = Some(Instant::now());
+                }
+                if download_lanes[0].is_some()
+                    && previous < THRESHOLD
+                    && download_bytes >= THRESHOLD
+                {
+                    _bulk_guard = Some(BulkDownload::mark(download_lanes));
+                }
+            }
             let mut off = 0;
             while off < n {
                 check()?;
