@@ -481,18 +481,13 @@ impl Core {
         Scope::new(self.stop.token(), Deadline::after(d).unwrap())
     }
 }
-/// One ordered output batch. The driver signals completion only after
-/// sending it, including a replacement transport when necessary.
-pub struct Outbound {
-    pub bytes: Vec<u8>,
-    pub sent: Option<tokio::sync::oneshot::Sender<()>>,
-}
+pub use wire::{Inbound, Outbound};
 pub struct Port {
     pub stop: wssmux_transport::Stop,
     pub recovering: Arc<AtomicBool>,
     pub terminal_close: Arc<AtomicBool>,
-    pub inbound: tokio::io::DuplexStream,
-    pub outbound: tokio::sync::mpsc::Receiver<Outbound>,
+    pub inbound: Inbound,
+    pub outbound: Outbound,
 }
 
 /// Keep the session alive while using its streams. Drop is a forced cancellation.
@@ -778,6 +773,10 @@ pub struct Stream {
     core: Arc<Core>,
 }
 impl Stream {
+    /// Effective sender frame length after transport alignment.
+    pub fn frame_size(&self) -> u16 {
+        self.core.cfg.frame
+    }
     pub fn id(&self) -> u32 {
         self.id
     }

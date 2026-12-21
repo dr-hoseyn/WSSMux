@@ -395,7 +395,7 @@ const BULK: usize = 131072;
 // Keep a normal 32 KiB read together. smux can group its 16-byte tail with
 // the first PSH in one writer turn. Only trim large reads to four full frames.
 fn relay_limit(capacity: usize, frame: u16) -> usize {
-    if usize::from(frame) == NORMAL - 16 && capacity == BULK {
+    if matches!(frame, 32752 | 32744) && capacity == BULK {
         capacity / NORMAL * usize::from(frame)
     } else {
         capacity
@@ -471,6 +471,7 @@ mod grant_tests {
         assert_eq!(relay_limit(NORMAL, frame), NORMAL);
         let n = relay_limit(BULK, frame);
         assert_eq!(n, 4 * usize::from(frame));
+        assert_eq!(relay_limit(BULK, 32744), 4 * 32744);
         assert!(n + 4 * 8 + 14 <= BULK);
         assert_eq!(relay_limit(BULK, 8192), BULK);
     }
@@ -592,7 +593,7 @@ pub(super) async fn bridge(
             check()?;
             r.readable().await?;
             let mut b = app.grants.take(bulk);
-            b.len = tx.cap(relay_limit(b.len, app.cfg.frame));
+            b.len = tx.cap(relay_limit(b.len, tx.current().frame_size()));
             let n = match r.try_read(b.as_mut()) {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                 other => other?,

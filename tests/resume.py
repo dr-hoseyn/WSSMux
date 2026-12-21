@@ -99,11 +99,14 @@ async def silence():
                     writer.write(b"ready")
                     await writer.drain()
                     assert await reader.readexactly(5) == b"ready"
+                    # Idle peers must answer probes without an unnecessary redial.
+                    await a.sleep(6)
+                    assert not backup.links and lab.status()["carrier_resumes"] == 0
                     primary.silent = True
                     data = os.urandom(131073)
                     writer.write(data)
                     await writer.drain()
-                    assert await a.wait_for(reader.readexactly(len(data)), 35) == data
+                    assert await a.wait_for(reader.readexactly(len(data)), 10) == data
                     writer.write_eof()
                     assert await a.wait_for(reader.read(), 5) == b""
                     print("silent path recovered", flush=True)

@@ -31,8 +31,9 @@ expected inbound byte offset. The initial offset is zero. Offsets are unsigned
 the cumulative next expected receive offset and up to 65,536 smux bytes.
 An empty body conveys credit without provoking another acknowledgement.
 
-The receiver commits each partial write to its persistent input pipe before
-yielding. A partial WebSocket message never reaches the pipe. Reconnection
+The receiver transfers ownership of a complete record to a single-slot queue
+and advances the committed offset before yielding. If interrupted while the
+queue is full, the entire uncommitted record can be sent again. Reconnection
 starts at the committed offset, including inside a smux frame. Offsets
 outside the retained range cannot resume. The application never redials a
 target or reconstructs a request from an incomplete stream.
@@ -43,10 +44,20 @@ The outbound replay window per logical carrier is one quarter of the
 effective receive window, clamped to 64 KiB through 4 MiB. One additional
 smux batch can cross the threshold. A full window applies backpressure.
 The window is shared by all streams on that carrier. Budget additional
-memory for container capacity, the 64 KiB input pipe, record buffers, the
-queued batch, and TLS. These allocations are separate from receive credit.
+memory for container capacity, reusable record buffers, the selected
+smux batch and TLS. These allocations are separate from receive credit.
 
-A read or write on the physical link has a 13-second deadline. The client
+The sender reads batches directly from the smux scheduler and completes
+them only after the last write or confirmation on a replacement. Reverse
+traffic carries cumulative acknowledgements. With no reverse traffic, a
+64 KiB advance triggers a standalone acknowledgement. This fits the
+smallest replay window. Heartbeats also carry smaller advances.
+
+After two seconds without a record the reader requests a WebSocket ping.
+A pong confirms liveness. The read deadline is five seconds, including the
+probe wait. Time blocked on the local mux queue is excluded. A slow or
+congested link can therefore trigger a replacement earlier. Data writes
+retain their 13-second deadline. The client
 tries the next configured address first, then rotates through the same
 logical server's routes. Failed replacement rounds share a jittered retry delay of 250 ms to two seconds, cleared by a successful replacement. Recovery gets up to 30 seconds after detection.
 A failed offset exchange does not reset this deadline. Capacity eviction and idle trimming send WebSocket close code 4430 when possible so the peer can release its slot immediately. During a normal generation drain, both sides instead send a DONE smux NOP after local relays finish. They allow up to two seconds for this final exchange within the existing drain deadline so a peer can consume a queued FIN. The dialer closes first after both DONE markers, using code 4430 to prevent a redundant recovery attempt. The logical smux
