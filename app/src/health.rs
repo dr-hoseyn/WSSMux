@@ -9,6 +9,27 @@ struct History {
     transfer: Option<f64>,
 }
 
+// Before the first probe, spread warm-up dials across configured routes.
+// Afterwards only start on reachable routes. Normal dial fallback is unchanged.
+#[derive(Default)]
+pub(super) struct Rotation {
+    next: Option<usize>,
+    reachable: Vec<bool>,
+}
+impl Rotation {
+    pub(super) fn pick(&mut self, preferred: usize, count: usize) -> usize {
+        let start = self.next.unwrap_or(preferred);
+        for offset in 0..count {
+            let i = (start + offset) % count;
+            if self.reachable.is_empty() || self.reachable[i] {
+                self.next = Some((i + 1) % count);
+                return i;
+            }
+        }
+        preferred
+    }
+}
+
 const PAYLOAD_ROUNDS: u32 = 12;
 
 #[derive(Clone, Copy, serde::Serialize)]
@@ -248,7 +269,7 @@ pub async fn monitor(app: &Arc<App>, stop: Stop) {
                     let up = client::dial_peer(
                         &app,
                         "/probe",
-                        stop.clone(),
+                        scope(stop.clone(), policy.probe_timeout),
                         addr,
                         ws::Options {
                             probe_payload: payload,
@@ -287,6 +308,10 @@ pub async fn monitor(app: &Arc<App>, stop: Stop) {
             .map(|(h, t)| h.probe(t, payload))
             .collect();
         observe(app, &mut scores);
+        if cfg.spread_routes {
+            app.metrics.rotation.lock().unwrap().reachable =
+                scores.iter().map(|s| s.reachable).collect();
+        }
         let current = app.metrics.preferred.load(Relaxed);
         let next = choice.choose(&scores, current, policy.improvement, policy.streak);
         prefer(app, next, "health");
@@ -313,6 +338,20 @@ pub async fn monitor(app: &Arc<App>, stop: Stop) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rotation_skips_failed_routes_and_recovers() {
+        let mut routes = Rotation::default();
+        assert_eq!(routes.pick(2, 3), 2);
+        assert_eq!(routes.pick(2, 3), 0);
+        routes.reachable = vec![true, false, true];
+        assert_eq!(routes.pick(0, 3), 2);
+        routes.reachable.fill(false);
+        assert_eq!(routes.pick(1, 3), 1);
+        routes.reachable[1] = true;
+        assert_eq!(routes.pick(0, 3), 1);
+        assert_eq!(routes.pick(0, 3), 1);
+    }
+
     fn sample(t: f64) -> Sample {
         History::default().record(Some(t))
     }

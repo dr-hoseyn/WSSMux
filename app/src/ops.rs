@@ -44,6 +44,7 @@ pub struct Metrics {
     pub sent: AtomicU64,
     pub received: AtomicU64,
     pub preferred: AtomicUsize,
+    pub(super) rotation: Mutex<health::Rotation>,
     pub switches: AtomicU64,
     pub health: Mutex<Value>,
     peer: Mutex<Option<SocketAddr>>,
@@ -168,6 +169,8 @@ impl Metrics {
         });
         if let (Value::Object(snapshot), Value::Object(extra)) = (&mut status, resources) {
             snapshot.extend(extra);
+            snapshot.insert("spread_routes".into(), app.cfg.spread_routes.into());
+            snapshot.insert("control_silence".into(), app.cfg.control_silence.into());
             snapshot.insert("load_aware".into(), app.cfg.load_aware.into());
             snapshot.insert("stripe_adaptive".into(), app.cfg.stripe_adaptive.into());
             #[cfg(feature = "scheduler-profile")]

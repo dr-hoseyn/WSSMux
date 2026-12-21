@@ -14,6 +14,8 @@ pub struct File {
     #[serde(default)]
     backups: Vec<String>,
     primary_first: Option<bool>,
+    spread_routes: Option<bool>,
+    control_silence: Option<u64>,
     name: Option<String>,
     token_file: String,
     cert: Option<String>,
@@ -194,6 +196,8 @@ pub struct Config {
     pub pin: Option<[u8; 32]>,
     pub hubs: Vec<SocketAddr>,
     pub primary_first: bool,
+    pub spread_routes: bool,
+    pub control_silence: u64,
     pub opts: ws::Options,
     pub stripe_adaptive: bool,
     pub stripe_first: bool,
@@ -228,6 +232,13 @@ impl Config {
         let server = role == "server";
         if server && f.primary_first.is_some() {
             return Err("primary_first is a client option".into());
+        }
+        if server && f.spread_routes.is_some() {
+            return Err("spread_routes is a client option".into());
+        }
+        let control_silence = f.control_silence.unwrap_or(12);
+        if !(7..=12).contains(&control_silence) {
+            return Err("control_silence must be 7..12 seconds".into());
         }
         let hub = f.hub;
         if !server && hub.ip().is_unspecified() {
@@ -421,6 +432,8 @@ impl Config {
             pin,
             hubs,
             primary_first: f.primary_first.unwrap_or(false),
+            spread_routes: f.spread_routes.unwrap_or(false),
+            control_silence,
             opts,
             stripe_adaptive,
             stripe_first,

@@ -5,11 +5,13 @@ pub enum Peer {
 }
 
 impl Peer {
-    fn timing(&self, managed: bool) -> (u64, u64) {
+    fn timing(&self, managed: bool, silence: u64) -> (u64, u64) {
         // Only shorten the deadline when both peers explicitly agreed.
         // Older hubs can use a 40s interval even after a fast first beat.
         match self {
-            Self::Client { heartbeat_3s: true } | Self::Server { heartbeat_3s: true } => (3, 12),
+            Self::Client { heartbeat_3s: true } | Self::Server { heartbeat_3s: true } => {
+                (3, silence)
+            }
             Self::Server { .. } if managed => (10, 100),
             _ => (10, 30),
         }
@@ -31,7 +33,7 @@ pub async fn channel(
     demand: mpsc::Sender<()>,
 ) -> Result<()> {
     let server = matches!(peer, Peer::Client { .. });
-    let (interval, bound) = peer.timing(true);
+    let (interval, bound) = peer.timing(true, app.cfg.control_silence);
     let (mut read, mut writer) = socket.split();
     let (tx, mut rx) = mpsc::channel(16);
     let watch = async {
@@ -136,10 +138,10 @@ mod tests {
     fn managed_control_deadlines() {
         let client = |heartbeat_3s| Peer::Client { heartbeat_3s };
         let server = |heartbeat_3s| Peer::Server { heartbeat_3s };
-        assert_eq!(server(true).timing(true), (3, 12));
-        assert_eq!(client(true).timing(true), (3, 12));
-        assert_eq!(server(false).timing(true), (10, 100));
-        assert_eq!(server(false).timing(false), (10, 30));
-        assert_eq!(client(false).timing(true), (10, 30));
+        assert_eq!(server(true).timing(true, 12), (3, 12));
+        assert_eq!(client(true).timing(true, 7), (3, 7));
+        assert_eq!(server(false).timing(true, 7), (10, 100));
+        assert_eq!(server(false).timing(false, 7), (10, 30));
+        assert_eq!(client(false).timing(true, 7), (10, 30));
     }
 }
