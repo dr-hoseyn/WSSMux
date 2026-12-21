@@ -70,6 +70,7 @@ async def soak(seconds):
                     if elapsed >= next_sample:
                         print("SAMPLE", json.dumps(dict(seconds=round(elapsed, 2), rounds=rounds,
                               cuts=cuts, short=short, bytes=transferred, accepted=accepted,
+                              cpu_seconds=[round(sum(p.cpu_times()[:2]), 3) for p in processes],
                               rss=[p.memory_info().rss for p in processes],
                               private=[getattr(p.memory_info(), "private", None) for p in processes],
                               handles=[p.num_handles() if os.name == "nt" else p.num_fds()

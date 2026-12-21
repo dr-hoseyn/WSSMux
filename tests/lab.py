@@ -55,7 +55,8 @@ async def echo(r, w):
 
 def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, workers=2, interval=1,
           version="auto", sessions=16, pool=1, limit=16384, binary=None, per=1024, stripe_adaptive=False,
-          load_aware=False, stripe_upload=False, probe_payload=None, stripe_first=False):
+          load_aware=False, stripe_upload=False, probe_payload=None, stripe_first=False,
+          spread_routes=None, control_silence=None, dial=3, probe_timeout=1):
     binary = binary or BIN
     cfg = ROOT / (role + ".toml")
     status = ROOT / (role + ".json")
@@ -64,7 +65,11 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
                W7_PER="1024", W7_SESSIONS="16", W7_DIAL="3")
     env["W7_WORKERS"]=str(workers)
     opts = dict(role=role, version=version, workers=workers, hub=hub, token_file=str(KEY), limit=limit,
-                per=per, sessions=sessions, dial=3, status_file=str(status))
+                per=per, sessions=sessions, dial=dial, status_file=str(status))
+    if spread_routes is not None:
+        opts["spread_routes"] = spread_routes
+    if control_silence is not None:
+        opts["control_silence"] = control_silence
     if os.getenv("WSSMUX_STRIPE") == "1":
         opts["stripe"] = True
     if stripe_first:
@@ -84,7 +89,7 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
     else:
         env.update(W7_CA=str(ROOT/"root.der"), W7_ALLOW=TARGET_ADDR)
         opts.update(pool=pool, ca=env["W7_CA"], allow=[TARGET_ADDR], backups=backups,
-                    name="test.local", interval=interval, probe_timeout=1,
+                    name="test.local", interval=interval, probe_timeout=probe_timeout,
                     leaf_sha256=hashlib.sha256((ROOT/"valid.der").read_bytes()).hexdigest())
     if role == "client" and health is not None:
         opts["health"] = health

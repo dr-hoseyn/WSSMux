@@ -1,6 +1,29 @@
 # IP backup and recovery
 
-All IPs must terminate on the same logical WSSMux server and share its certificate identity, token and control state. A backup can specify a port or inherit the primary port. Use brackets around IPv6 with a port. Up to 32 unique socket addresses including the primary are retained in order. There is no load balancing.
+All IPs must terminate on the same logical WSSMux server and share its certificate identity, token and control state. A backup can specify a port or inherit the primary port. Use brackets around IPv6 with a port. Up to 32 unique socket addresses including the primary are retained in order. Ordered dialing is the default.
+
+## Spreading new data carriers
+
+With two independent paths to one process, try this client configuration in addition to the existing hub and backup addresses.
+
+```toml
+sessions = 2
+pool = 2
+spread_routes = true
+health = true
+```
+
+Allow at least two sessions on the server. Its existing `load_aware = true` option can distribute new streams using observed carrier load. A smaller `per` limits how many streams can share one TCP connection at the cost of reduced total admission capacity. A single carrier can still stall all its streams during loss.
+
+The first warm dial starts on the control address. Subsequent dials rotate across addresses, skipping failed probes after the first complete round. With health disabled all addresses participate. If none respond, the preferred address starts the next attempt. A failed dial round still advances the retry route. Ordered fallback can use any configured address. Established carriers stay in place, so equal traffic shares are not guaranteed. A failed resume round preserves a rejected ticket even if another address times out. Any successful replacement wins.
+
+All state and open TCP sockets remain local to the owning process. After a restart clients reconnect and applications must open fresh streams. Use application-level checkpoints for long transfers that must survive restart. No data is automatically replayed to a fresh backend.
+
+## Detection and validation
+
+`control_silence` changes only the local receive deadline with negotiated 3-second control heartbeats. It accepts 7–12 seconds and defaults to 12. Try 9 on stable paths and monitor reconnects. Legacy deadlines, data heartbeats and resume timers stay unchanged. Background probes use `probe_timeout` independently of `dial`, even when the latter is shorter.
+
+The Linux CI suite exercises independent probe budgets, warm pool placement, fresh traffic after a server restart and striped transfer recovery over separate routes. The manual Lab workflow with `resume=true` reports cumulative CPU ticks, RSS in KiB and open descriptors at 100, 500 and 1000 users, then samples both processes during a soak. The soak input for that mode is 1–900 seconds. For a longer local run use `python3 tests/resume_soak.py 3600` with test fixtures, a release build and psutil installed.
 
 ## Ordered mode
 
@@ -37,4 +60,21 @@ Base score = mean RTT + 2 times jitter + 20 times loss percentage. Active data c
 |improvement in percent|15|1 to 99|
 |streak of qualifying wins|3|1 to 100|
 
-Read peer for control, preferred for the next data dial, attempts for ordered handshakes, data_fallbacks for successful alternative data dials and health for active probe samples. Health is null during disconnection and until the next complete probe round. Reloading a changed policy wakes the monitor, cancels incomplete probes, resets the streak and starts a fresh round. Completed samples in the rolling history are retained for the same control generation. Control reconnects and preference switches are separate counters. When health=false, there are no background probes and no RTT history. The tests use real IPv4 and IPv6 loopback relay paths and synthetic scoring sequences.
+Read peer for control, preferred for the ordered policy, attempts for ordered handshakes, data_fallbacks for successful alternative data dials and health for active probe samples. Health is null during disconnection and until the next complete probe round. Reloading a changed policy wakes the monitor, cancels incomplete probes, resets the streak and starts a fresh round. Completed samples in the rolling history are retained for the same control generation. Control reconnects and preference switches are separate counters. When health=false, there are no background probes and no RTT history. The tests use real IPv4 and IPv6 loopback relay paths and synthetic scoring sequences.
+
+## Route measurements
+
+[Linux release benchmark](https://github.com/dr-hoseyn/WSSMux/actions/runs/50918202885/job/157179955888) at 6d7e36f, three passes on one runner. The table reports medians per metric. Sixteen open echo connections each transferred three 512 KiB payloads, checked byte for byte. Throughput counts one direction only. Latency is the 95th percentile of 100 sequential 64-byte echoes before bulk traffic. CPU seconds cover bulk transfer. RSS is a post-transfer sample summed over the participating service processes.
+
+| Mode | Mbps | p95 ms | CPU s | RSS MiB |
+|---|---:|---:|---:|---:|
+| Ordered | 64.64 | 2.526 | 0.22 | 34.62 |
+| Spread | 119.79 | 2.547 | 0.21 | 34.82 |
+
+Two separate loopback proxies each scheduled up to 8 MiB/s per direction. Both modes used two warm v2 carriers and disabled health probes. Spreading used both budgets and improved aggregate throughput by 85%. Shared bottlenecks or dissimilar paths may give different results. Ordered placement remains the default.
+
+When the primary silently stopped forwarding, median time to observe a control reconnect in the client status file dropped from 12.05 s to 8.04 s with `control_silence = 8`. Snapshot refresh is once per second. The 12 s default preserves existing jitter tolerance. These measurements do not establish an optimal timeout for a WAN.
+
+Reproduce the native comparisons on an isolated Linux runner with `sh fixtures/generate.sh`, `cargo build --release --locked -p wssmux` and `python3 -B -u tests/route_bench.py`.
+
+A separate unrestricted loopback comparison tested keeping application sockets in external processes. Direct WSSMux reached 2478.42 Mbps at 30.08 MiB RSS and 0.13 CPU seconds. The additional processes with one lane reached 1043.44 Mbps at 115.36 MiB and 0.52 CPU seconds. Two lanes using two independent tunnel pairs reached 925.60 Mbps at 142.91 MiB and 0.64 CPU seconds. This prototype preserved connections across tunnel restarts but added deployment and resource costs. It was removed. The [historical comparison script](https://github.com/dr-hoseyn/WSSMux/blob/6d7e36f888e70f238891945ffc1898d0472b3841/tests/compare_owners.py) records that experiment.

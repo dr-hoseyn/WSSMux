@@ -1,5 +1,6 @@
 use super::*;
 use ring::rand::{SecureRandom, SystemRandom};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 // Keep each data dial within a single deadline, reserving time for later
 // routes even when the first IP silently drops packets (BackPack #325).
 pub async fn dial(
@@ -10,6 +11,24 @@ pub async fn dial(
 ) -> Result<(ws::Upgraded, usize)> {
     dial_with(app, path, stop, first, app.cfg.opts).await
 }
+#[derive(Default)]
+struct ResumeRejection(AtomicBool);
+
+impl ResumeRejection {
+    fn observe(&self, err: &(dyn Error + 'static)) {
+        if matches!(err.downcast_ref::<ws::Error>(), Some(ws::Error::Capacity)) {
+            self.0.store(true, Relaxed);
+        }
+    }
+
+    fn finish<T>(self, result: Result<T>) -> Result<T> {
+        if result.is_err() && self.0.into_inner() {
+            return Err(ws::Error::Capacity.into());
+        }
+        result
+    }
+}
+
 pub(super) async fn dial_with(
     app: &App,
     path: &str,
@@ -21,6 +40,9 @@ pub(super) async fn dial_with(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(app.cfg.dial);
     let mut offset = 0;
     let mut last = None;
+    // Sibling attempts share a task. A later transport error must not hide
+    // a rejected resume ticket, but a successful upgrade still wins.
+    let rejected = ResumeRejection::default();
     while offset < hubs.len() && !stop.requested() {
         let now = tokio::time::Instant::now();
         if now >= deadline {
@@ -32,12 +54,21 @@ pub(super) async fn dial_with(
         let attempt = |pos: usize| {
             let index = (first + pos) % hubs.len();
             let gate = &gate;
+            let rejected = &rejected;
             let stop = stop.clone();
             async move {
                 let addr = hubs[index];
                 let started = tokio::time::Instant::now();
                 let mut stage = "tcp";
-                let work = dial_peer(app, path, stop.clone(), addr, opts, gate, &mut stage);
+                let work = dial_peer(
+                    app,
+                    path,
+                    scope(stop.clone(), app.cfg.dial),
+                    addr,
+                    opts,
+                    gate,
+                    &mut stage,
+                );
                 let result = tokio::time::timeout_at(end, work).await;
                 let reason = match &result {
                     Err(_) => "timeout",
@@ -68,13 +99,8 @@ pub(super) async fn dial_with(
                 }
                 match result {
                     Ok(Ok(up)) => Ok((up, index)),
-                    Ok(Err(err))
-                        if opts.rejoin.is_some()
-                            && matches!(
-                                err.downcast_ref::<ws::Error>(),
-                                Some(ws::Error::Capacity)
-                            ) =>
-                    {
+                    Ok(Err(err)) if opts.rejoin.is_some() => {
+                        rejected.observe(err.as_ref());
                         Err(err)
                     }
                     _ => Err(format!("{stage} {reason}").into()),
@@ -108,7 +134,9 @@ pub(super) async fn dial_with(
         }
         last = result.err();
     }
-    Err(last.unwrap_or_else(|| "no available WSSMux route".into()))
+    rejected.finish(Err(
+        last.unwrap_or_else(|| "no available WSSMux route".into())
+    ))
 }
 
 // When equal shares become too short, overlap at most two handshakes.
@@ -131,13 +159,12 @@ fn batch(left: Duration, count: usize, first: bool) -> (usize, Duration) {
 pub(super) async fn dial_peer(
     app: &App,
     path: &str,
-    stop: Stop,
+    mut ctx: Scope,
     hub: std::net::SocketAddr,
     opts: ws::Options,
     gate: &tokio::sync::Mutex<Option<tokio::time::Instant>>,
     stage: &mut &'static str,
 ) -> Result<ws::Upgraded> {
-    let mut ctx = scope(stop, app.cfg.dial);
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let tcp = Tcp::connect(hub, &mut ctx).await?;
@@ -259,7 +286,17 @@ async fn data(
         .metrics
         .preferred
         .load(std::sync::atomic::Ordering::Relaxed);
-    let first = retry.lock().unwrap().next_route.unwrap_or(preferred);
+    let first = retry.lock().unwrap().next_route.unwrap_or_else(|| {
+        if app.cfg.spread_routes {
+            app.metrics
+                .rotation
+                .lock()
+                .unwrap()
+                .pick(preferred, app.cfg.hubs.len())
+        } else {
+            preferred
+        }
+    });
     let mut suffix = [0; 12];
     SystemRandom::new()
         .fill(&mut suffix)
@@ -433,6 +470,7 @@ async fn generation(
     let floor = app.cfg.floor.min(sessions);
     let socket = up.framed()?;
     *app.metrics.agreed.lock().unwrap() = agreed;
+    *app.metrics.rotation.lock().unwrap() = health::Rotation::default();
     health::prefer(&app, active, "control");
     let connected = tokio::time::Instant::now();
     app.report_peer(Some(app.cfg.hubs[active]));
@@ -514,6 +552,37 @@ pub async fn connect(app: Arc<App>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resume_rejection_survives_other_failures_but_success_wins() {
+        for reverse in [true, false] {
+            let mut errors = [ws::Error::Capacity, ws::Error::Unavailable];
+            if reverse {
+                errors.reverse();
+            }
+            let rejected = ResumeRejection::default();
+            for err in &errors {
+                rejected.observe(err);
+            }
+            let err = rejected.finish::<()>(Err("timeout".into())).unwrap_err();
+            assert!(matches!(
+                err.downcast_ref::<ws::Error>(),
+                Some(ws::Error::Capacity)
+            ));
+        }
+        let rejected = ResumeRejection::default();
+        rejected.observe(&ws::Error::Capacity);
+        assert!(rejected.finish(Ok(())).is_ok());
+        let transient = ResumeRejection::default();
+        transient.observe(&ws::Error::Unavailable);
+        assert_eq!(
+            transient
+                .finish::<()>(Err("timeout".into()))
+                .unwrap_err()
+                .to_string(),
+            "timeout"
+        );
+    }
+
     #[test]
     fn short_shares_overlap_without_extending_deadline() {
         assert_eq!(
