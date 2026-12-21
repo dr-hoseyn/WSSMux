@@ -10,25 +10,79 @@ pub async fn dial(
 ) -> Result<(ws::Upgraded, usize)> {
     let hubs = &app.cfg.hubs;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(app.cfg.dial);
-    for offset in 0..hubs.len() {
-        if stop.requested() {
+    let mut offset = 0;
+    let mut last = None;
+    while offset < hubs.len() && !stop.requested() {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
             break;
         }
-        let index = (first + offset) % hubs.len();
-        let budget = deadline.saturating_duration_since(tokio::time::Instant::now())
-            / (hubs.len() - offset) as u32;
-        let attempt = dial_peer(app, path, stop.clone(), hubs[index]);
-        let result = timeout(budget, attempt).await;
-        if !stop.requested() {
-            let mut routes = app.metrics.routes.lock().unwrap();
-            let counts = routes.entry(hubs[index]).or_default();
-            if matches!(result, Ok(Ok(_))) {
-                counts.success += 1;
-            } else {
-                counts.failed += 1;
+        let (width, budget) = batch(deadline - now, hubs.len() - offset, offset == 0);
+        let end = now + budget;
+        let gate = tokio::sync::Mutex::new((width == 2).then_some(end));
+        let attempt = |pos: usize| {
+            let index = (first + pos) % hubs.len();
+            let gate = &gate;
+            let stop = stop.clone();
+            async move {
+                let addr = hubs[index];
+                let started = tokio::time::Instant::now();
+                let mut stage = "tcp";
+                let work = dial_peer(
+                    app,
+                    path,
+                    stop.clone(),
+                    addr,
+                    app.cfg.opts.probe_payload,
+                    gate,
+                    &mut stage,
+                );
+                let result = tokio::time::timeout_at(end, work).await;
+                let reason = match &result {
+                    Err(_) => "timeout",
+                    Ok(Err(err)) => match err.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
+                        Some(std::io::ErrorKind::ConnectionRefused) => "refused",
+                        Some(std::io::ErrorKind::TimedOut) => "timeout",
+                        _ => "failed",
+                    },
+                    Ok(Ok(_)) => "ok",
+                };
+                if !stop.requested() {
+                    let mut routes = app.metrics.routes.lock().unwrap();
+                    let counts = routes.entry(addr).or_default();
+                    if reason == "ok" {
+                        counts.success += 1;
+                    } else {
+                        counts.failed += 1;
+                        let count = counts.failed;
+                        drop(routes);
+                        if app.cfg.log && count.is_power_of_two() {
+                            eprintln!(
+                                "{}",
+                                serde_json::json!({"event":"route_failure","addr":addr,
+                            "stage":stage,"reason":reason,"elapsed_ms":started.elapsed().as_millis(),"count":count})
+                            );
+                        }
+                    }
+                }
+                match result {
+                    Ok(Ok(up)) => Ok((up, index)),
+                    _ => Err(format!("{stage} {reason}").into()),
+                }
             }
-        }
-        if let Ok(Ok(up)) = result {
+        };
+        let result = if width == 2 {
+            relay::staggered(
+                attempt(offset),
+                attempt(offset + 1),
+                (budget / 5).min(Duration::from_millis(150)),
+            )
+            .await
+        } else {
+            attempt(offset).await
+        };
+        offset += width;
+        if let Ok((up, index)) = result {
             if path.starts_with("/tunnel") && index != first {
                 app.metrics
                     .data_fallbacks
@@ -42,8 +96,26 @@ pub async fn dial(
             }
             return Ok((up, index));
         }
+        last = result.err();
     }
-    Err("no available WSSMux route".into())
+    Err(last.unwrap_or_else(|| "no available WSSMux route".into()))
+}
+
+// When equal shares become too short, overlap at most two handshakes.
+// Give the preferred pair more time while reserving half for later routes.
+fn batch(left: Duration, count: usize, first: bool) -> (usize, Duration) {
+    let share = left / count as u32;
+    if count == 1 || share >= Duration::from_secs(1) {
+        return (1, share);
+    }
+    let fair = left / count.div_ceil(2) as u32;
+    // Repeatedly boosting every pair would starve the tail of a long list.
+    let budget = if first {
+        fair.max(Duration::from_secs(1).min(left / 2))
+    } else {
+        fair
+    };
+    (2, budget)
 }
 
 pub(super) async fn dial_peer(
@@ -51,6 +123,9 @@ pub(super) async fn dial_peer(
     path: &str,
     stop: Stop,
     hub: std::net::SocketAddr,
+    payload: bool,
+    gate: &tokio::sync::Mutex<Option<tokio::time::Instant>>,
+    stage: &mut &'static str,
 ) -> Result<ws::Upgraded> {
     let mut ctx = scope(stop, app.cfg.dial);
     #[cfg(feature = "diagnostics")]
@@ -58,12 +133,14 @@ pub(super) async fn dial_peer(
     let tcp = Tcp::connect(hub, &mut ctx).await?;
     #[cfg(feature = "diagnostics")]
     let connected = started.elapsed();
+    *stage = "tls";
     let link = match &app.cfg.security {
         Security::Dial(tls) => {
             let name = app.cfg.name.clone().try_into()?;
             let tls = tls.connect(tcp, name, &mut ctx).await?;
             // Optional pin is additive to full chain and identity validation.
             if let Some(pin) = app.cfg.pin {
+                *stage = "pin";
                 let leaf = tls
                     .state()
                     .peer_certificates()
@@ -79,15 +156,23 @@ pub(super) async fn dial_peer(
     };
     #[cfg(feature = "diagnostics")]
     let secured = started.elapsed();
-    let upgraded = ws::connect(
-        link,
-        &app.cfg.name,
-        path,
-        &app.cfg.token,
-        app.cfg.opts,
-        &mut ctx,
-    )
-    .await?;
+    // Only one contender may register a control or data channel at a time.
+    *stage = "upgrade_queue";
+    let mut guard = gate.lock().await;
+    *stage = "websocket";
+    let mut opts = app.cfg.opts;
+    opts.probe_payload = payload;
+    let upgrade = ws::connect(link, &app.cfg.name, path, &app.cfg.token, opts, &mut ctx);
+    // A peer can finish TLS yet stall on the HTTP response. Reserve the
+    // last third of the remaining upgrade time for its waiting sibling.
+    let upgraded = if let Some(end) = guard.take() {
+        let left = end.saturating_duration_since(tokio::time::Instant::now());
+        timeout(left - left / 3, upgrade)
+            .await
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??
+    } else {
+        upgrade.await?
+    };
     #[cfg(feature = "diagnostics")]
     if app.trace {
         println!(
@@ -421,6 +506,31 @@ pub async fn connect(app: Arc<App>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn short_shares_overlap_without_extending_deadline() {
+        assert_eq!(
+            batch(Duration::from_secs(10), 32, true),
+            (2, Duration::from_secs(1))
+        );
+        assert_eq!(
+            batch(Duration::from_secs(10), 2, true),
+            (1, Duration::from_secs(5))
+        );
+        let mut remaining = Duration::from_secs(10);
+        for count in (2..=32).rev().step_by(2) {
+            let (width, budget) = batch(remaining, count, count == 32);
+            assert_eq!(width, 2);
+            assert!(budget >= Duration::from_millis(600));
+            remaining -= budget;
+        }
+        assert_eq!(remaining, Duration::ZERO);
+        for count in 1..=32 {
+            let left = Duration::from_millis(300);
+            let (width, budget) = batch(left, count, true);
+            assert!(width <= count && budget <= left);
+            assert_eq!(width == count, budget == left);
+        }
+    }
     #[test]
     fn failed_round_rotates_and_pinned_primary_stays_first() {
         assert_eq!(next_start(0, None, 2, false), 1);

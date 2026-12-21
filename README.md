@@ -66,10 +66,10 @@ Unknown keys fail validation. Times are seconds. Server map entries use listener
 |drain_seconds|1–86400, default 60. Set on both peers. The earlier expiry ends the stream.|
 |stripe_upload|Off by default. Enable on both peers with stripe and v2 for bidirectional pairing.|
 |stripe_first|Off by default. On an adaptive v2 server, try pairing the first transfer per source IP and mapping when capacity allows.|
-|probe_payload|Off by default. Both peers can opt into a 16 KiB response per health probe. See [probe costs](docs/FAILOVER.md).|
+|probe_payload, probe_every|Off by default. Client probe_every sets the payload cadence in rounds (default 1, try 12 on metered links). Both peers can opt into a 16 KiB response per health probe. See [probe costs](docs/FAILOVER.md).|
 |lossy_wan|Experimental, off by default. Enable on both upgraded peers. See [WAN tradeoffs](docs/WAN.md).|
 |dial, half|10 s total dial budget, 300 s inactivity after either half closes. Explicit half=0 disables expiry|
-|backend_parallel, backend_rate|Client defaults to 64 concurrent backend setups and 2,048 new targets/s with an initial burst of 32. Set backend_rate=0 to disable pacing|
+|backend_parallel, backend_rate|Client defaults to 64 concurrent backend setups and 2,048 TCP attempts/s including address retries and dual-stack fallback with an initial burst of 32. Set backend_rate=0 to disable pacing|
 |receive_total|512 MiB nominal payload credit per process in bytes, divided over sessions plus up to eight retiring carriers|
 |primary_first|Client only. False by default. True starts each control reconnect at the configured hub.|
 |backups, health|Empty list and false. See [policy](docs/FAILOVER.md).|

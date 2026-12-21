@@ -9,8 +9,8 @@ struct History(VecDeque<Option<f64>>);
 #[derive(Clone, Copy, serde::Serialize)]
 struct Sample {
     reachable: bool,
-    tx_bytes_per_sec: u32,
-    rx_bytes_per_sec: u32,
+    tx_bytes_per_sec: u64,
+    rx_bytes_per_sec: u64,
     queue_ms: u64,
     probe_transfer_ms: Option<f64>,
     rtt_ms: f64,
@@ -18,6 +18,13 @@ struct Sample {
     loss_pct: f64,
     success_pct: f64,
     score: f64,
+}
+
+impl Sample {
+    fn add_rates(&mut self, tx: u32, rx: u32) {
+        self.tx_bytes_per_sec += u64::from(tx);
+        self.rx_bytes_per_sec += u64::from(rx);
+    }
 }
 
 impl History {
@@ -73,7 +80,7 @@ fn adjust(scores: &mut [Sample]) {
         for s in scores.iter_mut() {
             let r = rate(s);
             if s.reachable && r >= 65536 && best > r {
-                s.score += (65536000.0 / f64::from(r) - 65536000.0 / f64::from(best)).min(100.);
+                s.score += (65536000.0 / r as f64 - 65536000.0 / best as f64).min(100.);
             }
         }
     }
@@ -108,8 +115,7 @@ fn observe(app: &App, scores: &mut [Sample]) {
             continue;
         }
         let sample = &mut scores[i];
-        sample.tx_bytes_per_sec = sample.tx_bytes_per_sec.max(session.recent_send_rate());
-        sample.rx_bytes_per_sec = sample.rx_bytes_per_sec.max(session.recent_receive_rate());
+        sample.add_rates(session.recent_send_rate(), session.recent_receive_rate());
         sample.queue_ms = sample
             .queue_ms
             .max(session.queue_delay_band().saturating_mul(32));
@@ -209,16 +215,28 @@ pub async fn monitor(app: &Arc<App>, stop: Stop) {
     }
     let mut history: Vec<_> = cfg.hubs.iter().map(|_| History::default()).collect();
     let mut choice = Choice::default();
+    let mut round = 0;
     let mut updates = cfg.policy.subscribe();
     loop {
         let policy = *updates.borrow_and_update();
+        let payload = round == 0 && cfg.opts.probe_payload;
         let mut probes = JoinSet::new();
         for (i, &addr) in cfg.hubs.iter().enumerate() {
             let (app, stop) = (app.clone(), stop.clone());
             probes.spawn(async move {
                 let start = tokio::time::Instant::now();
                 let result = timeout(Duration::from_secs(policy.probe_timeout), async {
-                    let up = client::dial_peer(&app, "/probe", stop.clone(), addr).await?;
+                    let mut stage = "tcp";
+                    let up = client::dial_peer(
+                        &app,
+                        "/probe",
+                        stop.clone(),
+                        addr,
+                        payload,
+                        &tokio::sync::Mutex::new(None),
+                        &mut stage,
+                    )
+                    .await?;
                     let ms = start.elapsed().as_secs_f64() * 1000.;
                     let sample = measure(up, stop, policy.probe_timeout).await?;
                     Result::Ok((ms, sample))
@@ -241,6 +259,7 @@ pub async fn monitor(app: &Arc<App>, stop: Stop) {
             choice = Choice::default();
             continue;
         }
+        round = (round + 1) % cfg.probe_every;
         let mut scores: Vec<_> = history
             .iter_mut()
             .zip(times)
@@ -279,6 +298,13 @@ mod tests {
     use super::*;
     fn sample(t: f64) -> Sample {
         History::default().record(Some(t))
+    }
+    #[test]
+    fn aggregate_rates_do_not_clip_at_one_carrier() {
+        let mut s = sample(10.);
+        s.add_rates(u32::MAX, 10);
+        s.add_rates(1, 25);
+        assert_eq!((s.tx_bytes_per_sec, s.rx_bytes_per_sec), (1u64 << 32, 35));
     }
     #[test]
     fn history_loss_jitter_and_recovery() {
