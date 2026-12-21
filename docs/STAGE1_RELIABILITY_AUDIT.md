@@ -8,7 +8,7 @@ Reviewed dr-hoseyn/WSSMux main at `bb36ba0b17e7fbf9f280bc0849988179d56fca38`, 21
 
 ## Stage 1.1 disposition against bb36ba0
 
-**Open P1 on the VPS.** At fixed asyncio accept batch size and backend backlog 100, the updated development build lost 1,014 and 1,250 transfers out of 3,904 in two runs. The baseline lost 178 and 138. All four trials at 4,096 succeeded. The updated client classified all 1,250 repeat failures as backend timeouts. The counter combines permit wait, start pacing and connect deadlines. Production sign-off remains on hold.
+**Initial VPS result with a blocking sampler.** At fixed asyncio accept batch size and backend backlog 100, the updated development build lost 1,014 and 1,250 transfers out of 3,904 in two runs. The baseline lost 178 and 138. All four trials at 4,096 succeeded. The updated client classified all 1,250 repeat failures as backend timeouts. The counter combines permit wait, start pacing and connect deadlines. A full procfs scan was blocking the accept loop. Sampling in a worker removed the observed regression in two repeats at each backlog. A genuinely stalled backend can still exceed the dial budget.
 
 A fresh baseline build reconfirmed both control-only teardown and the third-user failure. The later checkout preserved all eight original users through three control cuts and isolated the excess TCP user on a two-slot receiver. Mixed peers still lose established users when the older role retires the epoch. A forced Linux EMFILE now has separate tests for an already-relaying user and a new connection waiting in the kernel queue. Missing FD measurements preserve the current admission gate. Fresh status publication and immediate rejection both require kernel resources at hard exhaustion.
 

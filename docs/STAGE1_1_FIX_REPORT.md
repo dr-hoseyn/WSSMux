@@ -2,7 +2,7 @@
 
 Comparison baseline `bb36ba0b17e7fbf9f280bc0849988179d56fca38`. The available Stage 1 checkout had advanced to `921889e`, which contains PR #8 and the Stage 1.2 correction for consecutive control cuts. This pass retained those implementations, rebuilt the requested baseline separately, and changed pressure sampling, test coverage and the associated documentation. No wire fields, retry timings or listener backlog settings changed in this pass.
 
-**Rollout remains on hold.** The updated checkout lost more transfers than the baseline in both new VPS runs at backend backlog 100. See the controlled results at the end of this report.
+**Backlog follow-up.** The original queue sampler blocked the asyncio loop that drained the backend. The revised test moves sampling off that loop. The original measurements below describe a stalled backend. See the final section for the repeat with isolated sampling.
 
 ## Findings and disposition
 
@@ -53,7 +53,7 @@ python3 -B -u tests/reliability.py
 (ulimit -Sn 4096 && python3 -B -u tests/backlog.py)
 ```
 
-For the negative two-slot control, point WSSMUX_BIN at a separate build of bb36ba0 and use the new harness. It fails the retained-users assertion after printing zero. The Windows workspace suite passed 140 tests and Clippy passed with warnings denied.
+For the negative two-slot control, point WSSMUX_BIN at a separate build of bb36ba0 and use the new harness. It fails the retained-users assertion after printing zero. The initial Windows workspace suite passed 140 tests and Clippy passed with warnings denied.
 
 
 ## Linux validation and limits
@@ -83,7 +83,7 @@ The smaller queue filled and kernel overflows disappeared with more room at the 
 
 ### VPS replication on Linux 7.0.0-44
 
-Both roles used x86-64 musl development builds. Each trial ran 3,904 transfers on loopback. The first pair sampled queues and kernel counters. The repeat also read application counters after two seconds for status refresh. Both used the same six batches and fixed callback size described above. The repeat overlapped an independent control-loss test on separate loopback ports. Kernel counters are host-wide. Run the diagnostic with WSSMUX_BIN set to each binary. It reports failed transfers even when the script itself exits successfully.
+Both roles used x86-64 musl development builds. Each trial ran 3,904 transfers on loopback. The first pair sampled queues and kernel counters. The repeat also read application counters after two seconds for status refresh. Both used the same six batches and fixed callback size described above. The repeat overlapped an independent control-loss test on separate loopback ports. Kernel counters are host-wide. Run the diagnostic with WSSMUX_BIN set to each binary. Use --check to make any failed transfer fail the command.
 
 | Build | Backend backlog | Resets, first / repeat | ListenOverflows, first / repeat |
 |---|---:|---:|---:|
@@ -92,8 +92,20 @@ Both roles used x86-64 musl development builds. Each trial ran 3,904 transfers o
 | bb36ba0 | 4,096 | 0 / 0 | 0 / 0 |
 | Updated | 4,096 | 0 / 0 | 0 / 0 |
 
-**Open P1 regression.** In the repeat at 100 the backend queue reached 101. The updated client reported 1,250 backend failures, all classified as timeouts. Both peers reported zero FD accept errors, full admission queues, user rejections, data timeouts and reconnects. At 4,096 the updated client had zero backend failures. The Linux guest and VPS results both support an accept queue that fills faster than the backend drains it. Queue sampling itself can slow the backend event loop. Earlier release results without the sampler do not establish that the current settings tolerate this load.
+**Initial P1 observation with synchronous sampling.** In the repeat at 100 the backend queue reached 101. The updated client reported 1,250 backend failures, all classified as timeouts. Both peers reported zero FD accept errors, full admission queues, user rejections, data timeouts and reconnects. At 4,096 the updated client had zero backend failures. The Linux guest and VPS results both support an accept queue that fills faster than the backend drains it. Queue sampling itself can slow the backend event loop. Earlier release results without the sampler do not establish that the current settings tolerate this load.
 
-The reduction in kernel overflow events did not translate into fewer lost users. The updated client's connect semaphore, start pacing and TCP connect operations share a three-second deadline. `backend_timeouts` combines these stages. The experiment cannot allocate the 1,250 timeouts among them. Separating permit wait, pacing and connect latency is the remaining diagnostic work. Raising the backlog or extending timeouts would conceal this distinction.
+The reduction in kernel overflow events did not translate into fewer lost users. The updated client's connect semaphore, start pacing and TCP connect operations share a three-second deadline. `backend_timeouts` combines these stages. The experiment cannot allocate the 1,250 timeouts among them. The follow-up below instruments these stages. Raising the backlog or extending timeouts would conceal this distinction.
 
 The same VPS passed the Linux descriptor, reliability, generation and stream capacity regressions. Real EMFILE produced nine counted accept errors with log entries at 1, 2, 4 and 8, the existing relay continued and descriptor count recovered. Test processes used temporary files, loopback listeners and child-scoped limits.
+
+## Follow-up with isolated queue sampling
+
+Reading all of /proc/net/tcp synchronously every 50 ms blocked the same Python event loop that accepted backend sockets. Each sample traversed growing numbers of established and closing sockets. With this workload and a backlog of 100, a diagnostic build using the original 2,048 starts/s recorded 150 timeout events. Three were queue waits, 115 were pacing deadline rejections, 32 were TCP connect timeouts and zero were DNS timeouts. Lowering the start rate to 512 or 768 still lost five and 850 transfers respectively. Moving that full read to a worker produced zero failed transfers in each of the three separate trials at 2,048, 1,024 and 512 starts/s.
+
+The final diagnostic uses a worker and stops scanning at the listener row. The load, 100-accept callback batch size, three-second dial budget and both kernel listen depths remain fixed. On Linux run `(ulimit -Sn 4096 && WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/backlog.py --check)` from the generated fixture checkout. Allow the same test to finish both depths when evaluating a baseline. Each depth runs 3,904 transfers.
+
+In `app/src/relay.rs`, `Pacer::wait` rechecks the absolute deadline after a scheduled wake before starting a backend dial. The regression `pacing_rejects_an_expired_dial_even_when_unlimited` checks exhausted budgets and pacing admission. `connect_target`, `connect_address` and `dial_hostname` feed separate queue, pacing, TCP and DNS timeout counters exposed by `app/src/ops.rs` alongside the existing aggregate. The counters record attempts. A fallback can succeed after another attempt times out.
+
+The test change removes a measurement-induced stall. A real backend that stops accepting can still exhaust its queue and the shared deadline. No automatic payload retry, heartbeat change or increase to the backlog or timeout was introduced.
+
+On the VPS the revised sampler recorded 5/3,904 resets for bb36ba0 at backlog 100 and zero at 4,096. The candidate completed all 15,616 transfers across two trials at each backlog with zero backend timeouts. Kernel overflow counts at 100 were 276 and 341. The corrected test measures the behavior of a responsive backend under burst load. The earlier blocking test still illustrates the risks of a backend stall. Linux descriptor, stream capacity and reliability checks passed again. The final Windows run passed 141 Rust tests, formatting and Clippy.

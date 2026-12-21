@@ -111,6 +111,18 @@ pub async fn backend(
 pub(super) struct Pacer(Mutex<Option<Instant>>);
 
 impl Pacer {
+    async fn wait(&self, rate: u32, budget: Deadline) -> bool {
+        let now = Instant::now();
+        let Some(due) = self.reserve(rate, now, budget.remaining()) else {
+            return false;
+        };
+        if due > now {
+            tokio::time::sleep_until(due).await;
+        }
+        // A late timer wake must not start a TCP dial after the shared deadline.
+        !budget.remaining().is_zero()
+    }
+
     fn reserve(&self, rate: u32, now: Instant, remaining: Duration) -> Option<Instant> {
         if rate == 0 {
             return Some(now);
@@ -130,20 +142,15 @@ impl Pacer {
 
 async fn connect_target(app: &App, target: &str, stop: &Stop, budget: Deadline) -> Result<Tcp> {
     let Ok(permit) = budget.run(app.backend_dials.acquire()).await else {
+        app.metrics.backend_queue_timeouts.fetch_add(1, Relaxed);
         app.metrics.backend_timeouts.fetch_add(1, Relaxed);
         return Err("backend dial queue expired".into());
     };
     let _permit = permit?;
-    let now = Instant::now();
-    let Some(due) = app
-        .backend_pacer
-        .reserve(app.cfg.backend_rate, now, budget.remaining())
-    else {
+    if !app.backend_pacer.wait(app.cfg.backend_rate, budget).await {
+        app.metrics.backend_pacing_timeouts.fetch_add(1, Relaxed);
         app.metrics.backend_timeouts.fetch_add(1, Relaxed);
         return Err("backend start exceeds dial deadline".into());
-    };
-    if due > now {
-        tokio::time::sleep_until(due).await;
     }
     let mut choices = target
         .split('|')
@@ -242,6 +249,7 @@ async fn connect_address(
                 metrics.backend_refused.fetch_add(1, Relaxed);
             }
             std::io::ErrorKind::TimedOut => {
+                metrics.backend_connect_timeouts.fetch_add(1, Relaxed);
                 metrics.backend_timeouts.fetch_add(1, Relaxed);
             }
             _ => {}
@@ -258,6 +266,7 @@ async fn dial_hostname(
         .run(tokio::net::lookup_host(entry))
         .await
         .inspect_err(|_| {
+            metrics.backend_dns_timeouts.fetch_add(1, Relaxed);
             metrics.backend_timeouts.fetch_add(1, Relaxed);
         })?
         .inspect_err(|_| {
@@ -717,6 +726,24 @@ mod tests {
                     1
                 );
             });
+    }
+
+    #[test]
+    fn pacing_rejects_an_expired_dial_even_when_unlimited() {
+        use super::{Deadline, Duration, Pacer};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let pacer = Pacer::default();
+            let expired = Deadline::after(Duration::ZERO).unwrap();
+            assert!(!pacer.wait(0, expired).await);
+            assert!(!pacer.wait(2048, expired).await);
+            let budget = Deadline::after(Duration::from_millis(100)).unwrap();
+            assert!(pacer.wait(1, budget).await);
+            assert!(!pacer.wait(1, budget).await);
+        });
     }
 
     #[test]

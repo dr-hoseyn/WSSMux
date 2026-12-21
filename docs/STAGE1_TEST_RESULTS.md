@@ -195,8 +195,21 @@ The two-slot regression failed its retained-user assertion on the separately reb
 
 ### VPS repeat with fixed accept batch size
 
-Linux 7.0.0-44, musl development builds, 3,904 transfers per trial. At backend backlog 100 the baseline lost 178 and 138 users across two runs. The updated checkout lost 1,014 and 1,250. At 4,096 both builds passed both runs. In the 1,250-reset run, the client reported exactly 1,250 backend timeouts. Tunnel admission and FD counters showed no errors. This P1 remains open. See the [VPS measurements](STAGE1_1_FIX_REPORT.md#vps-replication-on-linux-700-44) for kernel counters and limitations.
+Linux 7.0.0-44, musl development builds, 3,904 transfers per trial. At backend backlog 100 the baseline lost 178 and 138 users across two runs. The updated checkout lost 1,014 and 1,250. At 4,096 both builds passed both runs. In the 1,250-reset run, the client reported exactly 1,250 backend timeouts. Tunnel admission and FD counters showed no errors. The worker-based repeat below supersedes this comparison for a responsive backend. See the [VPS measurements](STAGE1_1_FIX_REPORT.md#vps-replication-on-linux-700-44) for kernel counters and limitations.
 
 The VPS also passed the descriptor, two-slot, and control replacement tests. Nine accept errors accrued during the forced server limit reduction. The held user echoed throughout, and the queued connection, probe, FD count and status recovered after restoration.
 
 After correcting a test race that could leave an echo response unread during pump cancellation, the VPS generation suite passed three consecutive cuts with 8/8 users intact, 137 rounds, five cleanup cycles, expiry at 60.067 s and clean shutdown. Each pairing with bb36ba0 lost all eight on the first cut and accepted fresh traffic. Control continuity requires upgraded peers at both ends.
+
+### Isolated sampler and final candidate
+
+The original synchronous /proc/net/tcp scan ran in the same event loop as the echo server. The revised Linux test samples in a worker and stops scanning at the listener. It keeps the same accept batch size and eight-second per-transfer deadline. Use `python3 -B -u tests/backlog.py --check` with WSSMUX_BIN set and soft NOFILE 4096.
+
+| Backlog | Rebuilt bb36ba0 failures | Candidate first run | Candidate second run |
+|---|---:|---:|---:|
+| 100 | 5 / 3,904 | 0 / 3,904 | 0 / 3,904 |
+| 4,096 | 0 / 3,904 | 0 / 3,904 | 0 / 3,904 |
+
+The updated client recorded zero backend timeouts across 15,616 transfers. At backlog 100 the host still recorded 276 and 341 listen overflows. Successful transfers can include TCP retransmission. Both workload and instrumentation affect this result. A backend that blocks its own accept loop can still suffer losses.
+
+The final candidate passed the VPS descriptor, two-slot and reliability tests. The local Rust suite passed 141 tests, including the new pacing deadline regression. Formatting and Clippy with warnings denied passed.
