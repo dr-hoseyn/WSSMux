@@ -435,11 +435,12 @@ async fn send(
             reported = received;
             if cursor == tx.end() {
                 input.complete()?;
-                // A backlog of ready streams must not monopolize this task.
-                // Give the reader a turn before another large batch.
-                if buf.len() > CHUNK / 2 {
-                    tokio::task::yield_now().await;
-                }
+            }
+            // Give reads a turn between large batches. When outstanding
+            // bytes build up, also poll for credits within a grouped batch.
+            if buf.len() > CHUNK / 2 && (cursor == tx.end() || cursor - tx.base >= 4 * CHUNK as u64)
+            {
+                tokio::task::yield_now().await;
             }
             continue;
         }
