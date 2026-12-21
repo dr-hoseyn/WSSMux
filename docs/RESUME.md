@@ -48,7 +48,7 @@ queued batch, and TLS. These allocations are separate from receive credit.
 
 A read or write on the physical link has a 13-second deadline. The client
 tries the next configured address first, then rotates through the same
-logical server's routes. Recovery gets up to 30 seconds after detection.
+logical server's routes. Failed replacement rounds share a jittered retry delay of 250 ms to two seconds, cleared by a successful replacement. Recovery gets up to 30 seconds after detection.
 A failed offset exchange does not reset this deadline. Capacity eviction and idle trimming send WebSocket close code 4430 when possible so the peer can release its slot immediately. During a normal generation drain, both sides instead send a DONE smux NOP after local relays finish. They allow up to two seconds for this final exchange within the existing drain deadline so a peer can consume a queued FIN. The dialer closes first after both DONE markers, using code 4430 to prevent a redundant recovery attempt. The logical smux
 heartbeat allows 60 seconds, and the existing generation drain deadline,
 half-close rules, application timeouts, shutdown and capacity limits still

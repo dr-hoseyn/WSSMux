@@ -152,8 +152,14 @@ async fn redial(app: &App, info: ws::Negotiated, route: &AtomicUsize) -> Result<
     let mut opts = app.cfg.opts;
     opts.rejoin = info.ticket;
     opts.version = Some(info.version);
-    let mut delay = 250;
     loop {
+        // All lost carriers share one backoff after an outage. Do not
+        // occupy handshake permits while waiting for the retry window.
+        let wait = app.resume_retry.lock().unwrap().reserve(Instant::now());
+        if let Some(until) = wait {
+            tokio::time::sleep_until(until).await;
+            continue;
+        }
         let result = {
             let _permit = app.handshakes.acquire().await?;
             client::dial_with(app, "/tunnel/resume", app.halt.token(), first, opts).await
@@ -163,6 +169,7 @@ async fn redial(app: &App, info: ws::Negotiated, route: &AtomicUsize) -> Result<
                 if !up.info.rejoining || up.info.ticket != info.ticket {
                     return Err("lost resume negotiation".into());
                 }
+                *app.resume_retry.lock().unwrap() = client::Retry::default();
                 route.store(index, Relaxed);
                 return Ok(up.framed()?);
             }
@@ -171,8 +178,7 @@ async fn redial(app: &App, info: ws::Negotiated, route: &AtomicUsize) -> Result<
             }
             Err(_) => {}
         }
-        sleep(Duration::from_millis(delay)).await;
-        delay = (delay * 2).min(2000);
+        app.resume_retry.lock().unwrap().failed(Instant::now());
         first = (first + 1) % app.cfg.hubs.len();
     }
 }

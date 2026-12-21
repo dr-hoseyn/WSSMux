@@ -137,6 +137,7 @@ fn carrier_limit(sessions: usize) -> usize {
 
 struct App {
     registry: resume::Registry,
+    resume_retry: Mutex<client::Retry>,
     carriers: Semaphore,
     handshakes: Semaphore,
     backend_dials: Semaphore,
@@ -298,6 +299,7 @@ fn main() -> Result<()> {
     }
     let app = Arc::new(App {
         registry: resume::Registry::default(),
+        resume_retry: Mutex::default(),
         carriers: Semaphore::new(carrier_limit(cfg.sessions)),
         handshakes: Semaphore::new(8),
         backend_dials: Semaphore::new(cfg.backend_parallel),

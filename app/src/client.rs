@@ -205,19 +205,19 @@ fn jitter(ms: u64) -> u64 {
 }
 
 #[derive(Default)]
-struct Retry {
+pub(super) struct Retry {
     next_route: Option<usize>,
     delay_ms: u64,
     next: Option<tokio::time::Instant>,
     stable_after: Option<tokio::time::Instant>,
 }
 impl Retry {
-    fn failed(&mut self, now: tokio::time::Instant) {
+    pub(super) fn failed(&mut self, now: tokio::time::Instant) {
         self.stable_after = None;
         self.delay_ms = (self.delay_ms * 2).clamp(250, 2000);
         self.next = Some(now + Duration::from_millis(jitter(self.delay_ms)));
     }
-    fn reserve(&mut self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
+    pub(super) fn reserve(&mut self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
         let at = self.next?;
         if self.stable_after.is_some_and(|due| now >= due) {
             *self = Self::default();
