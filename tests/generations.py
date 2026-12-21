@@ -225,9 +225,10 @@ def sample(states):
     return values
 
 
-async def churn():
+async def churn(profile=False):
     async with peers("C churn") as route:
         history = [sample(route.base)]
+        heap = []
         for gen in range(2, 7):
             async with users(8) as pairs:
                 sample(await settled(gen - 1, 8))
@@ -235,7 +236,14 @@ async def churn():
                 sample(await settled(gen, 8, 2, 1))
                 assert await survivors(pairs, "churn") == 8
                 await a.wait_for(lab.transfer(), 5)
-            history.append(sample(await settled(gen, 0)))
+            idle = await settled(gen, 0)
+            history.append(sample(idle))
+            if profile:
+                heap.append([s["live_heap_bytes"] for s in idle])
+                print("server/client idle live heap bytes", heap[-1], flush=True)
+        for live in zip(*heap):
+            assert max(live) - min(live) < 65536, live
+            assert not all(x < y for x, y in zip(live, live[1:])), live
         for peer in zip(*history):
             fd, tasks, rss, peak = zip(*peer)
             assert max(peak) == 4
@@ -297,4 +305,7 @@ async def main():
 
 
 if __name__ == "__main__":
-    a.run(a.wait_for(main(), 260))
+    if sys.argv[1:] == ["--heap-churn"]:
+        a.run(a.wait_for(churn(profile=True), 90))
+    else:
+        a.run(a.wait_for(main(), 260))

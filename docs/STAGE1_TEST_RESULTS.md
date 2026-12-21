@@ -115,7 +115,7 @@ Both snapshots after a two-second settling period showed eight carriers per side
 
 The 82-carrier run with soft limit 256 admitted 109 users at 205 FDs on the server and 69 at 163 FDs on the client. Each rejected eight excess users while the probe and held connections survived. The client now reserves eight extra FDs for overlapping generations, reducing its worst-case dual-stack user allowance by four. CI observed data-only recovery in 83 ms, a control recovery upper bound of 567 ms and a silent-path echo in 12.20 s. These CI timings and the original VPS timings come from different environments.
 
-The production service was not deployed. Sustained host-wide exhaustion, correlated fleet outages, long-term retention, mixed-version drain behavior and the full 60-second drain expiry remain NOT TESTED.
+At this earlier revision the production service was not deployed. Sustained host-wide exhaustion, correlated fleet outages, long-term retention, mixed-version drain behavior and the full 60-second drain expiry were NOT TESTED in that run. See Stage 1.2 below for later coverage.
 
 ## Follow-up on backpressure and consecutive control loss
 
@@ -127,7 +127,7 @@ The Rust test `stalled_writer_answers_every_excess_syn_in_order` runs the smux r
 
 The one-element field backpressures the sole reader. It waits inside incoming on the current SYN until capacity is signaled. Later frames on the same carrier wait too. This test assumes eventual writer progress. A permanent transport failure can end the carrier before the replies are delivered.
 
-### Consecutive control cuts and mixed peers
+### Consecutive control cuts and mixed peers before Stage 1.2
 
 The Windows loopback run used two data carriers per generation, smux v2, eight active user sockets, and verified echo bytes. Server and client status counters agreed at each settled sample. The test proxies control independently from data. After recovery every pairing completed a fresh 131,073-byte round trip and EOF check. The Windows runner used process termination for teardown.
 
@@ -141,6 +141,40 @@ The Windows loopback run used two data carriers per generation, smux v2, eight a
 | v0.2.0 db0db7d / current | First | 0 | 2 |
 | Current / v0.2.0 db0db7d | First | 0 | 2 |
 
-In `app/src/client.rs::generation`, assigning a new retiring JoinSet drops the older set and cancels all remaining relays in it. The second cut therefore lost all eight generation-one streams before the 60-second allowance expired. A mixed pair can establish and re-establish service. The older peer still tears down its data sessions on the first control loss. Upgrade both ends for one-generation drain protection.
+At the time, in `app/src/client.rs::generation`, assigning a new retiring JoinSet dropped the older set and cancelled all remaining relays in it. The second cut therefore lost all eight generation-one streams before the 60-second allowance expired. A mixed pair can establish and re-establish service. The older peer still tears down its data sessions on the first control loss. Stage 1.2 replaces this single-generation policy.
 
 Run `WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/generations.py /path/to/previous/wssmux` on Linux with the generated PKI. Additional binary arguments repeat both role directions. CI builds the previous published tag separately.
+
+## Stage 1.2 multi-generation retirement
+
+**Before and after.** The previous JoinSet replacement lost 8 of 8 on cut two. [Linux CI at 3f7c6bf](https://github.com/dr-hoseyn/WSSMux/actions/runs/50785439436) ran the real TLS/WebSocket and smux v2 binaries with two sessions and a pool of two. It passed the workspace suite, formatting, Clippy, generations, tuning, deployment, descriptors, recovery, ordinary and striped reliability, admission recovery, silent-path lab and stripe tests.
+
+| Server | Client | Original users after control loss | Fresh traffic after replacement |
+|---|---|---|---|
+| Stage 1.2 | Stage 1.2 | 8/8 at cuts 1, 2 and 3 | Passed after each |
+| v0.2.0 db0db7d | Stage 1.2 | 0/8 at cut 1 | Passed |
+| Stage 1.2 | v0.2.0 db0db7d | 0/8 at cut 1 | Passed |
+| v0.2.0 db0db7d | v0.2.0 db0db7d | 0/8 at cut 1 | Passed |
+
+- **A.** The proxy cut only control. The original TCP pairs completed 197 continuous rounds by cut three. The two original data links and backend socket identities stayed intact. Only the expected fresh user created another backend connection per cut. Each pair also completed a fresh 131,073-byte round trip and EOF check.
+- **B.** One user in each of three generations exchanged correct bytes. Closing the middle user left the oldest working. Retiring generations fell from two to one to zero. Separately, four active carriers with one user each exhausted the budget. Exactly one pressure retirement ended one of the two oldest users. Both newer users survived and the fresh path worked. The pool returned to two current carriers after release.
+- **C.** Five cycles of eight users each retained all eight through each cut. Both peers reached four carrier slots, then returned to two with zero retiring carriers. No FD accept errors or pressure pauses were reported. The separate descriptor test forced EMFILE and recovered in the same process.
+- **D.** Active echo ended 60.018 seconds after the cut. FD and task counts returned to baseline. With users on two retiring generations, SIGTERM shutdown completed with zero exit codes, stopped snapshots, no held carrier or user permits, no remaining process entries, proxy links or backend sockets.
+- **E.** The mixed pairs reconnected and cleaned up. Old peer behavior limits preservation. No new handshake field was introduced.
+
+### Linux churn samples at 3f7c6bf
+
+| Peer | Open FDs idle / overlap / released | Tokio tasks idle / overlap / released | Idle RSS KiB before / after |
+|---|---|---|---|
+| Server | 15 / 25 / 15 | 12 / 28 / 12 | 11,464 / 12,032 |
+| Client | 13 / 23 / 13 | 8 / 24 / 8 | 11,760 / 12,108 |
+
+FD counts came from procfs. Task and RSS values came from the status snapshots. These are settled samples, so brief peaks may be missed. The semaphore enforces the carrier ceiling independently of sampling. Idle RSS rose monotonically by 568 and 348 KiB respectively. These five samples cannot distinguish allocator retention from a small leak.
+
+### Fixed deadline, lower FD ceiling and live allocations
+
+[Linux generation tests at 3aa652e](https://github.com/dr-hoseyn/WSSMux/actions/runs/50786252284) passed with both peers launched under NOFILE 128. This revision gives the server 250 ms to observe a carrier close racing a replacement handshake. Test D now cuts control again at about ten seconds. The original user must expire 59–65 seconds from the first cut. Windows loopback measured 60.094 seconds and passed all three v0.2.0 pairings. Windows teardown used process termination. The SIGTERM checks are Linux-only.
+
+The optional existing profile-alloc feature measures requested heap bytes minus released bytes, including reallocations. Build with `cargo build --locked -p wssmux --features profile-alloc` and run `WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/generations.py --heap-churn` on glibc Linux. The CI step runs separately after the default binary suite. At equal idle load after each cycle it rejects a strictly increasing live heap series or a spread of 64 KiB or more. The first Windows profile run measured server bytes of 498714, 499217, 498714, 498714, 498714 and client bytes of 491921 in all five samples. Local formatting, Clippy with warnings denied and all 139 workspace tests passed.
+
+**Limits.** Heap counters are sampled across threads and exclude allocator slack, native libraries and kernel buffers. The RSS guard checks for large increases. Long-term memory retention, simultaneous asymmetric cuts with delayed FIN beyond the grace period, fleet-wide reconnects and sustained host-wide ENFILE remain unverified. These results do not establish production readiness.

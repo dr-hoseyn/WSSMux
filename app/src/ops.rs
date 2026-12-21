@@ -60,7 +60,9 @@ impl Metrics {
             .filter_map(|v| Some((v.session.upgrade()?, v.generation.upgrade()?)))
             .collect();
         #[cfg(all(feature = "profile-alloc", not(target_env = "musl")))]
-        let allocations = Some(COUNTS.stats().allocations);
+        let stats = COUNTS.stats();
+        #[cfg(all(feature = "profile-alloc", not(target_env = "musl")))]
+        let allocations = Some(stats.allocations);
         #[cfg(not(all(feature = "profile-alloc", not(target_env = "musl"))))]
         let allocations: Option<usize> = None;
         let mut buffered = 0u64;
@@ -135,6 +137,14 @@ impl Metrics {
         });
         if let (Value::Object(snapshot), Value::Object(extra)) = (&mut status, resources) {
             snapshot.extend(extra);
+            #[cfg(all(feature = "profile-alloc", not(target_env = "musl")))]
+            snapshot.insert(
+                "live_heap_bytes".into(),
+                stats
+                    .bytes_allocated
+                    .saturating_sub(stats.bytes_deallocated)
+                    .into(),
+            );
         }
         status
     }
