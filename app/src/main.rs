@@ -95,10 +95,18 @@ impl Generation {
 
     async fn drain(&self, app: &App, session: &Session, idle: impl Future<Output = ()>) {
         if let Some(&due) = self.deadline.get() {
+            let drained = async {
+                idle.await;
+                // A lost peer must not pin an empty generation indefinitely.
+                let _ = timeout(Duration::from_secs(2), session.finish_drain()).await;
+            };
             let _ = app
                 .halt
                 .token()
-                .until(tokio::time::timeout_at(due, either(idle, session.closed())))
+                .until(tokio::time::timeout_at(
+                    due,
+                    either(drained, session.closed()),
+                ))
                 .await;
         }
     }
@@ -188,7 +196,7 @@ impl App {
                 .into_iter()
                 .min_by_key(|(active, due, _)| (*active, *due))
         {
-            victim.close();
+            victim.evict();
             self.metrics
                 .pressure_retirements
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

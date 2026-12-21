@@ -396,7 +396,15 @@ impl Hub {
         }
     }
 }
+#[derive(Default)]
+struct Drain {
+    requested: AtomicBool,
+    sent: Notify,
+    received: Notify,
+}
+
 struct Core {
+    drain: Option<Drain>,
     track_load: bool,
     backlog: AtomicU64,
     rates: AtomicU64,
@@ -404,6 +412,7 @@ struct Core {
     deprioritized: AtomicBool,
     peer_stalled: AtomicBool,
     recovering: Arc<AtomicBool>,
+    evicted: Arc<AtomicBool>,
     hints: bool,
     stream_reset: bool,
     cfg: Config,
@@ -480,6 +489,7 @@ pub struct Outbound {
 pub struct Port {
     pub stop: wssmux_transport::Stop,
     pub recovering: Arc<AtomicBool>,
+    pub evicted: Arc<AtomicBool>,
     pub inbound: tokio::io::DuplexStream,
     pub outbound: tokio::sync::mpsc::Receiver<Outbound>,
 }
@@ -509,6 +519,7 @@ impl Session {
         }
         Self::attach(
             |c| wire::spawn(c, up.carrier),
+            false,
             role,
             cfg,
             up.info.data_heartbeat_4s,
@@ -526,6 +537,7 @@ impl Session {
     ) -> Result<Self> {
         Self::attach(
             |c| wire::managed(c, driver),
+            true,
             role,
             cfg,
             true,
@@ -535,6 +547,7 @@ impl Session {
     }
     fn attach(
         spawn: impl FnOnce(&Arc<Core>) -> JoinSet<()>,
+        managed: bool,
         role: Role,
         cfg: Config,
         hints: bool,
@@ -569,6 +582,7 @@ impl Session {
             stats: Counters::default(),
         };
         let core = Arc::new(Core {
+            drain: managed.then(Drain::default),
             track_load,
             backlog: AtomicU64::new(0),
             rates: AtomicU64::new(0),
@@ -576,6 +590,7 @@ impl Session {
             deprioritized: AtomicBool::new(false),
             peer_stalled: AtomicBool::new(false),
             recovering: Arc::default(),
+            evicted: Arc::default(),
             hints,
             stream_reset,
             cfg,
@@ -702,6 +717,23 @@ impl Session {
             }
             wait.await
         }
+    }
+    /// Called once after local relay tasks have finished. A completed
+    /// socket write alone cannot prove the final FIN reached the peer.
+    pub async fn finish_drain(&self) {
+        if let Some(drain) = &self.core.drain {
+            drain.requested.store(true, Ordering::Release);
+            self.core.lock().nop = true;
+            self.core.writer.notify_one();
+            drain.sent.notified().await;
+            drain.received.notified().await;
+        }
+    }
+    /// Administrative eviction is terminal even if the other side has
+    /// not yet consumed queued bytes. Normal drains must not send this.
+    pub fn evict(&self) {
+        self.core.evicted.store(true, Ordering::Release);
+        self.close();
     }
     pub fn close(&self) {
         self.core.fail(Error::Closed)

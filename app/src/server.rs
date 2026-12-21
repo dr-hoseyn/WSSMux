@@ -310,7 +310,7 @@ impl Pool {
         }
         // Wake accept() and let the existing owner join its I/O drivers.
         for link in retired {
-            link.session.close();
+            link.session.evict();
         }
     }
 

@@ -123,6 +123,7 @@ pub(super) fn managed<F: Future<Output = ()> + Send + 'static>(
         inbound,
         outbound,
         recovering: c.recovering.clone(),
+        evicted: c.evicted.clone(),
     });
     jobs.spawn(drive(c.clone(), async move {
         let mut job = std::pin::pin!(job);
@@ -155,6 +156,7 @@ impl Hub {
 
 // NOP has no stream semantics. Older peers ignore its ID. Never reflect
 // peer_stalled: only a local observation may set this advisory marker.
+const DRAINED: u32 = u32::from_le_bytes(*b"DONE");
 const STALLED: u32 = u32::from_le_bytes(*b"SLOW");
 
 async fn heartbeat(c: Arc<Core>, ping: Duration, check: Duration) -> Result<()> {
@@ -406,6 +408,11 @@ async fn receive(c: Arc<Core>, reader: Reader) -> Result<()> {
         }
         match hdr.command() {
             Command::Nop => {
+                if id == DRAINED
+                    && let Some(drain) = &c.drain
+                {
+                    drain.received.notify_one();
+                }
                 if c.hints {
                     c.peer_stalled.store(id == STALLED, Ordering::Relaxed);
                 }
@@ -593,7 +600,13 @@ impl Hub {
                 return Some(Item::Refusal(header.encode()));
             }
             if std::mem::take(&mut self.nop) {
-                let id = if c.hints && c.deprioritized.load(Ordering::Relaxed) {
+                let id = if c
+                    .drain
+                    .as_ref()
+                    .is_some_and(|d| d.requested.load(Ordering::Acquire))
+                {
+                    DRAINED
+                } else if c.hints && c.deprioritized.load(Ordering::Relaxed) {
                     STALLED
                 } else {
                     0
@@ -667,6 +680,12 @@ impl Hub {
                 st.sig.ack.store(st.serial, Ordering::Release);
                 st.sig.write.notify_waiters();
                 id
+            }
+            Item::Control(DRAINED, Command::Nop, _) => {
+                if let Some(drain) = &c.drain {
+                    drain.sent.notify_one();
+                }
+                return;
             }
             Item::Control(id, Command::Syn, _) => {
                 let sig = &self.slots[&id].sig;
@@ -800,6 +819,7 @@ mod tests {
         let mut hub = super::super::tests::hub(0);
         hub.register(3, cfg, false).unwrap();
         let core = Arc::new(Core {
+            drain: None,
             track_load: false,
             backlog: AtomicU64::new(0),
             rates: AtomicU64::new(0),
@@ -807,6 +827,7 @@ mod tests {
             deprioritized: AtomicBool::new(false),
             peer_stalled: AtomicBool::new(false),
             recovering: Arc::default(),
+            evicted: Arc::default(),
             hints: false,
             stream_reset: reset,
             cfg,

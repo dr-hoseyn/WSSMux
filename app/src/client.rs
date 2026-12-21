@@ -349,7 +349,7 @@ async fn data(
     if !stop.requested() && established.elapsed() < Duration::from_secs(2) {
         retry.lock().unwrap().failed(tokio::time::Instant::now());
     }
-    if stop.requested() && (!tasks.is_empty() || striped) {
+    if stop.requested() {
         let drain = async {
             while let Some(done) = tasks.join_next().await {
                 if let Err(e) = done {
