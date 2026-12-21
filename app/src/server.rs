@@ -767,9 +767,7 @@ mod tests {
 
     #[test]
     fn buffered_carrier_yields_new_users_until_its_writer_drains() {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
+        runtime(RuntimeConfig::new(1, 8).unwrap())
             .unwrap()
             .block_on(async {
                 let epoch = Arc::new(Epoch {
