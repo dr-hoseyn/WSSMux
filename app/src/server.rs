@@ -60,6 +60,7 @@ struct State {
     entries: Vec<Entry>,
     demand: Demand,
     warm_retry: Option<Instant>,
+    turn: usize,
 }
 #[derive(Default)]
 struct Pool {
@@ -88,6 +89,32 @@ enum Refusal {
 // even when handshakes are slow or the peer has a lower ceiling.
 fn spare_count(users: usize, carriers: usize, target: usize) -> usize {
     users.div_ceil(target).saturating_sub(carriers).min(4)
+}
+
+// Small pools benefit from an exact choice. In larger pools rotate two
+// probes so every entry gets sampled. Fall back before waiting or growing.
+fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> Option<usize> {
+    let rank = |i: usize| {
+        let link = &entries[i].link;
+        let assigned = link.assigned.load(Relaxed);
+        (Arc::ptr_eq(&link.epoch, epoch) && assigned < per).then(|| {
+            (link.session.deprioritized(), link.session.queue_delay_band(), assigned)
+        })
+    };
+    if entries.len() >= 32 {
+        let n = entries.len();
+        let a = turn % n;
+        let b = (a + 1 + (n / 2 + turn / n) % (n - 1)) % n;
+        if let Some((_, i)) = [a, b]
+            .into_iter()
+            .filter_map(|i| rank(i).map(|key| (key, i)))
+            .min()
+            && let Some((false, 0, _)) = rank(i)
+        {
+            return Some(i);
+        }
+    }
+    (0..entries.len()).filter_map(|i| rank(i).map(|key| (key, i))).min().map(|(_, i)| i)
 }
 
 impl Pool {
@@ -195,6 +222,7 @@ impl Pool {
                     entries,
                     demand,
                     warm_retry,
+                    turn,
                 } = &mut *state;
                 if let Some(epoch) = current {
                     let active = epoch.assigned.load(Relaxed);
@@ -227,16 +255,10 @@ impl Pool {
                     } else {
                         0
                     };
-                    if let Some((load, entry)) = entries
-                        .iter_mut()
-                        .filter(|e| Arc::ptr_eq(&e.link.epoch, epoch))
-                        .map(|e| (e.link.assigned.load(Relaxed), e))
-                        .filter(|(load, _)| *load < per)
-                        .min_by_key(|(load, e)| {
-                            let session = &e.link.session;
-                            (session.deprioritized(), session.backlog_band(), *load)
-                        })
-                    {
+                    *turn = turn.wrapping_add(1);
+                    if let Some(i) = candidate(entries, epoch, per, *turn) {
+                        let entry = &mut entries[i];
+                        let load = entry.link.assigned.load(Relaxed);
                         // Only negotiated Rust peers can report stalls and retire
                         // the spare. Coalesce requests and bound the wait even if
                         // other assignments repeatedly wake us. No stream is open yet.
