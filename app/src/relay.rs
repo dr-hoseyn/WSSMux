@@ -598,6 +598,7 @@ pub(super) async fn bridge(
                     history.record(
                         download_bytes,
                         first_byte.map_or(Duration::ZERO, |t: Instant| t.elapsed()),
+                        extra_rx.is_some(),
                     );
                 }
                 return Result::Ok(());

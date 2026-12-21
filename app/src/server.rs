@@ -114,11 +114,10 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
         let n = entries.len();
         let a = turn % n;
         let b = (a + 1 + (n / 2 + turn / n) % (n - 1)) % n;
-        if let Some((_, i)) = [a, b]
+        if let Some(((false, 0, _), i)) = [a, b]
             .into_iter()
             .filter_map(|i| rank(i).map(|key| (key, i)))
             .min()
-            && let Some((false, 0, _)) = rank(i)
         {
             return Some(i);
         }

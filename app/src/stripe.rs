@@ -6,20 +6,46 @@ use tokio::time::{Instant, timeout_at};
 
 // One bounded history per mapped listener. Learn only from clean downloads.
 #[derive(Default)]
-pub(super) struct History(std::sync::atomic::AtomicU8);
+pub(super) struct History {
+    recent: std::sync::atomic::AtomicU8,
+    trials: std::sync::atomic::AtomicU8,
+    single_rate: std::sync::atomic::AtomicU32,
+    paired_rate: std::sync::atomic::AtomicU32,
+}
 
 impl History {
     pub fn expects_bulk(&self) -> bool {
-        let recent = self.0.load(std::sync::atomic::Ordering::Relaxed);
-        recent & 1 != 0 && recent.count_ones() >= 2
+        use std::sync::atomic::Ordering::Relaxed;
+        let recent = self.recent.load(Relaxed);
+        if recent & 1 == 0 || recent.count_ones() < 2 {
+            return false;
+        }
+        let ticket = self.trials.fetch_add(1, Relaxed) % 8;
+        let single = u64::from(self.single_rate.load(Relaxed));
+        let paired = u64::from(self.paired_rate.load(Relaxed));
+        // Keep a single-lane control sample, and occasionally retry a pair
+        // after an unfavorable comparison to follow changing routes.
+        ticket != 7 && (paired == 0 || paired * 10 >= single * 11 || ticket == 0)
     }
 
-    pub fn record(&self, bytes: u64, elapsed: Duration) {
+    pub fn record(&self, bytes: u64, elapsed: Duration, paired: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         let bulk = bytes >= 1024 * 1024 && elapsed >= Duration::from_millis(200);
         let _ = self
-            .0
+            .recent
             .fetch_update(Relaxed, Relaxed, |v| Some((v << 1 | u8::from(bulk)) & 7));
+        if bytes >= 1024 * 1024 && !elapsed.is_zero() {
+            let rate = (u128::from(bytes) * 1000 / elapsed.as_millis().max(1))
+                .min(u128::from(u32::MAX)) as u32;
+            let sample = if paired {
+                &self.paired_rate
+            } else {
+                &self.single_rate
+            };
+            let _ = sample.fetch_update(Relaxed, Relaxed, |v| {
+                Some(if v == 0 { rate } else { v.midpoint(rate) })
+            });
+        }
     }
 }
 
@@ -157,5 +183,22 @@ impl<'a> Cursor<'a> {
             return Err("unexpected stripe tail".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_pairs_get_only_probe_traffic() {
+        let history = History::default();
+        for _ in 0..2 {
+            history.record(2 << 20, Duration::from_secs(1), false);
+        }
+        history.record(2 << 20, Duration::from_secs(2), true);
+        assert_eq!((0..16).filter(|_| history.expects_bulk()).count(), 2);
+        history.record(200, Duration::from_secs(1), false);
+        assert!(!history.expects_bulk());
     }
 }
