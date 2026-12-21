@@ -369,6 +369,11 @@ async fn data(
             stream.reset();
             continue;
         };
+        if app.in_maintenance() {
+            app.metrics.maintenance_rejected.fetch_add(1, Relaxed);
+            stream.reset();
+            continue;
+        }
         let app = app.clone();
         let mut alive = group.token();
         let pairs = pairs.clone();

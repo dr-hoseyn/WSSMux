@@ -41,6 +41,7 @@ pub struct Metrics {
     pub control_timeout: AtomicU64,
     pub data_timeout: AtomicU64,
     pub rejected_users: AtomicU64,
+    pub maintenance_rejected: AtomicU64,
     pub striped: AtomicU64,
     pub duplex: AtomicU64,
     pub sent: AtomicU64,
@@ -141,6 +142,8 @@ impl Metrics {
                     .ok()
             });
         let agreed = *self.agreed.lock().unwrap();
+        let maintenance = app.in_maintenance();
+        let connections = app.budget.users - app.users.available_permits();
         let mut status = json!({"wssmux":true,"state":state,"pid":std::process::id(),"role":app.cfg.role,
           "unix":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
           "peer":*self.peer.lock().unwrap(),"preferred":app.cfg.hubs[self.preferred.load(Relaxed)],
@@ -153,7 +156,7 @@ impl Metrics {
           "agreed_sessions":agreed.map(|c| c.sessions),"agreed_limit":agreed.map(|c| c.users),
           "workers":app.cfg.workers,"configured_limit":app.cfg.max,"effective_limit":app.budget.users,
           "fd_accept_errors":self.fd_errors.load(Relaxed),"rejected_users":self.rejected_users.load(Relaxed),
-          "connections":app.budget.users-app.users.available_permits(),"sent":self.sent.load(Relaxed),
+          "connections":connections,"sent":self.sent.load(Relaxed),
           "received":self.received.load(Relaxed),"reconnects":self.established.load(Relaxed).saturating_sub(1),
           "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),
           "switches":self.switches.load(Relaxed),"health":*self.health.lock().unwrap()});
@@ -183,6 +186,12 @@ impl Metrics {
         });
         if let (Value::Object(snapshot), Value::Object(extra)) = (&mut status, resources) {
             snapshot.extend(extra);
+            snapshot.insert("maintenance".into(), maintenance.into());
+            snapshot.insert(
+                "maintenance_rejected".into(),
+                self.maintenance_rejected.load(Relaxed).into(),
+            );
+            snapshot.insert("drained".into(), (maintenance && connections == 0).into());
             snapshot.insert("reload_ok".into(), self.reload_ok.load(Relaxed).into());
             snapshot.insert(
                 "reload_rejected".into(),
@@ -312,6 +321,7 @@ pub fn ready(v: &Value) -> Result<()> {
         .as_secs();
     let stamp = v["unix"].as_u64().ok_or("missing timestamp")?;
     if v["state"] != "running"
+        || v["maintenance"] == true
         || stamp > now
         || now - stamp > 5
         || v["peer"].is_null()
@@ -377,8 +387,22 @@ async fn signal(_app: &App, _path: &str, _file: &settings::File) -> Result<()> {
         use tokio::signal::unix::{SignalKind, signal};
         let mut term = signal(SignalKind::terminate())?;
         let mut hup = signal(SignalKind::hangup())?;
+        let mut pause = signal(SignalKind::user_defined1())?;
+        let mut resume = signal(SignalKind::user_defined2())?;
         loop {
-            match either(term.recv(), either(tokio::signal::ctrl_c(), hup.recv())).await {
+            let control = either(term.recv(), either(tokio::signal::ctrl_c(), hup.recv()));
+            let event = match either(control, either(pause.recv(), resume.recv())).await {
+                Side::First(event) => event,
+                Side::Second(Side::First(None) | Side::Second(None)) => break,
+                Side::Second(change) => {
+                    let enabled = matches!(change, Side::First(_));
+                    _app.maintenance
+                        .store(enabled, std::sync::atomic::Ordering::SeqCst);
+                    eprintln!("{}", json!({"event":"maintenance","enabled":enabled}));
+                    continue;
+                }
+            };
+            match event {
                 Side::First(_) => break,
                 Side::Second(Side::First(r)) => {
                     r?;

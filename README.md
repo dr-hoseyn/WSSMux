@@ -116,6 +116,16 @@ The status command reads the last snapshot and checks its role. Use `wssmux read
 
 Only interval, probe_timeout, improvement and streak can reload via SIGHUP or `systemctl reload wssmux@client`. With a status file the updated systemd unit waits up to six seconds for confirmation. Check `reload_ok`, `reload_rejected` and the reported policy. Without a status file only signal delivery is confirmed. Install the binary and unit together and run `systemctl daemon-reload`. Changed policy settings interrupt the old probe interval immediately. Unsupported changes reject the whole update. Credential file contents, listener changes, health enablement and all other settings require validated restart. Keep the previous configuration, key pair and binary together for rollback. Restart interrupts streams.
 
+## Planned maintenance on Linux
+
+Use this procedure with an updated running process and a configured status file. First confirm its fresh running snapshot contains `maintenance` and matches the systemd MainPID. Sending USR1 or USR2 to older builds can terminate them.
+
+1. Redirect new traffic upstream if continuity for new requests is required. Send `sudo systemctl kill -s USR1 wssmux@server` to pause new user admissions on the ingress. Existing relays and tunnel recovery continue. The same signals work on the client if it needs to drain separately.
+2. Read `sudo -u wssmux wssmux status --config /etc/wssmux/server.toml` and wait for a fresh snapshot of the same PID with `maintenance` and `drained` both true. Check `connections` and `maintenance_rejected`. The ready command fails during maintenance. A long-lived user can delay maintenance indefinitely.
+3. Restart the intended service only after draining. To cancel or reopen a paused service that was left running, send `sudo systemctl kill -s USR2 wssmux@server`. Wait for readiness and verify a real backend response. New processes start with admissions enabled.
+
+Normal termination still allows five seconds. This procedure lets active connections finish before shutdown. A crash, forced restart or transport failure can still interrupt TCP.
+
 ## Development
 
 ```sh

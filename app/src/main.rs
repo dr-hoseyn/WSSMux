@@ -151,6 +151,7 @@ struct App {
     cfg: Config,
     metrics: ops::Metrics,
     halt: Supervisor,
+    maintenance: std::sync::atomic::AtomicBool,
     users: Arc<Semaphore>,
     budget: descriptors::Budget,
     grants: relay::Grants,
@@ -160,6 +161,10 @@ struct App {
     sessions: Mutex<Vec<Tracked>>,
 }
 impl App {
+    fn in_maintenance(&self) -> bool {
+        self.maintenance.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn report_peer(&self, peer: Option<std::net::SocketAddr>) {
         self.metrics.peer(peer, self);
     }
@@ -325,6 +330,7 @@ fn main() -> Result<()> {
         #[cfg(feature = "diagnostics")]
         trace: std::env::var("WSSMUX_TRACE").as_deref() == Ok("1"),
         users: Arc::new(Semaphore::new(budget.users)),
+        maintenance: Default::default(),
         budget,
         cfg,
         halt: owner(),

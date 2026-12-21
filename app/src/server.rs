@@ -394,12 +394,28 @@ impl Pool {
                             (entry.link.assigned.load(Relaxed), entry)
                         })
                     } else {
-                        entries
-                            .iter_mut()
-                            .filter(|e| Arc::ptr_eq(&e.link.epoch, epoch))
-                            .map(|e| (e.link.assigned.load(Relaxed), e))
-                            .filter(|(load, e)| *load < per && !e.link.session.recovering())
-                            .min_by_key(|(load, e)| (e.link.session.deprioritized(), *load))
+                        // No later entry can beat a healthy, idle carrier.
+                        // Keep the first minimum, including ties on busy pools.
+                        let mut best = None;
+                        let mut rank = (true, usize::MAX);
+                        for e in entries.iter_mut() {
+                            if !Arc::ptr_eq(&e.link.epoch, epoch) {
+                                continue;
+                            }
+                            let load = e.link.assigned.load(Relaxed);
+                            if load >= per || e.link.session.recovering() {
+                                continue;
+                            }
+                            let key = (e.link.session.deprioritized(), load);
+                            if key < rank {
+                                rank = key;
+                                best = Some((load, e));
+                                if key == (false, 0) {
+                                    break;
+                                }
+                            }
+                        }
+                        best
                     };
                     if let Some((load, entry)) = choice {
                         // Only negotiated Rust peers can report stalls and retire
@@ -781,9 +797,13 @@ async fn forward(
     }
     Ok(())
 }
-async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Option<Arc<str>>) {
+struct Mapping {
+    target: String,
+    waiting: AtomicUsize,
+}
+
+async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Option<Arc<Mapping>>) {
     let mut tasks = JoinSet::new();
-    let local_waiters = Arc::new(AtomicUsize::new(0));
     let mut histories = stripe::Histories::default();
     let mut uploads = stripe::Histories::default();
     let pending = Arc::new(Semaphore::new(app.budget.pending));
@@ -841,7 +861,7 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
             }
         };
         enum Connection {
-            User(relay::Endpoint, Arc<str>),
+            User(relay::Endpoint, Arc<Mapping>),
             Carrier(Tcp),
         }
         let (resource, connection) = match target.clone() {
@@ -865,8 +885,12 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
             }
             continue;
         };
+        // Check after reserving so a drain cannot miss an accepted user.
+        if target.is_some() && app.in_maintenance() {
+            app.metrics.maintenance_rejected.fetch_add(1, Relaxed);
+            continue;
+        }
         let (cfg, pool) = (app.clone(), pool.clone());
-        let local = local_waiters.clone();
         tasks.spawn(async move {
             let _lease = permit;
             let target_is_user = matches!(&connection, Connection::User(..));
@@ -874,7 +898,7 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
                 Connection::User(endpoint, addr) => cfg
                     .halt
                     .token()
-                    .until(forward(&cfg, &pool, endpoint, &addr, &local))
+                    .until(forward(&cfg, &pool, endpoint, &addr.target, &addr.waiting))
                     .await
                     .unwrap_or(Ok(())),
                 Connection::Carrier(tcp) => {
@@ -906,7 +930,10 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
     for (addr, target) in &app.cfg.maps {
         sockets.push((
             Listener::bind(*addr).await?,
-            Some(Arc::<str>::from(target.as_str())),
+            Some(Arc::new(Mapping {
+                target: target.clone(),
+                waiting: AtomicUsize::new(0),
+            })),
         ))
     }
     let pool = Arc::new(Pool {
