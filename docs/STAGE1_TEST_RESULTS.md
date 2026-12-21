@@ -178,3 +178,38 @@ FD counts came from procfs. Task and RSS values came from the status snapshots. 
 The optional existing profile-alloc feature measures requested heap bytes minus released bytes, including reallocations. Build with `cargo build --locked -p wssmux --features profile-alloc` and run `WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/generations.py --heap-churn` on glibc Linux. The CI step runs separately after the default binary suite. At equal idle load after each cycle it rejects a strictly increasing live heap series or a spread of 64 KiB or more. The first Windows profile run measured server bytes of 498714, 499217, 498714, 498714, 498714 and client bytes of 491921 in all five samples. Local formatting, Clippy with warnings denied and all 139 workspace tests passed.
 
 **Limits.** Heap counters are sampled across threads and exclude allocator slack, native libraries and kernel buffers. The RSS guard checks for large increases. Long-term memory retention, simultaneous asymmetric cuts with delayed FIN beyond the grace period, fleet-wide reconnects and sustained host-wide ENFILE remain unverified. These results do not establish production readiness.
+
+## Stage 1.1 baseline comparison and regressions
+
+| Scenario | bb36ba0 | Updated checkout |
+|---|---|---|
+| Windows control-only cut, two carriers | 8/8 reset, neither carrier survived, fresh echo at 0.641 s | 8/8 survived each of three cuts, both original data links retained, fresh echo after each cut |
+| Windows mixed roles using exact bb36ba0 | Both baseline roles lost 8/8 | Either role at baseline lost 8/8 and fresh traffic succeeded after replacement |
+| Windows third user, one carrier, two receive slots | 0/2 original users survived | 2/2 retained. With one freed slot exactly one of four concurrent requests succeeded. Fresh echo on same carrier after cleanup |
+| Windows silent proxy, first backup / echo | 12.203 / 12.343 s | 12.234 / 12.313 s |
+| Linux real EMFILE, server soft limit 3 | Audit observed a new echo waiting for restoration | Held relay echoed during pressure. Queued new echo, probe and fresh status recovered in the same process. Nine accept errors in the first run |
+| Rust workspace, serial test execution | 128 passing in the historical audit | 140 passed locally. Both FIN and negotiated reset modes passed concurrent over-capacity checks |
+| Linux small-backlog diagnosis | Audit recorded 1,052 resets at 100 and zero at 4,096 | Instrumented baseline repeat held accept batch size constant. Peak backend queues 101 and 1,024. Kernel listen overflows 10,581 and zero |
+
+The two-slot regression failed its retained-user assertion on the separately rebuilt baseline. Windows process termination tested data behavior and cleanup on disconnect. Linux descriptor and reliability scripts ran in a disposable Ubuntu guest. The emulated backlog run also recorded user-space deadlines at large backlog and does not provide production throughput figures. [Method, ownership rules, regression commands and remaining limits](STAGE1_1_FIX_REPORT.md)
+
+### VPS repeat with fixed accept batch size
+
+Linux 7.0.0-44, musl development builds, 3,904 transfers per trial. At backend backlog 100 the baseline lost 178 and 138 users across two runs. The updated checkout lost 1,014 and 1,250. At 4,096 both builds passed both runs. In the 1,250-reset run, the client reported exactly 1,250 backend timeouts. Tunnel admission and FD counters showed no errors. The worker-based repeat below supersedes this comparison for a responsive backend. See the [VPS measurements](STAGE1_1_FIX_REPORT.md#vps-replication-on-linux-700-44) for kernel counters and limitations.
+
+The VPS also passed the descriptor, two-slot, and control replacement tests. Nine accept errors accrued during the forced server limit reduction. The held user echoed throughout, and the queued connection, probe, FD count and status recovered after restoration.
+
+After correcting a test race that could leave an echo response unread during pump cancellation, the VPS generation suite passed three consecutive cuts with 8/8 users intact, 137 rounds, five cleanup cycles, expiry at 60.067 s and clean shutdown. Each pairing with bb36ba0 lost all eight on the first cut and accepted fresh traffic. Control continuity requires upgraded peers at both ends.
+
+### Isolated sampler and final candidate
+
+The original synchronous /proc/net/tcp scan ran in the same event loop as the echo server. The revised Linux test samples in a worker and stops scanning at the listener. It keeps the same accept batch size and eight-second per-transfer deadline. Use `python3 -B -u tests/backlog.py --check` with WSSMUX_BIN set and soft NOFILE 4096.
+
+| Backlog | Rebuilt bb36ba0 failures | Candidate first run | Candidate second run |
+|---|---:|---:|---:|
+| 100 | 5 / 3,904 | 0 / 3,904 | 0 / 3,904 |
+| 4,096 | 0 / 3,904 | 0 / 3,904 | 0 / 3,904 |
+
+The updated client recorded zero backend timeouts across 15,616 transfers. At backlog 100 the host still recorded 276 and 341 listen overflows. Successful transfers can include TCP retransmission. Both workload and instrumentation affect this result. A backend that blocks its own accept loop can still suffer losses.
+
+The final candidate passed the VPS descriptor, two-slot and reliability tests. The local Rust suite passed 141 tests, including the new pacing deadline regression. Formatting and Clippy with warnings denied passed.

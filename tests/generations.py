@@ -148,10 +148,11 @@ async def consecutive():
         assert len(original) == 8
         data = route.links[1:]
         rounds = 0
+        pumping = True
 
         async def pump():
             nonlocal rounds
-            while True:
+            while pumping:
                 assert all(await a.gather(*(echo(p, f"{i}-{rounds}".encode() * 128)
                                             for i, p in enumerate(pairs))))
                 rounds += 1
@@ -173,10 +174,9 @@ async def consecutive():
                 assert rounds > before and time.monotonic() - began < 60
                 print("cut", gen - 1, "8/8 intact", rounds, "rounds", flush=True)
         finally:
-            task.cancel()
-            await a.gather(task, return_exceptions=True)
-            if not task.cancelled():
-                task.result()
+            # Finish the in-flight echo before another reader uses the streams.
+            pumping = False
+            await task
         assert await survivors(pairs, "after three cuts") == 8
 
 
