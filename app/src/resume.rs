@@ -80,7 +80,13 @@ pub(super) fn start(
             let result = app
                 .halt
                 .token()
-                .until(state.run(&app, info, socket, route, &mut replacements))
+                .until(Box::pin(state.run(
+                    &app,
+                    info,
+                    socket,
+                    route,
+                    &mut replacements,
+                )))
                 .await;
             if matches!(result, Ok(Err(_))) {
                 app.metrics.resume_failed.fetch_add(1, Relaxed);
@@ -236,10 +242,18 @@ impl State {
                     Ok(Side::Second(Err(_))) => {}
                 }
             }
+            // The mux reader/writer may have dropped its pipe while
+            // active() was being polled. Never redial a stopped owner.
+            if self.port.stop.requested() {
+                return Ok(());
+            }
             self.port.recovering.store(true, Relaxed);
             let due = *deadline.get_or_insert_with(|| Instant::now() + GRACE);
             socket = if let Some(ref route) = route {
-                timeout_at(due, redial(app, info, route)).await??
+                self.port
+                    .stop
+                    .until(timeout_at(due, Box::pin(redial(app, info, route))))
+                    .await???
             } else if let Some(new) = incoming {
                 new
             } else {
