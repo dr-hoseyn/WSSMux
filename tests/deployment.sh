@@ -7,6 +7,8 @@ trap 'rm -rf "$tmp"' EXIT
 sed "s|/usr/local/bin/wssmux|$PWD/target/debug/wssmux|g" scripts/wssmux@.service > "$tmp/wssmux@.service"
 grep -qx 'LimitNOFILE=262144' "$tmp/wssmux@.service"
 systemd-analyze verify "$tmp/wssmux@.service"
+systemd-analyze verify scripts/wssmux-continuity@.service
+python3 -IB scripts/continuity.py --help >/dev/null
 umask 077
 openssl rand -hex 32 > "$tmp/token"
 cp fixtures/pki/valid-key.der "$tmp/private.key"

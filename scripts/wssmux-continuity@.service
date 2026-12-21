@@ -1,0 +1,28 @@
+[Unit]
+Description=WSSMux persistent socket owner (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=wssmux
+Group=wssmux
+UMask=0077
+EnvironmentFile=/etc/wssmux/continuity-%i.env
+ExecStart=/usr/bin/python3 -IB /usr/local/lib/wssmux/continuity.py %i $OPTIONS
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

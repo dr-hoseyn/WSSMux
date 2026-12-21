@@ -1,5 +1,7 @@
 # Automatic data carrier recovery
 
+For independent server pairs and tunnel process restarts, see [socket continuity](CONTINUITY.md). The following describes native WSSMux behavior.
+
 WSSMux keeps both endpoint TCP sockets, the existing smux parser, stream IDs,
 flow control and half-close state in memory while replacing a data socket.
 Recovery covers all streams on the affected carrier. Each lane of a striped

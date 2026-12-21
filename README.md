@@ -8,6 +8,8 @@ Standalone reverse TCP over authenticated WebSocket, TLS and smux. A single Rust
 
 [Experimental striped transfers](docs/STRIPE.md) require a build from this branch on both ends. The v0.2.0 packages do not recognize the new configuration key.
 
+[Optional TCP continuity across server and client restarts](docs/CONTINUITY.md) uses separate Python 3.11+ socket owners and independent WSSMux pairs. One lane balances new connections. Two lanes distribute frames and recover across pairs. The normal Rust-only mode keeps its existing lifecycle.
+
 ## Linux setup
 
 Install [the latest published WSSMux release](https://github.com/dr-hoseyn/WSSMux/releases/latest) from Bash on Linux with systemd (x86_64 or ARM64).
@@ -73,8 +75,8 @@ Unknown keys fail validation. Times are seconds. Server map entries use listener
 |receive_total|512 MiB nominal payload credit per process in bytes, divided over sessions plus up to eight retiring carriers|
 |primary_first|Client only. False by default. True starts each control reconnect at the configured hub.|
 |spread_routes|Client only, off by default. Rotate new data carriers across reachable addresses of the same server. Start with pool=2 and sessions=2 for two routes.|
-|control_silence|7–12 seconds, default 12. Local receive deadline for negotiated 3-second control heartbeats. Shorter deadlines increase false reconnects under jitter.|
-|probe_timeout|1–60 seconds, default 3. Independent budget for each background health check, including TCP, TLS, upgrade and optional payload.|
+|control_silence|7â€“12 seconds, default 12. Local receive deadline for negotiated 3-second control heartbeats. Shorter deadlines increase false reconnects under jitter.|
+|probe_timeout|1â€“60 seconds, default 3. Independent budget for each background health check, including TCP, TLS, upgrade and optional payload.|
 |backups, health|Empty backup list. Client health monitoring is enabled by default. See [policy](docs/FAILOVER.md).|
 |log, status_file|Lifecycle events on by default. Optional private JSON file refreshed each second. Use a separate path per process.|
 

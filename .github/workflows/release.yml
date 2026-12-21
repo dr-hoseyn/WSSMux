@@ -38,7 +38,7 @@ jobs:
         run: |
           mkdir package dist
           install -m 0755 "target/$ARCH-unknown-linux-musl/release/wssmux" package/wssmux
-          cp --parents LICENSE scripts/install.sh scripts/wssmux@.service configs/{client,server}.toml package/
+          cp --parents LICENSE scripts/install.sh scripts/wssmux@.service scripts/continuity.py scripts/wssmux-continuity@.service configs/{client,server}.toml package/
           archive="wssmux-linux-$ARCH.tar.gz"
           tar -czf "dist/$archive" -C package wssmux LICENSE scripts configs
           (cd dist && sha256sum "$archive" > "$archive.sha256" && sha256sum -c "$archive.sha256")
@@ -48,6 +48,8 @@ jobs:
           version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "wssmux") | .version')
           test "$(/usr/local/bin/wssmux version)" = "wssmux $version"
           test -f /etc/systemd/system/wssmux@.service
+          test -f /etc/systemd/system/wssmux-continuity@.service
+          python3 -IB /usr/local/lib/wssmux/continuity.py --help >/dev/null
           sudo test -f /etc/wssmux/client.toml
           sudo test -f /etc/wssmux/server.toml
       - uses: actions/upload-artifact@v7

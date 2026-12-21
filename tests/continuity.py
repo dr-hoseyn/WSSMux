@@ -34,6 +34,7 @@ async def owner(stack, role, port, *options):
         *options, stdout=subprocess.PIPE)
     stack.push_async_callback(stop, proc)
     assert (await aio.wait_for(proc.stdout.readline(), 6)).strip() == f"ready {role}".encode()
+    return proc
 
 
 class Pair:
@@ -144,11 +145,54 @@ async def test(lanes):
         print("PASS", lanes, "lanes, independent restart, half-close, backend connections", accepted)
 
 
+async def lost_owner():
+    # An unknown session must never be converted to a new backend dial.
+    accepted = 0
+
+    async def count(reader, writer):
+        nonlocal accepted
+        accepted += 1
+        try:
+            await reader.read()
+        except OSError:
+            pass
+        finally:
+            writer.close()
+
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(await aio.start_server(count, HOST, lab.V4))
+        proc = await owner(stack, "anchor", lab.TARGET, "--target", addr(lab.V4))
+        ctx = ssl.create_default_context(cafile=ROOT / "root.pem")
+        ctx.load_cert_chain(ROOT / "renewed.pem", ROOT / "renewed.key")
+
+        async def connect(token):
+            reader, writer = await aio.open_connection(HOST, lab.TARGET, ssl=ctx,
+                                                       server_hostname="test.local")
+            stack.callback(writer.close)
+            writer.write(b"WSC1" + token)
+            await writer.drain()
+            return reader, writer
+
+        reader, writer = await connect(bytes(32))
+        assert await reader.readexactly(4) == b"WSC1"
+        ticket = await reader.readexactly(32)
+        writer.write(b"+")
+        await writer.drain()
+        await lab.wait_for(lambda: accepted == 1)
+        await stop(proc)
+        await owner(stack, "anchor", lab.TARGET, "--target", addr(lab.V4))
+        reader, _ = await connect(ticket)
+        assert await reader.read(1) == b""
+        assert accepted == 1
+        print("PASS expired session rejected after owner restart")
+
+
 async def main():
     if DIRECT:
         lab.HUB = lab.TARGET
     for lanes in (1, 2):
         await aio.wait_for(test(lanes), 60)
+    await aio.wait_for(lost_owner(), 15)
 
 
 if __name__ == "__main__":

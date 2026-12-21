@@ -1,5 +1,7 @@
 # Experimental striped transfers
 
+For independent server pairs and tunnel process restarts, see [socket continuity](CONTINUITY.md). The following describes native WSSMux behavior.
+
 The feature is off by default. It targets large downloads over high-RTT
 paths with random loss. A download can use two independent TCP congestion
 windows. A missing packet on one carrier can still delay in-order delivery.

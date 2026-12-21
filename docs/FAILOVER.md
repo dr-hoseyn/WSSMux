@@ -1,5 +1,7 @@
 # IP backup and recovery
 
+For independent server pairs and tunnel process restarts, see [socket continuity](CONTINUITY.md). The following describes native WSSMux behavior.
+
 All IPs must terminate on the same logical WSSMux server and share its certificate identity, token and control state. A backup can specify a port or inherit the primary port. Use brackets around IPv6 with a port. Up to 32 unique socket addresses including the primary are retained in order. Ordered dialing is the default.
 
 ## Spreading new data carriers
@@ -21,9 +23,9 @@ All state and open TCP sockets remain local to the owning process. After a resta
 
 ## Detection and validation
 
-`control_silence` changes only the local receive deadline with negotiated 3-second control heartbeats. It accepts 7–12 seconds and defaults to 12. Try 9 on stable paths and monitor reconnects. Legacy deadlines, data heartbeats and resume timers stay unchanged. Background probes use `probe_timeout` independently of `dial`, even when the latter is shorter.
+`control_silence` changes only the local receive deadline with negotiated 3-second control heartbeats. It accepts 7â€“12 seconds and defaults to 12. Try 9 on stable paths and monitor reconnects. Legacy deadlines, data heartbeats and resume timers stay unchanged. Background probes use `probe_timeout` independently of `dial`, even when the latter is shorter.
 
-The Linux CI suite exercises independent probe budgets, warm pool placement, fresh traffic after a server restart and striped transfer recovery over separate routes. The manual Lab workflow with `resume=true` reports cumulative CPU ticks, RSS in KiB and open descriptors at 100, 500 and 1000 users, then samples both processes during a soak. The soak input for that mode is 1–900 seconds. For a longer local run use `python3 tests/resume_soak.py 3600` with test fixtures, a release build and psutil installed.
+The Linux CI suite exercises independent probe budgets, warm pool placement, fresh traffic after a server restart and striped transfer recovery over separate routes. The manual Lab workflow with `resume=true` reports cumulative CPU ticks, RSS in KiB and open descriptors at 100, 500 and 1000 users, then samples both processes during a soak. The soak input for that mode is 1â€“900 seconds. For a longer local run use `python3 tests/resume_soak.py 3600` with test fixtures, a release build and psutil installed.
 
 ## Ordered mode
 
