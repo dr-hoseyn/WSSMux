@@ -13,7 +13,8 @@ keeps 16 for auxiliary work, and reserves the configured carrier ceiling.
 - The server also reserves a listener and a transient accepted socket per
   bind, including the hub. One quarter of the remaining budget, bounded
   between 4 and 64 descriptors, is reserved for control and pending handshakes.
-- The client reserves control and a simultaneous probe per route and budgets
+  The reserve is at least min(sessions, 8) + 2 to accommodate replacement.
+- The client reserves up to eight extra overlapping carriers, control and a simultaneous probe per route and budgets
   up to two backend sockets per admitted user during dual-stack dialing.
 - The effective admission limit is the smaller of the remaining user capacity
   and the configured `limit`. Startup fails if the calculated budget cannot
@@ -26,7 +27,15 @@ directory with a readable limit fails startup. Recalculate by restarting
 after a limit change. This guard cannot prevent system-wide exhaustion,
 unexpected descriptor leaks, or resource changes after startup.
 
+## Live pressure
+
+Every 250 ms the Linux server samples its current soft limit and open descriptors. Fewer than eight free slots pause mapped accepts until at least twelve are free. The hub continues accepting, subject to the kernel limit. EMFILE or ENFILE also triggers the pause. The normal user semaphore still rejects excess connections promptly after accept. Requests queued in the kernel during sustained pressure can exceed application deadlines. This monitor cannot make descriptors available or guarantee that a burst between samples will fit.
+
+Older kernels without a metadata count use directory enumeration at startup, during pressure or after a limit change. On these kernels unrelated FD growth at a fixed limit may first be detected by an accept error. Keep watching the journal and snapshot timestamp because publishing itself needs an FD.
+
 ## Observability
+
+Compare fd_current_limit with the startup limit. fd_paused reports current pressure and fd_pauses counts transitions into the paused state.
 
 With `status_file` enabled, compare `connections` with `effective_limit`,
 and `fd_open` with `fd_soft_limit`. The latter limit is the startup value.
