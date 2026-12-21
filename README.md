@@ -58,7 +58,7 @@ Unknown keys fail validation. Times are seconds. Server map entries use listener
 |leaf_sha256|Optional client leaf DER SHA-256, 64 hex digits, in addition to CA and name|
 |tls, version|Strings both / 12 / 13 and auto / 1 / 2|
 |sessions, pool, per, limit|Derived at startup from CPU, memory and explicit limits. The client maintains the pool floor.|
-|workers, frame, receive, stream|Up to 4 workers by default, 32768 configured frame, 32 MiB receive, 16 MiB stream windows in bytes|
+|workers, frame, receive, stream|Up to 8 workers by default, 32768 configured frame, 32 MiB receive, 16 MiB stream windows in bytes|
 |dial, half|10 total dial budget, 0 disables the half-close idle limit|
 |primary_first|Client only. False by default. True starts each control reconnect at the configured hub.|
 |backups, health|Empty list and false. See [policy](docs/FAILOVER.md).|
@@ -72,9 +72,9 @@ For high RTT or packet loss, see the [WAN settings and reproducible comparison](
 
 Both endpoints size themselves on startup. Omit `workers`, `sessions`, `pool`, `per` and `limit` to use the defaults. Each explicit integer overrides its own setting. Restart after changing resource limits. A previously omitted value now follows the new defaults. To reproduce the old fixed defaults set workers=2, sessions=4, pool=1, per=4096 and limit=4096.
 
-* Workers follow available CPU parallelism up to four, falling back to one if detection fails. Explicit values from 1 to 128 are supported.
+* With eight or more available CPUs the runtime starts 8 workers. Smaller hosts use up to four workers. Failed detection selects one. Explicit values from 1 to 128 are supported.
 * The automatic user target is the smaller of 8192 per worker (up to 32768) and one third of detected RAM divided by 128 KiB. Linux uses the lower of host RAM and visible cgroup v2 memory limits. Unknown memory gives a 4096-user target. This is a planning estimate. Actual memory depends on traffic, socket queues and receive windows. The descriptor budget further limits admissions.
-* The session ceiling is sized for about 1024 users per carrier, or the specified `per`. The client starts up to two warm carriers per worker, capped at eight by default. The server divides the target over the planned sessions to set `per`. A fixed session count and fixed `per` bound the automatic user target.
+* With at least eight available CPUs and six workers, the session ceiling targets 512 users per carrier. Otherwise it targets 1024. Explicit `per` takes precedence. The client starts up to two warm carriers per worker, capped at eight by default. Automatic sizing on these larger hosts retains room for up to 1024 users per session in case the peer negotiates fewer sessions. The total user limit still applies. A fixed session count and fixed `per` bound the automatic user target.
 * An automatically sized server exchanges capacity on authenticated control setup with compatible clients. Each side honors the smaller session and user ceilings. The server also enforces its per-carrier cap. Older peers use local settings. Check `agreed_sessions` and `agreed_limit` in status alongside local settings, `effective_limit` and live `carriers`.
 * With automatic sessions and at least eight available CPUs and four workers, the server requests extra carriers above 32 users per carrier. Otherwise the threshold is 128. Both thresholds are capped at half the per-carrier limit, rounded down with a minimum of one. Status reports this threshold as `growth_target`. It bounds background requests to four outstanding and retires unused surplus carriers after at least 60 seconds. Active streams stay on their original carrier.
 

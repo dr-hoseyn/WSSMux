@@ -12,6 +12,7 @@ pub enum Setting {
 impl Setting {
     fn workers(self, cpus: usize) -> Result<usize> {
         match self {
+            Self::Auto if cpus >= 8 => Ok(8),
             Self::Auto => Ok(cpus.clamp(1, 4)),
             Self::Fixed(n @ 1..=128) => Ok(n),
             Self::Fixed(_) => Err("workers must be between 1 and 128".into()),
@@ -110,14 +111,27 @@ impl Settings {
         // Planning allowance, not a reservation. Budget::detect applies the final FD cap.
         let memory_users = memory.map_or(4096, |n| (n / (3 * 128 * 1024)).clamp(1, 32768) as usize);
         let target = limit.unwrap_or(memory_users.min(workers.min(4) * 8192));
-        let needed = target.div_ceil(per.unwrap_or(1024));
+        // Spread sustained transfers across independent TLS connections. Keep
+        // the user budget and idle pool bounded independently of this target.
+        let high_throughput = cpus >= 8 && workers >= 6;
+        let density = if high_throughput { 512 } else { 1024 };
+        let needed = target.div_ceil(per.unwrap_or(density));
         let sessions_auto = sessions.is_none();
         let sessions = sessions.unwrap_or(needed.clamp(1, 1024).max(floor.unwrap_or(1)));
         let floor = floor.unwrap_or((2 * workers).min(8).min(sessions));
         if floor > sessions {
             return Err("pool exceeds sessions".into());
         }
-        let per = per.unwrap_or(target.div_ceil(sessions));
+        // A four-worker peer may negotiate half as many sessions. Keep
+        // enough room on each to admit the negotiated user budget.
+        let per = per.unwrap_or_else(|| {
+            let slots = if high_throughput && sessions_auto {
+                sessions.min(target.div_ceil(1024))
+            } else {
+                sessions
+            };
+            target.div_ceil(slots)
+        });
         let capacity = sessions * per;
         let max = limit.unwrap_or(target.min(capacity));
         if sessions_auto && max > capacity {
@@ -146,7 +160,7 @@ mod tests {
     #[test]
     fn small_hosts_and_missing_telemetry() {
         let defaults = Settings::default();
-        for (cpu, expected) in [(1, 1), (2, 2), (3, 3), (4, 4), (8, 4), (256, 4)] {
+        for (cpu, expected) in [(1, 1), (2, 2), (3, 3), (4, 4), (7, 4)] {
             let plan = defaults.plan(cpu, Some(16 << 30)).unwrap();
             assert_eq!(plan.workers, expected);
             assert_eq!(plan.max, expected * 8192);
@@ -156,13 +170,29 @@ mod tests {
         }
         assert_eq!(defaults.plan(8, None).unwrap().max, 4096);
         let tiny = defaults.plan(8, Some(256 << 20)).unwrap();
-        assert_eq!((tiny.max, tiny.sessions, tiny.floor), (682, 1, 1));
+        assert_eq!((tiny.max, tiny.sessions, tiny.floor), (682, 2, 2));
+    }
+
+    #[test]
+    fn throughput_profile_preserves_limits_and_manual_density() {
+        let mut settings = Settings::default();
+        for cpu in [8, 16, 256] {
+            let p = settings.plan(cpu, Some(16 << 30)).unwrap();
+            assert_eq!((p.workers, p.floor, p.sessions, p.per), (8, 8, 64, 1024));
+            assert_eq!((p.max, p.growth_target), (32768, Some(32)));
+        }
+        settings.per = Some(1024);
+        assert_eq!(settings.plan(8, Some(16 << 30)).unwrap().sessions, 32);
+        settings.per = None;
+        settings.workers = Some(Setting::Fixed(4));
+        let p = settings.plan(8, Some(16 << 30)).unwrap();
+        assert_eq!((p.workers, p.sessions, p.growth_target), (4, 32, Some(32)));
     }
 
     #[test]
     fn early_growth_requires_cpu_headroom_and_respects_limits() {
         let mut settings = Settings::default();
-        for (cpus, target) in [(4, 128), (7, 128), (8, 32), (16, 32)] {
+        for (cpus, target) in [(4, 128), (7, 128)] {
             let plan = settings.plan(cpus, Some(16 << 30)).unwrap();
             assert_eq!(plan.growth_target, Some(target));
             assert_eq!((plan.floor, plan.sessions, plan.workers), (8, 32, 4));
@@ -179,6 +209,7 @@ mod tests {
     fn explicit_values_and_partial_overrides() {
         let mut s = Settings {
             pool: Some(16),
+            workers: Some(Setting::Fixed(4)),
             limit: Some(4096),
             ..Default::default()
         };
