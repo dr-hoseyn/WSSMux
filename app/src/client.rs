@@ -139,17 +139,31 @@ impl Retry {
 }
 async fn data(
     app: Arc<App>,
-    mut stop: Stop,
+    epoch: Arc<Generation>,
     retry: &Mutex<Retry>,
     pairs: Arc<stripe::Pairs>,
 ) -> Result<()> {
+    let mut stop = epoch.end.token();
     let setup = stop.until(app.handshakes.acquire()).await??;
     loop {
         let until = retry.lock().unwrap().reserve(tokio::time::Instant::now());
         let Some(until) = until else { break };
         stop.until(tokio::time::sleep_until(until)).await?;
     }
-    let _carrier = stop.until(app.carriers.acquire()).await??;
+    // Give idle carriers time to return their permits. Keep the same
+    // semaphore waiter so a floor refill cannot jump ahead in the queue.
+    let mut permit = pin!(app.carriers.acquire());
+    let _carrier = match stop
+        .until(timeout(Duration::from_millis(250), &mut permit))
+        .await?
+    {
+        Ok(result) => result?,
+        Err(_) => {
+            app.make_room();
+            stop.until(permit).await??
+        }
+    };
+    app.record_slots();
     let first = app
         .metrics
         .preferred
@@ -167,12 +181,15 @@ async fn data(
         retry.lock().unwrap().failed(tokio::time::Instant::now());
     }
     let (up, _) = attempt?;
+    if stop.requested() {
+        return Ok(());
+    }
     drop(setup);
     let established = tokio::time::Instant::now();
     #[cfg(feature = "diagnostics")]
     let init = std::time::Instant::now();
     let striped = up.info.stripe;
-    let sess = app.start(up, Role::Server)?;
+    let sess = app.start(up, Role::Server, &epoch)?;
     // A successful upgrade alone is insufficient during rapid flapping.
     // Reopen the gate after two seconds without a new setup failure.
     retry
@@ -202,6 +219,10 @@ async fn data(
             }
         };
         let Ok(Ok(stream)) = accepted else { break };
+        if stop.requested() {
+            stream.reset();
+            break;
+        }
         let Ok(permit) = app.users.clone().try_acquire_owned() else {
             app.metrics
                 .rejected_users
@@ -239,24 +260,53 @@ async fn data(
                 sleep(Duration::from_millis(50)).await;
             }
         };
-        let _ = app
-            .halt
-            .token()
-            .until(timeout(DRAIN_LIMIT, either(drain, sess.closed())))
-            .await;
+        epoch.drain(&app, &sess, drain).await;
     }
     group.request_stop();
     sess.shutdown().await?;
     finish(&mut tasks).await;
     Ok(())
 }
+// One owner for all generations. Only current IDs contribute to the
+// refill goal. Completed tasks are reaped even during dial and backoff.
+#[derive(Default)]
+struct Carriers {
+    tasks: JoinSet<()>,
+    current: std::collections::HashSet<tokio::task::Id>,
+}
+
+impl Carriers {
+    async fn reap(&mut self) -> bool {
+        let id = match self.tasks.join_next_with_id().await {
+            Some(Ok((id, ()))) => id,
+            Some(Err(e)) => {
+                eprintln!("carrier panic {e}");
+                e.id()
+            }
+            None => return std::future::pending().await,
+        };
+        self.current.remove(&id)
+    }
+
+    async fn during<F: Future>(&mut self, work: F) -> F::Output {
+        let mut work = pin!(work);
+        loop {
+            if let Side::First(done) = either(&mut work, self.reap()).await {
+                return done;
+            }
+        }
+    }
+}
+
 async fn generation(
     app: Arc<App>,
     first: &mut usize,
     delay: &mut u64,
-    previous: &mut JoinSet<()>,
+    carriers: &mut Carriers,
 ) -> Result<()> {
-    let (up, active) = dial(&app, "/channel", app.halt.token(), *first).await?;
+    let (up, active) = carriers
+        .during(dial(&app, "/channel", app.halt.token(), *first))
+        .await?;
     // Only advance after losing this control generation (BackPack #324).
     *first = if app.cfg.primary_first {
         0
@@ -275,56 +325,54 @@ async fn generation(
     let connected = tokio::time::Instant::now();
     app.report_peer(Some(app.cfg.hubs[active]));
     let (demand, mut rx) = mpsc::channel(sessions);
-    let mut tasks = JoinSet::new();
-    let epoch = owner();
+    let epoch = Generation::new();
     let retry = Arc::new(Mutex::new(Retry::default()));
     let pairs = Arc::new(stripe::Pairs::default());
     let pool = async {
         let mut goal = floor;
         loop {
-            while tasks.len() < goal {
+            // At most one setup/refill task per current slot in addition
+            // to the global carrier ceiling, including unjoined completions.
+            while carriers.current.len() < goal
+                && carriers.tasks.len() < carrier_limit(app.cfg.sessions) + sessions
+            {
                 let pairs = pairs.clone();
-                let (app, stop, retry) = (app.clone(), epoch.token(), retry.clone());
-                tasks.spawn(async move {
+                let (app, epoch, retry) = (app.clone(), epoch.clone(), retry.clone());
+                let handle = carriers.tasks.spawn(async move {
+                    let mut stop = epoch.end.token();
                     let when = tokio::time::Instant::now();
-                    if let Err(_e) = data(app, stop.clone(), &retry, pairs).await {
+                    if let Err(_e) = data(app, epoch, &retry, pairs).await {
                         #[cfg(feature = "diagnostics")]
                         eprintln!("carrier ended {_e}");
                     }
                     let _ = stop
-                        .clone()
                         .until(tokio::time::sleep_until(when + Duration::from_millis(250)))
                         .await;
                 });
+                carriers.current.insert(handle.id());
             }
-            match either(tasks.join_next(), rx.recv()).await {
-                Side::First(done) => {
-                    if let Some(Err(e)) = done {
-                        eprintln!("carrier panic {e}")
-                    }
-                    goal = floor.max(tasks.len())
-                }
+            match either(carriers.reap(), rx.recv()).await {
+                Side::First(true) => goal = floor.max(carriers.current.len()),
+                Side::First(false) => (),
                 Side::Second(Some(())) => goal = (goal + 1).min(sessions),
                 Side::Second(None) => break,
             }
         }
     };
-    let work = control::channel(&app, socket, &epoch, peer, mpsc::channel(1).1, demand);
+    let work = control::channel(&app, socket, &epoch.end, peer, mpsc::channel(1).1, demand);
     // Dropping the monitor cancels its pending probes with this epoch.
-    let result = match either(work, either(pool, health::monitor(&app, epoch.token()))).await {
+    let result = match either(work, either(pool, health::monitor(&app, epoch.end.token()))).await {
         Side::First(r) => r,
         _ => Ok(()),
     };
+    epoch.retire();
+    carriers.current.clear();
     if connected.elapsed() >= Duration::from_secs(30) {
         *delay = 100;
     }
     *app.metrics.health.lock().unwrap() = serde_json::Value::Null;
     *app.metrics.agreed.lock().unwrap() = None;
     app.report_peer(None);
-    epoch.request_stop();
-    // Keep at most one retiring generation. Dropping an older JoinSet
-    // cancels all remaining children, including pending handshakes.
-    *previous = tasks;
     result
 }
 
@@ -332,9 +380,9 @@ pub async fn connect(app: Arc<App>) -> Result<()> {
     let mut stop = app.halt.token();
     let mut first = 0;
     let mut delay = 400;
-    let mut previous = JoinSet::new();
+    let mut carriers = Carriers::default();
     while !stop.requested() {
-        if generation(app.clone(), &mut first, &mut delay, &mut previous)
+        if generation(app.clone(), &mut first, &mut delay, &mut carriers)
             .await
             .is_err()
             && !stop.requested()
@@ -342,12 +390,12 @@ pub async fn connect(app: Arc<App>) -> Result<()> {
         {
             eprintln!(r#"{{"event":"control_retry"}}"#);
         }
-        let _ = stop
-            .until(sleep(Duration::from_millis(jitter(delay))))
+        let _ = carriers
+            .during(stop.until(sleep(Duration::from_millis(jitter(delay)))))
             .await;
         delay = (delay * 2).clamp(400, 10000);
     }
-    finish(&mut previous).await;
+    finish(&mut carriers.tasks).await;
     Ok(())
 }
 

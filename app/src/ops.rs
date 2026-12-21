@@ -18,6 +18,8 @@ pub struct Metrics {
     pub data_fallbacks: AtomicU64,
     pub fd_errors: AtomicU64,
     pub fd_pauses: AtomicU64,
+    pub carrier_slots_peak: AtomicUsize,
+    pub pressure_retirements: AtomicU64,
     pub backend_failures: AtomicU64,
     pub backend_timeouts: AtomicU64,
     pub backend_refused: AtomicU64,
@@ -55,7 +57,7 @@ impl Metrics {
             .lock()
             .unwrap()
             .iter()
-            .filter_map(Weak::upgrade)
+            .filter_map(|v| Some((v.session.upgrade()?, v.generation.upgrade()?)))
             .collect();
         #[cfg(all(feature = "profile-alloc", not(target_env = "musl")))]
         let allocations = Some(COUNTS.stats().allocations);
@@ -64,10 +66,16 @@ impl Metrics {
         let mut buffered = 0u64;
         let mut streams = 0;
         let mut carriers = 0;
-        for session in sessions {
+        let mut retiring = 0;
+        let mut generations = std::collections::HashSet::new();
+        for (session, generation) in sessions {
             let status = session.status();
             if status.error.is_none() {
                 carriers += 1;
+                if generation.deadline.get().is_some() {
+                    retiring += 1;
+                    generations.insert(Arc::as_ptr(&generation));
+                }
                 streams += status.active;
                 buffered += u64::from(status.buffered);
             }
@@ -109,6 +117,12 @@ impl Metrics {
           "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),
           "switches":self.switches.load(Relaxed),"health":*self.health.lock().unwrap()});
         let resources = json!({
+          "current_carriers":carriers-retiring,"retiring_carriers":retiring,
+          "retiring_generations":generations.len(),"carrier_limit":carrier_limit(app.cfg.sessions),
+          "carrier_slots_used":carrier_limit(app.cfg.sessions)-app.carriers.available_permits(),
+          "carrier_slots_peak":self.carrier_slots_peak.load(Relaxed),
+          "pressure_retirements":self.pressure_retirements.load(Relaxed),
+          "runtime_tasks":tokio::runtime::Handle::current().metrics().num_alive_tasks(),
           "fd_paused":*app.pressure.borrow(),"fd_pauses":self.fd_pauses.load(Relaxed),
           "buffered_bytes":buffered,"sampled_peak_bytes":self.buffered_peak.load(Relaxed),
           "receive_per_carrier":app.cfg.receive,"stream_window":app.cfg.stream,

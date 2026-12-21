@@ -71,7 +71,44 @@ async fn finish(tasks: &mut JoinSet<()>) {
 }
 const DRAIN_LIMIT: Duration = Duration::from_secs(60);
 
-// Bound overlap between an old control generation and its replacement.
+// A deadline is assigned once, at control loss. Reconnecting cannot
+// extend it. Every data owner observes the same cancellation and deadline.
+struct Generation {
+    end: Supervisor,
+    deadline: std::sync::OnceLock<tokio::time::Instant>,
+}
+
+impl Generation {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            end: owner(),
+            deadline: Default::default(),
+        })
+    }
+
+    fn retire(&self) {
+        self.deadline
+            .get_or_init(|| tokio::time::Instant::now() + DRAIN_LIMIT);
+        self.end.request_stop();
+    }
+
+    async fn drain(&self, app: &App, session: &Session, idle: impl Future<Output = ()>) {
+        if let Some(&due) = self.deadline.get() {
+            let _ = app
+                .halt
+                .token()
+                .until(tokio::time::timeout_at(due, either(idle, session.closed())))
+                .await;
+        }
+    }
+}
+
+struct Tracked {
+    session: Weak<Session>,
+    generation: Weak<Generation>,
+}
+
+// Bound overlap across all control generations.
 fn carrier_limit(sessions: usize) -> usize {
     sessions + sessions.min(8)
 }
@@ -91,14 +128,64 @@ struct App {
     backends: relay::Backends,
     #[cfg(feature = "diagnostics")]
     trace: bool,
-    sessions: Mutex<Vec<Weak<Session>>>,
+    sessions: Mutex<Vec<Tracked>>,
 }
 impl App {
     fn report_peer(&self, peer: Option<std::net::SocketAddr>) {
         self.metrics.peer(peer, self);
     }
 
-    fn start(&self, up: ws::Upgraded, role: Role) -> Result<Arc<Session>> {
+    fn record_slots(&self) {
+        let used = carrier_limit(self.cfg.sessions) - self.carriers.available_permits();
+        self.metrics
+            .carrier_slots_peak
+            .fetch_max(used, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    // Only sacrifice an active link if every slot belongs to a retiring
+    // session. Serialize selection with registration. A closing session or
+    // in-flight handshake must release its slot before another eviction.
+    fn make_room(&self) {
+        let all = self.sessions.lock().unwrap();
+        let limit = carrier_limit(self.cfg.sessions);
+        if self.carriers.available_permits() != 0 {
+            return;
+        }
+        let mut candidates = Vec::new();
+        for entry in all.iter() {
+            let Some(session) = entry.session.upgrade() else {
+                continue;
+            };
+            let status = session.status();
+            if status.error.is_some() {
+                continue;
+            }
+            let Some(generation) = entry.generation.upgrade() else {
+                return;
+            };
+            let Some(&due) = generation.deadline.get() else {
+                return;
+            };
+            candidates.push((status.active, due, session));
+        }
+        if candidates.len() == limit
+            && let Some((_, _, victim)) = candidates
+                .into_iter()
+                .min_by_key(|(active, due, _)| (*active, *due))
+        {
+            victim.close();
+            self.metrics
+                .pressure_retirements
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn start(
+        &self,
+        up: ws::Upgraded,
+        role: Role,
+        generation: &Arc<Generation>,
+    ) -> Result<Arc<Session>> {
         let mut cfg = MuxConfig::new(up.info.version, true);
         cfg.max_streams = self.cfg.max.max(self.cfg.per);
         if up.info.data_heartbeat_4s {
@@ -110,8 +197,11 @@ impl App {
         cfg.policy = wssmux_smux::Policy::Short;
         let s = Arc::new(Session::start(up, role, cfg)?);
         let mut all = self.sessions.lock().unwrap();
-        all.retain(|v| v.strong_count() > 0);
-        all.push(Arc::downgrade(&s));
+        all.retain(|v| v.session.strong_count() > 0);
+        all.push(Tracked {
+            session: Arc::downgrade(&s),
+            generation: Arc::downgrade(generation),
+        });
         Ok(s)
     }
 }
