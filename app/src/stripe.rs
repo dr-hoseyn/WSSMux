@@ -17,7 +17,7 @@ impl History {
     pub fn expects_bulk(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let recent = self.recent.load(Relaxed);
-        if recent & 1 == 0 || recent.count_ones() < 2 {
+        if recent != 7 {
             return false;
         }
         let ticket = self.trials.fetch_add(1, Relaxed) % 8;
@@ -25,16 +25,16 @@ impl History {
         let paired = u64::from(self.paired_rate.load(Relaxed));
         // Keep a single-lane control sample, and occasionally retry a pair
         // after an unfavorable comparison to follow changing routes.
-        ticket != 7 && (paired == 0 || paired * 10 >= single * 11 || ticket == 0)
+        ticket == 0 || (ticket < 4 && single > 0 && paired * 4 >= single * 5)
     }
 
     pub fn record(&self, bytes: u64, elapsed: Duration, paired: bool) {
         use std::sync::atomic::Ordering::Relaxed;
-        let bulk = bytes >= 1024 * 1024 && elapsed >= Duration::from_millis(200);
+        let bulk = bytes >= 2 * 1024 * 1024 && elapsed >= Duration::from_millis(300);
         let _ = self
             .recent
             .try_update(Relaxed, Relaxed, |v| Some((v << 1 | u8::from(bulk)) & 7));
-        if bytes >= 1024 * 1024 && !elapsed.is_zero() {
+        if bytes >= 2 * 1024 * 1024 && !elapsed.is_zero() {
             let rate = (u128::from(bytes) * 1000 / elapsed.as_millis().max(1))
                 .min(u128::from(u32::MAX)) as u32;
             let sample = if paired {
@@ -189,6 +189,20 @@ impl<'a> Cursor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn require_streak_and_rate_gain_before_frequent_pairing() {
+        let history = History::default();
+        for _ in 0..3 {
+            assert!(!history.expects_bulk());
+            history.record(2 << 20, Duration::from_secs(1), false);
+        }
+        assert_eq!((0..8).filter(|_| history.expects_bulk()).count(), 1);
+        history.record(2 << 20, Duration::from_millis(500), true);
+        assert_eq!((0..8).filter(|_| history.expects_bulk()).count(), 4);
+        history.record(1 << 20, Duration::from_secs(2), false);
+        assert!(!history.expects_bulk());
+    }
 
     #[test]
     fn slow_pairs_get_only_probe_traffic() {

@@ -106,7 +106,7 @@ async def adaptive(pool):
             await writer.drain()
             if bulk:
                 await a.sleep(.35)
-                writer.write(b"b" * (1 << 20))
+                writer.write(b"b" * (2 << 20))
                 await writer.drain()
         finally:
             writer.close()
@@ -120,18 +120,18 @@ async def adaptive(pool):
                 status = lab.ROOT / "server.json"
                 await lab.wait_for(lambda: status.exists() and
                                    json.loads(status.read_text())["carriers"] == pool)
-                for command in (b"s", b"B", b"B", b"s", b"s"):
+                for command in (b"s", b"B", b"B", b"B", b"B", b"s", b"s"):
                     reader, writer = await a.open_connection(lab.HOST, lab.USER)
                     try:
                         writer.write(command)
                         writer.write_eof()
-                        expected = b"a" + (b"b" * (1 << 20) if command == b"B" else b"")
+                        expected = b"a" + (b"b" * (2 << 20) if command == b"B" else b"")
                         assert await a.wait_for(reader.read(), 10) == expected
                     finally:
                         writer.close()
                         await writer.wait_closed()
                 await a.sleep(1.3)
-                # After two sustained responses the next request can pair.
+                # After three sustained responses the next request can pair.
                 # A short response clears eligibility. Keep one spare idle.
                 assert json.loads(status.read_text())["striped"] == int(pool >= 3)
             finally:

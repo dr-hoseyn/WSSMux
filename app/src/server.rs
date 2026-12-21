@@ -12,6 +12,7 @@ struct Epoch {
     capacity: Arc<Semaphore>,
 }
 struct Carrier {
+    downloads: AtomicUsize,
     stripe: bool,
     session: Arc<Session>,
     epoch: Arc<Epoch>,
@@ -139,7 +140,9 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
             (
                 link.session.deprioritized(),
                 link.session.queue_delay_band(),
-                assigned,
+                // Prefer a quiet connection even when its assignment count
+                // is slightly higher. Cap the penalty for long-lived streams.
+                assigned + 4 * link.downloads.load(Relaxed).min(1),
             )
         })
     };
@@ -248,7 +251,9 @@ impl Pool {
                 best = Some(key);
             }
         }
-        if adaptive && (idle < 2 || self.paired.load(Relaxed) >= (live / 4).max(1)) {
+        if adaptive
+            && (idle < live.div_ceil(2).max(2) || self.paired.load(Relaxed) >= (live / 4).max(1))
+        {
             return None;
         }
         let mut assignment = self.assign(&mut state.entries[best?.2]);
@@ -537,6 +542,7 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
                 .map(|n| n as usize);
             let can_expand = ready.info.data_heartbeat_4s && floor.is_some();
             let carrier = Arc::new(Carrier {
+                downloads: AtomicUsize::new(0),
                 stripe: ready.info.stripe,
                 session: app.start(ready, Role::Client, &epoch.generation)?,
                 epoch: epoch.clone(),
@@ -684,7 +690,11 @@ async fn forward(
     }
     let mut stop = app.halt.token();
     let extra = side.as_ref().map(|(_, lane)| lane);
-    let work = relay::bridge(endpoint, &stream, stop.clone(), app, None, extra);
+    let lanes = [
+        Some(&assignment.link.downloads),
+        side.as_ref().map(|(other, _)| &other.link.downloads),
+    ];
+    let work = relay::bridge(endpoint, &stream, stop.clone(), app, None, extra, lanes);
     if let Some((other, _)) = &side {
         // A read on one carrier cannot detect loss of the idle partner.
         let lost = either(
@@ -889,6 +899,7 @@ mod tests {
         let mut cfg = MuxConfig::new(Version::V2, false);
         cfg.keepalive = timed.then_some((Duration::from_millis(40), Duration::from_secs(10)));
         let link = Arc::new(Carrier {
+            downloads: AtomicUsize::new(0),
             stripe: false,
             session: Arc::new(Session::start(up, Role::Client, cfg).unwrap()),
             epoch: epoch.clone(),
@@ -947,6 +958,16 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 assert_eq!(busy_link.session.backlog_band(), 0);
+                let mark = relay::BulkDownload::mark([Some(&busy_link.downloads), None]);
+                let sixth = pool.acquire(4, 8).await.unwrap();
+                assert!(Arc::ptr_eq(&sixth.link, &quiet_link));
+                // The ordinary cap still wins over the bulk penalty.
+                assert!(Arc::ptr_eq(
+                    &pool.acquire(4, 8).await.unwrap().link,
+                    &busy_link
+                ));
+                drop((sixth, mark));
+                assert_eq!(busy_link.downloads.load(Relaxed), 0);
                 assert!(Arc::ptr_eq(
                     &pool.acquire(4, 8).await.unwrap().link,
                     &busy_link

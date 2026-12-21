@@ -1,6 +1,6 @@
 use super::*;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use tokio::time::Instant;
 
 pub(super) async fn exact(stream: &Stream, mut buf: &mut [u8]) -> Result<()> {
@@ -98,11 +98,19 @@ pub async fn backend(
         .inspect_err(|_| {
             app.metrics.backend_failures.fetch_add(1, Relaxed);
         })?;
-    bridge(Endpoint::new(tcp, true), stream, stop, app, second, None)
-        .await
-        .inspect_err(|_| {
-            app.metrics.relay_failures.fetch_add(1, Relaxed);
-        })
+    bridge(
+        Endpoint::new(tcp, true),
+        stream,
+        stop,
+        app,
+        second,
+        None,
+        [None; 2],
+    )
+    .await
+    .inspect_err(|_| {
+        app.metrics.relay_failures.fetch_add(1, Relaxed);
+    })
 }
 
 // Limit starts as well as concurrent connects. Fast local handshakes
@@ -521,6 +529,27 @@ impl Drop for Endpoint {
     }
 }
 
+// Keep a bounded placement penalty through gaps between TCP bursts.
+// Dropping the download future releases both lanes even on cancellation.
+pub(super) struct BulkDownload<'a>([Option<&'a AtomicUsize>; 2]);
+
+impl<'a> BulkDownload<'a> {
+    pub(super) fn mark(lanes: [Option<&'a AtomicUsize>; 2]) -> Self {
+        for lane in lanes.into_iter().flatten() {
+            lane.fetch_add(1, Relaxed);
+        }
+        Self(lanes)
+    }
+}
+
+impl Drop for BulkDownload<'_> {
+    fn drop(&mut self) {
+        for lane in self.0.into_iter().flatten() {
+            lane.fetch_sub(1, Relaxed);
+        }
+    }
+}
+
 /// Poll both directions independently. EOF seals only that half.
 /// Drop on error cancels the opposite future and the owner resets this stream.
 pub(super) async fn bridge(
@@ -530,6 +559,7 @@ pub(super) async fn bridge(
     app: &App,
     extra_tx: Option<&Stream>,
     extra_rx: Option<&Stream>,
+    download_lanes: [Option<&AtomicUsize>; 2],
 ) -> Result<()> {
     let half = app.cfg.half;
     use tokio::io::AsyncWriteExt;
@@ -577,6 +607,7 @@ pub(super) async fn bridge(
     });
     let mut down = pin!(async {
         let mut download_bytes = 0u64;
+        let mut _bulk_guard = None;
         let mut first_byte = None;
         let mut rx = stripe::Cursor::new(stream, extra_rx);
         let mut bulk = false;
@@ -605,9 +636,16 @@ pub(super) async fn bridge(
             };
             bulk = n >= relay_limit(NORMAL, app.cfg.frame);
             rx.advance(n);
-            if endpoint.history.is_some() {
-                first_byte.get_or_insert_with(Instant::now);
+            if download_lanes[0].is_some() {
+                const THRESHOLD: u64 = 256 * 1024;
+                let previous = download_bytes;
                 download_bytes = download_bytes.saturating_add(n as u64);
+                if previous == 0 && endpoint.history.is_some() {
+                    first_byte = Some(Instant::now());
+                }
+                if previous < THRESHOLD && download_bytes >= THRESHOLD {
+                    _bulk_guard = Some(BulkDownload::mark(download_lanes));
+                }
             }
             let mut off = 0;
             while off < n {

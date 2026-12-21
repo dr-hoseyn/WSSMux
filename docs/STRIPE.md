@@ -44,21 +44,22 @@ rollback. A current server can apply this policy to an older stripe-capable
 client.
 
 The server cannot see the response size before sending the target. Each mapped
-listener keeps the last three clean download outcomes. Two sustained downloads
-(at least 1 MiB and 200 ms from first data to EOF), including the most recent,
+listener keeps the last three clean download outcomes. Three consecutive sustained downloads
+(at least 2 MiB and 300 ms from first data to EOF)
 qualify a subsequent request for a trial. A short response can therefore pair
 after a bulk streak. Large first responses use one lane. Histories use constant
 space per listener, are local to the process, and reset on restart. The server
 smooths single and paired delivery rates for completed downloads of at least
-1 MiB. If paired rate falls below 110% of single rate, only one of eight
-eligible decisions can try a pair. One of eight stays single even with good
-samples. Different payload sizes, application pacing and destination read
+2 MiB. With unknown rates or less than 25% observed improvement, only one
+of eight eligible decisions may try a pair. With sufficient improvement up
+to four of eight may pair, keeping fresh single-lane samples. Different payload sizes, application pacing and destination read
 speed can bias this comparison. For future validation, compare single and
 paired samples within response-size bands on the same backend, controlling
 backend pacing and client read rate before changing the online policy.
 
 Pair setup requires zero ordinary waiters, a healthy primary without measured
-queue delay, an idle eligible companion and one other idle, healthy carrier.
+queue delay and at least half the live generation idle and healthy (minimum
+two idle carriers including the companion).
 The per-pool pair cap is one per four live carriers (rounded down, minimum
 one). When negotiated user capacity is available the check reserves one
 user slot after allocating the second lane. The assignment guard releases
@@ -70,7 +71,10 @@ not per-data-socket RTT. No new RTT probe is sent.
 ### Scheduling and ordering
 
 Ordinary admission ranks health first, estimated drain delay second and active
-assignments third. Outbound encoded bytes awaiting writer completion and unread
+assignments third. After 256 KiB of a download, each participating carrier
+gets a placement penalty equivalent to four assignments until download EOF
+or cancellation. The penalty applies once per carrier, even with multiple
+bulk streams. It does not consume admission slots. Outbound encoded bytes awaiting writer completion and unread
 inbound payload are counted separately. On the existing heartbeat, each session
 samples completed TX and delivered RX bytes divided by elapsed time and smooths
 each rate with the previous sample. A pending writer with no completions across
