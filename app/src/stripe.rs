@@ -33,7 +33,7 @@ impl History {
         let bulk = bytes >= 1024 * 1024 && elapsed >= Duration::from_millis(200);
         let _ = self
             .recent
-            .fetch_update(Relaxed, Relaxed, |v| Some((v << 1 | u8::from(bulk)) & 7));
+            .try_update(Relaxed, Relaxed, |v| Some((v << 1 | u8::from(bulk)) & 7));
         if bytes >= 1024 * 1024 && !elapsed.is_zero() {
             let rate = (u128::from(bytes) * 1000 / elapsed.as_millis().max(1))
                 .min(u128::from(u32::MAX)) as u32;
@@ -42,7 +42,7 @@ impl History {
             } else {
                 &self.single_rate
             };
-            let _ = sample.fetch_update(Relaxed, Relaxed, |v| {
+            let _ = sample.try_update(Relaxed, Relaxed, |v| {
                 Some(if v == 0 { rate } else { v.midpoint(rate) })
             });
         }

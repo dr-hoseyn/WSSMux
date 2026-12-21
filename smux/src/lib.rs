@@ -560,6 +560,9 @@ impl Session {
     /// prior because observed application throughput is demand-limited.
     pub fn queue_delay_band(&self) -> u64 {
         let q = self.core.backlog.load(Ordering::Relaxed);
+        if q == 0 {
+            return 0;
+        }
         let rates = self.core.rates.load(Ordering::Relaxed);
         let delay = |bytes: u32, rate: u32| {
             (u64::from(bytes) / 65536 * 65536 * 32) / u64::from(rate.max(1 << 20))

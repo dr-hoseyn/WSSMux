@@ -67,18 +67,25 @@ async def trial(binary, pool):
             ctx = switches(pair)
             start = time.monotonic()
             async def bulk_worker():
-                for _ in range(4):
+                completed = 0
+                while time.monotonic() - start < 6:
                     await request(True)
+                    completed += 1
+                return completed
             async def short_worker():
-                return [await request(False) for _ in range(24)]
-            _, _, *groups = await asyncio.gather(bulk_worker(), bulk_worker(),
-                                                  *(short_worker() for _ in range(16)))
+                times = []
+                while time.monotonic() - start < 6:
+                    times.append(await request(False))
+                return times
+            bulk_a, bulk_b, *groups = await asyncio.gather(bulk_worker(), bulk_worker(),
+                                                           *(short_worker() for _ in range(16)))
             elapsed = time.monotonic() - start
             after, rss, fds, threads = resources()
             times = sorted(t for group in groups for t in group)
+            delivered = ((bulk_a + bulk_b) * 16 * 1048576 + len(times))
             return dict(short_p99_ms=times[int(len(times)*.99)],
-                        mbps=8 * (128 * 1048576 + len(times)) / elapsed / 1e6,
-                        cpu_s=after-cpu, rss_mib=rss/1048576, fds=fds,
+                        mbps=8 * delivered / elapsed / 1e6,
+                        cpu_s_per_gib=(after-cpu) * (1 << 30) / delivered, rss_mib=rss/1048576, fds=fds,
                         threads=threads, switches=switches(pair)-ctx)
         finally:
             await lab.stop(client)
