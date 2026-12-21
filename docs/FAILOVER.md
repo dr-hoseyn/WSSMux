@@ -15,7 +15,7 @@ health = true
 
 Allow at least two sessions on the server. Its existing `load_aware = true` option can distribute new streams using observed carrier load. A smaller `per` limits how many streams can share one TCP connection at the cost of reduced total admission capacity. A single carrier can still stall all its streams during loss.
 
-The first warm dial starts on the control address. Subsequent dials rotate across addresses, skipping failed probes after the first complete round. With health disabled all addresses participate. If none respond, the preferred address starts the next attempt. A failed dial round still advances the retry route. Ordered fallback can use any configured address. Established carriers stay in place, so equal traffic shares are not guaranteed. A failed resume round preserves a rejected ticket even if another address times out. Any successful replacement wins.
+The first warm dial starts on the control address. Until the first health round completes, dials rotate evenly. After that, smooth weighted round robin favors reachable routes with lower scores. Scores are floored at 1 ms, weights are inversely proportional to score and the ratio is capped at 8 to 1. Failed probes exclude a route from initial selection. With health disabled all addresses participate. If none respond, the preferred address starts the next attempt. A failed dial round still advances the retry route. Ordered fallback can use any configured address. Established carriers stay in place, so equal traffic shares are not guaranteed. A failed resume round preserves a rejected ticket even if another address times out. Any successful replacement wins.
 
 All state and open TCP sockets remain local to the owning process. After a restart clients reconnect and applications must open fresh streams. Use application-level checkpoints for long transfers that must survive restart. No data is automatically replayed to a fresh backend.
 
@@ -56,7 +56,7 @@ Base score = mean RTT + 2 times jitter + 20 times loss percentage. Active data c
 |Client key|Default|Range|
 |---|---:|---:|
 |interval between completed rounds|5|1 to 3600|
-|probe_timeout per upgrade, also bounded by dial|3|1 to 60|
+|probe_timeout per background check, independent of dial|3|1 to 60|
 |improvement in percent|15|1 to 99|
 |streak of qualifying wins|3|1 to 100|
 

@@ -190,6 +190,10 @@ impl Metrics {
             );
             snapshot.insert("drain_seconds".into(), app.cfg.drain.as_secs().into());
             if app.cfg.role == "server" {
+                snapshot.insert(
+                    "queue_per_map".into(),
+                    app.cfg.queue_per_map.min(app.budget.users).into(),
+                );
                 let slots = agreed.map_or(app.cfg.sessions, |a| a.sessions);
                 let users = agreed.map_or(app.budget.users, |a| a.users);
                 snapshot.insert(

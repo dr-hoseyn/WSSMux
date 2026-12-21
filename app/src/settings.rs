@@ -49,6 +49,7 @@ pub struct File {
     dial: Option<u64>,
     drain_seconds: Option<u64>,
     queue_limit: Option<usize>,
+    queue_per_map: Option<usize>,
     route_timeout: Option<u64>,
     half: Option<u64>,
     proxy: Option<bool>,
@@ -218,6 +219,7 @@ pub struct Config {
     pub floor: usize,
     pub drain: Duration,
     pub queue_limit: usize,
+    pub queue_per_map: usize,
     pub route_timeout: Duration,
     pub half: Duration,
     pub proxy: bool,
@@ -415,10 +417,16 @@ impl Config {
         if drain > 86400 {
             return Err("drain_seconds must be 0..86400".into());
         }
-        if !server && (f.queue_limit.is_some() || f.route_timeout.is_some()) {
-            return Err("queue_limit and route_timeout require server role".into());
+        if !server
+            && (f.queue_limit.is_some() || f.queue_per_map.is_some() || f.route_timeout.is_some())
+        {
+            return Err("queue_limit, queue_per_map and route_timeout require server role".into());
         }
         let queue_limit = f.queue_limit.unwrap_or(512);
+        let queue_per_map = f.queue_per_map.unwrap_or(queue_limit);
+        if !(1..=queue_limit).contains(&queue_per_map) {
+            return Err("queue_per_map must be positive and at most queue_limit".into());
+        }
         let route_timeout = f.route_timeout.unwrap_or(12);
         if !(1..=65536).contains(&queue_limit) || !(1..=300).contains(&route_timeout) {
             return Err("queue_limit must be 1..65536 and route_timeout 1..300".into());
@@ -464,6 +472,7 @@ impl Config {
             floor,
             drain: Duration::from_secs(drain),
             queue_limit,
+            queue_per_map,
             route_timeout: Duration::from_secs(route_timeout),
             half: Duration::from_secs(half),
             proxy: f.proxy.unwrap_or(false),

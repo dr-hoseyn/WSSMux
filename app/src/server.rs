@@ -325,10 +325,22 @@ impl Pool {
         }
     }
 
+    #[cfg(test)]
     async fn acquire(
         &self,
         per: usize,
         queue_limit: usize,
+    ) -> std::result::Result<Assignment<'_>, Refusal> {
+        self.acquire_for(per, queue_limit, &AtomicUsize::new(0), queue_limit)
+            .await
+    }
+
+    async fn acquire_for(
+        &self,
+        per: usize,
+        queue_limit: usize,
+        local: &AtomicUsize,
+        local_limit: usize,
     ) -> std::result::Result<Assignment<'_>, Refusal> {
         let mut waiting = None;
         let mut spare_deadline = None;
@@ -444,8 +456,12 @@ impl Pool {
                         };
                         return Err(Refusal::Queue(reason));
                     }
+                    if local.load(Relaxed) >= local_limit {
+                        return Err(Refusal::Queue("mapping_queue_full"));
+                    }
                     self.waiting.fetch_add(1, Relaxed);
-                    waiting = Some(Waiting(&self.waiting));
+                    local.fetch_add(1, Relaxed);
+                    waiting = Some((Waiting(&self.waiting), Waiting(local)));
                 }
                 if let Some(epoch) = current {
                     demand.request(Instant::now(), self.waiting.load(Relaxed), per, epoch);
@@ -625,10 +641,16 @@ async fn forward(
     pool: &Pool,
     mut endpoint: relay::Endpoint,
     target: &str,
+    local: &AtomicUsize,
 ) -> Result<()> {
     let deadline = Instant::now() + app.cfg.route_timeout;
     let (assignment, stream, side, duplex) = loop {
-        let acquire = pool.acquire(app.cfg.per, app.budget.users.min(app.cfg.queue_limit));
+        let acquire = pool.acquire_for(
+            app.cfg.per,
+            app.budget.users.min(app.cfg.queue_limit),
+            local,
+            app.cfg.queue_per_map,
+        );
         let assignment = match tokio::time::timeout_at(deadline, acquire).await {
             Ok(Ok(a)) => a,
             Ok(Err(Refusal::Capacity)) => {
@@ -761,6 +783,7 @@ async fn forward(
 }
 async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Option<Arc<str>>) {
     let mut tasks = JoinSet::new();
+    let local_waiters = Arc::new(AtomicUsize::new(0));
     let mut histories = stripe::Histories::default();
     let mut uploads = stripe::Histories::default();
     let pending = Arc::new(Semaphore::new(app.budget.pending));
@@ -843,6 +866,7 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
             continue;
         };
         let (cfg, pool) = (app.clone(), pool.clone());
+        let local = local_waiters.clone();
         tasks.spawn(async move {
             let _lease = permit;
             let target_is_user = matches!(&connection, Connection::User(..));
@@ -850,7 +874,7 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
                 Connection::User(endpoint, addr) => cfg
                     .halt
                     .token()
-                    .until(forward(&cfg, &pool, endpoint, &addr))
+                    .until(forward(&cfg, &pool, endpoint, &addr, &local))
                     .await
                     .unwrap_or(Ok(())),
                 Connection::Carrier(tcp) => {
@@ -920,6 +944,40 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separate_mapping_queues_release_cancelled_waiters() {
+        runtime(RuntimeConfig::new(1, 4).unwrap())
+            .unwrap()
+            .block_on(async {
+                let pool = Pool::default();
+                let a = AtomicUsize::new(0);
+                let b = AtomicUsize::new(0);
+                {
+                    let mut first = pin!(pool.acquire_for(1, 2, &a, 1));
+                    assert!(
+                        timeout(Duration::from_millis(10), &mut first)
+                            .await
+                            .is_err()
+                    );
+                    assert!(matches!(
+                        pool.acquire_for(1, 2, &a, 1).await,
+                        Err(Refusal::Queue("mapping_queue_full"))
+                    ));
+                    let mut other = pin!(pool.acquire_for(1, 2, &b, 1));
+                    assert!(
+                        timeout(Duration::from_millis(10), &mut other)
+                            .await
+                            .is_err()
+                    );
+                    assert_eq!(pool.waiting.load(Relaxed), 2);
+                }
+                assert_eq!(
+                    pool.waiting.load(Relaxed) + a.load(Relaxed) + b.load(Relaxed),
+                    0
+                );
+            });
+    }
 
     #[test]
     fn growth_is_bounded_and_precedes_saturation() {
