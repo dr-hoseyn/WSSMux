@@ -4,6 +4,9 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use tokio::{sync::Notify, time::Instant};
 
 struct Epoch {
+    agreed: Option<ws::Capacity>,
+    assigned: AtomicUsize,
+    growth_target: Option<usize>,
     end: Supervisor,
     ask: mpsc::Sender<()>,
     capacity: Arc<Semaphore>,
@@ -25,7 +28,7 @@ struct Entry {
 }
 
 // Requests are per control generation. One new carrier can serve many
-// waiters. Expire unanswered requests before the 3s forwarding deadline.
+// waiters. Expire unanswered requests before the route deadline.
 #[derive(Default)]
 struct Demand(VecDeque<Instant>);
 
@@ -70,10 +73,23 @@ struct Assignment<'a> {
 }
 impl Drop for Assignment<'_> {
     fn drop(&mut self) {
+        self.link.epoch.assigned.fetch_sub(1, Relaxed);
         self.link.assigned.fetch_sub(1, Relaxed);
         self.pool.changed.notify_waiters()
     }
 }
+#[derive(Debug)]
+enum Refusal {
+    Capacity,
+    Queue(&'static str),
+}
+
+// Start another carrier ahead of hard saturation. Bound speculative demand
+// even when handshakes are slow or the peer has a lower ceiling.
+fn spare_count(users: usize, carriers: usize, target: usize) -> usize {
+    users.div_ceil(target).saturating_sub(carriers).min(4)
+}
+
 impl Pool {
     fn owns(&self, epoch: &Arc<Epoch>) -> bool {
         self.state
@@ -84,10 +100,21 @@ impl Pool {
             .is_some_and(|v| Arc::ptr_eq(v, epoch))
     }
     fn companion(&self, first: &Carrier) -> Option<Assignment<'_>> {
-        if !first.stripe || first.assigned.load(Relaxed) != 1 {
+        if !first.stripe {
             return None;
         }
         let mut state = self.state.lock().unwrap();
+        // Each lane consumes a client permit. Serialize this check with acquire
+        // and fall back to one lane when only the primary fits.
+        let epoch = state.current.as_ref()?;
+        if !Arc::ptr_eq(epoch, &first.epoch)
+            || first.assigned.load(Relaxed) != 1
+            || epoch
+                .agreed
+                .is_some_and(|c| epoch.assigned.load(Relaxed) >= c.users)
+        {
+            return None;
+        }
         let other = state.entries.iter_mut().find(|e| {
             e.link.stripe
                 && Arc::ptr_eq(&e.link.epoch, &first.epoch)
@@ -143,6 +170,7 @@ impl Pool {
 
     fn assign(&self, entry: &mut Entry) -> Assignment<'_> {
         entry.idle_since = None;
+        entry.link.epoch.assigned.fetch_add(1, Relaxed);
         entry.link.assigned.fetch_add(1, Relaxed);
         Assignment {
             pool: self,
@@ -150,7 +178,11 @@ impl Pool {
         }
     }
 
-    async fn acquire(&self, per: usize) -> Assignment<'_> {
+    async fn acquire(
+        &self,
+        per: usize,
+        queue_limit: usize,
+    ) -> std::result::Result<Assignment<'_>, Refusal> {
         let mut waiting = None;
         let mut spare_deadline = None;
         loop {
@@ -165,7 +197,23 @@ impl Pool {
                     warm_retry,
                 } = &mut *state;
                 if let Some(epoch) = current {
+                    let active = epoch.assigned.load(Relaxed);
+                    if epoch.agreed.is_some_and(|c| active >= c.users) {
+                        return Err(Refusal::Capacity);
+                    }
                     let can_spread = entries.len() < 8;
+                    if let Some(target) = epoch.growth_target
+                        && epoch.capacity.available_permits() > 0
+                    {
+                        let ready = entries
+                            .iter()
+                            .filter(|e| Arc::ptr_eq(&e.link.epoch, epoch) && e.can_expand)
+                            .count();
+                        let extra = spare_count(active + 1, ready, target);
+                        if ready > 0 && extra > 0 {
+                            demand.request(Instant::now(), extra, 1, epoch);
+                        }
+                    }
                     // Match a burst to at most four independent TCP queues.
                     // Only scan small pools and never count an older epoch.
                     let slow = |e: &Entry| e.slow_setup && Arc::ptr_eq(&e.link.epoch, epoch);
@@ -202,7 +250,7 @@ impl Pool {
                             if let Some(deadline) = spare_deadline.filter(|d| *d > now) {
                                 retry = retry.min(deadline - now);
                             } else {
-                                return self.assign(entry);
+                                return Ok(self.assign(entry));
                             }
                         } else {
                             // A lost TCP segment holds up every stream on the
@@ -226,15 +274,25 @@ impl Pool {
                                     demand.request(now, burst, 1, epoch);
                                 }
                             }
-                            return self.assign(entry);
+                            return Ok(self.assign(entry));
                         }
-                    } else {
-                        waiting.get_or_insert_with(|| {
-                            self.waiting.fetch_add(1, Relaxed);
-                            Waiting(&self.waiting)
-                        });
-                        demand.request(Instant::now(), self.waiting.load(Relaxed), per, epoch);
                     }
+                }
+                // The pool lock serializes queue admission across all mapped listeners.
+                if waiting.is_none() {
+                    if self.waiting.load(Relaxed) >= queue_limit {
+                        let reason = if current.is_some() {
+                            "data_queue_full"
+                        } else {
+                            "control_queue_full"
+                        };
+                        return Err(Refusal::Queue(reason));
+                    }
+                    self.waiting.fetch_add(1, Relaxed);
+                    waiting = Some(Waiting(&self.waiting));
+                }
+                if let Some(epoch) = current {
+                    demand.request(Instant::now(), self.waiting.load(Relaxed), per, epoch);
                 }
             }
             let _ = timeout(retry, wake).await;
@@ -262,12 +320,17 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
         Route::Probe => Ok(()),
         Route::Control => {
             let heartbeat_3s = pending.info().heartbeat_3s;
+            let agreed = pending.info().capacity;
+            let sessions = agreed.map_or(app.cfg.sessions, |c| c.sessions);
             let socket = pending.admit(true, &mut ctx).await?.framed()?;
-            let (ask, rx) = mpsc::channel(app.cfg.sessions.min(32));
+            let (ask, rx) = mpsc::channel(sessions.min(32));
             let epoch = Arc::new(Epoch {
                 end: owner(),
                 ask,
-                capacity: Arc::new(Semaphore::new(app.cfg.sessions)),
+                capacity: Arc::new(Semaphore::new(sessions)),
+                agreed,
+                growth_target: app.cfg.growth_target,
+                assigned: AtomicUsize::new(0),
             });
             let previous = {
                 let mut state = pool.state.lock().unwrap();
@@ -276,6 +339,7 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
                 // Serialize reports with replacement so a retiring control
                 // cannot clear its successor's live peer.
                 let old = state.current.replace(epoch.clone());
+                *app.metrics.agreed.lock().unwrap() = agreed;
                 app.report_peer(peer);
                 old
             };
@@ -300,6 +364,7 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
                 .is_some_and(|v| Arc::ptr_eq(v, &epoch))
             {
                 state.current = None;
+                *app.metrics.agreed.lock().unwrap() = None;
                 app.report_peer(None);
             }
             pool.changed.notify_waiters();
@@ -368,41 +433,72 @@ async fn forward(
     mut endpoint: relay::Endpoint,
     target: &str,
 ) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let (assignment, stream, side) = tokio::time::timeout_at(deadline, async {
-        loop {
-            let a = pool.acquire(app.cfg.per).await;
-            let compact = a.link.session.supports_hints();
-            let opened = if compact {
-                a.link.session.open_for_write()
-            } else {
-                a.link.session.open().await
-            };
-            if let Ok(st) = opened {
-                if !pool.owns(&a.link.epoch) {
-                    continue;
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let (assignment, stream, side) = loop {
+        let acquire = pool.acquire(app.cfg.per, app.budget.users.min(128));
+        let assignment = match tokio::time::timeout_at(deadline, acquire).await {
+            Ok(Ok(a)) => a,
+            Ok(Err(Refusal::Capacity)) => {
+                app.metrics.rejected_users.fetch_add(1, Relaxed);
+                return Err("negotiated capacity reached".into());
+            }
+            Ok(Err(Refusal::Queue(reason))) => {
+                app.metrics.queue_full.fetch_add(1, Relaxed);
+                if app.cfg.log {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({"event":"user_rejected","reason":reason})
+                    );
                 }
-                let side = pool.companion(&a.link).and_then(|other| {
-                    let lane = other.link.session.open_for_write().ok()?;
-                    Some((other, lane))
-                });
+                return Err(reason.into());
+            }
+            Err(_) => {
+                if pool.state.lock().unwrap().current.is_some() {
+                    app.metrics.data_timeout.fetch_add(1, Relaxed);
+                } else {
+                    app.metrics.control_timeout.fetch_add(1, Relaxed);
+                }
+                return Err("route wait expired".into());
+            }
+        };
+        let compact = assignment.link.session.supports_hints();
+        let opened = if compact {
+            assignment.link.session.open_for_write()
+        } else {
+            match tokio::time::timeout_at(deadline, assignment.link.session.open()).await {
+                Ok(result) => result,
+                Err(elapsed) => {
+                    app.metrics.data_timeout.fetch_add(1, Relaxed);
+                    return Err(elapsed.into());
+                }
+            }
+        };
+        if let Ok(st) = opened
+            && pool.owns(&assignment.link.epoch)
+        {
+            // Once the prelude starts, never replay a target or user bytes.
+            let side = pool.companion(&assignment.link).and_then(|other| {
+                let lane = other.link.session.open_for_write().ok()?;
+                Some((other, lane))
+            });
+            let early = tokio::time::timeout(Duration::from_secs(3), async {
                 if let Some((_, lane)) = &side {
                     stripe::prefix(&st, lane).await?;
                     app.metrics.striped.fetch_add(1, Relaxed);
                 }
-                // Never replay an uncertain target or user bytes.
-                let early =
-                    relay::prelude(&st, &mut endpoint.tcp, target, app.cfg.proxy, compact).await?;
-                if early != 0 {
-                    app.metrics.sent.fetch_add(early as u64, Relaxed);
-                }
-                return Result::Ok((a, st, side));
-            }
-            drop(a);
-            sleep(Duration::from_millis(5)).await
+                relay::prelude(&st, &mut endpoint.tcp, target, app.cfg.proxy, compact).await
+            })
+            .await??;
+            app.metrics.sent.fetch_add(early as u64, Relaxed);
+            break (assignment, st, side);
         }
-    })
-    .await??;
+        drop(assignment);
+        if Instant::now() >= deadline {
+            app.metrics.data_timeout.fetch_add(1, Relaxed);
+            return Err("data session unavailable".into());
+        }
+        sleep(Duration::from_millis(5)).await;
+    };
     #[cfg(feature = "diagnostics")]
     if app.trace {
         let id = app
@@ -544,6 +640,16 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn growth_is_bounded_and_precedes_saturation() {
+        for target in [32, 128] {
+            assert_eq!(spare_count(8 * target, 8, target), 0);
+            assert_eq!(spare_count(8 * target + 1, 8, target), 1);
+            assert_eq!(spare_count(32 * target, 8, target), 4);
+            assert_eq!(spare_count(32 * target, 32, target), 0);
+        }
+    }
+
     // Leave the remote socket open without starting its smux driver.
     async fn quiet_link(epoch: &Arc<Epoch>, timed: bool) -> (Entry, ws::Upgraded) {
         let listener = Listener::bind("127.0.0.1:0".parse().unwrap())
@@ -603,6 +709,9 @@ mod tests {
             .unwrap()
             .block_on(async {
                 let epoch = Arc::new(Epoch {
+                    agreed: None,
+                    growth_target: None,
+                    assigned: AtomicUsize::new(0),
                     ask: mpsc::channel(1).0,
                     end: owner(),
                     capacity: Arc::new(Semaphore::new(2)),
@@ -621,14 +730,17 @@ mod tests {
                     while !slow_link.session.deprioritized() {
                         sleep(Duration::from_millis(5)).await;
                     }
-                    let a = pool.acquire(2).await;
-                    let b = pool.acquire(2).await;
+                    let a = pool.acquire(2, 128).await.unwrap();
+                    let b = pool.acquire(2, 128).await.unwrap();
                     assert!(Arc::ptr_eq(&a.link, &other_link));
                     assert!(Arc::ptr_eq(&b.link, &other_link));
-                    let c = pool.acquire(2).await;
+                    let c = pool.acquire(2, 128).await.unwrap();
                     assert!(Arc::ptr_eq(&c.link, &slow_link));
                     drop(a);
-                    assert!(Arc::ptr_eq(&pool.acquire(2).await.link, &other_link));
+                    assert!(Arc::ptr_eq(
+                        &pool.acquire(2, 128).await.unwrap().link,
+                        &other_link
+                    ));
                 })
                 .await
                 .unwrap();
@@ -643,6 +755,9 @@ mod tests {
             .block_on(async {
                 let (ask, mut requests) = mpsc::channel(4);
                 let epoch = Arc::new(Epoch {
+                    agreed: None,
+                    growth_target: None,
+                    assigned: AtomicUsize::new(0),
                     ask,
                     end: owner(),
                     capacity: Arc::new(Semaphore::new(3)),
@@ -658,24 +773,24 @@ mod tests {
                     state.entries.push(link);
                 }
                 timeout(Duration::from_secs(1), async {
-                    let _a = pool.acquire(8).await;
+                    let _a = pool.acquire(8, 128).await.unwrap();
                     assert!(requests.try_recv().is_err());
                     let full = epoch.capacity.acquire_many(3).await.unwrap();
-                    let _b = pool.acquire(8).await;
+                    let _b = pool.acquire(8, 128).await.unwrap();
                     assert!(requests.try_recv().is_err());
                     drop(full);
-                    let _c = pool.acquire(8).await;
+                    let _c = pool.acquire(8, 128).await.unwrap();
                     assert!(requests.try_recv().is_ok());
-                    let _fourth = pool.acquire(8).await;
-                    let _fifth = pool.acquire(8).await;
+                    let _fourth = pool.acquire(8, 128).await.unwrap();
+                    let _fifth = pool.acquire(8, 128).await.unwrap();
                     assert_eq!(requests.try_recv().is_ok(), slow_setup);
                     assert_eq!(requests.try_recv().is_ok(), slow_setup);
-                    let _sixth = pool.acquire(8).await;
+                    let _sixth = pool.acquire(8, 128).await.unwrap();
                     assert!(requests.try_recv().is_err());
                     // Even when the demand queue expires, don't keep
                     // asking a client already at its own session cap.
                     pool.state.lock().unwrap().demand.0.clear();
-                    let _d = pool.acquire(8).await;
+                    let _d = pool.acquire(8, 128).await.unwrap();
                     assert!(requests.try_recv().is_err());
                     assert_eq!(pool.waiting.load(Relaxed), 0);
                 })
@@ -702,6 +817,9 @@ mod tests {
             .block_on(async {
                 let (ask, mut requests) = mpsc::channel(4);
                 let epoch = Arc::new(Epoch {
+                    agreed: None,
+                    growth_target: None,
+                    assigned: AtomicUsize::new(0),
                     ask,
                     end: owner(),
                     capacity: Arc::new(Semaphore::new(1)),
@@ -723,12 +841,15 @@ mod tests {
                     }
                     // No capacity: use the fallback without asking.
                     let permit = epoch.capacity.acquire().await.unwrap();
-                    assert!(Arc::ptr_eq(&pool.acquire(2).await.link, &slow_link));
+                    assert!(Arc::ptr_eq(
+                        &pool.acquire(2, 128).await.unwrap().link,
+                        &slow_link
+                    ));
                     assert!(requests.try_recv().is_err());
                     drop(permit);
 
-                    let mut first = std::pin::pin!(pool.acquire(2));
-                    let mut second = std::pin::pin!(pool.acquire(2));
+                    let mut first = std::pin::pin!(pool.acquire(2, 128));
+                    let mut second = std::pin::pin!(pool.acquire(2, 128));
                     assert!(
                         timeout(Duration::from_millis(10), &mut first)
                             .await
@@ -744,14 +865,14 @@ mod tests {
                     assert_eq!(slow_link.assigned.load(Relaxed), 0);
                     pool.state.lock().unwrap().entries.push(fresh);
                     pool.changed.notify_waiters();
-                    let a = first.await;
-                    let b = second.await;
+                    let a = first.await.unwrap();
+                    let b = second.await.unwrap();
                     assert!(Arc::ptr_eq(&a.link, &fresh_link));
                     assert!(Arc::ptr_eq(&b.link, &fresh_link));
 
                     // Both slots are taken and the next spare never arrives.
                     pool.state.lock().unwrap().demand.0.clear();
-                    let c = pool.acquire(2).await;
+                    let c = pool.acquire(2, 128).await.unwrap();
                     assert!(requests.try_recv().is_ok());
                     assert!(Arc::ptr_eq(&c.link, &slow_link));
                 })
@@ -766,6 +887,9 @@ mod tests {
     fn demand_accounts_for_multiple_users_and_retries_dropped_requests() {
         let (ask, mut rx) = mpsc::channel(2);
         let epoch = Epoch {
+            agreed: None,
+            growth_target: None,
+            assigned: AtomicUsize::new(0),
             ask,
             end: owner(),
             capacity: Arc::new(Semaphore::new(4)),
@@ -797,6 +921,9 @@ mod tests {
             .block_on(async {
                 let (ask, mut requests) = mpsc::channel(4);
                 let epoch = Arc::new(Epoch {
+                    agreed: None,
+                    growth_target: None,
+                    assigned: AtomicUsize::new(0),
                     ask,
                     end: owner(),
                     capacity: Arc::new(Semaphore::new(2)),
@@ -814,13 +941,13 @@ mod tests {
                 }
                 let mut held = Vec::new();
                 for _ in 0..2 {
-                    held.push(pool.acquire(8).await);
+                    held.push(pool.acquire(8, 128).await.unwrap());
                 }
                 assert!(requests.try_recv().is_err());
-                held.push(pool.acquire(8).await);
+                held.push(pool.acquire(8, 128).await.unwrap());
                 assert!(requests.try_recv().is_ok());
                 assert!(requests.try_recv().is_err());
-                held.push(pool.acquire(8).await);
+                held.push(pool.acquire(8, 128).await.unwrap());
                 assert!(links.iter().all(|l| l.assigned.load(Relaxed) == 2));
                 assert!(requests.try_recv().is_err());
                 drop(held);

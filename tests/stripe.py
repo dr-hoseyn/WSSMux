@@ -40,6 +40,26 @@ async def exercise(server_offer, client_offer, pool):
         await lab.stop(server)
 
 
+async def last_permit():
+    os.environ["WSSMUX_STRIPE"] = "1"
+    server = lab.start("server", version="2", sessions=2)
+    try:
+        await a.sleep(.2)
+        client = lab.start("client", version="2", sessions=2, pool=2, limit=1)
+        try:
+            status = lab.ROOT / "server.json"
+            await lab.wait_for(lambda: status.exists() and
+                               json.loads(status.read_text())["carriers"] == 2)
+            assert json.loads(status.read_text())["agreed_limit"] == 1
+            await a.wait_for(lab.transfer(131073), 10)
+            await a.sleep(1.2)
+            assert json.loads(status.read_text())["striped"] == 0
+        finally:
+            await lab.stop(client)
+    finally:
+        await lab.stop(server)
+
+
 async def cut_carrier():
     os.environ["WSSMUX_STRIPE"] = "1"
     route = lab.Route()
@@ -81,6 +101,7 @@ async def main():
         for case in [(True, True, 2), (True, False, 2), (False, True, 2), (True, True, 1)]:
             await exercise(*case)
             print("ok", case)
+        await last_permit()
         await cut_carrier()
 
 

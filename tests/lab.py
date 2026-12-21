@@ -54,14 +54,14 @@ async def echo(r, w):
 
 
 def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, workers=2, interval=1,
-          version="auto", sessions=16, pool=1):
+          version="auto", sessions=16, pool=1, limit=16384):
     cfg = ROOT / (role + ".toml")
     status = ROOT / (role + ".json")
     status.unlink(missing_ok=True)
     env = dict(W7_HUB=hub, W7_TOKEN=TOKEN, W7_NAME="test.local", W7_LIMIT="16384",
                W7_PER="1024", W7_SESSIONS="16", W7_DIAL="3")
     env["W7_WORKERS"]=str(workers)
-    opts = dict(role=role, version=version, workers=workers, hub=hub, token_file=str(KEY), limit=16384,
+    opts = dict(role=role, version=version, workers=workers, hub=hub, token_file=str(KEY), limit=limit,
                 per=1024, sessions=sessions, dial=3, status_file=str(status))
     if os.getenv("WSSMUX_STRIPE") == "1":
         opts["stripe"] = True

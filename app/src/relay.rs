@@ -286,10 +286,10 @@ const SMALL: usize = 2048;
 const NORMAL: usize = 32768;
 const BULK: usize = 131072;
 
-// A 32 KiB configured frame is aligned down to 32752 for TLS.
-// Avoid a fifth PSH and an extra TLS write for the last 64 bytes.
+// Keep a normal 32 KiB read together. smux can group its 16-byte tail with
+// the first PSH in one writer turn. Only trim large reads to four full frames.
 fn relay_limit(capacity: usize, frame: u16) -> usize {
-    if usize::from(frame) == NORMAL - 16 && capacity >= NORMAL {
+    if usize::from(frame) == NORMAL - 16 && capacity == BULK {
         capacity / NORMAL * usize::from(frame)
     } else {
         capacity
@@ -362,7 +362,7 @@ mod grant_tests {
     fn aligned_relay_fits_four_pushes_and_websocket_header() {
         let frame = MuxConfig::frame_size(32768, true).unwrap();
         assert_eq!(relay_limit(SMALL, frame), SMALL);
-        assert_eq!(relay_limit(NORMAL, frame), usize::from(frame));
+        assert_eq!(relay_limit(NORMAL, frame), NORMAL);
         let n = relay_limit(BULK, frame);
         assert_eq!(n, 4 * usize::from(frame));
         assert!(n + 4 * 8 + 14 <= BULK);
@@ -458,6 +458,7 @@ pub(super) async fn bridge(
                 other => other?,
             };
             if n == 0 {
+                drop(b);
                 stream.close_write().await?;
                 if let Some(side) = extra_tx {
                     side.close_write().await?;

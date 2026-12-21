@@ -224,6 +224,7 @@ async fn one(tcp: Tcp, is_server: bool, case: String) {
     let opts = Options {
         version: Some(Version::V2),
         floor: Some(4),
+        capacity: None,
         idle: secure,
         admission: secure,
         heartbeat_3s: false,

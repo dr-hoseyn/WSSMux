@@ -22,6 +22,11 @@ pub fn runtime(cfg: RuntimeConfig) -> io::Result<Runtime> {
     } else {
         let mut builder = Builder::new_multi_thread();
         builder.worker_threads(cfg.workers());
+        // Check for new socket readiness between shorter runs of already
+        // runnable relay tasks when multiple carriers are busy.
+        if cfg.workers() >= 4 {
+            builder.event_interval(16);
+        }
         builder
     };
     builder
