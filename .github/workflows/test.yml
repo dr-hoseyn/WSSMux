@@ -37,3 +37,12 @@ jobs:
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - run: cargo build --locked -p wssmux --features profile-alloc
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/generations.py --heap-churn
+  measurement:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+      - run: sh fixtures/generate.sh
+      - run: cargo build --release --locked -p wssmux
+      - run: python3 -B -u tests/compare_owners.py
