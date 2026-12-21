@@ -123,7 +123,7 @@ pub(super) fn managed<F: Future<Output = ()> + Send + 'static>(
         inbound,
         outbound,
         recovering: c.recovering.clone(),
-        evicted: c.evicted.clone(),
+        terminal_close: c.terminal_close.clone(),
     });
     jobs.spawn(drive(c.clone(), async move {
         let mut job = std::pin::pin!(job);
@@ -827,7 +827,7 @@ mod tests {
             deprioritized: AtomicBool::new(false),
             peer_stalled: AtomicBool::new(false),
             recovering: Arc::default(),
-            evicted: Arc::default(),
+            terminal_close: Arc::default(),
             hints: false,
             stream_reset: reset,
             cfg,

@@ -398,6 +398,7 @@ impl Hub {
 }
 #[derive(Default)]
 struct Drain {
+    closes_first: bool,
     requested: AtomicBool,
     sent: Notify,
     received: Notify,
@@ -412,7 +413,7 @@ struct Core {
     deprioritized: AtomicBool,
     peer_stalled: AtomicBool,
     recovering: Arc<AtomicBool>,
-    evicted: Arc<AtomicBool>,
+    terminal_close: Arc<AtomicBool>,
     hints: bool,
     stream_reset: bool,
     cfg: Config,
@@ -489,7 +490,7 @@ pub struct Outbound {
 pub struct Port {
     pub stop: wssmux_transport::Stop,
     pub recovering: Arc<AtomicBool>,
-    pub evicted: Arc<AtomicBool>,
+    pub terminal_close: Arc<AtomicBool>,
     pub inbound: tokio::io::DuplexStream,
     pub outbound: tokio::sync::mpsc::Receiver<Outbound>,
 }
@@ -582,7 +583,10 @@ impl Session {
             stats: Counters::default(),
         };
         let core = Arc::new(Core {
-            drain: managed.then(Drain::default),
+            drain: managed.then(|| Drain {
+                closes_first: role == Role::Server,
+                ..Default::default()
+            }),
             track_load,
             backlog: AtomicU64::new(0),
             rates: AtomicU64::new(0),
@@ -590,7 +594,7 @@ impl Session {
             deprioritized: AtomicBool::new(false),
             peer_stalled: AtomicBool::new(false),
             recovering: Arc::default(),
-            evicted: Arc::default(),
+            terminal_close: Arc::default(),
             hints,
             stream_reset,
             cfg,
@@ -727,12 +731,20 @@ impl Session {
             self.core.writer.notify_one();
             drain.sent.notified().await;
             drain.received.notified().await;
+            // The physical dialer closes first. If the listener closed
+            // immediately after sending DONE the dialer could mistake
+            // that EOF for path loss and open a redundant connection.
+            if drain.closes_first {
+                self.core.terminal_close.store(true, Ordering::Release);
+            } else {
+                self.closed().await;
+            }
         }
     }
     /// Administrative eviction is terminal even if the other side has
-    /// not yet consumed queued bytes. Normal drains must not send this.
+    /// not yet consumed queued bytes. Normal drains wait for both DONE markers.
     pub fn evict(&self) {
-        self.core.evicted.store(true, Ordering::Release);
+        self.core.terminal_close.store(true, Ordering::Release);
         self.close();
     }
     pub fn close(&self) {

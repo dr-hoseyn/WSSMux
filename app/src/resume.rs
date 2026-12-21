@@ -210,8 +210,13 @@ impl State {
                 match stop.until(drive).await {
                     Err(_) => {
                         // Normal drain can finish before the peer consumes the
-                        // final FIN from its mux pipe. Never reset that peer.
-                        if !self.port.evicted.load(std::sync::atomic::Ordering::Acquire) {
+                        // final FIN from its mux pipe. Only close explicitly after
+                        // mutual drain confirmation or administrative eviction.
+                        if !self
+                            .port
+                            .terminal_close
+                            .load(std::sync::atomic::Ordering::Acquire)
+                        {
                             return Ok(());
                         }
                         // A busy writer refuses a second frame after a partial write.
