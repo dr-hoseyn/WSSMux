@@ -4,7 +4,12 @@ use std::collections::VecDeque;
 use std::sync::atomic::Ordering::Relaxed;
 
 #[derive(Default)]
-struct History(VecDeque<Option<f64>>);
+struct History {
+    rtts: VecDeque<Option<f64>>,
+    transfer: Option<f64>,
+}
+
+const PAYLOAD_ROUNDS: u32 = 12;
 
 #[derive(Clone, Copy, serde::Serialize)]
 struct Sample {
@@ -13,6 +18,7 @@ struct Sample {
     rx_bytes_per_sec: u64,
     queue_ms: u64,
     probe_transfer_ms: Option<f64>,
+    probe_transfer_fresh: bool,
     rtt_ms: f64,
     jitter_ms: f64,
     loss_pct: f64,
@@ -28,30 +34,42 @@ impl Sample {
 }
 
 impl History {
-    fn record(&mut self, ms: Option<f64>) -> Sample {
-        if self.0.len() == 5 {
-            self.0.pop_front();
+    fn probe(&mut self, result: Option<(f64, Option<f64>)>, payload: bool) -> Sample {
+        // Keep scores comparable between payload rounds. Never reuse a
+        // measurement across a failure or a change in peer capabilities.
+        if payload || result.is_none() {
+            self.transfer = result.and_then(|(_, transfer)| transfer);
         }
-        self.0.push_back(ms);
-        let count = self.0.iter().flatten().count();
+        let mut sample = self.record(result.map(|(ms, _)| ms));
+        sample.probe_transfer_fresh = payload && self.transfer.is_some();
+        sample
+    }
+
+    fn record(&mut self, ms: Option<f64>) -> Sample {
+        if self.rtts.len() == 5 {
+            self.rtts.pop_front();
+        }
+        self.rtts.push_back(ms);
+        let count = self.rtts.iter().flatten().count();
         let n = count.max(1) as f64;
-        let rtt_ms = self.0.iter().flatten().sum::<f64>() / n;
+        let rtt_ms = self.rtts.iter().flatten().sum::<f64>() / n;
         let jitter_ms = (self
-            .0
+            .rtts
             .iter()
             .flatten()
             .map(|x| (x - rtt_ms).powi(2))
             .sum::<f64>()
             / n)
             .sqrt();
-        let success_pct = 100. * count as f64 / self.0.len() as f64;
+        let success_pct = 100. * count as f64 / self.rtts.len() as f64;
         let loss_pct = 100. - success_pct;
         Sample {
             reachable: ms.is_some(),
             tx_bytes_per_sec: 0,
             rx_bytes_per_sec: 0,
             queue_ms: 0,
-            probe_transfer_ms: None,
+            probe_transfer_ms: self.transfer,
+            probe_transfer_fresh: false,
             rtt_ms,
             jitter_ms,
             loss_pct,
@@ -259,15 +277,11 @@ pub async fn monitor(app: &Arc<App>, stop: Stop) {
             choice = Choice::default();
             continue;
         }
-        round = (round + 1) % cfg.probe_every;
+        round = (round + 1) % PAYLOAD_ROUNDS;
         let mut scores: Vec<_> = history
             .iter_mut()
             .zip(times)
-            .map(|(h, t)| {
-                let mut sample = h.record(t.map(|(ms, _)| ms));
-                sample.probe_transfer_ms = t.and_then(|(_, transfer)| transfer);
-                sample
-            })
+            .map(|(h, t)| h.probe(t, payload))
             .collect();
         observe(app, &mut scores);
         let current = app.metrics.preferred.load(Relaxed);
@@ -305,6 +319,20 @@ mod tests {
         s.add_rates(u32::MAX, 10);
         s.add_rates(1, 25);
         assert_eq!((s.tx_bytes_per_sec, s.rx_bytes_per_sec), (1u64 << 32, 35));
+    }
+    #[test]
+    fn transfer_survives_light_probes_but_clears_on_failure_or_legacy_peer() {
+        let mut h = History::default();
+        let full = Some((10., Some(20.)));
+        let light = Some((10., None));
+        assert!(h.probe(full, true).probe_transfer_fresh);
+        let cached = h.probe(light, false);
+        assert_eq!(cached.probe_transfer_ms, Some(20.));
+        assert!(!cached.probe_transfer_fresh);
+        assert_eq!(h.probe(None, false).probe_transfer_ms, None);
+        assert_eq!(h.probe(light, false).probe_transfer_ms, None);
+        h.probe(full, true);
+        assert_eq!(h.probe(light, true).probe_transfer_ms, None);
     }
     #[test]
     fn history_loss_jitter_and_recovery() {

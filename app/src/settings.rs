@@ -28,7 +28,6 @@ pub struct File {
     stripe: Option<bool>,
     stripe_upload: Option<bool>,
     probe_payload: Option<bool>,
-    probe_every: Option<u32>,
     stripe_adaptive: Option<bool>,
     stripe_first: Option<bool>,
     load_aware: Option<bool>,
@@ -196,7 +195,6 @@ pub struct Config {
     pub hubs: Vec<SocketAddr>,
     pub primary_first: bool,
     pub opts: ws::Options,
-    pub probe_every: u32,
     pub stripe_adaptive: bool,
     pub stripe_first: bool,
     pub load_aware: bool,
@@ -242,11 +240,7 @@ impl Config {
             return Err("one IP per backup required".into());
         }
         let hubs = addresses(hub, &f.backups.join(","))?;
-        let probe_every = f.probe_every.unwrap_or(1);
-        if probe_every == 0 || (server && f.probe_every.is_some()) {
-            return Err("probe_every requires a positive client interval in rounds".into());
-        }
-        let health = f.health.unwrap_or(false);
+        let health = f.health.unwrap_or(!server);
         if server
             && (!f.backups.is_empty()
                 || health
@@ -389,7 +383,7 @@ impl Config {
         }
         let opts = ws::Options {
             stripe_upload: f.stripe_upload.unwrap_or(false),
-            probe_payload: f.probe_payload.unwrap_or(false),
+            probe_payload: f.probe_payload.unwrap_or(true),
             version,
             floor: Some(floor as u32),
             idle: true,
@@ -427,7 +421,6 @@ impl Config {
             hubs,
             primary_first: f.primary_first.unwrap_or(false),
             opts,
-            probe_every,
             stripe_adaptive,
             stripe_first,
             load_aware: f.load_aware.unwrap_or(false),

@@ -66,13 +66,13 @@ Unknown keys fail validation. Times are seconds. Server map entries use listener
 |drain_seconds|1–86400, default 60. Set on both peers. The earlier expiry ends the stream.|
 |stripe_upload|Off by default. Enable on both peers with stripe and v2 for bidirectional pairing.|
 |stripe_first|Off by default. On an adaptive v2 server, try pairing the first transfer per source IP and mapping when capacity allows.|
-|probe_payload, probe_every|Off by default. Client probe_every sets the payload cadence in rounds (default 1, try 12 on metered links). Both peers can opt into a 16 KiB response per health probe. See [probe costs](docs/FAILOVER.md).|
+|probe_payload|Enabled on both peers by default. Health monitoring samples 16 KiB on the first round and every 12 rounds thereafter. See [probe costs](docs/FAILOVER.md).|
 |lossy_wan|Experimental, off by default. Enable on both upgraded peers. See [WAN tradeoffs](docs/WAN.md).|
 |dial, half|10 s total dial budget, 300 s inactivity after either half closes. Explicit half=0 disables expiry|
 |backend_parallel, backend_rate|Client defaults to 64 concurrent backend setups and 2,048 TCP attempts/s including address retries and dual-stack fallback with an initial burst of 32. Set backend_rate=0 to disable pacing|
 |receive_total|512 MiB nominal payload credit per process in bytes, divided over sessions plus up to eight retiring carriers|
 |primary_first|Client only. False by default. True starts each control reconnect at the configured hub.|
-|backups, health|Empty list and false. See [policy](docs/FAILOVER.md).|
+|backups, health|Empty backup list. Client health monitoring is enabled by default. See [policy](docs/FAILOVER.md).|
 |log, status_file|Lifecycle events on by default. Optional private JSON file refreshed each second. Use a separate path per process.|
 
 The backend dial budget includes queueing and pacing. All mappings share these client limits. Size them for the backend accept queues and expected arrival rate. Requests that cannot start within the dial budget fail without replay. Status reports backend_failures, backend_timeouts, backend_refused, dns_failures and relay_failures. Attempt counters can include failed alternatives even when another address succeeds.
