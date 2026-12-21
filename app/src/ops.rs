@@ -16,6 +16,15 @@ pub struct Metrics {
     pub routes: Mutex<std::collections::BTreeMap<SocketAddr, Attempts>>,
     pub data_fallbacks: AtomicU64,
     pub fd_errors: AtomicU64,
+    pub fd_pauses: AtomicU64,
+    pub backend_failures: AtomicU64,
+    pub backend_timeouts: AtomicU64,
+    pub backend_refused: AtomicU64,
+    pub dns_failures: AtomicU64,
+    pub relay_failures: AtomicU64,
+    pub half_open: AtomicUsize,
+    pub half_expired: AtomicU64,
+    buffered_peak: AtomicU64,
     pub queue_full: AtomicU64,
     pub control_timeout: AtomicU64,
     pub data_timeout: AtomicU64,
@@ -50,6 +59,7 @@ impl Metrics {
         let allocations = Some(COUNTS.stats().allocations);
         #[cfg(not(all(feature = "profile-alloc", not(target_env = "musl"))))]
         let allocations: Option<usize> = None;
+        let mut buffered = 0u64;
         let mut streams = 0;
         let mut carriers = 0;
         for session in sessions {
@@ -57,8 +67,10 @@ impl Metrics {
             if status.error.is_none() {
                 carriers += 1;
                 streams += status.active;
+                buffered += u64::from(status.buffered);
             }
         }
+        self.buffered_peak.fetch_max(buffered, Relaxed);
         let proc = fs::read_to_string("/proc/self/stat").unwrap_or_default();
         let fields: Vec<_> = proc
             .rsplit_once(')')
@@ -77,11 +89,11 @@ impl Metrics {
                     .parse::<u64>()
                     .ok()
             });
-        json!({"wssmux":true,"state":state,"pid":std::process::id(),"role":app.cfg.role,
+        let mut status = json!({"wssmux":true,"state":state,"pid":std::process::id(),"role":app.cfg.role,
           "unix":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
           "peer":*self.peer.lock().unwrap(),"preferred":app.cfg.hubs[self.preferred.load(Relaxed)],
           "policy":*app.cfg.policy.borrow(),"allocations":allocations,"cpu_ticks":cpu,"rss_kib":rss,"carriers":carriers,"streams":streams,
-          "fd_soft_limit":app.budget.soft,"fd_open":descriptors::open_count(),
+          "fd_soft_limit":app.budget.soft,"fd_current_limit":descriptors::current_limit(),"fd_open":descriptors::open_count(),
           "queue_full":self.queue_full.load(Relaxed),"control_timeout":self.control_timeout.load(Relaxed),
           "data_timeout":self.data_timeout.load(Relaxed),"capacity_rejected":self.rejected_users.load(Relaxed),
           "configured_limit":app.cfg.max,"effective_limit":app.budget.users,
@@ -89,7 +101,22 @@ impl Metrics {
           "connections":app.budget.users-app.users.available_permits(),"sent":self.sent.load(Relaxed),
           "received":self.received.load(Relaxed),"reconnects":self.established.load(Relaxed).saturating_sub(1),
           "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),
-          "switches":self.switches.load(Relaxed),"health":*self.health.lock().unwrap()})
+          "switches":self.switches.load(Relaxed),"health":*self.health.lock().unwrap()});
+        let resources = json!({
+          "fd_paused":*app.pressure.borrow(),"fd_pauses":self.fd_pauses.load(Relaxed),
+          "buffered_bytes":buffered,"sampled_peak_bytes":self.buffered_peak.load(Relaxed),
+          "receive_per_carrier":app.cfg.receive,"stream_window":app.cfg.stream,
+          "backend_failures":self.backend_failures.load(Relaxed),
+          "backend_timeouts":self.backend_timeouts.load(Relaxed),
+          "backend_refused":self.backend_refused.load(Relaxed),
+          "dns_failures":self.dns_failures.load(Relaxed),
+          "relay_failures":self.relay_failures.load(Relaxed),
+          "half_closed":self.half_open.load(Relaxed),"half_expired":self.half_expired.load(Relaxed)
+        });
+        if let (Value::Object(snapshot), Value::Object(extra)) = (&mut status, resources) {
+            snapshot.extend(extra);
+        }
+        status
     }
 }
 // The lock belongs to a stable sidecar inode. The JSON file itself is

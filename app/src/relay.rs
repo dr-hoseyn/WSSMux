@@ -88,23 +88,40 @@ pub async fn backend(app: &App, stream: &Stream, stop: Stop) -> Result<()> {
     }
     let budget =
         Deadline::after(Duration::from_secs(app.cfg.dial)).ok_or("invalid dial deadline")?;
+    let tcp = connect_target(app, &target, &stop, budget)
+        .await
+        .inspect_err(|_| {
+            app.metrics.backend_failures.fetch_add(1, Relaxed);
+        })?;
+    bridge(Endpoint::new(tcp, true), stream, stop, app)
+        .await
+        .inspect_err(|_| {
+            app.metrics.relay_failures.fetch_add(1, Relaxed);
+        })
+}
+
+async fn connect_target(app: &App, target: &str, stop: &Stop, budget: Deadline) -> Result<Tcp> {
+    let Ok(permit) = budget.run(app.backend_dials.acquire()).await else {
+        app.metrics.backend_timeouts.fetch_add(1, Relaxed);
+        return Err("backend dial queue expired".into());
+    };
+    let _permit = permit?;
     let mut choices = target
         .split('|')
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .take(32);
     let first = choices.next().ok_or("empty backend list")?;
-    let tcp = if let Some(second) = choices.next() {
+    if let Some(second) = choices.next() {
         let entries: Vec<_> = [first, second].into_iter().chain(choices).collect();
         app.backends
-            .connect(&target, entries.len(), budget, |index, limit| {
-                dial_backend(entries[index], &stop, limit)
+            .connect(target, entries.len(), budget, |index, limit| {
+                dial_backend(entries[index], stop, limit, &app.metrics)
             })
-            .await?
+            .await
     } else {
-        dial_backend(first, &stop, budget).await?
-    };
-    bridge(Endpoint::new(tcp, true), stream, stop, app).await
+        dial_backend(first, stop, budget, &app.metrics).await
+    }
 }
 
 // Share the remaining time, so an early timeout cannot consume the
@@ -154,7 +171,12 @@ impl Backends {
     }
 }
 
-async fn dial_backend(entry: &str, stop: &Stop, budget: Deadline) -> Result<Tcp> {
+async fn dial_backend(
+    entry: &str,
+    stop: &Stop,
+    budget: Deadline,
+    metrics: &ops::Metrics,
+) -> Result<Tcp> {
     // The usual single IP or local port needs neither DNS nor a String.
     let literal = entry
         .parse::<u16>()
@@ -162,16 +184,37 @@ async fn dial_backend(entry: &str, stop: &Stop, budget: Deadline) -> Result<Tcp>
         .or_else(|_| entry.parse::<SocketAddr>());
     if let Ok(dst) = literal {
         let limit = budget.capped(Duration::from_secs(3));
-        return Ok(Tcp::connect(dst, &mut Scope::new(stop.clone(), limit)).await?);
+        return Ok(Tcp::connect(dst, &mut Scope::new(stop.clone(), limit))
+            .await
+            .inspect_err(|e| match e.kind() {
+                std::io::ErrorKind::ConnectionRefused => {
+                    metrics.backend_refused.fetch_add(1, Relaxed);
+                }
+                std::io::ErrorKind::TimedOut => {
+                    metrics.backend_timeouts.fetch_add(1, Relaxed);
+                }
+                _ => {}
+            })?);
     }
     // Keep resolver and dual-stack state off numeric connections.
-    Box::pin(dial_hostname(entry, stop, budget)).await
+    Box::pin(dial_hostname(entry, stop, budget, metrics)).await
 }
 
-async fn dial_hostname(entry: &str, stop: &Stop, budget: Deadline) -> Result<Tcp> {
+async fn dial_hostname(
+    entry: &str,
+    stop: &Stop,
+    budget: Deadline,
+    metrics: &ops::Metrics,
+) -> Result<Tcp> {
     let addrs: Vec<_> = budget
         .run(tokio::net::lookup_host(entry))
-        .await??
+        .await
+        .inspect_err(|_| {
+            metrics.backend_timeouts.fetch_add(1, Relaxed);
+        })?
+        .inspect_err(|_| {
+            metrics.dns_failures.fetch_add(1, Relaxed);
+        })?
         .take(8)
         .collect();
     let ipv4 = addrs.first().ok_or("no backend addresses")?.is_ipv4();
@@ -494,6 +537,14 @@ pub(super) async fn bridge(
                 &mut up
             }
         };
+    struct HalfClosed<'a>(&'a std::sync::atomic::AtomicUsize);
+    impl Drop for HalfClosed<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Relaxed);
+        }
+    }
+    app.metrics.half_open.fetch_add(1, Relaxed);
+    let _half_closed = HalfClosed(&app.metrics.half_open);
     if half.is_zero() {
         return rest.await;
     }
@@ -504,6 +555,7 @@ pub(super) async fn bridge(
             return done;
         }
         if start + Duration::from_millis(last.load(Relaxed)) + half <= Instant::now() {
+            app.metrics.half_expired.fetch_add(1, Relaxed);
             return Err("half-close inactivity".into());
         }
     }

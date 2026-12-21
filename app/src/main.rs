@@ -67,7 +67,18 @@ async fn finish(tasks: &mut JoinSet<()>) {
         tasks.shutdown().await
     }
 }
+const DRAIN_LIMIT: Duration = Duration::from_secs(60);
+
+// Bound overlap between an old control generation and its replacement.
+fn carrier_limit(sessions: usize) -> usize {
+    sessions + sessions.min(8)
+}
+
 struct App {
+    carriers: Semaphore,
+    handshakes: Semaphore,
+    backend_dials: Semaphore,
+    pressure: tokio::sync::watch::Sender<bool>,
     cfg: Config,
     metrics: ops::Metrics,
     halt: Supervisor,
@@ -156,6 +167,10 @@ fn main() -> Result<()> {
         );
     }
     let app = Arc::new(App {
+        carriers: Semaphore::new(carrier_limit(cfg.sessions)),
+        handshakes: Semaphore::new(8),
+        backend_dials: Semaphore::new(cfg.backend_parallel),
+        pressure: tokio::sync::watch::Sender::new(false),
         metrics: ops::Metrics::default(),
         grants: relay::Grants::new(),
         backends: relay::Backends::default(),

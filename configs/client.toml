@@ -19,6 +19,6 @@ workers = 2
 frame = 32768
 receive = 33554432
 stream = 16777216
-half = 0
+half = 300
 status_file = "/run/wssmux-client/status.json"
 log = true

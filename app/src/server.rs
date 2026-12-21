@@ -24,7 +24,7 @@ struct Entry {
 }
 
 // Requests are per control generation. One new carrier can serve many
-// waiters. Expire unanswered requests before the 3s forwarding deadline.
+// waiters. Expire unanswered requests before the forwarding deadline.
 #[derive(Default)]
 struct Demand(VecDeque<Instant>);
 
@@ -309,6 +309,10 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
                 let _ = pending.admit(false, &mut ctx).await;
                 return Err("capacity".into());
             };
+            let Ok(_carrier) = app.carriers.try_acquire() else {
+                let _ = pending.admit(false, &mut ctx).await;
+                return Err("carrier overlap limit".into());
+            };
             let ready = pending.admit(true, &mut ctx).await?;
             let floor = ready
                 .info
@@ -340,7 +344,7 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
             }
             pool.changed.notify_waiters();
             // The physical server opens every stream. A reverse SYN retires this carrier.
-            let _ = app
+            let ended = app
                 .halt
                 .token()
                 .until(epoch.end.token().until(carrier.session.accept()))
@@ -351,6 +355,24 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
                 .entries
                 .retain(|e| !Arc::ptr_eq(&e.link, &carrier));
             pool.changed.notify_waiters();
+            if matches!(ended, Ok(Err(_))) {
+                // Control loss removes admission immediately. Let assigned
+                // relays finish while the data socket is still healthy.
+                let idle = async {
+                    loop {
+                        let changed = pool.changed.notified();
+                        if carrier.assigned.load(Relaxed) == 0 {
+                            break;
+                        }
+                        changed.await;
+                    }
+                };
+                let _ = app
+                    .halt
+                    .token()
+                    .until(timeout(DRAIN_LIMIT, either(idle, carrier.session.closed())))
+                    .await;
+            }
             carrier.session.shutdown().await?;
             Ok(())
         }
@@ -429,21 +451,38 @@ async fn forward(
             println!("ASSIGN {} {id}", addr.port());
         }
     }
-    let mut stop = assignment.link.epoch.end.token();
-    stop.until(relay::bridge(endpoint, &stream, stop.clone(), app))
-        .await??;
+    relay::bridge(endpoint, &stream, app.halt.token(), app).await?;
+    drop(assignment);
     Ok(())
 }
 async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Option<Arc<str>>) {
     let mut tasks = JoinSet::new();
     let pending = Arc::new(Semaphore::new(app.budget.pending));
     let halt = app.halt.token();
+    let mut pressure = app.pressure.subscribe();
     loop {
         let mut ctx = scope(app.halt.token(), 31536000);
+        let accept = async {
+            if target.is_none() {
+                return listener.accept(&mut ctx).await;
+            }
+            loop {
+                // Invalidate a pending accept when headroom disappears.
+                if *pressure.borrow_and_update() {
+                    if app.halt.token().until(pressure.changed()).await.is_err() {
+                        return Err(std::io::ErrorKind::Interrupted.into());
+                    }
+                } else if let Side::Second(socket) =
+                    either(pressure.changed(), listener.accept(&mut ctx)).await
+                {
+                    return socket;
+                }
+            }
+        };
         let socket = if tasks.is_empty() {
-            listener.accept(&mut ctx).await
+            accept.await
         } else {
-            match either(tasks.join_next(), listener.accept(&mut ctx)).await {
+            match either(tasks.join_next(), accept).await {
                 Side::First(done) => {
                     if let Some(Err(e)) = done {
                         eprintln!("task error {e}")
@@ -458,6 +497,7 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
             Err(_) if halt.requested() => break,
             Err(e) => {
                 if cfg!(target_os = "linux") && matches!(e.raw_os_error(), Some(23 | 24)) {
+                    descriptors::set_pressure(&app, true);
                     let errors = app.metrics.fd_errors.fetch_add(1, Relaxed) + 1;
                     if errors.is_power_of_two() {
                         eprintln!(
@@ -524,6 +564,16 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
     }
     let pool = Arc::new(Pool::default());
     let mut tasks = JoinSet::new();
+    if cfg!(target_os = "linux") {
+        let monitored = app.clone();
+        tasks.spawn(async move {
+            let _ = monitored
+                .halt
+                .token()
+                .until(descriptors::monitor(&monitored))
+                .await;
+        });
+    }
     for (socket, target) in sockets {
         tasks.spawn(listen(app.clone(), pool.clone(), socket, target));
     }

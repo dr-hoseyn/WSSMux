@@ -268,7 +268,15 @@ async fn incoming(c: &Core, id: u32) -> Result<()> {
             if h.slots.contains_key(&id) {
                 return Ok(());
             }
-            if h.accept.len() < 1024 {
+            // Refuse only the excess stream. A single pending response bounds
+            // memory and backpressures the reader if the writer is blocked.
+            if h.slots.len() >= c.cfg.max_streams {
+                if h.refusal.is_none() {
+                    h.refusal = Some(id);
+                    c.writer.notify_one();
+                    return Ok(());
+                }
+            } else if h.accept.len() < 1024 {
                 h.register(id, c.cfg, false)?;
                 h.accept.push_back(id);
                 c.incoming.notify_waiters();
@@ -399,6 +407,7 @@ async fn receive(c: Arc<Core>, reader: Reader) -> Result<()> {
 enum Item {
     Data(u32, Vec<u8>),
     Control(u32, Command, [u8; 16]),
+    Refusal([u8; 8]),
     Pong(Vec<u8>),
     Close(Vec<u8>),
 }
@@ -408,6 +417,7 @@ impl Item {
             Self::Data(_, b) | Self::Pong(b) | Self::Close(b) => b,
             Self::Control(_, Command::Update, b) => b,
             Self::Control(_, _, b) => &b[..8],
+            Self::Refusal(b) => b,
         }
     }
     fn control(cfg: Config, id: u32, op: Command, u: Option<Update>) -> Self {
@@ -470,6 +480,16 @@ impl Hub {
             if let Some(b) = self.pong.take() {
                 c.capacity.notify_one();
                 return Some(Item::Pong(b));
+            }
+            if let Some(id) = self.refusal.take() {
+                c.capacity.notify_one();
+                let op = if c.stream_reset {
+                    Command::Push
+                } else {
+                    Command::Fin
+                };
+                let header = Header::new(c.cfg.version, op, StreamId(id), 0).unwrap();
+                return Some(Item::Refusal(header.encode()));
             }
             if std::mem::take(&mut self.nop) {
                 let id = if c.hints && c.deprioritized.load(Ordering::Relaxed) {
@@ -570,7 +590,10 @@ async fn send(c: Arc<Core>, mut writer: Writer) -> Result<()> {
             h.check()?;
             let allow = !give_data || h.ready.is_empty() || h.peer_close.is_some();
             if let Some(first) = h.take(&c, allow) {
-                give_data = matches!(first, Item::Pong(_) | Item::Control(_, Command::Nop, _));
+                give_data = matches!(
+                    first,
+                    Item::Refusal(_) | Item::Pong(_) | Item::Control(_, Command::Nop, _)
+                );
                 let mut size = first.data().len();
                 batch.push(first);
                 if c.cfg.policy == Policy::Short
