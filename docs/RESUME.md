@@ -49,7 +49,7 @@ queued batch, and TLS. These allocations are separate from receive credit.
 A read or write on the physical link has a 13-second deadline. The client
 tries the next configured address first, then rotates through the same
 logical server's routes. Recovery gets up to 30 seconds after detection.
-A failed offset exchange does not reset this deadline. The logical smux
+A failed offset exchange does not reset this deadline. Intentional retirement sends WebSocket close code 4430 when possible so the peer can release its slot immediately. The logical smux
 heartbeat allows 60 seconds, and the existing generation drain deadline,
 half-close rules, application timeouts, shutdown and capacity limits still
 apply. Fresh assignments skip a carrier while it is reconnecting.

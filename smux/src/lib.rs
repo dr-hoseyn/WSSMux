@@ -478,6 +478,7 @@ pub struct Outbound {
     pub sent: Option<tokio::sync::oneshot::Sender<()>>,
 }
 pub struct Port {
+    pub stop: wssmux_transport::Stop,
     pub recovering: Arc<AtomicBool>,
     pub inbound: tokio::io::DuplexStream,
     pub outbound: tokio::sync::mpsc::Receiver<Outbound>,

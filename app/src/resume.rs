@@ -15,6 +15,7 @@ use wssmux_smux::{Outbound, Port};
 const GRACE: Duration = Duration::from_secs(30);
 const CHUNK: usize = 65536;
 const HEADER: usize = 16;
+const RETIRED: u16 = 4430;
 
 #[derive(Default)]
 pub(super) struct Registry(Mutex<HashMap<ws::Ticket, mpsc::Sender<ws::Socket>>>);
@@ -197,11 +198,26 @@ impl State {
                 if deadline.take().is_some() {
                     app.metrics.resumed.fetch_add(1, Relaxed);
                 }
-                let active = self.active(app, reader, writer);
-                if route.is_some() {
-                    let _ = active.await;
-                } else if let Side::First(new) = either(replacements.recv(), active).await {
-                    incoming = new;
+                let mut stop = self.port.stop.clone();
+                let drive = async {
+                    let active = self.active(app, reader, &mut writer);
+                    if route.is_some() {
+                        Side::Second(active.await)
+                    } else {
+                        either(replacements.recv(), active).await
+                    }
+                };
+                match stop.until(drive).await {
+                    Err(_) => {
+                        // A busy writer refuses a second frame after a partial write.
+                        let _ = writer
+                            .close(RETIRED, "retired", &mut scope(app.halt.token(), 1))
+                            .await;
+                        return Ok(());
+                    }
+                    Ok(Side::First(new)) => incoming = new,
+                    Ok(Side::Second(Ok(()))) => return Ok(()),
+                    Ok(Side::Second(Err(_))) => {}
                 }
             }
             self.port.recovering.store(true, Relaxed);
@@ -217,7 +233,12 @@ impl State {
             };
         }
     }
-    async fn active(&mut self, app: &App, reader: ws::Reader, writer: ws::Writer) -> Result<()> {
+    async fn active(
+        &mut self,
+        app: &App,
+        reader: ws::Reader,
+        writer: &mut ws::Writer,
+    ) -> Result<()> {
         let (progress, changed) = watch::channel((self.tx.base, self.rx));
         let (ping, pong) = mpsc::channel(4);
         let read = receive(
@@ -290,6 +311,9 @@ async fn receive(
                     continue;
                 }
                 Kind::Pong => continue,
+                Kind::Close if ws::close_code(&buf[n..n + part.len])? == Some(RETIRED) => {
+                    return Ok(());
+                }
                 Kind::Binary => {}
                 _ => return Err("carrier closed".into()),
             }
@@ -333,7 +357,7 @@ async fn receive(
 
 async fn send(
     app: &App,
-    mut writer: ws::Writer,
+    writer: &mut ws::Writer,
     input: &mut mpsc::Receiver<Outbound>,
     tx: &mut Replay,
     limit: usize,

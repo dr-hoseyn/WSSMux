@@ -119,12 +119,18 @@ pub(super) fn managed<F: Future<Output = ()> + Send + 'static>(
     let mut jobs = drivers(c, Reader::Pipe(reader), Writer::Managed(writer));
     let mut stop = c.stop.token();
     let job = driver(Port {
+        stop: stop.clone(),
         inbound,
         outbound,
         recovering: c.recovering.clone(),
     });
     jobs.spawn(drive(c.clone(), async move {
-        let _ = stop.until(job).await;
+        let mut job = std::pin::pin!(job);
+        if stop.until(&mut job).await.is_err() {
+            // Allow the owner to distinguish intentional retirement from
+            // transport loss, without blocking shutdown on a dead socket.
+            let _ = timeout(Duration::from_millis(150), job).await;
+        }
         Err(Error::Carrier)
     }));
     jobs
