@@ -96,6 +96,8 @@ pub struct Options {
     /// An empty smux PUSH signals abnormal stream termination.
     pub stream_reset: bool,
     pub stripe: bool,
+    pub stripe_upload: bool,
+    pub probe_payload: bool,
     pub allow_raw: bool,
     pub limits: Limits,
 }
@@ -111,6 +113,8 @@ impl Default for Options {
             data_heartbeat_4s: false,
             stream_reset: false,
             stripe: false,
+            stripe_upload: false,
+            probe_payload: false,
             allow_raw: false,
             limits: Limits::DATA,
         }
@@ -131,6 +135,8 @@ pub struct Negotiated {
     /// An empty smux PUSH signals abnormal stream termination.
     pub stream_reset: bool,
     pub stripe: bool,
+    pub stripe_upload: bool,
+    pub probe_payload: bool,
 }
 pub enum Carrier {
     Framed(Socket),
@@ -374,7 +380,13 @@ fn validate_response(
         data_heartbeat_4s: false,
         stream_reset: false,
         stripe: false,
+        stripe_upload: false,
+        probe_payload: false,
     };
+    info.probe_payload = path == Route::Probe
+        && secure
+        && opts.probe_payload
+        && field(h, "X-WSSMux-Probe-Bytes")? == Some("16384");
     if path == Route::Control
         && secure
         && let Some(local) = opts.capacity
@@ -408,6 +420,9 @@ fn validate_response(
                 && info.version == Version::V2
                 && opts.stripe
                 && field(h, "X-Backpack-Mux-Stripe")? == Some("1");
+            info.stripe_upload = info.stripe
+                && opts.stripe_upload
+                && field(h, "X-Backpack-Mux-Stripe-Upload")? == Some("1");
             let floor = field(h, "X-Backpack-Mux-Pool")?;
             info.floor = opts.floor.filter(|n| Some(n.to_string().as_str()) == floor);
             info.idle = secure
@@ -491,6 +506,9 @@ async fn connect_inner(
     {
         cap.append(&mut req);
     }
+    if purpose == Route::Probe && link.secure && opts.probe_payload {
+        req.push_str("X-WSSMux-Probe-Bytes: 16384\r\n");
+    }
     if purpose == Route::Control && link.secure && opts.heartbeat_3s {
         req.push_str("X-Backpack-Control-Heartbeat: 3\r\n");
     }
@@ -508,7 +526,10 @@ async fn connect_inner(
             write!(req, "{MUX}Pool: {n}\r\n").unwrap()
         }
         if link.secure && binary && opts.stripe && opts.stream_reset {
-            write!(req, "{MUX}Stripe: 1\r\n").unwrap()
+            write!(req, "{MUX}Stripe: 1\r\n").unwrap();
+            if opts.stripe_upload {
+                write!(req, "{MUX}Stripe-Upload: 1\r\n").unwrap();
+            }
         }
         if link.secure && binary && opts.stream_reset {
             write!(req, "{MUX}Reset: 1\r\n").unwrap()
@@ -641,10 +662,17 @@ fn response(
         data_heartbeat_4s: false,
         stream_reset: false,
         stripe: false,
+        stripe_upload: false,
+        probe_payload: false,
     };
     let mut raw = false;
     if path == Route::Probe {
-        res.push_str("X-Backpack-Probe: 1\r\n")
+        res.push_str("X-Backpack-Probe: 1\r\n");
+        info.probe_payload =
+            link.secure && opts.probe_payload && field(h, "X-WSSMux-Probe-Bytes")? == Some("16384");
+        if info.probe_payload {
+            res.push_str("X-WSSMux-Probe-Bytes: 16384\r\n");
+        }
     }
     if path == Route::Control
         && link.secure
@@ -702,8 +730,14 @@ fn response(
                 && info.version == Version::V2
                 && opts.stripe
                 && field(h, "X-Backpack-Mux-Stripe")? == Some("1");
+            info.stripe_upload = info.stripe
+                && opts.stripe_upload
+                && field(h, "X-Backpack-Mux-Stripe-Upload")? == Some("1");
             if info.stripe {
-                write!(res, "{MUX}Stripe: 1\r\n").unwrap()
+                write!(res, "{MUX}Stripe: 1\r\n").unwrap();
+                if info.stripe_upload {
+                    write!(res, "{MUX}Stripe-Upload: 1\r\n").unwrap();
+                }
             }
             if info.stream_reset {
                 write!(res, "{MUX}Reset: 1\r\n").unwrap()

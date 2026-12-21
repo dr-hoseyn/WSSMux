@@ -72,6 +72,7 @@ pub async fn backend(
     stop: Stop,
     len: [u8; 2],
     second: Option<&Stream>,
+    duplex: bool,
     limit: Instant,
 ) -> Result<()> {
     let target = tokio::time::timeout_at(limit, async {
@@ -104,7 +105,7 @@ pub async fn backend(
         stop,
         app,
         second,
-        None,
+        second.filter(|_| duplex),
         [None; 2],
     )
     .await
@@ -362,7 +363,7 @@ pub async fn prelude(
     target: &str,
     with_proxy: bool,
     compact: bool,
-) -> Result<usize> {
+) -> Result<(usize, usize)> {
     let len = u16::try_from(target.len())?;
     let capacity = 2 + target.len() + if with_proxy { 52 } else { 0 };
     let mut bytes = Vec::with_capacity(if compact { capacity.max(512) } else { capacity });
@@ -386,7 +387,7 @@ pub async fn prelude(
         bytes.truncate(start + n);
     }
     st.write_relay(&bytes).await?;
-    Ok(bytes.len() - header)
+    Ok((bytes.len() - header, bytes.len() - 2 - target.len()))
 }
 // No parked stream owns a scratch buffer. Cache only one per worker
 // and size tier. A blocked socket may keep its own bounded lease.
@@ -510,6 +511,9 @@ mod grant_tests {
 pub(super) struct Endpoint {
     pub(super) tcp: Tcp,
     incomplete: bool,
+    pub(super) upload_prefix: usize,
+    pub(super) upload_history: Option<Arc<stripe::History>>,
+    pub(super) early_bytes: usize,
     pub(super) history: Option<Arc<stripe::History>>,
 }
 impl Endpoint {
@@ -518,6 +522,9 @@ impl Endpoint {
             tcp,
             incomplete: managed,
             history: None,
+            upload_prefix: 0,
+            upload_history: None,
+            early_bytes: 0,
         }
     }
 }
@@ -579,6 +586,10 @@ pub(super) async fn bridge(
     };
     let mut up = pin!(async {
         let mut tx = stripe::Cursor::new(stream, extra_tx);
+        // PROXY and coalesced user bytes after the target belong to the first run.
+        tx.advance(endpoint.upload_prefix);
+        let mut uploaded = endpoint.early_bytes as u64;
+        let mut upload_start = (uploaded > 0).then(Instant::now);
         let mut bulk = false;
         loop {
             check()?;
@@ -595,10 +606,21 @@ pub(super) async fn bridge(
                 if let Some(side) = extra_tx {
                     side.close_write().await?;
                 }
+                if let Some(history) = &endpoint.upload_history {
+                    history.record(
+                        uploaded,
+                        upload_start.map_or(Duration::ZERO, |t| t.elapsed()),
+                        extra_tx.is_some(),
+                    );
+                }
                 return Result::Ok(());
             }
             bulk = n >= relay_limit(NORMAL, app.cfg.frame);
             b.len = n;
+            if endpoint.upload_history.is_some() {
+                upload_start.get_or_insert_with(Instant::now);
+                uploaded = uploaded.saturating_add(n as u64);
+            }
             tx.current().write_buffer(b).await?;
             tx.advance(n);
             app.metrics.sent.fetch_add(n as u64, Relaxed);

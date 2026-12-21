@@ -6,7 +6,7 @@ Standalone reverse TCP over authenticated WebSocket, TLS and smux. A single Rust
 
 **Validation build.** See the [recovery fixes and checks](docs/RECOVERY.md). Read [current performance and limitations](docs/PERFORMANCE.md) and [initial test evidence](docs/VALIDATION.md) before considering migration. This project is derived from [BackPack](https://github.com/dr-hoseyn/BackPack/tree/76fa9611fe4fedd8b5ce4f5575cb9008f9440ba9/experimental/wssmux) under [AGPLv3](LICENSE). See [audit](docs/AUDIT.md), [compatibility](docs/COMPATIBILITY.md), [failover](docs/FAILOVER.md) and [security](docs/SECURITY.md).
 
-[Experimental striped downloads](docs/STRIPE.md) require a build from this branch on both ends. The v0.2.0 packages do not recognize the new configuration key.
+[Experimental striped transfers](docs/STRIPE.md) require a build from this branch on both ends. The v0.2.0 packages do not recognize the new configuration key.
 
 ## Linux setup
 
@@ -64,6 +64,9 @@ Unknown keys fail validation. Times are seconds. Server map entries use listener
 |sessions, pool, per, limit|Derived at startup from CPU, memory and explicit limits. The client maintains the pool floor.|
 |workers, frame, receive, stream|Up to 8 workers by default, 32768 configured frame, 32 MiB receive, 16 MiB stream windows in bytes|
 |drain_seconds|1–86400, default 60. Set on both peers. The earlier expiry ends the stream.|
+|stripe_upload|Off by default. Enable on both peers with stripe and v2 for bidirectional pairing.|
+|stripe_first|Off by default. On an adaptive v2 server, try pairing the first transfer per source IP and mapping when capacity allows.|
+|probe_payload|Off by default. Both peers can opt into a 16 KiB response per health probe. See [probe costs](docs/FAILOVER.md).|
 |lossy_wan|Experimental, off by default. Enable on both upgraded peers. See [WAN tradeoffs](docs/WAN.md).|
 |dial, half|10 s total dial budget, 300 s inactivity after either half closes. Explicit half=0 disables expiry|
 |backend_parallel, backend_rate|Client defaults to 64 concurrent backend setups and 2,048 new targets/s with an initial burst of 32. Set backend_rate=0 to disable pacing|

@@ -194,6 +194,7 @@ async fn data(
     #[cfg(feature = "diagnostics")]
     let init = std::time::Instant::now();
     let striped = up.info.stripe;
+    let duplex = up.info.stripe_upload;
     let sess = app.start(up, Role::Server, &epoch, Some(route))?;
     // A successful upgrade alone is insufficient during rapid flapping.
     // Reopen the gate after two seconds without a new setup failure.
@@ -241,7 +242,9 @@ async fn data(
         tasks.spawn(async move {
             let token = alive.clone();
             let result = alive
-                .until(stripe::serve(&app, stream, permit, token, &pairs, striped))
+                .until(stripe::serve(
+                    &app, stream, permit, token, &pairs, striped, duplex,
+                ))
                 .await;
             if let Ok(Err(_e)) = result {
                 app.metrics.connection_error("backend", app.cfg.log);

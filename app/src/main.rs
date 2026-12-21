@@ -304,7 +304,10 @@ fn main() -> Result<()> {
     });
     rt.block_on(async {
         if cmd == "probe" {
-            let (_, index) = client::dial(&app, "/probe", app.halt.token(), 0).await?;
+            let (up, index) = client::dial(&app, "/probe", app.halt.token(), 0).await?;
+            if let Some(ms) = health::measure(up, app.halt.token(), app.cfg.dial).await? {
+                println!("16384 bytes in {ms:.2} ms");
+            }
             println!("verified {}", app.cfg.hubs[index]);
             return Ok(());
         }

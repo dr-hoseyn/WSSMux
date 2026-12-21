@@ -55,7 +55,7 @@ async def echo(r, w):
 
 def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, workers=2, interval=1,
           version="auto", sessions=16, pool=1, limit=16384, binary=None, per=1024, stripe_adaptive=False,
-          load_aware=False):
+          load_aware=False, stripe_upload=False, probe_payload=False, stripe_first=False):
     binary = binary or BIN
     cfg = ROOT / (role + ".toml")
     status = ROOT / (role + ".json")
@@ -67,6 +67,12 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
                 per=per, sessions=sessions, dial=3, status_file=str(status))
     if os.getenv("WSSMUX_STRIPE") == "1":
         opts["stripe"] = True
+    if stripe_first:
+        opts["stripe_first"] = True
+    if stripe_upload:
+        opts["stripe_upload"] = True
+    if probe_payload:
+        opts["probe_payload"] = True
     if load_aware:
         opts["load_aware"] = True
     if stripe_adaptive:

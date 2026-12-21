@@ -1,4 +1,4 @@
-//! Optional two-carrier download. The upload and target stay on lane zero.
+//! Optional two-carrier relay. Target metadata always stays on lane zero.
 use super::*;
 use std::collections::HashMap;
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
@@ -25,6 +25,7 @@ impl Histories {
 #[derive(Default)]
 pub(super) struct History {
     recent: std::sync::atomic::AtomicU8,
+    first_used: std::sync::atomic::AtomicBool,
     trials: std::sync::atomic::AtomicU8,
     slow_trial: std::sync::atomic::AtomicBool,
     single_rate: std::sync::atomic::AtomicU32,
@@ -32,6 +33,16 @@ pub(super) struct History {
 }
 
 impl History {
+    pub fn should_pair(&self, first: bool) -> bool {
+        if first
+            && !self
+                .first_used
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return true;
+        }
+        self.expects_bulk()
+    }
     pub fn expects_bulk(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let recent = self.recent.load(Relaxed);
@@ -96,17 +107,20 @@ impl Drop for Pending<'_> {
     }
 }
 
-pub(super) async fn prefix(first: &Stream, second: &Stream) -> Result<()> {
+pub(super) async fn prefix(first: &Stream, second: &Stream, duplex: bool) -> Result<()> {
     use ring::rand::{SecureRandom, SystemRandom};
     // A zero-length target is invalid in the legacy protocol.
     let mut header = [0; 19];
     SystemRandom::new()
         .fill(&mut header[3..])
         .map_err(|_| "stripe ID unavailable")?;
+    header[2] = if duplex { 2 } else { 0 };
     first.write_relay(&header).await?;
-    header[2] = 1;
+    header[2] |= 1;
     second.write_relay(&header).await?;
-    second.close_write().await?;
+    if !duplex {
+        second.close_write().await?;
+    }
     Ok(())
 }
 
@@ -117,12 +131,13 @@ pub(super) async fn serve(
     stop: Stop,
     pairs: &Pairs,
     enabled: bool,
+    allow_upload: bool,
 ) -> Result<()> {
     let limit = Instant::now() + Duration::from_secs(15);
     let mut len = [0; 2];
     timeout_at(limit, relay::exact(&stream, &mut len)).await??;
     if len != [0; 2] {
-        return relay::backend(app, &stream, stop, len, None, limit).await;
+        return relay::backend(app, &stream, stop, len, None, false, limit).await;
     }
     if !enabled {
         return Err("unnegotiated stripe".into());
@@ -130,7 +145,8 @@ pub(super) async fn serve(
     let mut header = [0; 17];
     timeout_at(limit, relay::exact(&stream, &mut header)).await??;
     let role = header[0];
-    if role > 1 {
+    let duplex = role & 2 != 0;
+    if role > 3 || (duplex && !allow_upload) {
         return Err("unknown stripe lane".into());
     }
     let key: Key = header[1..].try_into()?;
@@ -148,21 +164,21 @@ pub(super) async fn serve(
     };
     let _pending = Pending { pairs, key };
     let (other, _other_permit, other_role, mut partner) = timeout_at(limit, rx).await??;
-    if role == other_role {
+    if role ^ other_role != 1 {
         return Err("duplicate stripe lane".into());
     }
-    let (first, second) = if role == 0 {
+    let (first, second) = if role & 1 == 0 {
         (stream, other)
     } else {
         (other, stream)
     };
     partner
         .until(async {
-            if timeout_at(limit, second.read(&mut [0])).await?? != 0 {
+            if !duplex && timeout_at(limit, second.read(&mut [0])).await?? != 0 {
                 return Err("unexpected secondary upload".into());
             }
             timeout_at(limit, relay::exact(&first, &mut len)).await??;
-            relay::backend(app, &first, stop, len, Some(&second), limit).await
+            relay::backend(app, &first, stop, len, Some(&second), duplex, limit).await
         })
         .await?
 }
@@ -218,6 +234,13 @@ impl<'a> Cursor<'a> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn first_trial_is_opt_in_and_consumed_once() {
+        let h = History::default();
+        assert!(!h.should_pair(false));
+        assert!(h.should_pair(true));
+        assert!(!h.should_pair(true));
+    }
     #[test]
     fn slow_download_allows_one_early_trial() {
         let history = History::default();

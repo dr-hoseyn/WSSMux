@@ -14,6 +14,7 @@ struct Epoch {
 struct Carrier {
     downloads: AtomicUsize,
     stripe: bool,
+    stripe_upload: bool,
     session: Arc<Session>,
     epoch: Arc<Epoch>,
     assigned: AtomicUsize,
@@ -470,6 +471,10 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
     })
     .await?;
     match pending.info().route {
+        Route::Probe if pending.info().probe_payload => {
+            let up = pending.admit(true, &mut ctx).await?;
+            health::send_sample(up, &mut ctx).await
+        }
         Route::Probe => Ok(()),
         Route::Control => {
             let heartbeat_3s = pending.info().heartbeat_3s;
@@ -558,6 +563,7 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
             let carrier = Arc::new(Carrier {
                 downloads: AtomicUsize::new(0),
                 stripe: ready.info.stripe,
+                stripe_upload: ready.info.stripe_upload,
                 session: app.start(ready, Role::Client, &epoch.generation, None)?,
                 epoch: epoch.clone(),
                 assigned: AtomicUsize::new(0),
@@ -618,7 +624,7 @@ async fn forward(
     target: &str,
 ) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(12);
-    let (assignment, stream, side) = loop {
+    let (assignment, stream, side, duplex) = loop {
         let acquire = pool.acquire(app.cfg.per, app.budget.users.min(128));
         let assignment = match tokio::time::timeout_at(deadline, acquire).await {
             Ok(Ok(a)) => a,
@@ -665,23 +671,41 @@ async fn forward(
             let side = endpoint
                 .history
                 .as_ref()
-                .is_none_or(|h| h.expects_bulk())
+                .is_none_or(|h| {
+                    h.should_pair(app.cfg.stripe_first)
+                        || (assignment.link.stripe_upload
+                            && endpoint
+                                .upload_history
+                                .as_ref()
+                                .is_some_and(|up| up.expects_bulk()))
+                })
                 .then(|| pool.companion(&assignment.link, adaptive))
                 .flatten()
                 .and_then(|other| {
                     let lane = other.link.session.open_for_write().ok()?;
                     Some((other, lane))
                 });
-            let early = tokio::time::timeout(Duration::from_secs(3), async {
+            let duplex = assignment.link.stripe_upload
+                && side
+                    .as_ref()
+                    .is_some_and(|(other, _)| other.link.stripe_upload);
+            let (early, body) = tokio::time::timeout(Duration::from_secs(3), async {
                 if let Some((_, lane)) = &side {
-                    stripe::prefix(&st, lane).await?;
+                    stripe::prefix(&st, lane, duplex).await?;
+                    if duplex {
+                        app.metrics.duplex.fetch_add(1, Relaxed);
+                    }
                     app.metrics.striped.fetch_add(1, Relaxed);
                 }
                 relay::prelude(&st, &mut endpoint.tcp, target, app.cfg.proxy, compact).await
             })
             .await??;
             app.metrics.sent.fetch_add(early as u64, Relaxed);
-            break (assignment, st, side);
+            endpoint.early_bytes = early;
+            if duplex {
+                endpoint.upload_prefix = body;
+            }
+            break (assignment, st, side, duplex);
         }
         drop(assignment);
         if Instant::now() >= deadline {
@@ -708,7 +732,15 @@ async fn forward(
         pool.load_aware.then_some(&assignment.link.downloads),
         side.as_ref().map(|(other, _)| &other.link.downloads),
     ];
-    let work = relay::bridge(endpoint, &stream, stop.clone(), app, None, extra, lanes);
+    let work = relay::bridge(
+        endpoint,
+        &stream,
+        stop.clone(),
+        app,
+        extra.filter(|_| duplex),
+        extra,
+        lanes,
+    );
     if let Some((other, _)) = &side {
         // A read on one carrier cannot detect loss of the idle partner.
         let lost = either(
@@ -727,6 +759,7 @@ async fn forward(
 async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Option<Arc<str>>) {
     let mut tasks = JoinSet::new();
     let mut histories = stripe::Histories::default();
+    let mut uploads = stripe::Histories::default();
     let pending = Arc::new(Semaphore::new(app.budget.pending));
     let halt = app.halt.token();
     let mut pressure = app.pressure.subscribe();
@@ -792,6 +825,9 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
                     && let Ok(peer) = endpoint.tcp.peer_addr()
                 {
                     endpoint.history = Some(histories.get(peer.ip()));
+                    if app.cfg.opts.stripe_upload {
+                        endpoint.upload_history = Some(uploads.get(peer.ip()));
+                    }
                 }
                 (app.users.clone(), Connection::User(endpoint, addr))
             }
@@ -930,6 +966,7 @@ mod tests {
         let link = Arc::new(Carrier {
             downloads: AtomicUsize::new(0),
             stripe: false,
+            stripe_upload: false,
             session: Arc::new(
                 Session::start_with_load_tracking(up, Role::Client, cfg, true).unwrap(),
             ),

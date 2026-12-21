@@ -14,6 +14,12 @@ Control loss retires the generation. With both peers upgraded, healthy data carr
 
 A dial still tries all backups within the same budget. If every route fails, all floor and on-demand tasks share a retry delay for this control connection. The delay progresses through 250 ms, 500 ms, 1 second and 2 seconds. At most one new retry starts per cooldown while failures persist. Dials already in flight are not revoked. A data session must remain stable for two seconds to clear the cooldown on the next reservation. Tasks already sleeping can wait until their previously scheduled wake. This limits repeated failed handshakes at the cost of up to two seconds of extra retry delay after a sustained outage. A successful backup handshake does not trigger a penalty.
 
+## Optional payload timing
+
+Set `probe_payload = true` on both peers and enable client health monitoring. After an authenticated upgrade the client requests a 16 KiB binary response on each route, including idle routes, when both peers agree on `X-WSSMux-Probe-Bytes: 16384`. The client checks the entire response within the existing probe timeout. A truncated, invalid or late response fails that probe. The client probe command also verifies this exchange when negotiated.
+
+At five-second intervals this adds up to about 270 MiB per route per day plus framing. The sample includes a request round trip and startup effects. It measures short transfer time, not sustained bandwidth. Status reports `probe_transfer_ms`. Only when all reachable routes return samples does each score include up to 250 ms of transfer time. Leave this option disabled on metered links or with strict probe deadlines.
+
 ## Health mode
 
 Set health=true on the client. Each cycle probes all addresses concurrently using the configured TLS identity, optional pin and token on /probe. Reverse proxies must pass that path unchanged. The rolling five most recent attempts per address determine mean authenticated upgrade time and population standard deviation in milliseconds. Failed attempts determine the loss percentage. This does not measure individual IP packets. A failed latest attempt makes the route temporarily ineligible.

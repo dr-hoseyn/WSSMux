@@ -6,13 +6,13 @@ import os
 import lab
 
 
-async def exercise(server_offer, client_offer, pool):
+async def exercise(server_offer, client_offer, pool, up_server=False, up_client=False):
     os.environ["WSSMUX_STRIPE"] = str(int(server_offer))
-    server = lab.start("server", version="2", sessions=4)
+    server = lab.start("server", version="2", sessions=4, stripe_upload=up_server, probe_payload=up_server)
     try:
         await a.sleep(.2)
         os.environ["WSSMUX_STRIPE"] = str(int(client_offer))
-        client = lab.start("client", version="2", sessions=4, pool=pool)
+        client = lab.start("client", version="2", sessions=4, pool=pool, stripe_upload=up_client, probe_payload=up_client, health=up_client)
         try:
             status = lab.ROOT / "server.json"
 
@@ -36,6 +36,16 @@ async def exercise(server_offer, client_offer, pool):
             if not (server_offer and client_offer):
                 assert json.loads(status.read_text())["striped"] == 0
             await wait_for(lambda s: s["streams"] == s["connections"] == 0)
+            duplex = json.loads(status.read_text())["duplex"]
+            if up_server and up_client and expected:
+                assert duplex >= 7
+            else:
+                assert duplex == 0
+            if up_client:
+                await lab.wait_for(lambda: lab.status().get("health"))
+                sample = lab.status()["health"][0]["sample"]
+                assert sample["reachable"]
+                assert (sample["probe_transfer_ms"] is not None) == up_server
         finally:
             await lab.stop(client)
     finally:
@@ -145,16 +155,62 @@ async def adaptive(pool, load_aware=False):
             await lab.stop(server)
 
 
+async def uploads(first):
+    os.environ["WSSMUX_STRIPE"] = "1"
+    payload = os.urandom(2 << 20)
+
+    async def sink(reader, writer):
+        try:
+            if await reader.read() == payload:
+                writer.write(b"ok")
+                await writer.drain()
+        finally:
+            writer.close()
+
+    async with await a.start_server(sink, lab.HOST, lab.TARGET):
+        server = lab.start("server", version="2", sessions=4, stripe_adaptive=True,
+                           stripe_first=first, stripe_upload=True)
+        try:
+            await a.sleep(.2)
+            client = lab.start("client", version="2", sessions=4, pool=4, stripe_upload=True)
+            try:
+                status = lab.ROOT / "server.json"
+                await lab.wait_for(lambda: status.exists() and
+                                   json.loads(status.read_text())["carriers"] == 4)
+                for _ in range(1 if first else 4):
+                    reader, writer = await a.open_connection(lab.HOST, lab.USER)
+                    try:
+                        writer.write(payload[:1024])
+                        await writer.drain()
+                        await a.sleep(.4)
+                        writer.write(payload[1024:])
+                        writer.write_eof()
+                        assert await a.wait_for(reader.read(), 10) == b"ok"
+                    finally:
+                        writer.close()
+                        await writer.wait_closed()
+                await lab.wait_for(lambda: json.loads(status.read_text())["duplex"] == 1)
+            finally:
+                await lab.stop(client)
+        finally:
+            await lab.stop(server)
+
+
 async def main():
     async with await a.start_server(lab.echo, lab.HOST, lab.TARGET):
         for case in [(True, True, 2), (True, False, 2), (False, True, 2), (True, True, 1)]:
             await exercise(*case)
             print("ok", case)
+        for offers in [(True, True), (True, False), (False, True)]:
+            await exercise(True, True, 2, *offers)
+            print("upload and probe", offers)
         await last_permit()
         await cut_carrier()
     for pool in (2, 4):
         await adaptive(pool)
     await adaptive(4, load_aware=True)
+    await uploads(True)
+    await uploads(False)
 
 
 if __name__ == "__main__":

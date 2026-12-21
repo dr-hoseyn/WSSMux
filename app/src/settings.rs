@@ -26,7 +26,10 @@ pub struct File {
     pool: Option<usize>,
     lossy_wan: Option<bool>,
     stripe: Option<bool>,
+    stripe_upload: Option<bool>,
+    probe_payload: Option<bool>,
     stripe_adaptive: Option<bool>,
+    stripe_first: Option<bool>,
     load_aware: Option<bool>,
     limit: Option<usize>,
     per: Option<usize>,
@@ -193,6 +196,7 @@ pub struct Config {
     pub primary_first: bool,
     pub opts: ws::Options,
     pub stripe_adaptive: bool,
+    pub stripe_first: bool,
     pub load_aware: bool,
     pub maps: Vec<(SocketAddr, String)>,
     pub allowed: Option<Vec<String>>,
@@ -369,7 +373,17 @@ impl Config {
         if stripe_adaptive && !(server && f.stripe == Some(true)) {
             return Err("stripe_adaptive requires server role and stripe = true".into());
         }
+        if f.stripe_upload == Some(true) && (f.stripe != Some(true) || version != Some(Version::V2))
+        {
+            return Err("stripe_upload requires stripe=true and mux version 2".into());
+        }
+        let stripe_first = f.stripe_first.unwrap_or(false);
+        if stripe_first && (!stripe_adaptive || version != Some(Version::V2)) {
+            return Err("stripe_first requires adaptive striping on a v2 server".into());
+        }
         let opts = ws::Options {
+            stripe_upload: f.stripe_upload.unwrap_or(false),
+            probe_payload: f.probe_payload.unwrap_or(false),
             version,
             floor: Some(floor as u32),
             idle: true,
@@ -408,6 +422,7 @@ impl Config {
             primary_first: f.primary_first.unwrap_or(false),
             opts,
             stripe_adaptive,
+            stripe_first,
             load_aware: f.load_aware.unwrap_or(false),
             maps,
             allowed,
