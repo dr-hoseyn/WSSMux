@@ -51,7 +51,7 @@ def switches(pair):
     return total
 
 
-async def trial(binary, pool):
+async def trial(binary, pool, users):
     server = lab.start("server", binary=binary, sessions=pool, version="2")
     try:
         client = lab.start("client", binary=binary, sessions=pool, pool=pool, version="2")
@@ -78,7 +78,7 @@ async def trial(binary, pool):
                     times.append(await request(False))
                 return times
             bulk_a, bulk_b, *groups = await asyncio.gather(bulk_worker(), bulk_worker(),
-                                                           *(short_worker() for _ in range(16)))
+                                                           *(short_worker() for _ in range(users)))
             elapsed = time.monotonic() - start
             after, rss, fds, threads = resources()
             times = sorted(t for group in groups for t in group)
@@ -96,15 +96,15 @@ async def trial(binary, pool):
 async def main():
     before, after = sys.argv[1:]
     async with await asyncio.start_server(backend, lab.HOST, lab.TARGET):
-        for pool in (4, 32):
+        for pool, users in ((4, 16), (32, 16), (32, 48)):
             rows = {before: [], after: []}
             for i in range(4):
                 for binary in ((before, after) if i % 2 == 0 else (after, before)):
-                    sample = await asyncio.wait_for(trial(binary, pool), 60)
+                    sample = await asyncio.wait_for(trial(binary, pool, users), 60)
                     rows[binary].append(sample)
-                    print("TRIAL", pool, binary, json.dumps(sample), flush=True)
+                    print("TRIAL", pool, users, binary, json.dumps(sample), flush=True)
             for binary, samples in rows.items():
-                print("MEDIAN", pool, binary, json.dumps({
+                print("MEDIAN", pool, users, binary, json.dumps({
                     key: round(statistics.median(s[key] for s in samples), 3)
                     for key in samples[0]}), flush=True)
 

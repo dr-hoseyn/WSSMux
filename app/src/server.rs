@@ -110,7 +110,9 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
             )
         })
     };
-    if entries.len() >= 32 {
+    // At low occupancy an exact tie-break reuses a compact working set.
+    // Rotating idle winners warms buffers on otherwise unused sessions.
+    if entries.len() >= 32 && epoch.assigned.load(Relaxed) >= entries.len() {
         let n = entries.len();
         let a = turn % n;
         let b = (a + 1 + (n / 2 + turn / n) % (n - 1)) % n;

@@ -79,7 +79,9 @@ Each direction estimates drain delay from its queue rounded down to 64 KiB,
 with a 1 MiB/s rate floor for cold or demand-limited sessions. The worse
 direction sets the score, with sampled stall time applied to pending writes.
 Delay is quantized to approximately 32 ms. For fewer than 32 entries admission
-scans all eligible carriers. Larger pools rotate two probes and fall back to
+scans all eligible carriers. Larger pools also scan while assignments are fewer than pool entries; this
+reuses a compact working set under light load. At higher occupancy they
+rotate two probes and fall back to
 the full scan if neither is eligible, healthy and free of measured delay.
 This bounds the usual selection work; growth bookkeeping and fallback can
 still take linear time. Static connection weights cannot track transient
