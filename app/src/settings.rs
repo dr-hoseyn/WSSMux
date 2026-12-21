@@ -24,9 +24,10 @@ pub struct File {
     version: Option<String>,
     sessions: Option<usize>,
     pool: Option<usize>,
+    stripe: Option<bool>,
     limit: Option<usize>,
     per: Option<usize>,
-    workers: Option<usize>,
+    workers: Option<tuning::Setting>,
     #[serde(default)]
     map: Vec<String>,
     #[serde(default)]
@@ -183,6 +184,8 @@ pub struct Config {
     pub half: Duration,
     pub proxy: bool,
     pub workers: usize,
+    pub growth_target: Option<usize>,
+    pub negotiate: bool,
 }
 impl Config {
     pub fn parse(f: File) -> Result<Self> {
@@ -266,21 +269,24 @@ impl Config {
             }
             Security::Dial(Client::new(store, tls, false)?)
         };
-        let sessions = f.sessions.unwrap_or(4);
-        let floor = f.pool.unwrap_or(1);
-        let max = f.limit.unwrap_or(4096);
-        let per = f.per.unwrap_or(4096);
-        let workers = f.workers.unwrap_or(2);
+        let tuning::Plan {
+            workers,
+            sessions,
+            floor,
+            per,
+            max,
+            growth_target,
+            negotiate,
+        } = tuning::Settings {
+            workers: f.workers,
+            sessions: f.sessions,
+            pool: f.pool,
+            limit: f.limit,
+            per: f.per,
+        }
+        .detect()?;
         let receive = f.receive.unwrap_or(32 << 20);
         let stream = f.stream.unwrap_or(16 << 20);
-        if !(1..=1024).contains(&sessions)
-            || !(1..=sessions).contains(&floor)
-            || !(1..=65536).contains(&max)
-            || !(1..=65536).contains(&per)
-            || !(1..=128).contains(&workers)
-        {
-            return Err("invalid sessions, pool, limit, per or workers".into());
-        }
         if stream == 0 || stream > receive || receive > i32::MAX as u32 {
             return Err("require 0 < stream <= receive <= 2147483647".into());
         }
@@ -337,6 +343,7 @@ impl Config {
             heartbeat_3s: true,
             data_heartbeat_4s: true,
             stream_reset: true,
+            stripe: f.stripe.unwrap_or(false),
             allow_raw: false,
             ..Default::default()
         };
@@ -377,6 +384,8 @@ impl Config {
             half: Duration::from_secs(half),
             proxy: f.proxy.unwrap_or(false),
             workers,
+            growth_target,
+            negotiate,
         })
     }
 }
@@ -420,6 +429,29 @@ fn addresses(primary: SocketAddr, backups: &str) -> Result<Vec<SocketAddr>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn workers_support_auto_and_explicit_counts() {
+        let parse = |value: &str| -> Result<usize> {
+            let config =
+                format!("role='client'\nhub='127.0.0.1:8443'\ntoken_file='token'\n{value}");
+            let file: File = toml::from_str(&config)?;
+            tuning::Settings {
+                workers: file.workers,
+                ..Default::default()
+            }
+            .detect()
+            .map(|plan| plan.workers)
+        };
+        assert_eq!(parse("").unwrap(), parse("workers='auto'").unwrap());
+        for n in [1, 2, 4, 6, 8, 128] {
+            assert_eq!(parse(&format!("workers={n}")).unwrap(), n);
+        }
+        assert!(parse("workers='auto'").is_ok());
+        for v in ["0", "129", "-1", "'4'", "'other'", "true", "1.5"] {
+            assert!(parse(&format!("workers={v}")).is_err());
+        }
+    }
+
     #[test]
     fn reject_invalid_inputs() {
         assert_eq!(parse_pin(&"aa".repeat(32)).unwrap(), [170; 32]);

@@ -57,6 +57,7 @@ async fn negotiated_links(cfg: Config, offer: bool, accept: bool) -> (ws::Upgrad
             Options {
                 data_heartbeat_4s: accept,
                 stream_reset: accept,
+                stripe: accept,
                 ..opt
             },
             &mut t,
@@ -87,6 +88,7 @@ async fn negotiated_links(cfg: Config, offer: bool, accept: bool) -> (ws::Upgrad
         Options {
             data_heartbeat_4s: offer,
             stream_reset: offer,
+            stripe: offer,
             ..opt
         },
         &mut s,
@@ -433,6 +435,11 @@ fn data_features_require_mutual_wss_support() {
                 assert_eq!(b.info.data_heartbeat_4s, a.info.data_heartbeat_4s);
                 assert_eq!(a.info.stream_reset, secure && offer && accept);
                 assert_eq!(b.info.stream_reset, a.info.stream_reset);
+                assert_eq!(a.info.stripe, secure && offer && accept);
+                assert_eq!(b.info.stripe, a.info.stripe);
+                cfg.version = Version::V1;
+                let (a, b) = negotiated_links(cfg, offer, accept).await;
+                assert!(!a.info.stripe && !b.info.stripe);
             }
         }
     })

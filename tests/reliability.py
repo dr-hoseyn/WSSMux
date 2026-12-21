@@ -1,6 +1,7 @@
 """Regression tests for live control replacement, FD pressure and relay limits."""
 import asyncio as a
 import json
+import os
 import resource
 import subprocess
 
@@ -30,18 +31,22 @@ async def replacement(route, server):
     try:
         await lab.ready("initial")
         await lab.wait_for(lambda: len(route.links) == 3)
-        for _ in range(8):
+        striped = os.getenv("WSSMUX_STRIPE") == "1"
+        await snapshot("server", lambda s: s["carriers"] == 2 and not s["connections"])
+        for _ in range(1 if striped else 8):
             pair = await a.open_connection(lab.HOST, lab.USER)
             pairs.append(pair)
             await echo_pair(pair, b"before")
+        if striped:
+            await snapshot("server", lambda s: s["streams"] == 2 and s["striped"] > 0)
         old = route.links[1:]
         route.links[0].close()
         await snapshot("client", lambda s: s["reconnects"] > 0)
         await lab.ready("replacement")
         for pair in pairs:
-            await echo_pair(pair, b"after")
+            await echo_pair(pair, os.urandom(131073) if striped else b"after")
         assert all(w in route.links for w in old)
-        print("control replacement preserved eight streams")
+        print("control replacement preserved users", len(pairs), "striped", striped)
     finally:
         for _, writer in pairs:
             writer.close()
@@ -109,10 +114,10 @@ async def relay_limits():
 async def main():
     route = lab.Route()
     async with await a.start_server(route.accept, lab.HOST, lab.V4):
-        server = lab.start("server", sessions=2, pool=2)
+        server = lab.start("server", sessions=2, pool=2, version="2")
         try:
             async with await a.start_server(lab.echo, lab.HOST, lab.TARGET):
-                client = lab.start("client", hub=f"{lab.HOST}:{lab.V4}", sessions=2, pool=2)
+                client = lab.start("client", hub=f"{lab.HOST}:{lab.V4}", sessions=2, pool=2, version="2")
                 try:
                     await replacement(route, server)
                 finally:

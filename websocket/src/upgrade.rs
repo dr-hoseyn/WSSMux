@@ -49,10 +49,44 @@ pub enum Route {
     Control,
     Probe,
 }
+const CAPACITY_HEADER: &str = "X-WSSMux-Capacity";
+
+/// Upper bounds scoped to one authenticated control generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capacity {
+    pub sessions: usize,
+    pub users: usize,
+}
+
+impl Capacity {
+    fn agree(self, value: &str) -> Result<Self> {
+        let (sessions, users) = value.split_once('/').ok_or(BAD)?;
+        let sessions = sessions.parse::<usize>().map_err(|_| BAD)?;
+        let users = users.parse::<usize>().map_err(|_| BAD)?;
+        if !(1..=1024).contains(&sessions) || !(1..=65536).contains(&users) {
+            return Err(BAD);
+        }
+        Ok(Self {
+            sessions: self.sessions.min(sessions),
+            users: self.users.min(users),
+        })
+    }
+
+    fn append(self, head: &mut String) {
+        write!(
+            head,
+            "{CAPACITY_HEADER}: {}/{}\r\n",
+            self.sessions, self.users
+        )
+        .unwrap();
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Options {
     pub version: Option<Version>,
     pub floor: Option<u32>,
+    pub capacity: Option<Capacity>,
     pub idle: bool,
     pub admission: bool,
     /// A secure control server promises heartbeats at most three seconds apart.
@@ -61,6 +95,7 @@ pub struct Options {
     pub data_heartbeat_4s: bool,
     /// An empty smux PUSH signals abnormal stream termination.
     pub stream_reset: bool,
+    pub stripe: bool,
     pub allow_raw: bool,
     pub limits: Limits,
 }
@@ -69,11 +104,13 @@ impl Default for Options {
         Self {
             version: None,
             floor: None,
+            capacity: None,
             idle: false,
             admission: false,
             heartbeat_3s: false,
             data_heartbeat_4s: false,
             stream_reset: false,
+            stripe: false,
             allow_raw: false,
             limits: Limits::DATA,
         }
@@ -84,6 +121,7 @@ pub struct Negotiated {
     pub route: Route,
     pub version: Version,
     pub floor: Option<u32>,
+    pub capacity: Option<Capacity>,
     pub idle: bool,
     pub admission: bool,
     /// A secure control server promises heartbeats at most three seconds apart.
@@ -92,6 +130,7 @@ pub struct Negotiated {
     pub data_heartbeat_4s: bool,
     /// An empty smux PUSH signals abnormal stream termination.
     pub stream_reset: bool,
+    pub stripe: bool,
 }
 pub enum Carrier {
     Framed(Socket),
@@ -328,12 +367,21 @@ fn validate_response(
         route: path,
         version: opts.version.unwrap_or(Version::V1),
         floor: None,
+        capacity: None,
         idle: false,
         admission: false,
         heartbeat_3s: false,
         data_heartbeat_4s: false,
         stream_reset: false,
+        stripe: false,
     };
+    if path == Route::Control
+        && secure
+        && let Some(local) = opts.capacity
+        && let Some(value) = field(h, CAPACITY_HEADER)?
+    {
+        info.capacity = Some(local.agree(value)?);
+    }
     if path == Route::Control && secure && opts.heartbeat_3s {
         info.heartbeat_3s = field(h, "X-Backpack-Control-Heartbeat")? == Some("3");
     }
@@ -356,6 +404,10 @@ fn validate_response(
                 && !raw
                 && opts.stream_reset
                 && field(h, "X-Backpack-Mux-Reset")? == Some("1");
+            info.stripe = info.stream_reset
+                && info.version == Version::V2
+                && opts.stripe
+                && field(h, "X-Backpack-Mux-Stripe")? == Some("1");
             let floor = field(h, "X-Backpack-Mux-Pool")?;
             info.floor = opts.floor.filter(|n| Some(n.to_string().as_str()) == floor);
             info.idle = secure
@@ -433,6 +485,12 @@ async fn connect_inner(
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: wssmux-rust\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\nAuthorization: Bearer {}\r\n",
         auth.as_deref().unwrap_or(token)
     );
+    if purpose == Route::Control
+        && link.secure
+        && let Some(cap) = opts.capacity
+    {
+        cap.append(&mut req);
+    }
     if purpose == Route::Control && link.secure && opts.heartbeat_3s {
         req.push_str("X-Backpack-Control-Heartbeat: 3\r\n");
     }
@@ -448,6 +506,9 @@ async fn connect_inner(
         write!(req, "{MUX}Versions: {offer}\r\n").unwrap();
         if let Some(n) = opts.floor {
             write!(req, "{MUX}Pool: {n}\r\n").unwrap()
+        }
+        if link.secure && binary && opts.stripe && opts.stream_reset {
+            write!(req, "{MUX}Stripe: 1\r\n").unwrap()
         }
         if link.secure && binary && opts.stream_reset {
             write!(req, "{MUX}Reset: 1\r\n").unwrap()
@@ -573,15 +634,26 @@ fn response(
         route: path,
         version: opts.version.unwrap_or(Version::V1),
         floor: None,
+        capacity: None,
         idle: false,
         admission: false,
         heartbeat_3s: false,
         data_heartbeat_4s: false,
         stream_reset: false,
+        stripe: false,
     };
     let mut raw = false;
     if path == Route::Probe {
         res.push_str("X-Backpack-Probe: 1\r\n")
+    }
+    if path == Route::Control
+        && link.secure
+        && let Some(local) = opts.capacity
+        && let Some(value) = field(h, CAPACITY_HEADER)?
+    {
+        let agreed = local.agree(value)?;
+        agreed.append(&mut res);
+        info.capacity = Some(agreed);
     }
     if path == Route::Control
         && link.secure
@@ -626,6 +698,13 @@ fn response(
                 && binary
                 && opts.stream_reset
                 && field(h, "X-Backpack-Mux-Reset")? == Some("1");
+            info.stripe = info.stream_reset
+                && info.version == Version::V2
+                && opts.stripe
+                && field(h, "X-Backpack-Mux-Stripe")? == Some("1");
+            if info.stripe {
+                write!(res, "{MUX}Stripe: 1\r\n").unwrap()
+            }
             if info.stream_reset {
                 write!(res, "{MUX}Reset: 1\r\n").unwrap()
             }
@@ -764,3 +843,28 @@ mod tests {
 #[cfg(test)]
 #[path = "handshakes.rs"]
 mod handshakes;
+
+#[test]
+fn control_capacity_only_reduces_local_limits() {
+    let local = Capacity {
+        sessions: 32,
+        users: 4096,
+    };
+    assert_eq!(
+        local.agree("16/65536").unwrap(),
+        Capacity {
+            sessions: 16,
+            users: 4096
+        }
+    );
+    assert_eq!(
+        local.agree("64/500").unwrap(),
+        Capacity {
+            sessions: 32,
+            users: 500
+        }
+    );
+    for value in ["0/1", "1/0", "1025/1", "1/65537", "1", "1/2/3"] {
+        assert!(local.agree(value).is_err());
+    }
+}

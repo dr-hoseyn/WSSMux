@@ -66,10 +66,15 @@ impl Backends {
     }
 }
 
-pub async fn backend(app: &App, stream: &Stream, stop: Stop) -> Result<()> {
-    let mut len = [0; 2];
-    let target = timeout(Duration::from_secs(15), async {
-        exact(stream, &mut len).await?;
+pub async fn backend(
+    app: &App,
+    stream: &Stream,
+    stop: Stop,
+    len: [u8; 2],
+    second: Option<&Stream>,
+    limit: Instant,
+) -> Result<()> {
+    let target = tokio::time::timeout_at(limit, async {
         let mut bytes = vec![0; u16::from_be_bytes(len) as usize];
         exact(stream, &mut bytes).await?;
         Result::Ok(String::from_utf8(bytes)?)
@@ -93,7 +98,7 @@ pub async fn backend(app: &App, stream: &Stream, stop: Stop) -> Result<()> {
         .inspect_err(|_| {
             app.metrics.backend_failures.fetch_add(1, Relaxed);
         })?;
-    bridge(Endpoint::new(tcp, true), stream, stop, app)
+    bridge(Endpoint::new(tcp, true), stream, stop, app, second, None)
         .await
         .inspect_err(|_| {
             app.metrics.relay_failures.fetch_add(1, Relaxed);
@@ -372,10 +377,10 @@ const SMALL: usize = 2048;
 const NORMAL: usize = 32768;
 const BULK: usize = 131072;
 
-// A 32 KiB configured frame is aligned down to 32752 for TLS.
-// Avoid a fifth PSH and an extra TLS write for the last 64 bytes.
+// Keep a normal 32 KiB read together. smux can group its 16-byte tail with
+// the first PSH in one writer turn. Only trim large reads to four full frames.
 fn relay_limit(capacity: usize, frame: u16) -> usize {
-    if usize::from(frame) == NORMAL - 16 && capacity >= NORMAL {
+    if usize::from(frame) == NORMAL - 16 && capacity == BULK {
         capacity / NORMAL * usize::from(frame)
     } else {
         capacity
@@ -448,7 +453,7 @@ mod grant_tests {
     fn aligned_relay_fits_four_pushes_and_websocket_header() {
         let frame = MuxConfig::frame_size(32768, true).unwrap();
         assert_eq!(relay_limit(SMALL, frame), SMALL);
-        assert_eq!(relay_limit(NORMAL, frame), usize::from(frame));
+        assert_eq!(relay_limit(NORMAL, frame), NORMAL);
         let n = relay_limit(BULK, frame);
         assert_eq!(n, 4 * usize::from(frame));
         assert!(n + 4 * 8 + 14 <= BULK);
@@ -512,6 +517,8 @@ pub(super) async fn bridge(
     stream: &Stream,
     stop: Stop,
     app: &App,
+    extra_tx: Option<&Stream>,
+    extra_rx: Option<&Stream>,
 ) -> Result<()> {
     let half = app.cfg.half;
     use tokio::io::AsyncWriteExt;
@@ -530,37 +537,54 @@ pub(super) async fn bridge(
         }
     };
     let mut up = pin!(async {
+        let mut tx = stripe::Cursor::new(stream, extra_tx);
         let mut bulk = false;
         loop {
             check()?;
             r.readable().await?;
             let mut b = app.grants.take(bulk);
-            b.len = relay_limit(b.len, app.cfg.frame);
+            b.len = tx.cap(relay_limit(b.len, app.cfg.frame));
             let n = match r.try_read(b.as_mut()) {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                 other => other?,
             };
             if n == 0 {
+                drop(b);
                 stream.close_write().await?;
+                if let Some(side) = extra_tx {
+                    side.close_write().await?;
+                }
                 return Result::Ok(());
             }
             bulk = n >= relay_limit(NORMAL, app.cfg.frame);
             b.len = n;
-            stream.write_buffer(b).await?;
+            tx.current().write_buffer(b).await?;
+            tx.advance(n);
             app.metrics.sent.fetch_add(n as u64, Relaxed);
             progress()
         }
     });
     let mut down = pin!(async {
+        let mut rx = stripe::Cursor::new(stream, extra_rx);
         let mut bulk = false;
         loop {
-            let Some((b, n)) = stream.read_when_ready(|| app.grants.take(bulk)).await? else {
+            let next = rx
+                .current()
+                .read_when_ready(|| {
+                    let mut b = app.grants.take(bulk);
+                    b.len = rx.cap(b.len);
+                    b
+                })
+                .await?;
+            let Some((b, n)) = next else {
+                rx.finish().await?;
                 check()?;
                 writer.shutdown().await?;
                 endpoint.incomplete = false;
                 return Result::Ok(());
             };
             bulk = n >= relay_limit(NORMAL, app.cfg.frame);
+            rx.advance(n);
             let mut off = 0;
             while off < n {
                 check()?;

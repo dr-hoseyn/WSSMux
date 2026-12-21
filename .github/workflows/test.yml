@@ -12,10 +12,13 @@ jobs:
       - run: sh fixtures/generate.sh
       - run: cargo test --workspace --locked -- --test-threads=1
       - run: cargo build --locked
+      - run: WSSMUX_BIN=target/debug/wssmux python3 -B tests/tuning.py
       - run: bash tests/deployment.sh
       - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/descriptors.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/recovery.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/reliability.py
+      - run: WSSMUX_STRIPE=1 WSSMUX_BIN=target/debug/wssmux python3 -u tests/reliability.py
       - run: python3 -u tests/admission_recovery.py target/debug/wssmux
       - run: SILENT=1 WSSMUX_BIN=target/debug/wssmux python3 -u tests/lab.py
+      - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/stripe.py
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings

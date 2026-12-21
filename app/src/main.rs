@@ -7,6 +7,8 @@ mod ops;
 mod relay;
 mod server;
 mod settings;
+mod stripe;
+mod tuning;
 use settings::{Config, Security};
 use std::{
     error::Error,
@@ -150,7 +152,7 @@ fn main() -> Result<()> {
         println!("{data}");
         return Ok(());
     }
-    let cfg = Config::parse(f.clone())?;
+    let mut cfg = Config::parse(f.clone())?;
     if cmd == "check" {
         println!("valid {}", cfg.role);
         return Ok(());
@@ -160,6 +162,12 @@ fn main() -> Result<()> {
     }
     let rt = runtime(RuntimeConfig::new(cfg.workers, cfg.max)?)?;
     let budget = descriptors::Budget::detect(&cfg)?;
+    if cfg.role == "client" || cfg.negotiate || cfg.opts.stripe {
+        cfg.opts.capacity = Some(ws::Capacity {
+            sessions: cfg.sessions,
+            users: budget.users,
+        });
+    }
     if budget.users < cfg.max {
         eprintln!(
             "{}",

@@ -137,7 +137,12 @@ impl Retry {
         None
     }
 }
-async fn data(app: Arc<App>, mut stop: Stop, retry: &Mutex<Retry>) -> Result<()> {
+async fn data(
+    app: Arc<App>,
+    mut stop: Stop,
+    retry: &Mutex<Retry>,
+    pairs: Arc<stripe::Pairs>,
+) -> Result<()> {
     let setup = stop.until(app.handshakes.acquire()).await??;
     loop {
         let until = retry.lock().unwrap().reserve(tokio::time::Instant::now());
@@ -166,6 +171,7 @@ async fn data(app: Arc<App>, mut stop: Stop, retry: &Mutex<Retry>) -> Result<()>
     let established = tokio::time::Instant::now();
     #[cfg(feature = "diagnostics")]
     let init = std::time::Instant::now();
+    let striped = up.info.stripe;
     let sess = app.start(up, Role::Server)?;
     // A successful upgrade alone is insufficient during rapid flapping.
     // Reopen the gate after two seconds without a new setup failure.
@@ -205,11 +211,11 @@ async fn data(app: Arc<App>, mut stop: Stop, retry: &Mutex<Retry>) -> Result<()>
         };
         let app = app.clone();
         let mut alive = group.token();
+        let pairs = pairs.clone();
         tasks.spawn(async move {
-            let _lease = permit;
             let token = alive.clone();
             let result = alive
-                .until(async { relay::backend(&app, &stream, token).await })
+                .until(stripe::serve(&app, stream, permit, token, &pairs, striped))
                 .await;
             if let Ok(Err(_e)) = result {
                 #[cfg(feature = "diagnostics")]
@@ -220,12 +226,17 @@ async fn data(app: Arc<App>, mut stop: Stop, retry: &Mutex<Retry>) -> Result<()>
     if !stop.requested() && established.elapsed() < Duration::from_secs(2) {
         retry.lock().unwrap().failed(tokio::time::Instant::now());
     }
-    if stop.requested() && !tasks.is_empty() {
+    if stop.requested() && (!tasks.is_empty() || striped) {
         let drain = async {
             while let Some(done) = tasks.join_next().await {
                 if let Err(e) = done {
                     eprintln!("relay panic {e}");
                 }
+            }
+            // A companion lane can be owned by the other carrier's relay
+            // after its local pairing task has finished.
+            while striped && sess.status().active != 0 {
+                sleep(Duration::from_millis(50)).await;
             }
         };
         let _ = app
@@ -255,22 +266,28 @@ async fn generation(
     let peer = control::Peer::Server {
         heartbeat_3s: up.info.heartbeat_3s,
     };
+    let agreed = up.info.capacity;
+    let sessions = agreed.map_or(app.cfg.sessions, |c| c.sessions);
+    let floor = app.cfg.floor.min(sessions);
     let socket = up.framed()?;
+    *app.metrics.agreed.lock().unwrap() = agreed;
     health::prefer(&app, active, "control");
     let connected = tokio::time::Instant::now();
     app.report_peer(Some(app.cfg.hubs[active]));
-    let (demand, mut rx) = mpsc::channel(app.cfg.sessions);
+    let (demand, mut rx) = mpsc::channel(sessions);
     let mut tasks = JoinSet::new();
     let epoch = owner();
     let retry = Arc::new(Mutex::new(Retry::default()));
+    let pairs = Arc::new(stripe::Pairs::default());
     let pool = async {
-        let mut goal = app.cfg.floor;
+        let mut goal = floor;
         loop {
             while tasks.len() < goal {
+                let pairs = pairs.clone();
                 let (app, stop, retry) = (app.clone(), epoch.token(), retry.clone());
                 tasks.spawn(async move {
                     let when = tokio::time::Instant::now();
-                    if let Err(_e) = data(app, stop.clone(), &retry).await {
+                    if let Err(_e) = data(app, stop.clone(), &retry, pairs).await {
                         #[cfg(feature = "diagnostics")]
                         eprintln!("carrier ended {_e}");
                     }
@@ -285,9 +302,9 @@ async fn generation(
                     if let Some(Err(e)) = done {
                         eprintln!("carrier panic {e}")
                     }
-                    goal = app.cfg.floor.max(tasks.len())
+                    goal = floor.max(tasks.len())
                 }
-                Side::Second(Some(())) => goal = (goal + 1).min(app.cfg.sessions),
+                Side::Second(Some(())) => goal = (goal + 1).min(sessions),
                 Side::Second(None) => break,
             }
         }
@@ -299,9 +316,10 @@ async fn generation(
         _ => Ok(()),
     };
     if connected.elapsed() >= Duration::from_secs(30) {
-        *delay = 400;
+        *delay = 100;
     }
     *app.metrics.health.lock().unwrap() = serde_json::Value::Null;
+    *app.metrics.agreed.lock().unwrap() = None;
     app.report_peer(None);
     epoch.request_stop();
     // Keep at most one retiring generation. Dropping an older JoinSet
@@ -327,7 +345,7 @@ pub async fn connect(app: Arc<App>) -> Result<()> {
         let _ = stop
             .until(sleep(Duration::from_millis(jitter(delay))))
             .await;
-        delay = (delay * 2).min(10000);
+        delay = (delay * 2).clamp(400, 10000);
     }
     finish(&mut previous).await;
     Ok(())

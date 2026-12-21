@@ -224,11 +224,13 @@ async fn one(tcp: Tcp, is_server: bool, case: String) {
     let opts = Options {
         version: Some(Version::V2),
         floor: Some(4),
+        capacity: None,
         idle: secure,
         admission: secure,
         heartbeat_3s: false,
         data_heartbeat_4s: false,
         stream_reset: false,
+        stripe: false,
         allow_raw: case == "raw",
         limits: if case == "oversize" {
             ws::Limits::CONTROL
