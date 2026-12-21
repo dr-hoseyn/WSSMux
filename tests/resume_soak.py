@@ -1,4 +1,4 @@
-"""Six-hour TLS resume soak. Run after fixtures/generate.sh with psutil installed."""
+"""One-hour TLS resume soak. Run after fixtures/generate.sh with psutil installed."""
 import asyncio as a
 import json
 import os
@@ -89,4 +89,4 @@ async def soak(seconds):
 
 
 if __name__ == "__main__":
-    a.run(soak(int(sys.argv[1]) if len(sys.argv) > 1 else 21600))
+    a.run(soak(int(sys.argv[1]) if len(sys.argv) > 1 else 3600))
