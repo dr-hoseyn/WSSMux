@@ -372,12 +372,15 @@ async fn receive(c: Arc<Core>, reader: Reader) -> Result<()> {
                 {
                     #[cfg(feature = "diagnostics")]
                     let copy = std::time::Instant::now();
-                    if c.cfg.cache_rx
-                        && st.rx.capacity() == 0
-                        && n >= 16384
-                        && let Some(buf) = rx_pool.pop()
-                    {
-                        st.rx = buf
+                    if c.cfg.cache_rx && st.rx.is_empty() && n >= 16384 && st.rx.capacity() < n {
+                        // A short prelude may have left a tiny allocation in this slot.
+                        // Leave room for the grouped tail of a TLS-aligned frame.
+                        if let Some(buf) = rx_pool.pop() {
+                            st.rx = buf;
+                        }
+                        if st.rx.capacity() < n {
+                            st.rx.reserve_exact(n.next_power_of_two());
+                        }
                     }
                     #[cfg(feature = "diagnostics")]
                     let grow = st.rx.capacity() - st.rx.len() < n;

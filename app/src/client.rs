@@ -256,7 +256,7 @@ async fn generation(app: Arc<App>, first: &mut usize, delay: &mut u64) -> Result
         _ => Ok(()),
     };
     if connected.elapsed() >= Duration::from_secs(30) {
-        *delay = 400;
+        *delay = 100;
     }
     *app.metrics.health.lock().unwrap() = serde_json::Value::Null;
     *app.metrics.agreed.lock().unwrap() = None;
@@ -280,7 +280,7 @@ pub async fn connect(app: Arc<App>) -> Result<()> {
             eprintln!(r#"{{"event":"control_retry"}}"#);
         }
         let _ = stop.until(sleep(Duration::from_millis(delay))).await;
-        delay = (delay * 2).min(10000);
+        delay = (delay * 2).clamp(400, 10000);
     }
     Ok(())
 }
