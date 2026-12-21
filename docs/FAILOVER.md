@@ -1,7 +1,5 @@
 # IP backup and recovery
 
-For independent server pairs and tunnel process restarts, see [socket continuity](CONTINUITY.md). The following describes native WSSMux behavior.
-
 All IPs must terminate on the same logical WSSMux server and share its certificate identity, token and control state. A backup can specify a port or inherit the primary port. Use brackets around IPv6 with a port. Up to 32 unique socket addresses including the primary are retained in order. Ordered dialing is the default.
 
 ## Spreading new data carriers
@@ -63,3 +61,20 @@ Base score = mean RTT + 2 times jitter + 20 times loss percentage. Active data c
 |streak of qualifying wins|3|1 to 100|
 
 Read peer for control, preferred for the ordered policy, attempts for ordered handshakes, data_fallbacks for successful alternative data dials and health for active probe samples. Health is null during disconnection and until the next complete probe round. Reloading a changed policy wakes the monitor, cancels incomplete probes, resets the streak and starts a fresh round. Completed samples in the rolling history are retained for the same control generation. Control reconnects and preference switches are separate counters. When health=false, there are no background probes and no RTT history. The tests use real IPv4 and IPv6 loopback relay paths and synthetic scoring sequences.
+
+## Route measurements
+
+[Linux release benchmark](https://github.com/dr-hoseyn/WSSMux/actions/runs/50918202885/job/157179955888) at 6d7e36f, three passes on one runner. The table reports medians per metric. Sixteen open echo connections each transferred three 512 KiB payloads, checked byte for byte. Throughput counts one direction only. Latency is the 95th percentile of 100 sequential 64-byte echoes before bulk traffic. CPU seconds cover bulk transfer. RSS is a post-transfer sample summed over the participating service processes.
+
+| Mode | Mbps | p95 ms | CPU s | RSS MiB |
+|---|---:|---:|---:|---:|
+| Ordered | 64.64 | 2.526 | 0.22 | 34.62 |
+| Spread | 119.79 | 2.547 | 0.21 | 34.82 |
+
+Two separate loopback proxies each scheduled up to 8 MiB/s per direction. Both modes used two warm v2 carriers and disabled health probes. Spreading used both budgets and improved aggregate throughput by 85%. Shared bottlenecks or dissimilar paths may give different results. Ordered placement remains the default.
+
+When the primary silently stopped forwarding, median time to observe a control reconnect in the client status file dropped from 12.05 s to 8.04 s with `control_silence = 8`. Snapshot refresh is once per second. The 12 s default preserves existing jitter tolerance. These measurements do not establish an optimal timeout for a WAN.
+
+Reproduce the native comparisons on an isolated Linux runner with `sh fixtures/generate.sh`, `cargo build --release --locked -p wssmux` and `python3 -B -u tests/route_bench.py`.
+
+A separate unrestricted loopback comparison tested keeping application sockets in external processes. Direct WSSMux reached 2478.42 Mbps at 30.08 MiB RSS and 0.13 CPU seconds. The additional processes with one lane reached 1043.44 Mbps at 115.36 MiB and 0.52 CPU seconds. Two lanes using two independent tunnel pairs reached 925.60 Mbps at 142.91 MiB and 0.64 CPU seconds. This prototype preserved connections across tunnel restarts but added deployment and resource costs. It was removed. The [historical comparison script](https://github.com/dr-hoseyn/WSSMux/blob/6d7e36f888e70f238891945ffc1898d0472b3841/tests/compare_owners.py) records that experiment.

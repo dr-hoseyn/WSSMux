@@ -8,8 +8,6 @@ Standalone reverse TCP over authenticated WebSocket, TLS and smux. A single Rust
 
 [Experimental striped transfers](docs/STRIPE.md) require a build from this branch on both ends. The v0.2.0 packages do not recognize the new configuration key.
 
-[Optional TCP continuity across server and client restarts](docs/CONTINUITY.md) uses separate Python 3.11+ socket owners and independent WSSMux pairs. One lane balances new connections. Two lanes distribute frames and recover across pairs. The normal Rust-only mode keeps its existing lifecycle.
-
 ## Linux setup
 
 Install [the latest published WSSMux release](https://github.com/dr-hoseyn/WSSMux/releases/latest) from Bash on Linux with systemd (x86_64 or ARM64).
