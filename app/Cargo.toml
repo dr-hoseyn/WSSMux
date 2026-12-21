@@ -7,7 +7,6 @@ publish.workspace = true
 
 [features]
 default = []
-bench-exact-scheduler = []
 scheduler-profile = []
 profile-alloc = ["diagnostics", "dep:stats_alloc"]
 diagnostics = ["wssmux-smux/diagnostics"]

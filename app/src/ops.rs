@@ -111,6 +111,7 @@ impl Metrics {
           "peer":*self.peer.lock().unwrap(),"preferred":app.cfg.hubs[self.preferred.load(Relaxed)],
           "policy":*app.cfg.policy.borrow(),"allocations":allocations,"cpu_ticks":cpu,"rss_kib":rss,"carriers":carriers,"streams":streams,
           "striped":self.striped.load(Relaxed),
+          "load_aware":app.cfg.load_aware,"stripe_adaptive":app.cfg.stripe_adaptive,
           "fd_soft_limit":app.budget.soft,"fd_current_limit":descriptors::current_limit(),"fd_open":descriptors::open_count(),
           "queue_full":self.queue_full.load(Relaxed),"control_timeout":self.control_timeout.load(Relaxed),
           "data_timeout":self.data_timeout.load(Relaxed),"capacity_rejected":self.rejected_users.load(Relaxed),

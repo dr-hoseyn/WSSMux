@@ -59,8 +59,6 @@ jobs:
           fi
       - if: inputs.scheduler
         run: |
-          cargo build --release --locked -p wssmux --features bench-exact-scheduler
-          cp target/release/wssmux pair/exact
           cargo build --release --locked -p wssmux --features scheduler-profile
           cp target/release/wssmux pair/profiled
       - uses: actions/upload-artifact@v7
@@ -121,4 +119,4 @@ jobs:
       - run: |
           chmod +x pair/*
           sh fixtures/generate.sh
-          python3 -Bu tests/carrier_bench.py pair/before pair/after pair/exact pair/profiled ${{ matrix.users }}
+          python3 -Bu tests/carrier_bench.py pair/before pair/after pair/profiled ${{ matrix.users }}

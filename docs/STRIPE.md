@@ -70,7 +70,14 @@ not per-data-socket RTT. No new RTT probe is sent.
 
 ### Scheduling and ordering
 
-Ordinary admission ranks health first, estimated drain delay second and active
+By default admission uses the established health and least-assigned policy.
+Set `load_aware = true` on the server to opt into the alternative ranking.
+This works independently of `stripe` and `stripe_adaptive`. Only servers
+using load-aware placement or adaptive pairing collect load snapshots.
+The status file exposes both switches. Changing either requires a restart.
+Remove both new keys before rolling back to older binaries.
+
+Load-aware admission ranks health first, estimated drain delay second and active
 assignments third. After 256 KiB of a download, each participating carrier
 gets a placement penalty equivalent to four assignments until download EOF
 or cancellation. The penalty applies once per carrier, even with multiple

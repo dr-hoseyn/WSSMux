@@ -149,7 +149,7 @@ async fn heartbeat(c: Arc<Core>, ping: Duration, check: Duration) -> Result<()> 
             continue;
         }
         let ping_due = now >= p;
-        if ping_due {
+        if ping_due && c.track_load {
             let ms = (now - sampled).as_millis().max(1);
             let previous = c.rates.load(Ordering::Relaxed);
             let smooth = |bytes: u64, old: u32| {
@@ -175,6 +175,8 @@ async fn heartbeat(c: Arc<Core>, ping: Duration, check: Duration) -> Result<()> 
             h.tx_completed = 0;
             h.rx_delivered = 0;
             sampled = now;
+        }
+        if ping_due {
             p = now + ping;
             h.nop = true;
             c.writer.notify_one();
@@ -449,7 +451,9 @@ async fn receive(c: Arc<Core>, reader: Reader) -> Result<()> {
                     st.rx.extend(payload);
                     st.sig.read.notify_waiters();
                     h.budget.admit(n as u16).map_err(|_| Error::Protocol)?;
-                    h.publish_backlog(&c);
+                    if c.track_load {
+                        h.publish_backlog(&c);
+                    }
                     #[cfg(feature = "diagnostics")]
                     {
                         h.stats.grows += u64::from(grow);
@@ -607,9 +611,11 @@ impl Hub {
     fn complete(&mut self, item: Item, c: &Core) {
         let id = match item {
             Item::Data(id, buf) => {
-                self.tx_completed = self.tx_completed.saturating_add(buf.len() as u64);
-                self.output_bytes -= buf.len();
-                self.publish_backlog(c);
+                if c.track_load {
+                    self.tx_completed = self.tx_completed.saturating_add(buf.len() as u64);
+                    self.output_bytes -= buf.len();
+                    self.publish_backlog(c);
+                }
                 if c.cfg.reuse && self.pool.len() < 32 {
                     self.pool.push(buf)
                 }
@@ -755,6 +761,7 @@ mod tests {
         let mut hub = super::super::tests::hub(0);
         hub.register(3, cfg, false).unwrap();
         let core = Arc::new(Core {
+            track_load: false,
             backlog: AtomicU64::new(0),
             rates: AtomicU64::new(0),
             write_stall_ms: AtomicU32::new(0),

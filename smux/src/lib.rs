@@ -391,10 +391,13 @@ impl Hub {
         if self.budget.release(n as u32).expect("charged payload") {
             core.capacity.notify_one()
         }
-        self.publish_backlog(core);
+        if core.track_load {
+            self.publish_backlog(core);
+        }
     }
 }
 struct Core {
+    track_load: bool,
     backlog: AtomicU64,
     rates: AtomicU64,
     write_stall_ms: AtomicU32,
@@ -474,6 +477,16 @@ pub struct Session {
 }
 impl Session {
     pub fn start(up: Upgraded, role: Role, cfg: Config) -> Result<Self> {
+        Self::start_with_load_tracking(up, role, cfg, false)
+    }
+
+    /// Enable directional load snapshots only for consumers that use them.
+    pub fn start_with_load_tracking(
+        up: Upgraded,
+        role: Role,
+        cfg: Config,
+        track_load: bool,
+    ) -> Result<Self> {
         if up.info.route != Route::Data || up.info.version != cfg.version {
             return Err(Error::Config);
         }
@@ -483,6 +496,7 @@ impl Session {
             cfg,
             up.info.data_heartbeat_4s,
             up.info.stream_reset,
+            track_load,
         )
     }
     fn attach(
@@ -491,6 +505,7 @@ impl Session {
         cfg: Config,
         hints: bool,
         stream_reset: bool,
+        track_load: bool,
     ) -> Result<Self> {
         cfg.validate()?;
         tokio::runtime::Handle::try_current().map_err(|_| Error::Driver)?;
@@ -520,6 +535,7 @@ impl Session {
             stats: Counters::default(),
         };
         let core = Arc::new(Core {
+            track_load,
             backlog: AtomicU64::new(0),
             rates: AtomicU64::new(0),
             write_stall_ms: AtomicU32::new(0),
@@ -771,7 +787,9 @@ impl Stream {
                     {
                         h.rx_pool.push(buf)
                     }
-                    h.rx_delivered = h.rx_delivered.saturating_add(n as u64);
+                    if self.core.track_load {
+                        h.rx_delivered = h.rx_delivered.saturating_add(n as u64);
+                    }
                     h.release(n, &self.core);
                     if update.is_some() {
                         h.enqueue(self.id, &self.core);
@@ -862,8 +880,10 @@ impl Stream {
                         h.stats.payload_bytes += n as u64;
                     }
                     h.payloads += 1;
-                    h.output_bytes += encoded;
-                    h.publish_backlog(&self.core);
+                    if self.core.track_load {
+                        h.output_bytes += encoded;
+                        h.publish_backlog(&self.core);
+                    }
                     h.enqueue(self.id, &self.core);
                     return Ok((n, serial));
                 }

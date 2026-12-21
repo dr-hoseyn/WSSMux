@@ -636,14 +636,17 @@ pub(super) async fn bridge(
             };
             bulk = n >= relay_limit(NORMAL, app.cfg.frame);
             rx.advance(n);
-            if download_lanes[0].is_some() {
+            if download_lanes[0].is_some() || endpoint.history.is_some() {
                 const THRESHOLD: u64 = 256 * 1024;
                 let previous = download_bytes;
                 download_bytes = download_bytes.saturating_add(n as u64);
                 if previous == 0 && endpoint.history.is_some() {
                     first_byte = Some(Instant::now());
                 }
-                if previous < THRESHOLD && download_bytes >= THRESHOLD {
+                if download_lanes[0].is_some()
+                    && previous < THRESHOLD
+                    && download_bytes >= THRESHOLD
+                {
                     _bulk_guard = Some(BulkDownload::mark(download_lanes));
                 }
             }

@@ -24,6 +24,8 @@ async def exercise(server_offer, client_offer, pool):
                 raise AssertionError(status.read_text())
 
             await wait_for(lambda s: s["carriers"] >= pool)
+            config = json.loads(status.read_text())
+            assert not config['load_aware'] and not config['stripe_adaptive']
             for size in (1, 65535, 65536, 65537, 131072, 131073, 1048591):
                 await a.wait_for(lab.transfer(size), 10)
             expected = server_offer and client_offer and pool > 1
@@ -96,7 +98,7 @@ async def cut_carrier():
             await lab.stop(server)
 
 
-async def adaptive(pool):
+async def adaptive(pool, load_aware=False):
     os.environ["WSSMUX_STRIPE"] = "1"
 
     async def download(reader, writer):
@@ -112,7 +114,8 @@ async def adaptive(pool):
             writer.close()
 
     async with await a.start_server(download, lab.HOST, lab.TARGET):
-        server = lab.start("server", version="2", sessions=pool, stripe_adaptive=True)
+        server = lab.start("server", version="2", sessions=pool, stripe_adaptive=True,
+                           load_aware=load_aware)
         try:
             await a.sleep(.2)
             client = lab.start("client", version="2", sessions=pool, pool=pool)
@@ -120,6 +123,8 @@ async def adaptive(pool):
                 status = lab.ROOT / "server.json"
                 await lab.wait_for(lambda: status.exists() and
                                    json.loads(status.read_text())["carriers"] == pool)
+                config = json.loads(status.read_text())
+                assert config["load_aware"] is load_aware and config["stripe_adaptive"]
                 for command in (b"s", b"B", b"B", b"B", b"B", b"s", b"s"):
                     reader, writer = await a.open_connection(lab.HOST, lab.USER)
                     try:
@@ -149,6 +154,7 @@ async def main():
         await cut_carrier()
     for pool in (2, 4):
         await adaptive(pool)
+    await adaptive(4, load_aware=True)
 
 
 if __name__ == "__main__":

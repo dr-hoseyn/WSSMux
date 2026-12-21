@@ -53,8 +53,8 @@ def switches(pair):
     return total
 
 
-async def trial(binary, pool, users, profile=False):
-    server = lab.start("server", binary=binary, sessions=pool, version="2")
+async def trial(binary, pool, users, load_aware=False, profile=False):
+    server = lab.start("server", binary=binary, sessions=pool, version="2", load_aware=load_aware)
     try:
         client = lab.start("client", binary=binary, sessions=pool, pool=pool, version="2")
         try:
@@ -121,29 +121,31 @@ def paired_interval(baseline, candidate, key):
 
 
 async def main():
-    before, after, exact, profiled, workers = sys.argv[1:]
+    before, after, profiled, workers = sys.argv[1:]
+    builds = {"main": before, "default": after, "load_aware": after}
     users = int(workers)
     pool = 32
     # Twelve matched triplets. Each variant occupies each position four times.
-    orders = list(itertools.permutations((before, after, exact))) * 2
+    orders = list(itertools.permutations(builds)) * 2
     random.Random(20261221).shuffle(orders)
     rows = {binary: [] for binary in orders[0]}
     async with await asyncio.start_server(backend, lab.HOST, lab.TARGET):
         for i, order in enumerate(orders):
-            for binary in order:
-                row = await asyncio.wait_for(trial(binary, pool, users), 60)
-                rows[binary].append(row)
-                print("TRIAL", users, i, binary, json.dumps(row), flush=True)
+            for mode in order:
+                work = trial(builds[mode], pool, users, load_aware=mode == "load_aware")
+                row = await asyncio.wait_for(work, 60)
+                rows[mode].append(row)
+                print("TRIAL", users, i, mode, json.dumps(row), flush=True)
         for binary, samples in rows.items():
             print("MEDIAN", users, binary, json.dumps({
                 key: round(statistics.median(s[key] for s in samples), 3)
                 for key in samples[0]}), flush=True)
-        for control in (before, exact):
-            print("PAIRED_PERCENT", users, control, json.dumps({
-                key: paired_interval(rows[control], rows[after], key)
+        for mode, control in (("default", "main"), ("load_aware", "default")):
+            print("PAIRED_PERCENT", users, mode, control, json.dumps({
+                key: paired_interval(rows[control], rows[mode], key)
                 for key in ("short_p99_ms", "mbps", "cpu_s_per_gib")}), flush=True)
         for i in range(3):
-            counts = await asyncio.wait_for(trial(profiled, pool, users, profile=True), 60)
+            counts = await asyncio.wait_for(trial(profiled, pool, users, load_aware=True, profile=True), 60)
             print("PROFILE", users, i, json.dumps(counts), flush=True)
 
 

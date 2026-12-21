@@ -65,6 +65,7 @@ struct State {
 }
 #[derive(Default)]
 struct Pool {
+    load_aware: bool,
     state: Mutex<State>,
     changed: Notify,
     waiting: AtomicUsize,
@@ -148,9 +149,7 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
     };
     // At low occupancy an exact tie-break reuses a compact working set.
     // Rotating idle winners warms buffers on otherwise unused sessions.
-    let probe = !cfg!(feature = "bench-exact-scheduler")
-        && entries.len() >= 32
-        && epoch.assigned.load(Relaxed) >= entries.len();
+    let probe = entries.len() >= 32 && epoch.assigned.load(Relaxed) >= entries.len();
     if probe {
         let n = entries.len();
         let a = turn % n;
@@ -206,13 +205,21 @@ impl Pool {
         {
             return None;
         }
-        if adaptive
-            && (self.waiting.load(Relaxed) != 0
-                || first.session.deprioritized()
-                || first.session.queue_delay_band() != 0
-                || epoch
-                    .agreed
-                    .is_some_and(|c| c.users.saturating_sub(epoch.assigned.load(Relaxed)) < 2))
+        if !adaptive {
+            let other = state.entries.iter_mut().find(|e| {
+                e.link.stripe
+                    && Arc::ptr_eq(&e.link.epoch, &first.epoch)
+                    && e.link.assigned.load(Relaxed) == 0
+                    && !e.link.session.deprioritized()
+            })?;
+            return Some(self.assign(other));
+        }
+        if self.waiting.load(Relaxed) != 0
+            || first.session.deprioritized()
+            || first.session.queue_delay_band() != 0
+            || epoch
+                .agreed
+                .is_some_and(|c| c.users.saturating_sub(epoch.assigned.load(Relaxed)) < 2)
         {
             return None;
         }
@@ -230,7 +237,7 @@ impl Pool {
                 continue;
             }
             let delay = link.session.queue_delay_band();
-            if adaptive && delay != 0 {
+            if delay != 0 {
                 continue;
             }
             idle += 1;
@@ -239,8 +246,7 @@ impl Pool {
             }
             let rate = link.session.recent_receive_rate();
             // Idle throughput is unknown. Only compare two substantive samples.
-            if adaptive
-                && rate >= 65536
+            if rate >= 65536
                 && primary_rate >= 65536
                 && rate.max(primary_rate) / rate.min(primary_rate) >= 4
             {
@@ -251,16 +257,12 @@ impl Pool {
                 best = Some(key);
             }
         }
-        if adaptive
-            && (idle < live.div_ceil(2).max(2) || self.paired.load(Relaxed) >= (live / 4).max(1))
-        {
+        if idle < live.div_ceil(2).max(2) || self.paired.load(Relaxed) >= (live / 4).max(1) {
             return None;
         }
         let mut assignment = self.assign(&mut state.entries[best?.2]);
-        if adaptive {
-            self.paired.fetch_add(1, Relaxed);
-            assignment.budgeted_pair = true;
-        }
+        self.paired.fetch_add(1, Relaxed);
+        assignment.budgeted_pair = true;
         Some(assignment)
     }
 
@@ -369,10 +371,21 @@ impl Pool {
                     } else {
                         0
                     };
-                    *turn = turn.wrapping_add(1);
-                    if let Some(i) = candidate(entries, epoch, per, *turn) {
-                        let entry = &mut entries[i];
-                        let load = entry.link.assigned.load(Relaxed);
+                    let choice = if self.load_aware {
+                        *turn = turn.wrapping_add(1);
+                        candidate(entries, epoch, per, *turn).map(|i| {
+                            let entry = &mut entries[i];
+                            (entry.link.assigned.load(Relaxed), entry)
+                        })
+                    } else {
+                        entries
+                            .iter_mut()
+                            .filter(|e| Arc::ptr_eq(&e.link.epoch, epoch))
+                            .map(|e| (e.link.assigned.load(Relaxed), e))
+                            .filter(|(load, _)| *load < per)
+                            .min_by_key(|(load, e)| (e.link.session.deprioritized(), *load))
+                    };
+                    if let Some((load, entry)) = choice {
                         // Only negotiated Rust peers can report stalls and retire
                         // the spare. Coalesce requests and bound the wait even if
                         // other assignments repeatedly wake us. No stream is open yet.
@@ -691,7 +704,7 @@ async fn forward(
     let mut stop = app.halt.token();
     let extra = side.as_ref().map(|(_, lane)| lane);
     let lanes = [
-        Some(&assignment.link.downloads),
+        pool.load_aware.then_some(&assignment.link.downloads),
         side.as_ref().map(|(other, _)| &other.link.downloads),
     ];
     let work = relay::bridge(endpoint, &stream, stop.clone(), app, None, extra, lanes);
@@ -820,7 +833,10 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
             Some(Arc::<str>::from(target.as_str())),
         ))
     }
-    let pool = Arc::new(Pool::default());
+    let pool = Arc::new(Pool {
+        load_aware: app.cfg.load_aware,
+        ..Pool::default()
+    });
     let mut tasks = JoinSet::new();
     if cfg!(target_os = "linux") {
         let monitored = app.clone();
@@ -901,7 +917,9 @@ mod tests {
         let link = Arc::new(Carrier {
             downloads: AtomicUsize::new(0),
             stripe: false,
-            session: Arc::new(Session::start(up, Role::Client, cfg).unwrap()),
+            session: Arc::new(
+                Session::start_with_load_tracking(up, Role::Client, cfg, true).unwrap(),
+            ),
             epoch: epoch.clone(),
             assigned: AtomicUsize::new(0),
         });
@@ -934,7 +952,10 @@ mod tests {
                 let (quiet, _peer_b) = quiet_link(&epoch, false).await;
                 let busy_link = busy.link.clone();
                 let quiet_link = quiet.link.clone();
-                let pool = Pool::default();
+                let pool = Pool {
+                    load_aware: true,
+                    ..Pool::default()
+                };
                 {
                     let mut state = pool.state.lock().unwrap();
                     state.current = Some(epoch);

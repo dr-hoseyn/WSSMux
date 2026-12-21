@@ -196,7 +196,12 @@ impl App {
         cfg.receive = self.cfg.receive;
         cfg.stream = self.cfg.stream;
         cfg.policy = wssmux_smux::Policy::Short;
-        let s = Arc::new(Session::start(up, role, cfg)?);
+        let s = Arc::new(Session::start_with_load_tracking(
+            up,
+            role,
+            cfg,
+            self.cfg.load_aware || self.cfg.stripe_adaptive,
+        )?);
         let mut all = self.sessions.lock().unwrap();
         all.retain(|v| v.session.strong_count() > 0);
         all.push(Tracked {
