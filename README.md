@@ -61,10 +61,24 @@ Unknown keys fail validation. Times are seconds. Server map entries use listener
 |tls, version|Strings both / 12 / 13 and auto / 1 / 2|
 |sessions, pool, per, limit|Derived at startup from CPU, memory and explicit limits. The client maintains the pool floor.|
 |workers, frame, receive, stream|Up to 8 workers by default, 32768 configured frame, 32 MiB receive, 16 MiB stream windows in bytes|
-|dial, half|10 total dial budget, 0 disables the half-close idle limit|
+|dial, half|10 s total dial budget, 300 s inactivity after either half closes. Explicit half=0 disables expiry|
+|backend_parallel, backend_rate|Client defaults to 64 concurrent backend setups and 2,048 new targets/s with an initial burst of 32. Set backend_rate=0 to disable pacing|
+|receive_total|512 MiB nominal payload credit per process in bytes, divided over sessions plus up to eight retiring carriers|
 |primary_first|Client only. False by default. True starts each control reconnect at the configured hub.|
 |backups, health|Empty list and false. See [policy](docs/FAILOVER.md).|
 |log, status_file|Lifecycle events on by default. Optional private JSON file refreshed each second. Use a separate path per process.|
+
+The backend dial budget includes queueing and pacing. All mappings share these client limits. Size them for the backend accept queues and expected arrival rate. Requests that cannot start within the dial budget fail without replay. Status reports backend_failures, backend_timeouts, backend_refused, dns_failures and relay_failures. Attempt counters can include failed alternatives even when another address succeeds.
+
+The effective receive window is the smaller of receive and receive_total divided by sessions + min(sessions, 8). Allow at least 65,536 bytes per carrier in receive_total. The stream window is limited to the resulting receive window. Check receive_per_carrier, stream_window, buffered_bytes and sampled_peak_bytes in status. Credit excludes allocation overhead, a possible last-frame overshoot, TLS and socket buffers.
+
+After control loss, new users wait for a current carrier. With both peers upgraded, established streams can finish on healthy carriers across repeated control losses. Each generation gets up to 60 seconds from its own control loss. Reconnecting does not reset that timer. Idle carriers leave early. Shutdown, a data failure or exhausted carrier capacity can end streams sooner.
+
+Each peer limits all data carriers together to `sessions + min(sessions, 8)`. If retiring carriers occupy every slot, the first replacement path can displace the least busy carrier, preferring the oldest generation on ties. All streams on the displaced carrier end. Pool refill can wait for additional slots. Status reports `current_carriers`, `retiring_carriers`, `retiring_generations`, `carrier_slots_used`, `carrier_slots_peak`, `carrier_limit`, `pressure_retirements` and `runtime_tasks`.
+
+Upgrade both peers before relying on preservation. In either mixed direction with v0.2.0, control reconnects and fresh traffic works, but existing streams may close on the first loss. The wire format is unchanged. See [the compatibility tests](docs/STAGE1_TEST_RESULTS.md#stage-12-multi-generation-retirement).
+
+Client handshakes for data are limited to eight at once. Retries use jitter, and rapid disconnects retain backoff. Half-closed occupancy and expiry appear in half_closed and half_expired.
 
 Mapped connections hold an effective user slot until the relay finishes, including while half-closed. At most 128 admitted connections across all mappings can wait for a carrier, within the effective user limit. Route setup has a 12-second deadline, followed by up to 3 seconds for the forwarding prelude. The status snapshot reports capacity refusals in `capacity_rejected` (also `rejected_users`), excess waiters in `queue_full`, and expired waits in `control_timeout` or `data_timeout`. A prelude that may have delivered bytes is never replayed.
 

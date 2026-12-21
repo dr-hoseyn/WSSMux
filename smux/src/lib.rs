@@ -263,6 +263,7 @@ struct Hub {
     next: u32,
     accept: VecDeque<u32>,
     ready: VecDeque<u32>,
+    refusal: Option<u32>,
     budget: Bucket,
     payloads: usize,
     pool: Vec<Vec<u8>>,
@@ -427,6 +428,7 @@ impl Core {
         let retired = std::mem::take(&mut h.slots);
         h.accept.clear();
         h.ready.clear();
+        h.refusal = None;
         h.pool.clear();
         h.rx_pool.clear();
         h.payloads = 0;
@@ -480,6 +482,7 @@ impl Session {
             next: u32::from(role == Role::Client),
             accept: VecDeque::new(),
             ready: VecDeque::new(),
+            refusal: None,
             budget: Bucket::new(cfg.receive).unwrap(),
             payloads: 0,
             pool: Vec::new(),
@@ -945,6 +948,7 @@ mod tests {
             next,
             accept: VecDeque::new(),
             ready: VecDeque::new(),
+            refusal: None,
             budget: Bucket::new(1 << 20).unwrap(),
             payloads: 0,
             pool: Vec::new(),

@@ -178,7 +178,7 @@ async def run(binary, baseline, pki, tmp):
             assert await reader.read() == b""
             writer.close()
         after = await tls()
-        assert after == "success"
+        assert after == "success", after
         print("capacity", full, "peak", 4, "after", after, "release_to_response_s",
               round(time.monotonic()-start, 3), flush=True)
         kill(client)

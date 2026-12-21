@@ -54,7 +54,8 @@ async def echo(r, w):
 
 
 def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, workers=2, interval=1,
-          version="auto", sessions=16, pool=1, limit=16384):
+          version="auto", sessions=16, pool=1, limit=16384, binary=None):
+    binary = binary or BIN
     cfg = ROOT / (role + ".toml")
     status = ROOT / (role + ".json")
     status.unlink(missing_ok=True)
@@ -77,8 +78,8 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
     if legacy:
         return subprocess.Popen([BASE, role], env={**os.environ, **env})
     cfg.write_text("".join(f"{k} = {json.dumps(v)}\n" for k, v in opts.items()))
-    subprocess.run([BIN, "check", "--config", cfg], check=True)
-    return subprocess.Popen([BIN, role, "--config", cfg])
+    subprocess.run([binary, "check", "--config", cfg], check=True)
+    return subprocess.Popen([binary, role, "--config", cfg])
 
 
 async def stop(p):

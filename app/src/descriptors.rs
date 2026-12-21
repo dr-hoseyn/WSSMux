@@ -17,18 +17,67 @@ fn soft_limit(limits: &str) -> Option<usize> {
     })
 }
 
+pub fn current_limit() -> Option<usize> {
+    fs::read_to_string("/proc/self/limits")
+        .ok()
+        .and_then(|s| soft_limit(&s))
+}
+
 // Newer Linux kernels expose the count without a walk of every open FD.
-// On older kernels only enumerate at startup, never on a relay worker.
+// Fallback enumeration is confined to startup and pressure checks.
 pub fn open_count() -> Option<usize> {
     let count = fs::metadata("/proc/self/fd").ok()?.len() as usize;
     (count != 0).then_some(count)
 }
 
+// Re-read the live soft limit outside the accept path. Never allow a
+// failed status-file write to prevent admission from resuming.
+fn refresh(app: &App) {
+    let paused = *app.pressure.borrow();
+    let next = match fs::read_to_string("/proc/self/limits") {
+        Ok(limits) => {
+            let Some(limit) = soft_limit(&limits) else {
+                set_pressure(app, false);
+                return;
+            };
+            let count = open_count().or_else(|| {
+                if paused || Some(limit) != app.budget.soft {
+                    fs::read_dir("/proc/self/fd").ok().map(Iterator::count)
+                } else {
+                    None
+                }
+            });
+            count.is_some_and(|open| limit.saturating_sub(open) < if paused { 12 } else { 8 })
+        }
+        Err(e) if matches!(e.raw_os_error(), Some(23 | 24)) => true,
+        Err(_) => false,
+    };
+    set_pressure(app, next);
+}
+
+pub fn set_pressure(app: &App, next: bool) {
+    if app.pressure.send_if_modified(|paused| {
+        let changed = *paused != next;
+        *paused = next;
+        changed
+    }) && next
+    {
+        app.metrics
+            .fd_pauses
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub async fn monitor(app: &App) {
+    loop {
+        refresh(app);
+        sleep(Duration::from_millis(250)).await;
+    }
+}
+
 impl Budget {
     pub fn detect(cfg: &Config) -> Result<Self> {
-        let soft = fs::read_to_string("/proc/self/limits")
-            .ok()
-            .and_then(|s| soft_limit(&s));
+        let soft = current_limit();
         let Some(limit) = soft else {
             if cfg!(target_os = "linux") {
                 eprintln!("cannot read numeric NOFILE limit, using configured admission limit");
@@ -72,12 +121,12 @@ impl Budget {
             // Reserve a listener and a socket awaiting admission per bind.
             // Pending includes established carriers, control and handshakes.
             let spare = free.saturating_sub(2 * listeners);
-            let extra = (spare / 4).clamp(4, 64);
+            let extra = (spare / 4).clamp(4, 64).max(sessions.min(8) + 2);
             (spare.saturating_sub(extra), sessions + extra)
         } else {
             // One control connection, concurrent probes and two backend
             // sockets per user during IPv4/IPv6 racing.
-            (free.saturating_sub(1 + routes) / 2, 0)
+            (free.saturating_sub(1 + routes + sessions.min(8)) / 2, 0)
         };
         if users == 0 {
             return Err(format!("NOFILE {limit} too low for tunnel and listener reserves").into());

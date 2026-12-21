@@ -12,10 +12,23 @@ jobs:
       - run: sh fixtures/generate.sh
       - run: cargo test --workspace --locked -- --test-threads=1
       - run: cargo build --locked
+      - uses: actions/checkout@v7
+        with:
+          # Previous published v0.2.0, used as each role in a mixed pair.
+          ref: db0db7d6f0a4c8243a5aee7cb60ff5a1ebc5c7fe
+          path: previous
+          persist-credentials: false
+      - run: cargo build --locked --manifest-path previous/Cargo.toml -p wssmux
+      - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/generations.py previous/target/debug/wssmux
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B tests/tuning.py
       - run: bash tests/deployment.sh
       - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/descriptors.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/recovery.py
+      - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/reliability.py
+      - run: WSSMUX_STRIPE=1 WSSMUX_BIN=target/debug/wssmux python3 -u tests/reliability.py
+      - run: python3 -u tests/admission_recovery.py target/debug/wssmux
       - run: SILENT=1 WSSMUX_BIN=target/debug/wssmux python3 -u tests/lab.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/stripe.py
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - run: cargo build --locked -p wssmux --features profile-alloc
+      - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/generations.py --heap-churn

@@ -102,37 +102,65 @@ pub(super) async fn dial_peer(
 }
 // All floor and on-demand dials on this control generation share a
 // cooldown. A failed route does not count if a backup succeeds.
+fn jitter(ms: u64) -> u64 {
+    let mut sample = [0; 2];
+    if SystemRandom::new().fill(&mut sample).is_err() {
+        return ms;
+    }
+    // Spread retries over the final fifth of the interval, even at the cap.
+    ms - u64::from(u16::from_le_bytes(sample)) * (ms / 5) / u64::from(u16::MAX)
+}
+
 #[derive(Default)]
 struct Retry {
     delay_ms: u64,
     next: Option<tokio::time::Instant>,
+    stable_after: Option<tokio::time::Instant>,
 }
 impl Retry {
     fn failed(&mut self, now: tokio::time::Instant) {
+        self.stable_after = None;
         self.delay_ms = (self.delay_ms * 2).clamp(250, 2000);
-        self.next = Some(now + Duration::from_millis(self.delay_ms));
+        self.next = Some(now + Duration::from_millis(jitter(self.delay_ms)));
     }
     fn reserve(&mut self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
         let at = self.next?;
+        if self.stable_after.is_some_and(|due| now >= due) {
+            *self = Self::default();
+            return None;
+        }
         if at > now {
             return Some(at);
         }
         // Admit only one task per interval after a simultaneous outage.
-        self.next = Some(now + Duration::from_millis(self.delay_ms));
+        self.next = Some(now + Duration::from_millis(jitter(self.delay_ms)));
         None
     }
 }
 async fn data(
     app: Arc<App>,
-    mut stop: Stop,
+    epoch: Arc<Generation>,
     retry: &Mutex<Retry>,
     pairs: Arc<stripe::Pairs>,
 ) -> Result<()> {
+    let mut stop = epoch.end.token();
+    let setup = stop.until(app.handshakes.acquire()).await??;
     loop {
         let until = retry.lock().unwrap().reserve(tokio::time::Instant::now());
         let Some(until) = until else { break };
         stop.until(tokio::time::sleep_until(until)).await?;
     }
+    // Give idle carriers time to return their permits. Keep the same
+    // semaphore waiter so a floor refill cannot jump ahead in the queue.
+    let mut permit = pin!(app.carriers.acquire());
+    let _carrier = match stop.until(timeout(SLOT_GRACE, &mut permit)).await? {
+        Ok(result) => result?,
+        Err(_) => {
+            app.make_room();
+            stop.until(permit).await??
+        }
+    };
+    app.record_slots();
     let first = app
         .metrics
         .preferred
@@ -150,11 +178,22 @@ async fn data(
         retry.lock().unwrap().failed(tokio::time::Instant::now());
     }
     let (up, _) = attempt?;
-    *retry.lock().unwrap() = Retry::default();
+    if stop.requested() {
+        return Ok(());
+    }
+    drop(setup);
+    let established = tokio::time::Instant::now();
     #[cfg(feature = "diagnostics")]
     let init = std::time::Instant::now();
     let striped = up.info.stripe;
-    let sess = app.start(up, Role::Server)?;
+    let sess = app.start(up, Role::Server, &epoch)?;
+    // A successful upgrade alone is insufficient during rapid flapping.
+    // Reopen the gate after two seconds without a new setup failure.
+    retry
+        .lock()
+        .unwrap()
+        .stable_after
+        .get_or_insert(established + Duration::from_secs(2));
     #[cfg(feature = "diagnostics")]
     if app.trace {
         println!("SESSION {}", init.elapsed().as_nanos());
@@ -177,6 +216,10 @@ async fn data(
             }
         };
         let Ok(Ok(stream)) = accepted else { break };
+        if stop.requested() {
+            stream.reset();
+            break;
+        }
         let Ok(permit) = app.users.clone().try_acquire_owned() else {
             app.metrics
                 .rejected_users
@@ -198,13 +241,69 @@ async fn data(
             }
         });
     }
+    if !stop.requested() && established.elapsed() < Duration::from_secs(2) {
+        retry.lock().unwrap().failed(tokio::time::Instant::now());
+    }
+    if stop.requested() && (!tasks.is_empty() || striped) {
+        let drain = async {
+            while let Some(done) = tasks.join_next().await {
+                if let Err(e) = done {
+                    eprintln!("relay panic {e}");
+                }
+            }
+            // A companion lane can be owned by the other carrier's relay
+            // after its local pairing task has finished.
+            while striped && sess.status().active != 0 {
+                sleep(Duration::from_millis(50)).await;
+            }
+        };
+        epoch.drain(&app, &sess, drain).await;
+    }
     group.request_stop();
     sess.shutdown().await?;
     finish(&mut tasks).await;
     Ok(())
 }
-async fn generation(app: Arc<App>, first: &mut usize, delay: &mut u64) -> Result<()> {
-    let (up, active) = dial(&app, "/channel", app.halt.token(), *first).await?;
+// One owner for all generations. Only current IDs contribute to the
+// refill goal. Completed tasks are reaped even during dial and backoff.
+#[derive(Default)]
+struct Carriers {
+    tasks: JoinSet<()>,
+    current: std::collections::HashSet<tokio::task::Id>,
+}
+
+impl Carriers {
+    async fn reap(&mut self) -> bool {
+        let id = match self.tasks.join_next_with_id().await {
+            Some(Ok((id, ()))) => id,
+            Some(Err(e)) => {
+                eprintln!("carrier panic {e}");
+                e.id()
+            }
+            None => return std::future::pending().await,
+        };
+        self.current.remove(&id)
+    }
+
+    async fn during<F: Future>(&mut self, work: F) -> F::Output {
+        let mut work = pin!(work);
+        loop {
+            if let Side::First(done) = either(&mut work, self.reap()).await {
+                return done;
+            }
+        }
+    }
+}
+
+async fn generation(
+    app: Arc<App>,
+    first: &mut usize,
+    delay: &mut u64,
+    carriers: &mut Carriers,
+) -> Result<()> {
+    let (up, active) = carriers
+        .during(dial(&app, "/channel", app.halt.token(), *first))
+        .await?;
     // Only advance after losing this control generation (BackPack #324).
     *first = if app.cfg.primary_first {
         0
@@ -223,54 +322,54 @@ async fn generation(app: Arc<App>, first: &mut usize, delay: &mut u64) -> Result
     let connected = tokio::time::Instant::now();
     app.report_peer(Some(app.cfg.hubs[active]));
     let (demand, mut rx) = mpsc::channel(sessions);
-    let mut tasks = JoinSet::new();
-    let epoch = owner();
+    let epoch = Generation::new();
     let retry = Arc::new(Mutex::new(Retry::default()));
     let pairs = Arc::new(stripe::Pairs::default());
     let pool = async {
         let mut goal = floor;
         loop {
-            while tasks.len() < goal {
+            // At most one setup/refill task per current slot in addition
+            // to the global carrier ceiling, including unjoined completions.
+            while carriers.current.len() < goal
+                && carriers.tasks.len() < carrier_limit(app.cfg.sessions) + sessions
+            {
                 let pairs = pairs.clone();
-                let (app, stop, retry) = (app.clone(), epoch.token(), retry.clone());
-                tasks.spawn(async move {
+                let (app, epoch, retry) = (app.clone(), epoch.clone(), retry.clone());
+                let handle = carriers.tasks.spawn(async move {
+                    let mut stop = epoch.end.token();
                     let when = tokio::time::Instant::now();
-                    if let Err(_e) = data(app, stop.clone(), &retry, pairs).await {
+                    if let Err(_e) = data(app, epoch, &retry, pairs).await {
                         #[cfg(feature = "diagnostics")]
                         eprintln!("carrier ended {_e}");
                     }
                     let _ = stop
-                        .clone()
                         .until(tokio::time::sleep_until(when + Duration::from_millis(250)))
                         .await;
                 });
+                carriers.current.insert(handle.id());
             }
-            match either(tasks.join_next(), rx.recv()).await {
-                Side::First(done) => {
-                    if let Some(Err(e)) = done {
-                        eprintln!("carrier panic {e}")
-                    }
-                    goal = floor.max(tasks.len())
-                }
+            match either(carriers.reap(), rx.recv()).await {
+                Side::First(true) => goal = floor.max(carriers.current.len()),
+                Side::First(false) => (),
                 Side::Second(Some(())) => goal = (goal + 1).min(sessions),
                 Side::Second(None) => break,
             }
         }
     };
-    let work = control::channel(&app, socket, &epoch, peer, mpsc::channel(1).1, demand);
+    let work = control::channel(&app, socket, &epoch.end, peer, mpsc::channel(1).1, demand);
     // Dropping the monitor cancels its pending probes with this epoch.
-    let result = match either(work, either(pool, health::monitor(&app, epoch.token()))).await {
+    let result = match either(work, either(pool, health::monitor(&app, epoch.end.token()))).await {
         Side::First(r) => r,
         _ => Ok(()),
     };
+    epoch.retire();
+    carriers.current.clear();
     if connected.elapsed() >= Duration::from_secs(30) {
         *delay = 100;
     }
     *app.metrics.health.lock().unwrap() = serde_json::Value::Null;
     *app.metrics.agreed.lock().unwrap() = None;
     app.report_peer(None);
-    epoch.request_stop();
-    finish(&mut tasks).await;
     result
 }
 
@@ -278,8 +377,9 @@ pub async fn connect(app: Arc<App>) -> Result<()> {
     let mut stop = app.halt.token();
     let mut first = 0;
     let mut delay = 400;
+    let mut carriers = Carriers::default();
     while !stop.requested() {
-        if generation(app.clone(), &mut first, &mut delay)
+        if generation(app.clone(), &mut first, &mut delay, &mut carriers)
             .await
             .is_err()
             && !stop.requested()
@@ -287,15 +387,32 @@ pub async fn connect(app: Arc<App>) -> Result<()> {
         {
             eprintln!(r#"{{"event":"control_retry"}}"#);
         }
-        let _ = stop.until(sleep(Duration::from_millis(delay))).await;
+        let _ = carriers
+            .during(stop.until(sleep(Duration::from_millis(jitter(delay)))))
+            .await;
         delay = (delay * 2).clamp(400, 10000);
     }
+    finish(&mut carriers.tasks).await;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stable_upgrade_restores_parallelism_but_flapping_does_not() {
+        let mut gate = Retry::default();
+        let now = tokio::time::Instant::now();
+        gate.failed(now);
+        gate.stable_after = Some(now + Duration::from_secs(2));
+        gate.failed(now + Duration::from_secs(1));
+        assert!(gate.stable_after.is_none());
+        let stable = now + Duration::from_secs(4);
+        gate.stable_after = Some(stable);
+        assert!(gate.reserve(stable).is_none());
+        assert!(gate.next.is_none());
+    }
+
     #[test]
     fn failure_gate_caps_and_spaces_competing_dials() {
         let mut retry = Retry::default();
@@ -304,8 +421,9 @@ mod tests {
         for ms in [250, 500, 1000, 2000, 2000] {
             retry.failed(now);
             let due = now + Duration::from_millis(ms);
-            assert_eq!(retry.reserve(now), Some(due));
-            now = due;
+            let reserved = retry.reserve(now).unwrap();
+            assert!(reserved <= due && reserved >= now + Duration::from_millis(ms * 4 / 5));
+            now = reserved;
             assert_eq!(retry.reserve(now), None);
             assert!(retry.reserve(now).is_some());
         }

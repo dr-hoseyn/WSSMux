@@ -7,7 +7,7 @@ struct Epoch {
     agreed: Option<ws::Capacity>,
     assigned: AtomicUsize,
     growth_target: Option<usize>,
-    end: Supervisor,
+    generation: Arc<Generation>,
     ask: mpsc::Sender<()>,
     capacity: Arc<Semaphore>,
 }
@@ -325,7 +325,7 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
             let socket = pending.admit(true, &mut ctx).await?.framed()?;
             let (ask, rx) = mpsc::channel(sessions.min(32));
             let epoch = Arc::new(Epoch {
-                end: owner(),
+                generation: Generation::new(),
                 ask,
                 capacity: Arc::new(Semaphore::new(sessions)),
                 agreed,
@@ -344,20 +344,20 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
                 old
             };
             if let Some(old) = previous {
-                old.end.request_stop()
+                old.generation.retire()
             }
             pool.changed.notify_waiters();
             let result = control::channel(
                 app,
                 socket,
-                &epoch.end,
+                &epoch.generation.end,
                 control::Peer::Client { heartbeat_3s },
                 rx,
                 mpsc::channel(1).0,
             )
             .await;
-            epoch.end.request_stop();
             let mut state = pool.state.lock().unwrap();
+            epoch.generation.retire();
             if state
                 .current
                 .as_ref()
@@ -379,6 +379,22 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
                 let _ = pending.admit(false, &mut ctx).await;
                 return Err("capacity".into());
             };
+            // A replacement may race the FIN of a carrier already displaced
+            // by the client. Allow that slot to return before selecting a
+            // second victim. Waiters are bounded by epoch and hub permits.
+            let slot = timeout(SLOT_GRACE, app.carriers.acquire());
+            let Ok(acquired) = epoch.generation.end.token().until(slot).await? else {
+                if pool.owns(&epoch) {
+                    app.make_room();
+                }
+                let _ = pending.admit(false, &mut ctx).await;
+                return Err("carrier overlap limit".into());
+            };
+            let _carrier = acquired?;
+            app.record_slots();
+            if !pool.owns(&epoch) {
+                return Err("stale admission".into());
+            }
             let ready = pending.admit(true, &mut ctx).await?;
             let floor = ready
                 .info
@@ -388,7 +404,7 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
             let can_expand = ready.info.data_heartbeat_4s && floor.is_some();
             let carrier = Arc::new(Carrier {
                 stripe: ready.info.stripe,
-                session: app.start(ready, Role::Client)?,
+                session: app.start(ready, Role::Client, &epoch.generation)?,
                 epoch: epoch.clone(),
                 assigned: AtomicUsize::new(0),
             });
@@ -411,10 +427,10 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
             }
             pool.changed.notify_waiters();
             // The physical server opens every stream. A reverse SYN retires this carrier.
-            let _ = app
+            let ended = app
                 .halt
                 .token()
-                .until(epoch.end.token().until(carrier.session.accept()))
+                .until(epoch.generation.end.token().until(carrier.session.accept()))
                 .await;
             pool.state
                 .lock()
@@ -422,6 +438,20 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
                 .entries
                 .retain(|e| !Arc::ptr_eq(&e.link, &carrier));
             pool.changed.notify_waiters();
+            if matches!(ended, Ok(Err(_))) {
+                // Control loss removes admission immediately. Let assigned
+                // relays finish while the data socket is still healthy.
+                let idle = async {
+                    loop {
+                        let changed = pool.changed.notified();
+                        if carrier.assigned.load(Relaxed) == 0 {
+                            break;
+                        }
+                        changed.await;
+                    }
+                };
+                epoch.generation.drain(app, &carrier.session, idle).await;
+            }
             carrier.session.shutdown().await?;
             Ok(())
         }
@@ -506,12 +536,12 @@ async fn forward(
             .lock()
             .unwrap()
             .iter()
-            .position(|v| v.as_ptr() == Arc::as_ptr(&assignment.link.session));
+            .position(|v| v.session.as_ptr() == Arc::as_ptr(&assignment.link.session));
         if let (Ok(addr), Some(id)) = (endpoint.tcp.peer_addr(), id) {
             println!("ASSIGN {} {id}", addr.port());
         }
     }
-    let mut stop = assignment.link.epoch.end.token();
+    let mut stop = app.halt.token();
     let extra = side.as_ref().map(|(_, lane)| lane);
     let work = relay::bridge(endpoint, &stream, stop.clone(), app, None, extra);
     if let Some((other, _)) = &side {
@@ -533,12 +563,30 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
     let mut tasks = JoinSet::new();
     let pending = Arc::new(Semaphore::new(app.budget.pending));
     let halt = app.halt.token();
+    let mut pressure = app.pressure.subscribe();
     loop {
         let mut ctx = scope(app.halt.token(), 31536000);
+        let accept = async {
+            if target.is_none() {
+                return listener.accept(&mut ctx).await;
+            }
+            loop {
+                // Invalidate a pending accept when headroom disappears.
+                if *pressure.borrow_and_update() {
+                    if app.halt.token().until(pressure.changed()).await.is_err() {
+                        return Err(std::io::ErrorKind::Interrupted.into());
+                    }
+                } else if let Side::Second(socket) =
+                    either(pressure.changed(), listener.accept(&mut ctx)).await
+                {
+                    return socket;
+                }
+            }
+        };
         let socket = if tasks.is_empty() {
-            listener.accept(&mut ctx).await
+            accept.await
         } else {
-            match either(tasks.join_next(), listener.accept(&mut ctx)).await {
+            match either(tasks.join_next(), accept).await {
                 Side::First(done) => {
                     if let Some(Err(e)) = done {
                         eprintln!("task error {e}")
@@ -553,6 +601,7 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
             Err(_) if halt.requested() => break,
             Err(e) => {
                 if cfg!(target_os = "linux") && matches!(e.raw_os_error(), Some(23 | 24)) {
+                    descriptors::set_pressure(&app, true);
                     let errors = app.metrics.fd_errors.fetch_add(1, Relaxed) + 1;
                     if errors.is_power_of_two() {
                         eprintln!(
@@ -619,6 +668,16 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
     }
     let pool = Arc::new(Pool::default());
     let mut tasks = JoinSet::new();
+    if cfg!(target_os = "linux") {
+        let monitored = app.clone();
+        tasks.spawn(async move {
+            let _ = monitored
+                .halt
+                .token()
+                .until(descriptors::monitor(&monitored))
+                .await;
+        });
+    }
     for (socket, target) in sockets {
         tasks.spawn(listen(app.clone(), pool.clone(), socket, target));
     }
@@ -655,8 +714,8 @@ mod tests {
         let listener = Listener::bind("127.0.0.1:0".parse().unwrap())
             .await
             .unwrap();
-        let mut ctx = scope(epoch.end.token(), 5);
-        let mut peer_ctx = scope(epoch.end.token(), 5);
+        let mut ctx = scope(epoch.generation.end.token(), 5);
+        let mut peer_ctx = scope(epoch.generation.end.token(), 5);
         let a = Tcp::connect(listener.local_addr().unwrap(), &mut ctx)
             .await
             .unwrap();
@@ -713,7 +772,7 @@ mod tests {
                     growth_target: None,
                     assigned: AtomicUsize::new(0),
                     ask: mpsc::channel(1).0,
-                    end: owner(),
+                    generation: Generation::new(),
                     capacity: Arc::new(Semaphore::new(2)),
                 });
                 let (slow, _a) = quiet_link(&epoch, true).await;
@@ -759,7 +818,7 @@ mod tests {
                     growth_target: None,
                     assigned: AtomicUsize::new(0),
                     ask,
-                    end: owner(),
+                    generation: Generation::new(),
                     capacity: Arc::new(Semaphore::new(3)),
                 });
                 let (mut link, _peer) = quiet_link(&epoch, false).await;
@@ -821,7 +880,7 @@ mod tests {
                     growth_target: None,
                     assigned: AtomicUsize::new(0),
                     ask,
-                    end: owner(),
+                    generation: Generation::new(),
                     capacity: Arc::new(Semaphore::new(1)),
                 });
                 let (mut slow, _a) = quiet_link(&epoch, true).await;
@@ -891,7 +950,7 @@ mod tests {
             growth_target: None,
             assigned: AtomicUsize::new(0),
             ask,
-            end: owner(),
+            generation: Generation::new(),
             capacity: Arc::new(Semaphore::new(4)),
         };
         let mut demand = Demand::default();
@@ -925,7 +984,7 @@ mod tests {
                     growth_target: None,
                     assigned: AtomicUsize::new(0),
                     ask,
-                    end: owner(),
+                    generation: Generation::new(),
                     capacity: Arc::new(Semaphore::new(2)),
                 });
                 let (mut a, _first) = quiet_link(&epoch, false).await;

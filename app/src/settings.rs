@@ -34,6 +34,9 @@ pub struct File {
     allow: Vec<String>,
     frame: Option<u32>,
     receive: Option<u32>,
+    receive_total: Option<u64>,
+    backend_parallel: Option<usize>,
+    backend_rate: Option<u32>,
     stream: Option<u32>,
     dial: Option<u64>,
     half: Option<u64>,
@@ -170,6 +173,8 @@ pub struct Config {
     pub allowed: Option<Vec<String>>,
     pub frame: u16,
     pub receive: u32,
+    pub backend_parallel: usize,
+    pub backend_rate: u32,
     pub stream: u32,
     pub dial: u64,
     pub max: usize,
@@ -285,6 +290,25 @@ impl Config {
         if stream == 0 || stream > receive || receive > i32::MAX as u32 {
             return Err("require 0 < stream <= receive <= 2147483647".into());
         }
+        // Divide credit across the worst-case overlap, including draining
+        // sessions. Retain the configured stream-to-bucket invariant.
+        let total = f.receive_total.unwrap_or(512 << 20);
+        let share = total / carrier_limit(sessions) as u64;
+        if share < 65536 {
+            return Err(
+                "receive_total must allow at least 64 KiB per carrier including overlap".into(),
+            );
+        }
+        let receive = share.min(u64::from(receive)) as u32;
+        let stream = stream.min(receive);
+        let backend_rate = f.backend_rate.unwrap_or(2048);
+        if backend_rate > 1_000_000 {
+            return Err("backend_rate must be in 0..=1000000".into());
+        }
+        let backend_parallel = f.backend_parallel.unwrap_or(64);
+        if !(1..=65536).contains(&backend_parallel) {
+            return Err("backend_parallel must be in 1..=65536".into());
+        }
         let mut maps = Vec::new();
         if server {
             if !(1..=256).contains(&f.map.len()) {
@@ -324,7 +348,7 @@ impl Config {
             ..Default::default()
         };
         let dial = f.dial.unwrap_or(10);
-        let half = f.half.unwrap_or(0);
+        let half = f.half.unwrap_or(300);
         if !(1..=86400).contains(&dial) || half > 86400 {
             return Err("invalid dial or half-close timeout".into());
         }
@@ -349,6 +373,8 @@ impl Config {
             allowed,
             frame: MuxConfig::frame_size(f.frame.unwrap_or(32768), true)?,
             receive,
+            backend_parallel,
+            backend_rate,
             stream,
             dial,
             max,

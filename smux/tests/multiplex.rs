@@ -1162,3 +1162,47 @@ fn owned_buffer_is_released_before_writer_ack() {
         clean(&a, &b).await
     })
 }
+
+#[test]
+fn excess_syn_refuses_only_the_new_stream() {
+    run(async {
+        for reset in [false, true] {
+            let cfg = config();
+            let (a, b) = negotiated_links(cfg, reset, reset).await;
+            let tx = Session::start(a, Role::Client, cfg).unwrap();
+            let rx = Session::start(
+                b,
+                Role::Server,
+                Config {
+                    max_streams: 1,
+                    ..cfg
+                },
+            )
+            .unwrap();
+            let live = tx.open().await.unwrap();
+            let peer = rx.accept().await.unwrap();
+            for _ in 0..8 {
+                let extra = tx.open_for_write().unwrap();
+                let _ = extra.write_all(b"discard").await;
+                let end = extra.read(&mut [0]).await;
+                if reset {
+                    assert!(end.is_err());
+                } else {
+                    assert_eq!(end, Ok(0));
+                }
+                live.write_all(b"x").await.unwrap();
+                assert_eq!(peer.read(&mut [0]).await, Ok(1));
+                assert_eq!(rx.status().active, 1);
+                assert_eq!(rx.status().buffered, 0);
+            }
+            drop((peer, live));
+            until(|| rx.status().active == 0).await;
+            let next = tx.open().await.unwrap();
+            let accepted = rx.accept().await.unwrap();
+            next.write_all(b"y").await.unwrap();
+            assert_eq!(accepted.read(&mut [0]).await, Ok(1));
+            tx.shutdown().await.unwrap();
+            rx.shutdown().await.unwrap();
+        }
+    })
+}
