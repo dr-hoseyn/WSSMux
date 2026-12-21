@@ -396,13 +396,24 @@ impl Hub {
         }
     }
 }
+#[derive(Default)]
+struct Drain {
+    closes_first: bool,
+    requested: AtomicBool,
+    sent: Notify,
+    received: Notify,
+}
+
 struct Core {
+    drain: Option<Drain>,
     track_load: bool,
     backlog: AtomicU64,
     rates: AtomicU64,
     write_stall_ms: AtomicU32,
     deprioritized: AtomicBool,
     peer_stalled: AtomicBool,
+    recovering: Arc<AtomicBool>,
+    terminal_close: Arc<AtomicBool>,
     hints: bool,
     stream_reset: bool,
     cfg: Config,
@@ -470,6 +481,15 @@ impl Core {
         Scope::new(self.stop.token(), Deadline::after(d).unwrap())
     }
 }
+pub use wire::{Inbound, Outbound};
+pub struct Port {
+    pub stop: wssmux_transport::Stop,
+    pub recovering: Arc<AtomicBool>,
+    pub terminal_close: Arc<AtomicBool>,
+    pub inbound: Inbound,
+    pub outbound: Outbound,
+}
+
 /// Keep the session alive while using its streams. Drop is a forced cancellation.
 pub struct Session {
     core: Arc<Core>,
@@ -487,11 +507,15 @@ impl Session {
         cfg: Config,
         track_load: bool,
     ) -> Result<Self> {
-        if up.info.route != Route::Data || up.info.version != cfg.version {
+        if up.info.route != Route::Data
+            || up.info.version != cfg.version
+            || up.info.ticket.is_some()
+        {
             return Err(Error::Config);
         }
         Self::attach(
-            up.carrier,
+            |c| wire::spawn(c, up.carrier),
+            false,
             role,
             cfg,
             up.info.data_heartbeat_4s,
@@ -499,8 +523,27 @@ impl Session {
             track_load,
         )
     }
+    /// The session owns the driver task and cancels it on shutdown.
+    pub fn start_managed<F: std::future::Future<Output = ()> + Send + 'static>(
+        role: Role,
+        cfg: Config,
+        stream_reset: bool,
+        track_load: bool,
+        driver: impl FnOnce(Port) -> F,
+    ) -> Result<Self> {
+        Self::attach(
+            |c| wire::managed(c, driver),
+            true,
+            role,
+            cfg,
+            true,
+            stream_reset,
+            track_load,
+        )
+    }
     fn attach(
-        socket: Carrier,
+        spawn: impl FnOnce(&Arc<Core>) -> JoinSet<()>,
+        managed: bool,
         role: Role,
         cfg: Config,
         hints: bool,
@@ -535,12 +578,18 @@ impl Session {
             stats: Counters::default(),
         };
         let core = Arc::new(Core {
+            drain: managed.then(|| Drain {
+                closes_first: role == Role::Server,
+                ..Default::default()
+            }),
             track_load,
             backlog: AtomicU64::new(0),
             rates: AtomicU64::new(0),
             write_stall_ms: AtomicU32::new(0),
             deprioritized: AtomicBool::new(false),
             peer_stalled: AtomicBool::new(false),
+            recovering: Arc::default(),
+            terminal_close: Arc::default(),
             hints,
             stream_reset,
             cfg,
@@ -551,7 +600,7 @@ impl Session {
             space: Notify::new(),
             stop: Supervisor::new(RuntimeConfig::new(1, 3).unwrap()),
         });
-        let jobs = wire::spawn(&core, socket);
+        let jobs = spawn(&core);
         Ok(Self {
             core,
             tasks: tokio::sync::Mutex::new(jobs),
@@ -561,10 +610,14 @@ impl Session {
     pub fn supports_hints(&self) -> bool {
         self.core.hints
     }
+    pub fn recovering(&self) -> bool {
+        self.core.recovering.load(Ordering::Relaxed)
+    }
     /// Advisory only. Prefer another carrier for new streams when possible.
     /// No hub lock is needed while scanning the pool.
     pub fn deprioritized(&self) -> bool {
-        self.core.deprioritized.load(Ordering::Relaxed)
+        self.recovering()
+            || self.core.deprioritized.load(Ordering::Relaxed)
             || self.core.peer_stalled.load(Ordering::Relaxed)
     }
     /// Approximate queued data in 64 KiB bands, for ranking eligible sessions.
@@ -664,6 +717,31 @@ impl Session {
             wait.await
         }
     }
+    /// Called once after local relay tasks have finished. A completed
+    /// socket write alone cannot prove the final FIN reached the peer.
+    pub async fn finish_drain(&self) {
+        if let Some(drain) = &self.core.drain {
+            drain.requested.store(true, Ordering::Release);
+            self.core.lock().nop = true;
+            self.core.writer.notify_one();
+            drain.sent.notified().await;
+            drain.received.notified().await;
+            // The physical dialer closes first. If the listener closed
+            // immediately after sending DONE the dialer could mistake
+            // that EOF for path loss and open a redundant connection.
+            if drain.closes_first {
+                self.core.terminal_close.store(true, Ordering::Release);
+            } else {
+                self.closed().await;
+            }
+        }
+    }
+    /// Administrative eviction is terminal even if the other side has
+    /// not yet consumed queued bytes. Normal drains wait for both DONE markers.
+    pub fn evict(&self) {
+        self.core.terminal_close.store(true, Ordering::Release);
+        self.close();
+    }
     pub fn close(&self) {
         self.core.fail(Error::Closed)
     }
@@ -695,6 +773,10 @@ pub struct Stream {
     core: Arc<Core>,
 }
 impl Stream {
+    /// Effective sender frame length after transport alignment.
+    pub fn frame_size(&self) -> u16 {
+        self.core.cfg.frame
+    }
     pub fn id(&self) -> u32 {
         self.id
     }

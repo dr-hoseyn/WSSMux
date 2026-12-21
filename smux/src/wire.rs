@@ -2,9 +2,46 @@ use super::*;
 use std::future::Future;
 use wssmux_websocket as ws;
 
+use tokio::sync::mpsc;
+
+struct Record {
+    bytes: Box<[u8]>,
+    range: std::ops::Range<usize>,
+}
+
+/// Hand completed records directly to the persistent parser. Reserve the
+/// single queue slot before swapping buffers so cancellation commits nothing.
+pub struct Inbound {
+    queue: mpsc::Sender<Record>,
+    spare: mpsc::Receiver<Box<[u8]>>,
+}
+impl Inbound {
+    pub async fn commit(
+        &mut self,
+        buf: &mut Box<[u8]>,
+        range: std::ops::Range<usize>,
+    ) -> Result<()> {
+        if range.is_empty() || range.end > buf.len() {
+            return Err(Error::Protocol);
+        }
+        let slot = self.queue.reserve().await.map_err(|_| Error::Closed)?;
+        let next = self
+            .spare
+            .try_recv()
+            .ok()
+            .filter(|b| b.len() == buf.len())
+            .unwrap_or_else(|| vec![0; buf.len()].into_boxed_slice());
+        slot.send(Record {
+            bytes: std::mem::replace(buf, next),
+            range,
+        });
+        Ok(())
+    }
+}
 enum Reader {
+    Managed(mpsc::Receiver<Record>, mpsc::Sender<Box<[u8]>>),
     #[cfg(test)]
-    Test(tokio::io::DuplexStream),
+    Pipe(tokio::io::DuplexStream),
     Framed(ws::Reader),
     Raw(ws::Input),
 }
@@ -17,8 +54,9 @@ enum Writer {
 impl Reader {
     async fn receive(&mut self, buf: &mut [u8], s: &mut Scope) -> ws::Result<ws::Chunk> {
         match self {
+            Self::Managed(..) => unreachable!("managed records are swapped into Input"),
             #[cfg(test)]
-            Self::Test(input) => {
+            Self::Pipe(input) => {
                 use tokio::io::AsyncReadExt;
                 let len = input.read(buf).await.map_err(|_| ws::Error::Closed)?;
                 if len == 0 {
@@ -87,7 +125,6 @@ async fn drive(c: Arc<Core>, job: impl Future<Output = Result<()>>) {
     guard.0.fail(result.err().unwrap_or(Error::Closed))
 }
 pub(super) fn spawn(c: &Arc<Core>, socket: Carrier) -> JoinSet<()> {
-    let mut jobs = JoinSet::new();
     let (r, w) = match socket {
         Carrier::Framed(s) => {
             let (r, mut w) = s.split();
@@ -98,8 +135,47 @@ pub(super) fn spawn(c: &Arc<Core>, socket: Carrier) -> JoinSet<()> {
         }
         Carrier::Raw(r, w) => (Reader::Raw(r), Writer::Raw(w)),
     };
+    drivers(c, r, Some(w))
+}
+
+pub(super) fn managed<F: Future<Output = ()> + Send + 'static>(
+    c: &Arc<Core>,
+    driver: impl FnOnce(Port) -> F,
+) -> JoinSet<()> {
+    let (queue, reader) = mpsc::channel(1);
+    let (recycle, spare) = mpsc::channel(2);
+    let inbound = Inbound { queue, spare };
+    let mut jobs = drivers(c, Reader::Managed(reader, recycle), None);
+    let outbound = Outbound {
+        core: c.clone(),
+        batch: Vec::with_capacity(16),
+        give_data: false,
+    };
+    let mut stop = c.stop.token();
+    let job = driver(Port {
+        stop: stop.clone(),
+        inbound,
+        outbound,
+        recovering: c.recovering.clone(),
+        terminal_close: c.terminal_close.clone(),
+    });
+    jobs.spawn(drive(c.clone(), async move {
+        let mut job = std::pin::pin!(job);
+        if stop.until(&mut job).await.is_err() {
+            // Allow the owner to distinguish intentional retirement from
+            // transport loss, without blocking shutdown on a dead socket.
+            let _ = timeout(Duration::from_millis(150), job).await;
+        }
+        Err(Error::Carrier)
+    }));
+    jobs
+}
+fn drivers(c: &Arc<Core>, r: Reader, w: Option<Writer>) -> JoinSet<()> {
+    let mut jobs = JoinSet::new();
     jobs.spawn(drive(c.clone(), receive(c.clone(), r)));
-    jobs.spawn(drive(c.clone(), send(c.clone(), w)));
+    if let Some(w) = w {
+        jobs.spawn(drive(c.clone(), send(c.clone(), w)));
+    }
     if let Some((ping, check)) = c.cfg.keepalive {
         jobs.spawn(drive(c.clone(), heartbeat(c.clone(), ping, check)));
     }
@@ -116,6 +192,7 @@ impl Hub {
 
 // NOP has no stream semantics. Older peers ignore its ID. Never reflect
 // peer_stalled: only a local observation may set this advisory marker.
+const DRAINED: u32 = u32::from_le_bytes(*b"DONE");
 const STALLED: u32 = u32::from_le_bytes(*b"SLOW");
 
 async fn heartbeat(c: Arc<Core>, ping: Duration, check: Duration) -> Result<()> {
@@ -225,6 +302,16 @@ impl Input {
         let mut next = 0;
         while next < out.len() {
             if self.lo == self.hi {
+                if let Reader::Managed(queue, recycle) = &mut self.reader {
+                    let record = queue.recv().await.ok_or(Error::Carrier)?;
+                    let old = std::mem::replace(&mut self.buf, record.bytes);
+                    if !old.is_empty() {
+                        let _ = recycle.try_send(old);
+                    }
+                    self.lo = record.range.start;
+                    self.hi = record.range.end;
+                    continue;
+                }
                 // Read full chunks straight into a fragmented PSH body.
                 // Keep small tails buffered so the next header can ride along.
                 let direct = out.len() - next >= self.buf.len();
@@ -342,8 +429,12 @@ async fn incoming(c: &Core, id: u32) -> Result<()> {
 }
 async fn receive(c: Arc<Core>, reader: Reader) -> Result<()> {
     let mut raw = Input {
+        buf: if matches!(reader, Reader::Managed(..)) {
+            Box::default()
+        } else {
+            vec![0; 16384].into_boxed_slice()
+        },
         reader,
-        buf: vec![0; 16384].into_boxed_slice(),
         lo: 0,
         hi: 0,
     };
@@ -367,6 +458,11 @@ async fn receive(c: Arc<Core>, reader: Reader) -> Result<()> {
         }
         match hdr.command() {
             Command::Nop => {
+                if id == DRAINED
+                    && let Some(drain) = &c.drain
+                {
+                    drain.received.notify_one();
+                }
                 if c.hints {
                     c.peer_stalled.store(id == STALLED, Ordering::Relaxed);
                 }
@@ -554,7 +650,13 @@ impl Hub {
                 return Some(Item::Refusal(header.encode()));
             }
             if std::mem::take(&mut self.nop) {
-                let id = if c.hints && c.deprioritized.load(Ordering::Relaxed) {
+                let id = if c
+                    .drain
+                    .as_ref()
+                    .is_some_and(|d| d.requested.load(Ordering::Acquire))
+                {
+                    DRAINED
+                } else if c.hints && c.deprioritized.load(Ordering::Relaxed) {
                     STALLED
                 } else {
                     0
@@ -629,6 +731,12 @@ impl Hub {
                 st.sig.write.notify_waiters();
                 id
             }
+            Item::Control(DRAINED, Command::Nop, _) => {
+                if let Some(drain) = &c.drain {
+                    drain.sent.notify_one();
+                }
+                return;
+            }
             Item::Control(id, Command::Syn, _) => {
                 let sig = &self.slots[&id].sig;
                 sig.opened.store(true, Ordering::Release);
@@ -646,50 +754,89 @@ impl Hub {
         self.reap(id)
     }
 }
+fn select_batch(c: &Core, batch: &mut Vec<Item>, give_data: &mut bool) -> Result<()> {
+    debug_assert!(batch.is_empty());
+    {
+        let mut h = c.lock();
+        h.check()?;
+        let allow = !*give_data || h.ready.is_empty() || h.peer_close.is_some();
+        if let Some(first) = h.take(c, allow) {
+            *give_data = matches!(
+                first,
+                Item::Refusal(_) | Item::Pong(_) | Item::Control(_, Command::Nop, _)
+            );
+            let mut size = first.data().len();
+            batch.push(first);
+            if c.cfg.policy == Policy::Short
+                && !*give_data
+                && !matches!(batch[0], Item::Close(_))
+                && size <= 520
+            {
+                // Drain ready setup, credit, FIN and small data turns
+                // without a timer. 16 * 520 fits in one TLS record.
+                while batch.len() < 16 && h.compact_head() {
+                    let Some(x) = h.take(c, false) else { break };
+                    size += x.data().len();
+                    batch.push(x);
+                }
+                debug_assert!(size <= 8320);
+            } else if c.cfg.policy == Policy::Batch
+                && !*give_data
+                && !matches!(batch[0], Item::Close(_))
+            {
+                while batch.len() < 8 && size <= 65536 - (c.cfg.frame as usize + 8).clamp(16, 65536)
+                {
+                    let Some(x) = h.take(c, false) else { break };
+                    size += x.data().len();
+                    batch.push(x)
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// The transport owner pulls directly from the mux queue. A selected batch
+/// stays here across socket replacement until all its bytes are sent.
+pub struct Outbound {
+    core: Arc<Core>,
+    batch: Vec<Item>,
+    give_data: bool,
+}
+impl Outbound {
+    pub fn try_batch(&mut self) -> Result<bool> {
+        if self.batch.is_empty() {
+            select_batch(&self.core, &mut self.batch, &mut self.give_data)?;
+        }
+        Ok(!self.batch.is_empty())
+    }
+    /// Call after try_batch returns false. Producers use notify_one,
+    /// so a wake between checking the queue and waiting is retained.
+    pub async fn notified(&self) {
+        self.core.writer.notified().await;
+    }
+    pub fn payloads(&self) -> impl Iterator<Item = &[u8]> {
+        self.batch.iter().map(Item::data)
+    }
+    pub fn complete(&mut self) -> Result<()> {
+        if !self.batch.is_empty() {
+            let mut h = self.core.lock();
+            h.check()?;
+            for item in self.batch.drain(..) {
+                h.complete(item, &self.core);
+            }
+        }
+        Ok(())
+    }
+}
 async fn send(c: Arc<Core>, mut writer: Writer) -> Result<()> {
     let mut batch = Vec::with_capacity(16);
     let mut scratch = Vec::new();
     let mut give_data = false;
     loop {
         let wait = c.writer.notified();
-        {
-            let mut h = c.lock();
-            h.check()?;
-            let allow = !give_data || h.ready.is_empty() || h.peer_close.is_some();
-            if let Some(first) = h.take(&c, allow) {
-                give_data = matches!(
-                    first,
-                    Item::Refusal(_) | Item::Pong(_) | Item::Control(_, Command::Nop, _)
-                );
-                let mut size = first.data().len();
-                batch.push(first);
-                if c.cfg.policy == Policy::Short
-                    && !give_data
-                    && !matches!(batch[0], Item::Close(_))
-                    && size <= 520
-                {
-                    // Drain ready setup, credit, FIN and small data turns
-                    // without a timer. 16 * 520 fits in one TLS record.
-                    while batch.len() < 16 && h.compact_head() {
-                        let Some(x) = h.take(&c, false) else { break };
-                        size += x.data().len();
-                        batch.push(x);
-                    }
-                    debug_assert!(size <= 8320);
-                } else if c.cfg.policy == Policy::Batch
-                    && !give_data
-                    && !matches!(batch[0], Item::Close(_))
-                {
-                    while batch.len() < 8
-                        && size <= 65536 - (c.cfg.frame as usize + 8).clamp(16, 65536)
-                    {
-                        let Some(x) = h.take(&c, false) else { break };
-                        size += x.data().len();
-                        batch.push(x)
-                    }
-                }
-            }
-        }
+        select_batch(&c, &mut batch, &mut give_data)?;
         if batch.is_empty() {
             wait.await;
             #[cfg(feature = "diagnostics")]
@@ -737,6 +884,36 @@ async fn send(c: Arc<Core>, mut writer: Writer) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn blocked_record_can_be_cancelled_and_retried_without_losing_bytes() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (queue, mut reader) = mpsc::channel(1);
+                let (recycle, spare) = mpsc::channel(2);
+                let mut inbound = Inbound { queue, spare };
+                let mut buf = vec![0, 1, 2, 3].into_boxed_slice();
+                inbound.commit(&mut buf, 1..4).await.unwrap();
+                buf.copy_from_slice(&[4, 5, 6, 7]);
+                assert!(
+                    timeout(Duration::from_millis(1), inbound.commit(&mut buf, 1..3))
+                        .await
+                        .is_err()
+                );
+                assert_eq!(&*buf, &[4, 5, 6, 7]);
+                let first = reader.recv().await.unwrap();
+                assert_eq!(&first.bytes[first.range], &[1, 2, 3]);
+                recycle.try_send(first.bytes).unwrap();
+                inbound.commit(&mut buf, 1..3).await.unwrap();
+                let second = reader.recv().await.unwrap();
+                assert_eq!(&second.bytes[second.range], &[5, 6]);
+                assert_eq!(&*buf, &[0, 1, 2, 3]);
+                assert!(reader.try_recv().is_err());
+            });
+    }
+
+    #[test]
     fn stalled_writer_answers_every_excess_syn_in_order() {
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -761,12 +938,15 @@ mod tests {
         let mut hub = super::super::tests::hub(0);
         hub.register(3, cfg, false).unwrap();
         let core = Arc::new(Core {
+            drain: None,
             track_load: false,
             backlog: AtomicU64::new(0),
             rates: AtomicU64::new(0),
             write_stall_ms: AtomicU32::new(0),
             deprioritized: AtomicBool::new(false),
             peer_stalled: AtomicBool::new(false),
+            recovering: Arc::default(),
+            terminal_close: Arc::default(),
             hints: false,
             stream_reset: reset,
             cfg,
@@ -783,7 +963,7 @@ mod tests {
         let mut drivers = JoinSet::new();
         drivers.spawn(drive(
             core.clone(),
-            receive(core.clone(), Reader::Test(reader)),
+            receive(core.clone(), Reader::Pipe(reader)),
         ));
         drivers.spawn(drive(
             core.clone(),

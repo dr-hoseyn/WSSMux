@@ -194,6 +194,15 @@ async def run(binary, baseline, pki, tmp):
         if not baseline:
             assert await tls() != "success"
             await until(lambda: status().get("control_timeout") == 1)
+            # The killed client may have left a final FIN unacknowledged.
+            # Check that recovery releases its permits before measuring
+            # queue occupancy for the next client.
+            def released():
+                snapshot = status()
+                return (snapshot.get("recovering_carriers") == 0
+                        and snapshot.get("carrier_slots_used") == 0
+                        and snapshot.get("connections") == 0)
+            await until(released, seconds=25)
         next_control = True
         release.clear()
         client = await launch("client", 192)

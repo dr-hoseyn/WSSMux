@@ -8,6 +8,15 @@ pub async fn dial(
     stop: Stop,
     first: usize,
 ) -> Result<(ws::Upgraded, usize)> {
+    dial_with(app, path, stop, first, app.cfg.opts).await
+}
+pub(super) async fn dial_with(
+    app: &App,
+    path: &str,
+    stop: Stop,
+    first: usize,
+    opts: ws::Options,
+) -> Result<(ws::Upgraded, usize)> {
     let hubs = &app.cfg.hubs;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(app.cfg.dial);
     let mut offset = 0;
@@ -28,15 +37,7 @@ pub async fn dial(
                 let addr = hubs[index];
                 let started = tokio::time::Instant::now();
                 let mut stage = "tcp";
-                let work = dial_peer(
-                    app,
-                    path,
-                    stop.clone(),
-                    addr,
-                    app.cfg.opts.probe_payload,
-                    gate,
-                    &mut stage,
-                );
+                let work = dial_peer(app, path, stop.clone(), addr, opts, gate, &mut stage);
                 let result = tokio::time::timeout_at(end, work).await;
                 let reason = match &result {
                     Err(_) => "timeout",
@@ -67,6 +68,15 @@ pub async fn dial(
                 }
                 match result {
                     Ok(Ok(up)) => Ok((up, index)),
+                    Ok(Err(err))
+                        if opts.rejoin.is_some()
+                            && matches!(
+                                err.downcast_ref::<ws::Error>(),
+                                Some(ws::Error::Capacity)
+                            ) =>
+                    {
+                        Err(err)
+                    }
                     _ => Err(format!("{stage} {reason}").into()),
                 }
             }
@@ -123,7 +133,7 @@ pub(super) async fn dial_peer(
     path: &str,
     stop: Stop,
     hub: std::net::SocketAddr,
-    payload: bool,
+    opts: ws::Options,
     gate: &tokio::sync::Mutex<Option<tokio::time::Instant>>,
     stage: &mut &'static str,
 ) -> Result<ws::Upgraded> {
@@ -160,8 +170,6 @@ pub(super) async fn dial_peer(
     *stage = "upgrade_queue";
     let mut guard = gate.lock().await;
     *stage = "websocket";
-    let mut opts = app.cfg.opts;
-    opts.probe_payload = payload;
     let upgrade = ws::connect(link, &app.cfg.name, path, &app.cfg.token, opts, &mut ctx);
     // A peer can finish TLS yet stall on the HTTP response. Reserve the
     // last third of the remaining upgrade time for its waiting sibling.
@@ -197,19 +205,19 @@ fn jitter(ms: u64) -> u64 {
 }
 
 #[derive(Default)]
-struct Retry {
+pub(super) struct Retry {
     next_route: Option<usize>,
     delay_ms: u64,
     next: Option<tokio::time::Instant>,
     stable_after: Option<tokio::time::Instant>,
 }
 impl Retry {
-    fn failed(&mut self, now: tokio::time::Instant) {
+    pub(super) fn failed(&mut self, now: tokio::time::Instant) {
         self.stable_after = None;
         self.delay_ms = (self.delay_ms * 2).clamp(250, 2000);
         self.next = Some(now + Duration::from_millis(jitter(self.delay_ms)));
     }
-    fn reserve(&mut self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
+    pub(super) fn reserve(&mut self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
         let at = self.next?;
         if self.stable_after.is_some_and(|due| now >= due) {
             *self = Self::default();
@@ -341,7 +349,7 @@ async fn data(
     if !stop.requested() && established.elapsed() < Duration::from_secs(2) {
         retry.lock().unwrap().failed(tokio::time::Instant::now());
     }
-    if stop.requested() && (!tasks.is_empty() || striped) {
+    if stop.requested() {
         let drain = async {
             while let Some(done) = tasks.join_next().await {
                 if let Err(e) = done {

@@ -79,11 +79,13 @@ The backend dial budget includes queueing and pacing. All mappings share these c
 
 The effective receive window is the smaller of receive and receive_total divided by sessions + min(sessions, 8). Allow at least 65,536 bytes per carrier in receive_total. The stream window is limited to the resulting receive window. Check receive_per_carrier, stream_window, buffered_bytes and sampled_peak_bytes in status. Credit excludes allocation overhead, a possible last-frame overshoot, TLS and socket buffers.
 
-After control loss, new users wait for a current carrier. With both peers upgraded, established streams can finish on healthy carriers across repeated control losses. Each generation gets up to `drain_seconds` (default 60 seconds) from its own control loss. Reconnecting does not reset that timer. Idle carriers leave early. Shutdown, a data failure or exhausted carrier capacity can end streams sooner.
+**Automatic connection recovery.** Two upgraded WSSMux peers keep smux v1 or v2 streams alive across a broken data socket. The client has up to 30 seconds after detection to reconnect to the same running server. Existing TCP endpoints stay open and only missing mux bytes are retransmitted. Older peers continue to use the original transport. See [recovery limits, memory and counters](docs/RESUME.md).
+
+After control loss, new users wait for a current carrier. With both peers upgraded, established streams can finish on healthy carriers across repeated control losses. Each generation gets up to `drain_seconds` (default 60 seconds) from its own control loss. Reconnecting does not reset that timer. Idle carriers leave early. Shutdown, an unrecoverable data failure or exhausted carrier capacity can end streams sooner.
 
 Each peer limits all data carriers together to `sessions + min(sessions, 8)`. If retiring carriers occupy every slot, the first replacement path can displace the least busy carrier, preferring the oldest generation on ties. All streams on the displaced carrier end. Pool refill can wait for additional slots. Status reports `current_carriers`, `retiring_carriers`, `retiring_generations`, `carrier_slots_used`, `carrier_slots_peak`, `carrier_limit`, `pressure_retirements` and `runtime_tasks`.
 
-Upgrade both peers before relying on preservation. In either mixed direction with v0.2.0, control reconnects and fresh traffic works, but existing streams may close on the first loss. The wire format is unchanged. See [the compatibility tests](docs/STAGE1_TEST_RESULTS.md#stage-12-multi-generation-retirement).
+Upgrade both peers before relying on preservation. In either mixed direction with v0.2.0, control reconnects and fresh traffic works, but existing streams may close on the first loss. Mixed versions retain the legacy data framing. See [the compatibility tests](docs/STAGE1_TEST_RESULTS.md#stage-12-multi-generation-retirement).
 
 Client handshakes for data are limited to eight at once. Retries use jitter, and rapid disconnects retain backoff. Half-closed occupancy and expiry appear in half_closed and half_expired.
 

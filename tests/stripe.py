@@ -26,11 +26,15 @@ async def exercise(server_offer, client_offer, pool, up_server=False, up_client=
             await wait_for(lambda s: s["carriers"] >= pool)
             config = json.loads(status.read_text())
             assert not config['load_aware'] and not config['stripe_adaptive']
-            for size in (1, 65535, 65536, 65537, 131072, 131073, 1048591):
-                await a.wait_for(lab.transfer(size), 10)
             expected = server_offer and client_offer and pool > 1
-            if expected:
-                await wait_for(lambda s: s["striped"] >= 7)
+            sizes = (1, 65535, 65536, 65537, 131072, 131073, 1048591)
+            for count, size in enumerate(sizes, 1):
+                await a.wait_for(lab.transfer(size), 10)
+                if expected:
+                    # TCP EOF can precede the release of the companion lane.
+                    # Check each idle-pool transfer before starting the next.
+                    await wait_for(lambda s: s["striped"] == count
+                                   and s["streams"] == s["connections"] == 0)
             await a.wait_for(a.gather(*(lab.transfer(262147 + i) for i in range(8))), 20)
             await a.sleep(1.2)
             if not (server_offer and client_offer):
@@ -93,12 +97,14 @@ async def cut_carrier():
                     await lab.wait_for(lambda: json.loads(status.read_text())["striped"] == 1)
                     assert len(route.links) == 3
                     route.links[-1].close()
-                    try:
-                        data = await a.wait_for(reader.read(1), 5)
-                    except ConnectionError:
-                        pass
-                    else:
-                        raise AssertionError(f"carrier failure looked like clean data: {data}")
+                    # Cross several stripe boundaries on the same TCP endpoints.
+                    data = os.urandom(524289)
+                    writer.write(data)
+                    await writer.drain()
+                    writer.write_eof()
+                    assert await a.wait_for(reader.readexactly(len(data)), 12) == data
+                    assert await a.wait_for(reader.read(1), 5) == b""
+                    await lab.wait_for(lambda: lab.status()["carrier_resumes"] >= 1)
                 finally:
                     writer.close()
                 await lab.ready("striped carrier loss")

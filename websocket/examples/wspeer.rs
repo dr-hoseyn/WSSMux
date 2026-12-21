@@ -117,7 +117,7 @@ async fn exchange(mut x: Socket, case: &str, g: &Supervisor) {
                 .await
                 .unwrap();
             message(&mut x, Kind::Pong, b"hello", &mut s).await;
-            message(&mut x, Kind::Text, "a😀".as_bytes(), &mut s).await;
+            message(&mut x, Kind::Text, "aًںک€".as_bytes(), &mut s).await;
             message(&mut x, Kind::Ping, b"world", &mut s).await;
             x.writer
                 .send(Kind::Binary, false, b"first", &mut s)
@@ -233,6 +233,8 @@ async fn one(tcp: Tcp, is_server: bool, case: String) {
         stripe: false,
         stripe_upload: false,
         probe_payload: false,
+        resume: false,
+        rejoin: None,
         allow_raw: case == "raw",
         limits: if case == "oversize" {
             ws::Limits::CONTROL

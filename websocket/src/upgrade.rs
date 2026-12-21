@@ -82,6 +82,35 @@ impl Capacity {
     }
 }
 
+const RESUME: &str = "X-WSSMux-Resume";
+
+/// Random server-issued capability scoped to one live logical carrier.
+/// Never include the capability in diagnostic output or a URL.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Ticket([u8; 24]);
+impl std::fmt::Debug for Ticket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Ticket(..)")
+    }
+}
+impl Ticket {
+    fn parse(value: &str) -> Result<Self> {
+        let value = value
+            .strip_prefix("1.")
+            .filter(|v| v.len() == 32)
+            .ok_or(BAD)?;
+        let bytes = STANDARD.decode(value).map_err(|_| BAD)?;
+        Ok(Self(bytes.try_into().map_err(|_| BAD)?))
+    }
+    fn issue() -> Result<Self> {
+        let mut id = [0; 24];
+        SystemRandom::new()
+            .fill(&mut id)
+            .map_err(|_| Error::Entropy)?;
+        Ok(Self(id))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Options {
     pub version: Option<Version>,
@@ -98,6 +127,8 @@ pub struct Options {
     pub stripe: bool,
     pub stripe_upload: bool,
     pub probe_payload: bool,
+    pub resume: bool,
+    pub rejoin: Option<Ticket>,
     pub allow_raw: bool,
     pub limits: Limits,
 }
@@ -115,6 +146,8 @@ impl Default for Options {
             stripe: false,
             stripe_upload: false,
             probe_payload: false,
+            resume: false,
+            rejoin: None,
             allow_raw: false,
             limits: Limits::DATA,
         }
@@ -137,6 +170,8 @@ pub struct Negotiated {
     pub stripe: bool,
     pub stripe_upload: bool,
     pub probe_payload: bool,
+    pub ticket: Option<Ticket>,
+    pub rejoining: bool,
 }
 pub enum Carrier {
     Framed(Socket),
@@ -382,6 +417,8 @@ fn validate_response(
         stripe: false,
         stripe_upload: false,
         probe_payload: false,
+        ticket: None,
+        rejoining: false,
     };
     info.probe_payload = path == Route::Probe
         && secure
@@ -432,6 +469,18 @@ fn validate_response(
         }
         info.admission =
             secure && opts.admission && field(h, "X-Backpack-Mux-Admission")? == Some("1");
+        if let Some(value) = field(h, RESUME)? {
+            if !(opts.resume && bound.is_some() && info.admission && info.data_heartbeat_4s) {
+                return Err(BAD);
+            }
+            info.ticket = Some(Ticket::parse(value)?);
+        }
+        if let Some(ticket) = opts.rejoin {
+            if info.ticket != Some(ticket) {
+                return Err(Error::Admission);
+            }
+            info.rejoining = true;
+        }
         if raw && info.admission {
             return Err(Error::Admission);
         }
@@ -524,6 +573,18 @@ async fn connect_inner(
         write!(req, "{MUX}Versions: {offer}\r\n").unwrap();
         if let Some(n) = opts.floor {
             write!(req, "{MUX}Pool: {n}\r\n").unwrap()
+        }
+        if opts.resume
+            && link.binding.is_some()
+            && binary
+            && opts.admission
+            && opts.data_heartbeat_4s
+        {
+            if let Some(ticket) = opts.rejoin {
+                write!(req, "{RESUME}: 1.{}\r\n", STANDARD.encode(ticket.0)).unwrap();
+            } else {
+                write!(req, "{RESUME}: 1\r\n").unwrap();
+            }
         }
         if link.secure && binary && opts.stripe && opts.stream_reset {
             write!(req, "{MUX}Stripe: 1\r\n").unwrap();
@@ -664,6 +725,8 @@ fn response(
         stripe: false,
         stripe_upload: false,
         probe_payload: false,
+        ticket: None,
+        rejoining: false,
     };
     let mut raw = false;
     if path == Route::Probe {
@@ -733,6 +796,21 @@ fn response(
             info.stripe_upload = info.stripe
                 && opts.stripe_upload
                 && field(h, "X-Backpack-Mux-Stripe-Upload")? == Some("1");
+            if opts.resume
+                && link.binding.is_some()
+                && info.admission
+                && info.data_heartbeat_4s
+                && let Some(offer) = field(h, RESUME)?
+            {
+                let ticket = if offer == "1" {
+                    Ticket::issue()?
+                } else {
+                    info.rejoining = true;
+                    Ticket::parse(offer)?
+                };
+                info.ticket = Some(ticket);
+                write!(res, "{RESUME}: 1.{}\r\n", STANDARD.encode(ticket.0)).unwrap();
+            }
             if info.stripe {
                 write!(res, "{MUX}Stripe: 1\r\n").unwrap();
                 if info.stripe_upload {
@@ -830,6 +908,16 @@ impl Pending {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tickets_are_versioned_fixed_length_and_redacted() {
+        let ticket = Ticket::issue().unwrap();
+        let encoded = format!("1.{}", STANDARD.encode(ticket.0));
+        assert_eq!(Ticket::parse(&encoded).unwrap(), ticket);
+        assert_eq!(format!("{ticket:?}"), "Ticket(..)");
+        assert!(Ticket::parse(&encoded[2..]).is_err());
+        assert!(Ticket::parse(&encoded[..30]).is_err());
+        assert!(Ticket::parse(&encoded.replacen("1.", "2.", 1)).is_err());
+    }
     #[test]
     fn accept_vector_and_nonce() {
         let k = "dGhlIHNhbXBsZSBub25jZQ==";
