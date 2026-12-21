@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -267,6 +267,8 @@ struct Hub {
     budget: Bucket,
     payloads: usize,
     output_bytes: usize,
+    tx_completed: u64,
+    rx_delivered: u64,
     pool: Vec<Vec<u8>>,
     rx_pool: Vec<VecDeque<u8>>,
     empty_since_ping: bool,
@@ -378,12 +380,11 @@ impl Hub {
         core.capacity.notify_one();
     }
     fn publish_backlog(&self, core: &Core) {
-        // Count encoded writes through completion and unread receive payload.
-        // Ignore small fluctuations when ranking otherwise healthy carriers.
-        let bytes = self
-            .output_bytes
-            .saturating_add(self.budget.used() as usize);
-        core.backlog.store(bytes / (64 * 1024), Ordering::Relaxed);
+        let tx = self.output_bytes as u32;
+        core.backlog.store(
+            (u64::from(tx) << 32) | u64::from(self.budget.used()),
+            Ordering::Relaxed,
+        );
     }
 
     fn release(&mut self, n: usize, core: &Core) {
@@ -394,7 +395,9 @@ impl Hub {
     }
 }
 struct Core {
-    backlog: AtomicUsize,
+    backlog: AtomicU64,
+    rates: AtomicU64,
+    writer_stalled: AtomicBool,
     deprioritized: AtomicBool,
     peer_stalled: AtomicBool,
     hints: bool,
@@ -500,6 +503,8 @@ impl Session {
             budget: Bucket::new(cfg.receive).unwrap(),
             payloads: 0,
             output_bytes: 0,
+            tx_completed: 0,
+            rx_delivered: 0,
             pool: Vec::new(),
             rx_pool: Vec::new(),
             empty_since_ping: false,
@@ -515,7 +520,9 @@ impl Session {
             stats: Counters::default(),
         };
         let core = Arc::new(Core {
-            backlog: AtomicUsize::new(0),
+            backlog: AtomicU64::new(0),
+            rates: AtomicU64::new(0),
+            writer_stalled: AtomicBool::new(false),
             deprioritized: AtomicBool::new(false),
             peer_stalled: AtomicBool::new(false),
             hints,
@@ -546,7 +553,25 @@ impl Session {
     }
     /// Approximate queued data in 64 KiB bands, for ranking eligible sessions.
     pub fn backlog_band(&self) -> usize {
-        self.core.backlog.load(Ordering::Relaxed)
+        let q = self.core.backlog.load(Ordering::Relaxed);
+        (((q >> 32) + u64::from(q as u32)) >> 16) as usize
+    }
+    /// Queue drain time in coarse 32 ms bands. Low rates use a conservative
+    /// prior because observed application throughput is demand-limited.
+    pub fn queue_delay_band(&self) -> u64 {
+        let q = self.core.backlog.load(Ordering::Relaxed);
+        let rates = self.core.rates.load(Ordering::Relaxed);
+        let delay = |bytes: u32, rate: u32| {
+            (u64::from(bytes) / 65536 * 65536 * 32) / u64::from(rate.max(1 << 20))
+        };
+        delay((q >> 32) as u32, (rates >> 32) as u32)
+            .max(delay(q as u32, rates as u32))
+            + u64::from(self.core.writer_stalled.load(Ordering::Relaxed)) * 128
+    }
+
+    /// Recent delivered receive bytes per second. Zero includes unknown/idle.
+    pub fn recent_receive_rate(&self) -> u32 {
+        self.core.rates.load(Ordering::Relaxed) as u32
     }
     pub fn status(&self) -> Status {
         let h = self.core.lock();
@@ -739,6 +764,7 @@ impl Stream {
                     {
                         h.rx_pool.push(buf)
                     }
+                    h.rx_delivered = h.rx_delivered.saturating_add(n as u64);
                     h.release(n, &self.core);
                     if update.is_some() {
                         h.enqueue(self.id, &self.core);
@@ -975,6 +1001,8 @@ mod tests {
             budget: Bucket::new(1 << 20).unwrap(),
             payloads: 0,
             output_bytes: 0,
+            tx_completed: 0,
+            rx_delivered: 0,
             pool: Vec::new(),
             rx_pool: Vec::new(),
             empty_since_ping: false,
