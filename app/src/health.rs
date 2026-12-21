@@ -9,6 +9,10 @@ struct History(VecDeque<Option<f64>>);
 #[derive(Clone, Copy, serde::Serialize)]
 struct Sample {
     reachable: bool,
+    tx_bytes_per_sec: u32,
+    rx_bytes_per_sec: u32,
+    queue_ms: u64,
+    probe_transfer_ms: Option<f64>,
     rtt_ms: f64,
     jitter_ms: f64,
     loss_pct: f64,
@@ -37,6 +41,10 @@ impl History {
         let loss_pct = 100. - success_pct;
         Sample {
             reachable: ms.is_some(),
+            tx_bytes_per_sec: 0,
+            rx_bytes_per_sec: 0,
+            queue_ms: 0,
+            probe_transfer_ms: None,
             rtt_ms,
             jitter_ms,
             loss_pct,
@@ -45,6 +53,71 @@ impl History {
         }
     }
 }
+// Only compare rates where multiple paths have substantive traffic in the
+// same direction. Demand limits these observations, so cap the adjustment.
+fn adjust(scores: &mut [Sample]) {
+    for tx in [true, false] {
+        let rate = |s: &Sample| {
+            if tx {
+                s.tx_bytes_per_sec
+            } else {
+                s.rx_bytes_per_sec
+            }
+        };
+        let best = scores
+            .iter()
+            .filter(|s| s.reachable)
+            .map(rate)
+            .max()
+            .unwrap_or(0);
+        for s in scores.iter_mut() {
+            let r = rate(s);
+            if s.reachable && r >= 65536 && best > r {
+                s.score += (65536000.0 / f64::from(r) - 65536000.0 / f64::from(best)).min(100.);
+            }
+        }
+    }
+    // A legacy peer must not win merely by omitting the negotiated transfer.
+    let comparable = scores
+        .iter()
+        .filter(|s| s.reachable)
+        .all(|s| s.probe_transfer_ms.is_some());
+    for s in scores {
+        if comparable && let Some(ms) = s.probe_transfer_ms {
+            s.score += ms.min(250.);
+        }
+        s.score += s.queue_ms.min(250) as f64;
+    }
+}
+
+fn observe(app: &App, scores: &mut [Sample]) {
+    let sessions = app.sessions.lock().unwrap();
+    for entry in sessions.iter() {
+        let (Some(i), Some(session), Some(generation)) = (
+            entry.route,
+            entry.session.upgrade(),
+            entry.generation.upgrade(),
+        ) else {
+            continue;
+        };
+        if generation.deadline.get().is_some() {
+            continue;
+        }
+        let status = session.status();
+        if status.error.is_some() || status.active == 0 {
+            continue;
+        }
+        let sample = &mut scores[i];
+        sample.tx_bytes_per_sec = sample.tx_bytes_per_sec.max(session.recent_send_rate());
+        sample.rx_bytes_per_sec = sample.rx_bytes_per_sec.max(session.recent_receive_rate());
+        sample.queue_ms = sample
+            .queue_ms
+            .max(session.queue_delay_band().saturating_mul(32));
+    }
+    drop(sessions);
+    adjust(scores);
+}
+
 #[derive(Default)]
 struct Choice {
     next: Option<usize>,
@@ -92,6 +165,43 @@ pub fn prefer(app: &App, index: usize, reason: &str) {
         }
     }
 }
+const PROBE_DATA: &[u8; 16384] = &[0x5a; 16384];
+pub async fn send_sample(up: ws::Upgraded, ctx: &mut Scope) -> Result<()> {
+    let (mut read, mut writer) = up.framed()?.split();
+    let mut request = [0; 125];
+    let part = read.receive(&mut request, ctx).await?;
+    if part.kind != Kind::Binary || !part.message_end || part.len != 1 || request[0] != 1 {
+        return Err("invalid sample request".into());
+    }
+    writer.send(Kind::Binary, true, PROBE_DATA, ctx).await?;
+    Ok(())
+}
+
+pub async fn measure(up: ws::Upgraded, stop: Stop, seconds: u64) -> Result<Option<f64>> {
+    if !up.info.probe_payload {
+        return Ok(None);
+    }
+    let mut ctx = scope(stop, seconds);
+    let (mut read, mut writer) = up.framed()?.split();
+    let mut buf = [0; 2048];
+    let start = tokio::time::Instant::now();
+    writer.send(Kind::Binary, true, &[1], &mut ctx).await?;
+    let mut n = 0;
+    while n < PROBE_DATA.len() {
+        let part = read.receive(&mut buf, &mut ctx).await?;
+        n += part.len;
+        if part.kind != Kind::Binary
+            || part.len == 0
+            || n > PROBE_DATA.len()
+            || buf[..part.len] != PROBE_DATA[..part.len]
+            || part.message_end != (n == PROBE_DATA.len())
+        {
+            return Err("invalid sample boundary".into());
+        }
+    }
+    Ok(Some(start.elapsed().as_secs_f64() * 1000.))
+}
+
 pub async fn monitor(app: &Arc<App>, stop: Stop) {
     let cfg = &app.cfg;
     if !cfg.health {
@@ -107,15 +217,14 @@ pub async fn monitor(app: &Arc<App>, stop: Stop) {
             let (app, stop) = (app.clone(), stop.clone());
             probes.spawn(async move {
                 let start = tokio::time::Instant::now();
-                let result = timeout(
-                    Duration::from_secs(policy.probe_timeout),
-                    client::dial_peer(&app, "/probe", stop, addr),
-                )
+                let result = timeout(Duration::from_secs(policy.probe_timeout), async {
+                    let up = client::dial_peer(&app, "/probe", stop.clone(), addr).await?;
+                    let ms = start.elapsed().as_secs_f64() * 1000.;
+                    let sample = measure(up, stop, policy.probe_timeout).await?;
+                    Result::Ok((ms, sample))
+                })
                 .await;
-                (
-                    i,
-                    matches!(result, Ok(Ok(_))).then(|| start.elapsed().as_secs_f64() * 1000.),
-                )
+                (i, result.ok().and_then(Result::ok))
             });
         }
         let mut times = vec![None; cfg.hubs.len()];
@@ -132,11 +241,16 @@ pub async fn monitor(app: &Arc<App>, stop: Stop) {
             choice = Choice::default();
             continue;
         }
-        let scores: Vec<_> = history
+        let mut scores: Vec<_> = history
             .iter_mut()
             .zip(times)
-            .map(|(h, t)| h.record(t))
+            .map(|(h, t)| {
+                let mut sample = h.record(t.map(|(ms, _)| ms));
+                sample.probe_transfer_ms = t.and_then(|(_, transfer)| transfer);
+                sample
+            })
             .collect();
+        observe(app, &mut scores);
         let current = app.metrics.preferred.load(Relaxed);
         let next = choice.choose(&scores, current, policy.improvement, policy.streak);
         prefer(app, next, "health");
@@ -178,6 +292,28 @@ mod tests {
             h.record(Some(10.));
         }
         assert_eq!(h.record(Some(10.)).score, 10.);
+    }
+    #[test]
+    fn probe_adjustment_requires_comparable_routes() {
+        let mut samples = [sample(10.), sample(20.)];
+        samples[0].probe_transfer_ms = Some(500.);
+        adjust(&mut samples);
+        assert_eq!(samples[0].score, 10.);
+        samples[1].probe_transfer_ms = Some(10.);
+        adjust(&mut samples);
+        assert_eq!(samples[0].score, 260.);
+        assert_eq!(samples[1].score, 30.);
+    }
+    #[test]
+    fn rate_comparison_is_directional_and_bounded() {
+        let mut samples = [sample(50.), sample(80.), sample(90.)];
+        samples[0].tx_bytes_per_sec = 1 << 18;
+        samples[1].tx_bytes_per_sec = 1 << 23;
+        samples[2].rx_bytes_per_sec = 1 << 17;
+        adjust(&mut samples);
+        assert_eq!(samples[0].score, 150.);
+        assert_eq!(samples[1].score, 80.);
+        assert_eq!(samples[2].score, 90.);
     }
     #[test]
     fn intermittent_challengers_cannot_flap() {

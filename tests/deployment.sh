@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 sh -n scripts/install.sh
+sh -n install.sh
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 sed "s|/usr/local/bin/wssmux|$PWD/target/debug/wssmux|g" scripts/wssmux@.service > "$tmp/wssmux@.service"
@@ -14,6 +15,13 @@ cp fixtures/pki/root.der "$tmp/ca.pem"
 for role in client server; do
   sed "s|/etc/wssmux|$tmp|g" "configs/$role.toml" > "$tmp/$role.toml"
   target/debug/wssmux check --config "$tmp/$role.toml"
+  echo 'lossy_wan = true' >> "$tmp/$role.toml"
+  echo 'drain_seconds = 180' >> "$tmp/$role.toml"
+  target/debug/wssmux check --config "$tmp/$role.toml"
+  for invalid in 0 86401; do
+    sed "s/drain_seconds = 180/drain_seconds = $invalid/" "$tmp/$role.toml" > "$tmp/bad.toml"
+    if target/debug/wssmux check --config "$tmp/bad.toml"; then exit 1; fi
+  done
 done
 chmod 0644 "$tmp/token"
 if target/debug/wssmux check --config "$tmp/client.toml"; then exit 1; fi

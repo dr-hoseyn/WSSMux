@@ -1,9 +1,15 @@
-# Experimental striped downloads
+# Experimental striped transfers
 
 The feature is off by default. It targets large downloads over high-RTT
 paths with random loss. A download can use two independent TCP congestion
 windows. A missing packet on one carrier can still delay in-order delivery.
-Uploads, target selection and proxy headers stay on the primary stream.
+Target selection and proxy headers stay on the primary stream. Uploads use one lane by default.
+
+### Optional upload and first-transfer trials
+
+Enable `stripe_upload = true` on both peers with v2 and striping enabled. This works with `lossy_wan = true` or manual configuration. A missing upload capability on either carrier preserves download-only operation. The server counts negotiated bidirectional setups in `duplex`, a subset of `striped`. With adaptive striping, uploads have their own bounded per-source history and can trigger a trial without a large download. A clean upload half-close records the sample. The upload measurement includes time waiting for the sender.
+
+For bulk-only mappings, `stripe_first = true` on an adaptive v2 server permits a trial on the first request per cached source IP. The server cannot know response size in advance. Even a small request can use two slots. A failed capacity check consumes the trial. Keep the default for mixed traffic. Both options default to false.
 
 ## Setup
 
@@ -44,7 +50,7 @@ rollback. A current server can apply this policy to an older stripe-capable
 client.
 
 The server cannot see the response size before sending the target. Each mapped
-listener keeps the last three clean download outcomes. Three consecutive sustained downloads
+listener remembers the last three clean download outcomes per source IP in a 256-entry least-recently-used cache. Clients sharing a proxy or NAT can share history. A single-lane response of at least 2 MiB lasting at least eight seconds below 1 MiB/s permits one early trial before a paired rate is known. Three consecutive sustained downloads
 (at least 2 MiB and 300 ms from first data to EOF)
 qualify a subsequent request for a trial. A short response can therefore pair
 after a bulk streak. Large first responses use one lane. Histories use constant
@@ -116,9 +122,8 @@ timeout applies. This release adapts future admissions only.
 
 Both authenticated endpoints must negotiate framed WSS, smux v2,
 stream resets and `X-Backpack-Mux-Stripe: 1`. Each stream begins with
-two zero bytes (an otherwise invalid empty target), a lane index (0 or 1)
-and the same random 16-byte identifier. Only lane 0 then sends a normal
-target and application upload. Lane 1 immediately half-closes its upload.
+two zero bytes (an otherwise invalid empty target), a lane byte
+and the same random 16-byte identifier. The low bit identifies the lane. Download-only pairs use values 0 and 1, send the target and upload on lane 0 and immediately half-close the lane 1 upload. Both carriers must agree on `X-Backpack-Mux-Stripe-Upload: 1` before using values 2 and 3. In this mode the target length and target precede the first upload run on lane 0. PROXY bytes and any early application bytes count toward its 65,536 bytes. Each direction alternates lanes independently and requires both FINs. Mixed modes are rejected.
 The receiver pairs streams within a single control generation before
 validating the target and dialing once. The existing 15-second target
 deadline includes pairing.

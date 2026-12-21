@@ -231,6 +231,8 @@ async fn one(tcp: Tcp, is_server: bool, case: String) {
         data_heartbeat_4s: false,
         stream_reset: false,
         stripe: false,
+        stripe_upload: false,
+        probe_payload: false,
         allow_raw: case == "raw",
         limits: if case == "oversize" {
             ws::Limits::CONTROL

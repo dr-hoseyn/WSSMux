@@ -6,15 +6,17 @@ Standalone reverse TCP over authenticated WebSocket, TLS and smux. A single Rust
 
 **Validation build.** See the [recovery fixes and checks](docs/RECOVERY.md). Read [current performance and limitations](docs/PERFORMANCE.md) and [initial test evidence](docs/VALIDATION.md) before considering migration. This project is derived from [BackPack](https://github.com/dr-hoseyn/BackPack/tree/76fa9611fe4fedd8b5ce4f5575cb9008f9440ba9/experimental/wssmux) under [AGPLv3](LICENSE). See [audit](docs/AUDIT.md), [compatibility](docs/COMPATIBILITY.md), [failover](docs/FAILOVER.md) and [security](docs/SECURITY.md).
 
-[Experimental striped downloads](docs/STRIPE.md) require a build from this branch on both ends. The v0.2.0 packages do not recognize the new configuration key.
+[Experimental striped transfers](docs/STRIPE.md) require a build from this branch on both ends. The v0.2.0 packages do not recognize the new configuration key.
 
 ## Linux setup
 
-Install [WSSMux v0.2.0](https://github.com/dr-hoseyn/WSSMux/releases/tag/v0.2.0) from Bash on Linux with systemd (x86_64 or ARM64).
+Install [the latest published WSSMux release](https://github.com/dr-hoseyn/WSSMux/releases/latest) from Bash on Linux with systemd (x86_64 or ARM64).
 
 ```sh
 bash <(curl -fsSL https://raw.githubusercontent.com/dr-hoseyn/WSSMux/main/install.sh)
 ```
+
+Pass a tag as the first argument to pin a release. Until 0.3.0 is published, build this checkout on both peers for the options below. The installer warns when installing 0.2.0 or earlier.
 
 The command downloads and checks the prebuilt binary before calling the installer with `sudo`. Install the same version on both endpoints.
 
@@ -61,6 +63,11 @@ Unknown keys fail validation. Times are seconds. Server map entries use listener
 |tls, version|Strings both / 12 / 13 and auto / 1 / 2|
 |sessions, pool, per, limit|Derived at startup from CPU, memory and explicit limits. The client maintains the pool floor.|
 |workers, frame, receive, stream|Up to 8 workers by default, 32768 configured frame, 32 MiB receive, 16 MiB stream windows in bytes|
+|drain_seconds|1–86400, default 60. Set on both peers. The earlier expiry ends the stream.|
+|stripe_upload|Off by default. Enable on both peers with stripe and v2 for bidirectional pairing.|
+|stripe_first|Off by default. On an adaptive v2 server, try pairing the first transfer per source IP and mapping when capacity allows.|
+|probe_payload|Off by default. Both peers can opt into a 16 KiB response per health probe. See [probe costs](docs/FAILOVER.md).|
+|lossy_wan|Experimental, off by default. Enable on both upgraded peers. See [WAN tradeoffs](docs/WAN.md).|
 |dial, half|10 s total dial budget, 300 s inactivity after either half closes. Explicit half=0 disables expiry|
 |backend_parallel, backend_rate|Client defaults to 64 concurrent backend setups and 2,048 new targets/s with an initial burst of 32. Set backend_rate=0 to disable pacing|
 |receive_total|512 MiB nominal payload credit per process in bytes, divided over sessions plus up to eight retiring carriers|
@@ -72,7 +79,7 @@ The backend dial budget includes queueing and pacing. All mappings share these c
 
 The effective receive window is the smaller of receive and receive_total divided by sessions + min(sessions, 8). Allow at least 65,536 bytes per carrier in receive_total. The stream window is limited to the resulting receive window. Check receive_per_carrier, stream_window, buffered_bytes and sampled_peak_bytes in status. Credit excludes allocation overhead, a possible last-frame overshoot, TLS and socket buffers.
 
-After control loss, new users wait for a current carrier. With both peers upgraded, established streams can finish on healthy carriers across repeated control losses. Each generation gets up to 60 seconds from its own control loss. Reconnecting does not reset that timer. Idle carriers leave early. Shutdown, a data failure or exhausted carrier capacity can end streams sooner.
+After control loss, new users wait for a current carrier. With both peers upgraded, established streams can finish on healthy carriers across repeated control losses. Each generation gets up to `drain_seconds` (default 60 seconds) from its own control loss. Reconnecting does not reset that timer. Idle carriers leave early. Shutdown, a data failure or exhausted carrier capacity can end streams sooner.
 
 Each peer limits all data carriers together to `sessions + min(sessions, 8)`. If retiring carriers occupy every slot, the first replacement path can displace the least busy carrier, preferring the oldest generation on ties. All streams on the displaced carrier end. Pool refill can wait for additional slots. Status reports `current_carriers`, `retiring_carriers`, `retiring_generations`, `carrier_slots_used`, `carrier_slots_peak`, `carrier_limit`, `pressure_retirements` and `runtime_tasks`.
 
@@ -95,6 +102,8 @@ Both endpoints size themselves on startup. Omit `workers`, `sessions`, `pool`, `
 * With automatic sessions and at least eight available CPUs and four workers, the server requests extra carriers above 32 users per carrier. Otherwise the threshold is 128. Both thresholds are capped at half the per-carrier limit, rounded down with a minimum of one. Status reports this threshold as `growth_target`. It bounds background requests to four outstanding and retires unused surplus carriers after at least 60 seconds. Active streams stay on their original carrier.
 
 When status_file is configured, the process keeps one extra file descriptor open for a lock beside the snapshot. Do not remove the .lock file while the service is running. An existing snapshot must belong to WSSMux and match the role. A second process using the same status path fails before it can connect or bind. This does not prevent replacement by a client with a different status path.
+
+Runtime snapshots run on the blocking pool with one write in flight. Shutdown waits for that write before publishing stopped. The connection_errors counter covers errors returned by server connection tasks and client backend tasks. With logging enabled, counts at powers of two include the stage.
 
 The status command reads the last snapshot. Check state, timestamp and PID for staleness. Linux CPU ticks are cumulative user plus system, memory is RSS in KiB. Traffic counts successful relay writes in each direction and excludes framing. Optional GNU build `--features profile-alloc` enables allocation counters. SIGINT and SIGTERM close admissions and allow up to five seconds for draining before cancellation and task cleanup.
 

@@ -1,5 +1,13 @@
 # Long RTT and lossy links
 
+## Coordinated preset for 0.3.0
+
+Enable `lossy_wan = true` on both peers and restart together. The preset selects version 2 (including when set to auto), enables striped download negotiation, and requests four warm client carriers subject to explicit session limits and peer capacity. The server enables load-aware scheduling and adaptive pairing. Explicit pool, load_aware, stripe and stripe_adaptive settings take priority. Version 1 conflicts with the preset. Set stripe to false on both peers to keep one lane per download. Adaptive pairing needs a spare after the pair, so allow at least three carriers for trials.
+
+Budget additional sockets and memory. Test with your workload. TCP retransmissions can still delay ordered delivery. No WAN gain is guaranteed. Remove the new keys on both peers before downgrading.
+
+## Manual settings
+
 Set `version = "2"` on **both** WSSMux endpoints to try early response credit.
 Replace existing keys. Leave TLS verification, tokens, routes and timeouts in place.
 Check each file with `wssmux check --config FILE` and coordinate the rollout.

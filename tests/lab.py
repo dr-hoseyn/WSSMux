@@ -55,7 +55,7 @@ async def echo(r, w):
 
 def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, workers=2, interval=1,
           version="auto", sessions=16, pool=1, limit=16384, binary=None, per=1024, stripe_adaptive=False,
-          load_aware=False):
+          load_aware=False, stripe_upload=False, probe_payload=False, stripe_first=False):
     binary = binary or BIN
     cfg = ROOT / (role + ".toml")
     status = ROOT / (role + ".json")
@@ -67,6 +67,12 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
                 per=per, sessions=sessions, dial=3, status_file=str(status))
     if os.getenv("WSSMUX_STRIPE") == "1":
         opts["stripe"] = True
+    if stripe_first:
+        opts["stripe_first"] = True
+    if stripe_upload:
+        opts["stripe_upload"] = True
+    if probe_payload:
+        opts["probe_payload"] = True
     if load_aware:
         opts["load_aware"] = True
     if stripe_adaptive:
@@ -388,9 +394,40 @@ async def allocation_run():
         await stop(server)
 
 
+async def slow_first_route():
+    # 1.8 s exceeds half of dial=3 but fits after the other route refuses.
+    # Delay each TCP connection once, including the first data carrier.
+    route = Route()
+    async def delayed(reader, writer):
+        await a.sleep(1.8)
+        if reader.at_eof():
+            writer.close()
+            return
+        await route.accept(reader, writer)
+
+    async def reject(_, writer):
+        writer.close()
+
+    async with await a.start_server(delayed, HOST, V4), await a.start_server(reject, HOST, DEAD):
+        server = start("server")
+        try:
+            await wait_for(lambda: (ROOT / "server.json").exists())
+            client = start("client", hub=f"{HOST}:{V4}", backups=[f"{HOST}:{DEAD}"])
+            try:
+                await wait_for(lambda: (ROOT / "client.json").exists() and status()["carriers"] > 0)
+                await a.wait_for(transfer(32768), 5)
+                print("Rotated failed control and data rounds", flush=True)
+            finally:
+                await stop(client)
+        finally:
+            await stop(server)
+
+
 async def main():
     async with await a.start_server(echo,HOST,TARGET):
-        if os.getenv("PROFILE"):
+        if os.getenv("WSSMUX_SLOW_FIRST"):
+            await slow_first_route()
+        elif os.getenv("PROFILE"):
             await a.wait_for(allocation_run(), 120)
         else:
             await a.wait_for(pairs() if BASE else faults(), 600 + int(os.getenv("SOAK","65")))

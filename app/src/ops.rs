@@ -28,6 +28,7 @@ pub struct Metrics {
     pub backend_dns_timeouts: AtomicU64,
     pub backend_refused: AtomicU64,
     pub dns_failures: AtomicU64,
+    pub connection_errors: AtomicU64,
     pub relay_failures: AtomicU64,
     pub half_open: AtomicUsize,
     pub half_expired: AtomicU64,
@@ -37,6 +38,7 @@ pub struct Metrics {
     pub data_timeout: AtomicU64,
     pub rejected_users: AtomicU64,
     pub striped: AtomicU64,
+    pub duplex: AtomicU64,
     pub sent: AtomicU64,
     pub received: AtomicU64,
     pub preferred: AtomicUsize,
@@ -53,6 +55,15 @@ impl Metrics {
         }
         if app.cfg.log {
             eprintln!("{}", json!({"event":"control","peer":peer}));
+        }
+    }
+    pub fn connection_error(&self, stage: &str, log: bool) {
+        let count = self.connection_errors.fetch_add(1, Relaxed) + 1;
+        if log && count.is_power_of_two() {
+            eprintln!(
+                "{}",
+                json!({"event":"connection_error","stage":stage,"count":count})
+            );
         }
     }
     fn snapshot(&self, app: &App, state: &str) -> Value {
@@ -110,7 +121,7 @@ impl Metrics {
           "unix":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
           "peer":*self.peer.lock().unwrap(),"preferred":app.cfg.hubs[self.preferred.load(Relaxed)],
           "policy":*app.cfg.policy.borrow(),"allocations":allocations,"cpu_ticks":cpu,"rss_kib":rss,"carriers":carriers,"streams":streams,
-          "striped":self.striped.load(Relaxed),
+          "striped":self.striped.load(Relaxed),"duplex":self.duplex.load(Relaxed),
           "fd_soft_limit":app.budget.soft,"fd_current_limit":descriptors::current_limit(),"fd_open":descriptors::open_count(),
           "queue_full":self.queue_full.load(Relaxed),"control_timeout":self.control_timeout.load(Relaxed),
           "data_timeout":self.data_timeout.load(Relaxed),"capacity_rejected":self.rejected_users.load(Relaxed),
@@ -140,6 +151,7 @@ impl Metrics {
           "backend_dns_timeouts":self.backend_dns_timeouts.load(Relaxed),
           "backend_refused":self.backend_refused.load(Relaxed),
           "dns_failures":self.dns_failures.load(Relaxed),
+          "connection_errors":self.connection_errors.load(Relaxed),
           "relay_failures":self.relay_failures.load(Relaxed),
           "half_closed":self.half_open.load(Relaxed),"half_expired":self.half_expired.load(Relaxed)
         });
@@ -278,9 +290,19 @@ pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<(
         .map(|path| claim_status(path, &app.cfg.role))
         .transpose()?;
     publish(&app, "starting")?;
+    let mut pending = None;
     let monitor = async {
+        if app.cfg.status_file.is_none() {
+            return std::future::pending::<()>().await;
+        }
         loop {
-            if let Err(e) = publish(&app, "running") {
+            let owner = app.clone();
+            let job = pending.insert(tokio::task::spawn_blocking(move || {
+                publish(&owner, "running")
+            }));
+            let result = job.await;
+            pending.take();
+            if let Err(e) = result.unwrap_or_else(|e| Err(e.into())) {
                 eprintln!("{}", json!({"event":"status_error","error":e.to_string()}));
             }
             sleep(Duration::from_secs(1)).await;
@@ -304,11 +326,16 @@ pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<(
                 }
             };
             if let Side::First(Err(e)) = event {
-                return Err(e);
+                Err(e)
+            } else {
+                r
             }
-            r
         }
     };
+    // A cancelled monitor may still own a blocking write. Preserve snapshot order.
+    if let Some(job) = pending {
+        let _ = job.await;
+    }
     publish(&app, "stopped")?;
     result
 }

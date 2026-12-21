@@ -592,6 +592,10 @@ impl Session {
         (delay(tx, (rates >> 32) as u32) + u64::from(stall)).max(delay(q as u32, rates as u32))
     }
 
+    /// Recent completed transmit bytes per second. Zero includes unknown/idle.
+    pub fn recent_send_rate(&self) -> u32 {
+        (self.core.rates.load(Ordering::Relaxed) >> 32) as u32
+    }
     /// Recent delivered receive bytes per second. Zero includes unknown/idle.
     pub fn recent_receive_rate(&self) -> u32 {
         self.core.rates.load(Ordering::Relaxed) as u32

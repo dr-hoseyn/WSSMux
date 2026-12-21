@@ -113,6 +113,7 @@ fn jitter(ms: u64) -> u64 {
 
 #[derive(Default)]
 struct Retry {
+    next_route: Option<usize>,
     delay_ms: u64,
     next: Option<tokio::time::Instant>,
     stable_after: Option<tokio::time::Instant>,
@@ -161,10 +162,11 @@ async fn data(
         }
     };
     app.record_slots();
-    let first = app
+    let preferred = app
         .metrics
         .preferred
         .load(std::sync::atomic::Ordering::Relaxed);
+    let first = retry.lock().unwrap().next_route.unwrap_or(preferred);
     let mut suffix = [0; 12];
     SystemRandom::new()
         .fill(&mut suffix)
@@ -174,10 +176,16 @@ async fn data(
         .map(|x| format!("{x:02x}"))
         .collect::<String>();
     let attempt = dial(&app, &format!("/tunnel/{name}"), stop.clone(), first).await;
-    if attempt.is_err() && !stop.requested() {
-        retry.lock().unwrap().failed(tokio::time::Instant::now());
+    if !stop.requested() {
+        let mut gate = retry.lock().unwrap();
+        if attempt.is_err() {
+            gate.failed(tokio::time::Instant::now());
+            gate.next_route = Some(next_start(first, None, app.cfg.hubs.len(), false));
+        } else {
+            gate.next_route = None;
+        }
     }
-    let (up, _) = attempt?;
+    let (up, route) = attempt?;
     if stop.requested() {
         return Ok(());
     }
@@ -186,7 +194,8 @@ async fn data(
     #[cfg(feature = "diagnostics")]
     let init = std::time::Instant::now();
     let striped = up.info.stripe;
-    let sess = app.start(up, Role::Server, &epoch)?;
+    let duplex = up.info.stripe_upload;
+    let sess = app.start(up, Role::Server, &epoch, Some(route))?;
     // A successful upgrade alone is insufficient during rapid flapping.
     // Reopen the gate after two seconds without a new setup failure.
     retry
@@ -233,9 +242,12 @@ async fn data(
         tasks.spawn(async move {
             let token = alive.clone();
             let result = alive
-                .until(stripe::serve(&app, stream, permit, token, &pairs, striped))
+                .until(stripe::serve(
+                    &app, stream, permit, token, &pairs, striped, duplex,
+                ))
                 .await;
             if let Ok(Err(_e)) = result {
+                app.metrics.connection_error("backend", app.cfg.log);
                 #[cfg(feature = "diagnostics")]
                 eprintln!("backend ended {_e}");
             }
@@ -295,21 +307,31 @@ impl Carriers {
     }
 }
 
+// Rotate failed rounds too so each path can inherit unused time from fast refusals.
+fn next_start(first: usize, active: Option<usize>, count: usize, primary_first: bool) -> usize {
+    if primary_first {
+        0
+    } else {
+        (active.unwrap_or(first) + 1) % count
+    }
+}
+
 async fn generation(
     app: Arc<App>,
     first: &mut usize,
     delay: &mut u64,
     carriers: &mut Carriers,
 ) -> Result<()> {
-    let (up, active) = carriers
+    let attempt = carriers
         .during(dial(&app, "/channel", app.halt.token(), *first))
-        .await?;
-    // Only advance after losing this control generation (BackPack #324).
-    *first = if app.cfg.primary_first {
-        0
-    } else {
-        (active + 1) % app.cfg.hubs.len()
-    };
+        .await;
+    *first = next_start(
+        *first,
+        attempt.as_ref().ok().map(|(_, i)| *i),
+        app.cfg.hubs.len(),
+        app.cfg.primary_first,
+    );
+    let (up, active) = attempt?;
     let peer = control::Peer::Server {
         heartbeat_3s: up.info.heartbeat_3s,
     };
@@ -362,7 +384,7 @@ async fn generation(
         Side::First(r) => r,
         _ => Ok(()),
     };
-    epoch.retire();
+    epoch.retire(app.cfg.drain);
     carriers.current.clear();
     if connected.elapsed() >= Duration::from_secs(30) {
         *delay = 100;
@@ -399,6 +421,14 @@ pub async fn connect(app: Arc<App>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_round_rotates_and_pinned_primary_stays_first() {
+        assert_eq!(next_start(0, None, 2, false), 1);
+        assert_eq!(next_start(1, None, 2, false), 0);
+        assert_eq!(next_start(0, Some(1), 3, false), 2);
+        assert_eq!(next_start(0, None, 2, true), 0);
+        assert_eq!(next_start(0, None, 1, false), 0);
+    }
     #[test]
     fn stable_upgrade_restores_parallelism_but_flapping_does_not() {
         let mut gate = Retry::default();
