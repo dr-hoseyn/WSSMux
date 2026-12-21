@@ -24,6 +24,7 @@ pub struct File {
     version: Option<String>,
     sessions: Option<usize>,
     pool: Option<usize>,
+    lossy_wan: Option<bool>,
     stripe: Option<bool>,
     stripe_adaptive: Option<bool>,
     load_aware: Option<bool>,
@@ -41,6 +42,7 @@ pub struct File {
     backend_rate: Option<u32>,
     stream: Option<u32>,
     dial: Option<u64>,
+    drain_seconds: Option<u64>,
     half: Option<u64>,
     proxy: Option<bool>,
     health: Option<bool>,
@@ -60,6 +62,25 @@ pub struct Policy {
     pub streak: usize,
 }
 impl File {
+    // A coordinated opt-in. Honor explicit resource caps and policy overrides.
+    fn apply_wan(&mut self) -> Result<()> {
+        if self.lossy_wan != Some(true) {
+            return Ok(());
+        }
+        if !matches!(self.version.as_deref(), None | Some("auto" | "2")) {
+            return Err("lossy_wan requires mux version 2".into());
+        }
+        self.version = Some("2".into());
+        let stripe = *self.stripe.get_or_insert(true);
+        if self.role == "server" {
+            self.load_aware.get_or_insert(true);
+            self.stripe_adaptive.get_or_insert(stripe);
+        } else {
+            self.pool.get_or_insert(self.sessions.unwrap_or(4).min(4));
+        }
+        Ok(())
+    }
+
     pub fn policy(&self) -> Result<Policy> {
         let interval = self.interval.unwrap_or(5);
         let probe_timeout = self.probe_timeout.unwrap_or(3);
@@ -185,6 +206,7 @@ pub struct Config {
     pub sessions: usize,
     pub per: usize,
     pub floor: usize,
+    pub drain: Duration,
     pub half: Duration,
     pub proxy: bool,
     pub workers: usize,
@@ -192,7 +214,8 @@ pub struct Config {
     pub negotiate: bool,
 }
 impl Config {
-    pub fn parse(f: File) -> Result<Self> {
+    pub fn parse(mut f: File) -> Result<Self> {
+        f.apply_wan()?;
         let policy = tokio::sync::watch::Sender::new(f.policy()?);
         let role = f.role;
         if !matches!(role.as_str(), "server" | "client") {
@@ -358,6 +381,10 @@ impl Config {
             allow_raw: false,
             ..Default::default()
         };
+        let drain = f.drain_seconds.unwrap_or(60);
+        if !(1..=86400).contains(&drain) {
+            return Err("drain_seconds must be 1..86400".into());
+        }
         let dial = f.dial.unwrap_or(10);
         let half = f.half.unwrap_or(300);
         if !(1..=86400).contains(&dial) || half > 86400 {
@@ -394,6 +421,7 @@ impl Config {
             sessions,
             per,
             floor,
+            drain: Duration::from_secs(drain),
             half: Duration::from_secs(half),
             proxy: f.proxy.unwrap_or(false),
             workers,
@@ -442,6 +470,28 @@ fn addresses(primary: SocketAddr, backups: &str) -> Result<Vec<SocketAddr>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wan_profile_respects_explicit_limits() {
+        let parse = |role: &str, opts: &str| -> Result<File> {
+            let mut f: File = toml::from_str(&format!(
+                "role='{role}'\nhub='127.0.0.1:8443'\ntoken_file='token'\nlossy_wan=true\n{opts}"
+            ))?;
+            f.apply_wan()?;
+            Ok(f)
+        };
+        let client = parse("client", "sessions=2").unwrap();
+        assert_eq!(client.pool, Some(2));
+        assert_eq!(client.version.as_deref(), Some("2"));
+        assert_eq!(client.stripe, Some(true));
+        let server = parse("server", "version='auto'").unwrap();
+        assert_eq!(server.load_aware, Some(true));
+        assert_eq!(server.stripe_adaptive, Some(true));
+        assert_eq!(
+            parse("server", "stripe=false").unwrap().stripe_adaptive,
+            Some(false)
+        );
+        assert!(parse("client", "version='1'").is_err());
+    }
     #[test]
     fn workers_support_auto_and_explicit_counts() {
         let parse = |value: &str| -> Result<usize> {

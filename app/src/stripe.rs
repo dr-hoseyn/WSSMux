@@ -4,11 +4,29 @@ use std::collections::HashMap;
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use tokio::time::{Instant, timeout_at};
 
-// One bounded history per mapped listener. Learn only from clean downloads.
+// A bounded per-listener cache. Evicted histories remain valid for in-flight relays.
+#[derive(Default)]
+pub(super) struct Histories(std::collections::VecDeque<(std::net::IpAddr, Arc<History>)>);
+impl Histories {
+    pub fn get(&mut self, ip: std::net::IpAddr) -> Arc<History> {
+        let history = if let Some(index) = self.0.iter().position(|(key, _)| *key == ip) {
+            self.0.remove(index).unwrap().1
+        } else {
+            if self.0.len() >= 256 {
+                self.0.pop_front();
+            }
+            Arc::new(History::default())
+        };
+        self.0.push_back((ip, history.clone()));
+        history
+    }
+}
+
 #[derive(Default)]
 pub(super) struct History {
     recent: std::sync::atomic::AtomicU8,
     trials: std::sync::atomic::AtomicU8,
+    slow_trial: std::sync::atomic::AtomicBool,
     single_rate: std::sync::atomic::AtomicU32,
     paired_rate: std::sync::atomic::AtomicU32,
 }
@@ -17,8 +35,9 @@ impl History {
     pub fn expects_bulk(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let recent = self.recent.load(Relaxed);
+        let trial = self.slow_trial.swap(false, Relaxed);
         if recent != 7 {
-            return false;
+            return trial;
         }
         let ticket = self.trials.fetch_add(1, Relaxed) % 8;
         let single = u64::from(self.single_rate.load(Relaxed));
@@ -31,6 +50,15 @@ impl History {
     pub fn record(&self, bytes: u64, elapsed: Duration, paired: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         let bulk = bytes >= 2 * 1024 * 1024 && elapsed >= Duration::from_millis(300);
+        // One early trial for a long, slow single-lane transfer. Keep the
+        // normal comparison gate once we have measured a paired response.
+        self.slow_trial.store(
+            bulk && !paired
+                && elapsed >= Duration::from_secs(8)
+                && bytes / elapsed.as_secs() < (1 << 20)
+                && self.paired_rate.load(Relaxed) == 0,
+            Relaxed,
+        );
         let _ = self
             .recent
             .try_update(Relaxed, Relaxed, |v| Some((v << 1 | u8::from(bulk)) & 7));
@@ -190,6 +218,30 @@ impl<'a> Cursor<'a> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn slow_download_allows_one_early_trial() {
+        let history = History::default();
+        history.record(2 << 20, Duration::from_secs(9), false);
+        assert!(history.expects_bulk());
+        assert!(!history.expects_bulk());
+        history.record(2 << 20, Duration::from_secs(10), true);
+        assert!(!history.expects_bulk());
+    }
+    #[test]
+    fn isolate_sources_and_bound_history() {
+        let mut cache = Histories::default();
+        let first = cache.get([10, 0, 0, 1].into());
+        for _ in 0..3 {
+            first.record(2 << 20, Duration::from_secs(1), false);
+        }
+        assert!(!cache.get([10, 0, 0, 2].into()).expects_bulk());
+        assert!(cache.get([10, 0, 0, 1].into()).expects_bulk());
+        for i in 0..=255 {
+            cache.get([10, 0, 1, i].into());
+        }
+        assert_eq!(cache.0.len(), 256);
+        assert!(!Arc::ptr_eq(&first, &cache.get([10, 0, 0, 1].into())));
+    }
     #[test]
     fn require_streak_and_rate_gain_before_frequent_pairing() {
         let history = History::default();

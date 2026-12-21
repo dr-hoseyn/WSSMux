@@ -388,9 +388,40 @@ async def allocation_run():
         await stop(server)
 
 
+async def slow_first_route():
+    # 1.8 s exceeds half of dial=3 but fits after the other route refuses.
+    # Delay each TCP connection once, including the first data carrier.
+    route = Route()
+    async def delayed(reader, writer):
+        await a.sleep(1.8)
+        if reader.at_eof():
+            writer.close()
+            return
+        await route.accept(reader, writer)
+
+    async def reject(_, writer):
+        writer.close()
+
+    async with await a.start_server(delayed, HOST, V4), await a.start_server(reject, HOST, DEAD):
+        server = start("server")
+        try:
+            await wait_for(lambda: (ROOT / "server.json").exists())
+            client = start("client", hub=f"{HOST}:{V4}", backups=[f"{HOST}:{DEAD}"])
+            try:
+                await wait_for(lambda: (ROOT / "client.json").exists() and status()["carriers"] > 0)
+                await a.wait_for(transfer(32768), 5)
+                print("Rotated failed control and data rounds", flush=True)
+            finally:
+                await stop(client)
+        finally:
+            await stop(server)
+
+
 async def main():
     async with await a.start_server(echo,HOST,TARGET):
-        if os.getenv("PROFILE"):
+        if os.getenv("WSSMUX_SLOW_FIRST"):
+            await slow_first_route()
+        elif os.getenv("PROFILE"):
             await a.wait_for(allocation_run(), 120)
         else:
             await a.wait_for(pairs() if BASE else faults(), 600 + int(os.getenv("SOAK","65")))

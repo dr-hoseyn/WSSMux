@@ -144,6 +144,7 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
                 // Prefer a quiet connection even when its assignment count
                 // is slightly higher. Cap the penalty for long-lived streams.
                 assigned + 4 * link.downloads.load(Relaxed).min(1),
+                link.session.backlog_band(),
             )
         })
     };
@@ -154,7 +155,7 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
         let n = entries.len();
         let a = turn % n;
         let b = (a + 1 + (n / 2 + turn / n) % (n - 1)) % n;
-        if let Some(((false, 0, _), i)) = [a, b]
+        if let Some(((false, 0, _, 0), i)) = [a, b]
             .into_iter()
             .filter_map(|i| rank(i).map(|key| (key, i)))
             .min()
@@ -496,7 +497,7 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
                 old
             };
             if let Some(old) = previous {
-                old.generation.retire()
+                old.generation.retire(app.cfg.drain)
             }
             pool.changed.notify_waiters();
             let result = control::channel(
@@ -509,7 +510,7 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
             )
             .await;
             let mut state = pool.state.lock().unwrap();
-            epoch.generation.retire();
+            epoch.generation.retire(app.cfg.drain);
             if state
                 .current
                 .as_ref()
@@ -557,7 +558,7 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
             let carrier = Arc::new(Carrier {
                 downloads: AtomicUsize::new(0),
                 stripe: ready.info.stripe,
-                session: app.start(ready, Role::Client, &epoch.generation)?,
+                session: app.start(ready, Role::Client, &epoch.generation, None)?,
                 epoch: epoch.clone(),
                 assigned: AtomicUsize::new(0),
             });
@@ -725,8 +726,7 @@ async fn forward(
 }
 async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Option<Arc<str>>) {
     let mut tasks = JoinSet::new();
-    let history =
-        (target.is_some() && app.cfg.stripe_adaptive).then(|| Arc::new(stripe::History::default()));
+    let mut histories = stripe::Histories::default();
     let pending = Arc::new(Semaphore::new(app.budget.pending));
     let halt = app.halt.token();
     let mut pressure = app.pressure.subscribe();
@@ -788,7 +788,11 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
         let (resource, connection) = match target.clone() {
             Some(addr) => {
                 let mut endpoint = relay::Endpoint::new(tcp, true);
-                endpoint.history = history.clone();
+                if app.cfg.stripe_adaptive
+                    && let Ok(peer) = endpoint.tcp.peer_addr()
+                {
+                    endpoint.history = Some(histories.get(peer.ip()));
+                }
                 (app.users.clone(), Connection::User(endpoint, addr))
             }
             None => (pending.clone(), Connection::Carrier(tcp)),
@@ -802,6 +806,7 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
         let (cfg, pool) = (app.clone(), pool.clone());
         tasks.spawn(async move {
             let _lease = permit;
+            let target_is_user = matches!(&connection, Connection::User(..));
             let response = match connection {
                 Connection::User(endpoint, addr) => cfg
                     .halt
@@ -815,6 +820,14 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
                 }
             };
             if let Err(_e) = response {
+                cfg.metrics.connection_error(
+                    if target_is_user {
+                        "forward"
+                    } else {
+                        "handshake"
+                    },
+                    cfg.cfg.log,
+                );
                 #[cfg(feature = "diagnostics")]
                 eprintln!("connection ended {_e}");
             }

@@ -28,6 +28,7 @@ pub struct Metrics {
     pub backend_dns_timeouts: AtomicU64,
     pub backend_refused: AtomicU64,
     pub dns_failures: AtomicU64,
+    pub connection_errors: AtomicU64,
     pub relay_failures: AtomicU64,
     pub half_open: AtomicUsize,
     pub half_expired: AtomicU64,
@@ -53,6 +54,15 @@ impl Metrics {
         }
         if app.cfg.log {
             eprintln!("{}", json!({"event":"control","peer":peer}));
+        }
+    }
+    pub fn connection_error(&self, stage: &str, log: bool) {
+        let count = self.connection_errors.fetch_add(1, Relaxed) + 1;
+        if log && count.is_power_of_two() {
+            eprintln!(
+                "{}",
+                json!({"event":"connection_error","stage":stage,"count":count})
+            );
         }
     }
     fn snapshot(&self, app: &App, state: &str) -> Value {
@@ -140,6 +150,7 @@ impl Metrics {
           "backend_dns_timeouts":self.backend_dns_timeouts.load(Relaxed),
           "backend_refused":self.backend_refused.load(Relaxed),
           "dns_failures":self.dns_failures.load(Relaxed),
+          "connection_errors":self.connection_errors.load(Relaxed),
           "relay_failures":self.relay_failures.load(Relaxed),
           "half_closed":self.half_open.load(Relaxed),"half_expired":self.half_expired.load(Relaxed)
         });
@@ -278,9 +289,19 @@ pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<(
         .map(|path| claim_status(path, &app.cfg.role))
         .transpose()?;
     publish(&app, "starting")?;
+    let mut pending = None;
     let monitor = async {
+        if app.cfg.status_file.is_none() {
+            return std::future::pending::<()>().await;
+        }
         loop {
-            if let Err(e) = publish(&app, "running") {
+            let owner = app.clone();
+            let job = pending.insert(tokio::task::spawn_blocking(move || {
+                publish(&owner, "running")
+            }));
+            let result = job.await;
+            pending.take();
+            if let Err(e) = result.unwrap_or_else(|e| Err(e.into())) {
                 eprintln!("{}", json!({"event":"status_error","error":e.to_string()}));
             }
             sleep(Duration::from_secs(1)).await;
@@ -304,11 +325,16 @@ pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<(
                 }
             };
             if let Side::First(Err(e)) = event {
-                return Err(e);
+                Err(e)
+            } else {
+                r
             }
-            r
         }
     };
+    // A cancelled monitor may still own a blocking write. Preserve snapshot order.
+    if let Some(job) = pending {
+        let _ = job.await;
+    }
     publish(&app, "stopped")?;
     result
 }

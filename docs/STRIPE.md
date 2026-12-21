@@ -44,7 +44,7 @@ rollback. A current server can apply this policy to an older stripe-capable
 client.
 
 The server cannot see the response size before sending the target. Each mapped
-listener keeps the last three clean download outcomes. Three consecutive sustained downloads
+listener remembers the last three clean download outcomes per source IP in a 256-entry least-recently-used cache. Clients sharing a proxy or NAT can share history. A single-lane response of at least 2 MiB lasting at least eight seconds below 1 MiB/s permits one early trial before a paired rate is known. Three consecutive sustained downloads
 (at least 2 MiB and 300 ms from first data to EOF)
 qualify a subsequent request for a trial. A short response can therefore pair
 after a bulk streak. Large first responses use one lane. Histories use constant

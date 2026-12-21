@@ -70,7 +70,6 @@ async fn finish(tasks: &mut JoinSet<()>) {
     }
 }
 const SLOT_GRACE: Duration = Duration::from_millis(250);
-const DRAIN_LIMIT: Duration = Duration::from_secs(60);
 
 // A deadline is assigned once, at control loss. Reconnecting cannot
 // extend it. Every data owner observes the same cancellation and deadline.
@@ -87,9 +86,9 @@ impl Generation {
         })
     }
 
-    fn retire(&self) {
+    fn retire(&self, limit: Duration) {
         self.deadline
-            .get_or_init(|| tokio::time::Instant::now() + DRAIN_LIMIT);
+            .get_or_init(|| tokio::time::Instant::now() + limit);
         self.end.request_stop();
     }
 
@@ -105,8 +104,21 @@ impl Generation {
 }
 
 struct Tracked {
+    route: Option<usize>,
     session: Weak<Session>,
     generation: Weak<Generation>,
+}
+
+#[test]
+fn generation_retirement_keeps_first_deadline() {
+    let generation = Generation::new();
+    let before = tokio::time::Instant::now();
+    generation.retire(Duration::from_secs(180));
+    let deadline = *generation.deadline.get().unwrap();
+    assert!(deadline >= before + Duration::from_secs(180));
+    assert!(deadline <= tokio::time::Instant::now() + Duration::from_secs(180));
+    generation.retire(Duration::from_secs(900));
+    assert_eq!(generation.deadline.get(), Some(&deadline));
 }
 
 // Bound overlap across all control generations.
@@ -186,6 +198,7 @@ impl App {
         up: ws::Upgraded,
         role: Role,
         generation: &Arc<Generation>,
+        route: Option<usize>,
     ) -> Result<Arc<Session>> {
         let mut cfg = MuxConfig::new(up.info.version, true);
         cfg.max_streams = self.cfg.max.max(self.cfg.per);
@@ -200,11 +213,12 @@ impl App {
             up,
             role,
             cfg,
-            self.cfg.load_aware || self.cfg.stripe_adaptive,
+            self.cfg.load_aware || self.cfg.stripe_adaptive || self.cfg.health,
         )?);
         let mut all = self.sessions.lock().unwrap();
         all.retain(|v| v.session.strong_count() > 0);
         all.push(Tracked {
+            route,
             session: Arc::downgrade(&s),
             generation: Arc::downgrade(generation),
         });
