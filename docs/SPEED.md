@@ -194,8 +194,9 @@ compares the previous PR revision 6dda748 with abba7e3. These runs predate the s
 
 ## Changes
 
-- At the default secure frame setting, the relay now reads up to 32,752
-  bytes or four times that amount. Four full smux payloads plus their headers
+- At the default secure frame setting, a normal 32 KiB read can group
+  a 32,752-byte payload and its 16-byte tail into one writer turn. Bulk reads
+  keep the four-frame alignment. Four full smux payloads plus their headers
   and the WebSocket header fit the existing 128 KiB write buffer. A full
   128 KiB application read previously created a fifth 64-byte payload.
 - When a fragmented smux payload has at least 16 KiB left, the reader can

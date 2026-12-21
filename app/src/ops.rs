@@ -13,6 +13,7 @@ pub struct Attempts {
 }
 #[derive(Default)]
 pub struct Metrics {
+    pub agreed: Mutex<Option<ws::Capacity>>,
     pub routes: Mutex<std::collections::BTreeMap<SocketAddr, Attempts>>,
     pub data_fallbacks: AtomicU64,
     pub fd_errors: AtomicU64,
@@ -77,6 +78,7 @@ impl Metrics {
                     .parse::<u64>()
                     .ok()
             });
+        let agreed = *self.agreed.lock().unwrap();
         json!({"wssmux":true,"state":state,"pid":std::process::id(),"role":app.cfg.role,
           "unix":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
           "peer":*self.peer.lock().unwrap(),"preferred":app.cfg.hubs[self.preferred.load(Relaxed)],
@@ -84,7 +86,9 @@ impl Metrics {
           "fd_soft_limit":app.budget.soft,"fd_open":descriptors::open_count(),
           "queue_full":self.queue_full.load(Relaxed),"control_timeout":self.control_timeout.load(Relaxed),
           "data_timeout":self.data_timeout.load(Relaxed),"capacity_rejected":self.rejected_users.load(Relaxed),
-          "configured_limit":app.cfg.max,"effective_limit":app.budget.users,
+          "growth_target":app.cfg.growth_target,"sessions":app.cfg.sessions,"pool":app.cfg.floor,"per":app.cfg.per,
+          "agreed_sessions":agreed.map(|c| c.sessions),"agreed_limit":agreed.map(|c| c.users),
+          "workers":app.cfg.workers,"configured_limit":app.cfg.max,"effective_limit":app.budget.users,
           "fd_accept_errors":self.fd_errors.load(Relaxed),"rejected_users":self.rejected_users.load(Relaxed),
           "connections":app.budget.users-app.users.available_permits(),"sent":self.sent.load(Relaxed),
           "received":self.received.load(Relaxed),"reconnects":self.established.load(Relaxed).saturating_sub(1),
