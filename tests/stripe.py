@@ -96,6 +96,50 @@ async def cut_carrier():
             await lab.stop(server)
 
 
+async def adaptive(pool):
+    os.environ["WSSMUX_STRIPE"] = "1"
+
+    async def download(reader, writer):
+        try:
+            bulk = await reader.readexactly(1) == b"B"
+            writer.write(b"a")
+            await writer.drain()
+            if bulk:
+                await a.sleep(.35)
+                writer.write(b"b" * (1 << 20))
+                await writer.drain()
+        finally:
+            writer.close()
+
+    async with await a.start_server(download, lab.HOST, lab.TARGET):
+        server = lab.start("server", version="2", sessions=pool, stripe_adaptive=True)
+        try:
+            await a.sleep(.2)
+            client = lab.start("client", version="2", sessions=pool, pool=pool)
+            try:
+                status = lab.ROOT / "server.json"
+                await lab.wait_for(lambda: status.exists() and
+                                   json.loads(status.read_text())["carriers"] == pool)
+                for command in (b"s", b"B", b"B", b"s", b"s"):
+                    reader, writer = await a.open_connection(lab.HOST, lab.USER)
+                    try:
+                        writer.write(command)
+                        writer.write_eof()
+                        expected = b"a" + (b"b" * (1 << 20) if command == b"B" else b"")
+                        assert await a.wait_for(reader.read(), 10) == expected
+                    finally:
+                        writer.close()
+                        await writer.wait_closed()
+                await a.sleep(1.3)
+                # After two sustained responses the next request can pair.
+                # A short response clears eligibility. Keep one spare idle.
+                assert json.loads(status.read_text())["striped"] == int(pool >= 3)
+            finally:
+                await lab.stop(client)
+        finally:
+            await lab.stop(server)
+
+
 async def main():
     async with await a.start_server(lab.echo, lab.HOST, lab.TARGET):
         for case in [(True, True, 2), (True, False, 2), (False, True, 2), (True, True, 1)]:
@@ -103,6 +147,8 @@ async def main():
             print("ok", case)
         await last_permit()
         await cut_carrier()
+    for pool in (2, 4):
+        await adaptive(pool)
 
 
 if __name__ == "__main__":
