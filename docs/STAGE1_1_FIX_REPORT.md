@@ -28,8 +28,8 @@ At the smux receiver a mutex serializes slot registration. A full table queues o
 | `smux/tests/multiplex.rs` · `excess_syn_refuses_only_the_new_stream` | Keep two live streams, launch overlapping extra opens, verify both remain usable and receive credit returns to zero, then release and reopen. Runs with reset and FIN. |
 | `tests/stream_capacity.py` · `run` | New real-peer regression covering a third TCP user, original carrier identity, retained echo, reopening, and four concurrent requests racing for one released slot. |
 | `tests/lab.py` · `start`, `stop` | Expose receiver per-carrier capacity to the harness and accept the Windows process termination exit code during teardown. |
-| `tests/generations.py` � `consecutive` | Finish the current round of echo reads before the final payload check. A slow guest exposed a harness race where cancellation could leave the preceding response unread. |
-| `tests/backlog.py` � `trial`, `drops`, `depth` | Add a standalone Linux comparison with fixed accept batch size, kernel queue sampling, per-batch failures and per-role status counters. |
+| `tests/generations.py` · `consecutive` | Finish the current round of echo reads before the final payload check. A slow guest exposed a harness race where cancellation could leave the preceding response unread. |
+| `tests/backlog.py` · `trial`, `drops`, `depth` | Add a standalone Linux comparison with fixed accept batch size, kernel queue sampling, per-batch failures and per-role status counters. |
 | `tests/descriptors.py` · `exercise` | Hold an echo across real EMFILE, check pending ingress, bound retries by elapsed time, verify probe and queued transfer after restoration, and check the server returns to its pre-pressure FD count. |
 | `.github/workflows/test.yml` | Include the two-slot real-peer regression alongside the Linux descriptor test. |
 

@@ -101,7 +101,7 @@ See [follow-up validation](STAGE1_TEST_RESULTS.md#follow-up-validation) for meas
 
 ## Stage 1.2 follow-up to C1
 
-**CRITICAL — cancellation on a second control loss.** At de3676e, `app/src/client.rs::generation` replaced the sole previous JoinSet. Its destructor aborted all unfinished carrier tasks. With two data carriers and eight verified users, cutting control twice within 60 seconds lost all eight after the second cut. No data socket needed to fail. This could interrupt every long-lived connection during a control flap.
+**CRITICAL â€” cancellation on a second control loss.** At de3676e, `app/src/client.rs::generation` replaced the sole previous JoinSet. Its destructor aborted all unfinished carrier tasks. With two data carriers and eight verified users, cutting control twice within 60 seconds lost all eight after the second cut. No data socket needed to fail. This could interrupt every long-lived connection during a control flap.
 
 **Ownership and cleanup.** In `app/src/client.rs`, `connect` now owns one Carriers supervisor through shutdown. Its JoinSet spans generations. Only current task IDs count towards the refill target. Reaping runs during control dial, retry sleep and pool service, including failed tasks. The set is capped at the carrier limit plus the current session ceiling, including pending and completed tasks. Each generation has its own Retry and stripe pairing state. Retirement stops pending work and new stream acceptance. In `app/src/main.rs`, Generation sets one absolute deadline before broadcasting cancellation. Each carrier waits for idle, carrier failure, shutdown or that deadline. The last owner releases the generation. The registry holds weak references and prunes dead sessions on registration.
 
