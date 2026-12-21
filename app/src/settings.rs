@@ -24,6 +24,7 @@ pub struct File {
     version: Option<String>,
     sessions: Option<usize>,
     pool: Option<usize>,
+    stripe: Option<bool>,
     limit: Option<usize>,
     per: Option<usize>,
     workers: Option<tuning::Setting>,
@@ -318,6 +319,7 @@ impl Config {
             heartbeat_3s: true,
             data_heartbeat_4s: true,
             stream_reset: true,
+            stripe: f.stripe.unwrap_or(false),
             allow_raw: false,
             ..Default::default()
         };

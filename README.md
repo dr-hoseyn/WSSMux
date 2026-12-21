@@ -6,6 +6,8 @@ Standalone reverse TCP over authenticated WebSocket, TLS and smux. A single Rust
 
 **Validation build.** See the [recovery fixes and checks](docs/RECOVERY.md). Read [current performance and limitations](docs/PERFORMANCE.md) and [initial test evidence](docs/VALIDATION.md) before considering migration. This project is derived from [BackPack](https://github.com/dr-hoseyn/BackPack/tree/76fa9611fe4fedd8b5ce4f5575cb9008f9440ba9/experimental/wssmux) under [AGPLv3](LICENSE). See [audit](docs/AUDIT.md), [compatibility](docs/COMPATIBILITY.md), [failover](docs/FAILOVER.md) and [security](docs/SECURITY.md).
 
+[Experimental striped downloads](docs/STRIPE.md) require a build from this branch on both ends. The v0.2.0 packages do not recognize the new configuration key.
+
 ## Linux setup
 
 Install [WSSMux v0.2.0](https://github.com/dr-hoseyn/WSSMux/releases/tag/v0.2.0) from Bash on Linux with systemd (x86_64 or ARM64).

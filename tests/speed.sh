@@ -14,6 +14,7 @@ exec unshare --net bash --noprofile --norc -euc '
     done
   fi
   echo "binary $1 delay $2 loss $3 seed $4"
+  export WSSMUX_POOL="$9" WSSMUX_STRIPE="${10}"
   runuser -u "$8" -- python3 -u tests/speed.py "$1" "$5" "$6" "$7"
   tc -s qdisc show dev lo
-' bash "$@" "${SUDO_USER:-nobody}"
+' bash "$@" "${SUDO_USER:-nobody}" "${WSSMUX_POOL:-1}" "${WSSMUX_STRIPE:-0}"

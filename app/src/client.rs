@@ -122,7 +122,12 @@ impl Retry {
         None
     }
 }
-async fn data(app: Arc<App>, mut stop: Stop, retry: &Mutex<Retry>) -> Result<()> {
+async fn data(
+    app: Arc<App>,
+    mut stop: Stop,
+    retry: &Mutex<Retry>,
+    pairs: Arc<stripe::Pairs>,
+) -> Result<()> {
     loop {
         let until = retry.lock().unwrap().reserve(tokio::time::Instant::now());
         let Some(until) = until else { break };
@@ -148,6 +153,7 @@ async fn data(app: Arc<App>, mut stop: Stop, retry: &Mutex<Retry>) -> Result<()>
     *retry.lock().unwrap() = Retry::default();
     #[cfg(feature = "diagnostics")]
     let init = std::time::Instant::now();
+    let striped = up.info.stripe;
     let sess = app.start(up, Role::Server)?;
     #[cfg(feature = "diagnostics")]
     if app.trace {
@@ -180,11 +186,11 @@ async fn data(app: Arc<App>, mut stop: Stop, retry: &Mutex<Retry>) -> Result<()>
         };
         let app = app.clone();
         let mut alive = group.token();
+        let pairs = pairs.clone();
         tasks.spawn(async move {
-            let _lease = permit;
             let token = alive.clone();
             let result = alive
-                .until(async { relay::backend(&app, &stream, token).await })
+                .until(stripe::serve(&app, stream, permit, token, &pairs, striped))
                 .await;
             if let Ok(Err(_e)) = result {
                 #[cfg(feature = "diagnostics")]
@@ -220,14 +226,16 @@ async fn generation(app: Arc<App>, first: &mut usize, delay: &mut u64) -> Result
     let mut tasks = JoinSet::new();
     let epoch = owner();
     let retry = Arc::new(Mutex::new(Retry::default()));
+    let pairs = Arc::new(stripe::Pairs::default());
     let pool = async {
         let mut goal = floor;
         loop {
             while tasks.len() < goal {
+                let pairs = pairs.clone();
                 let (app, stop, retry) = (app.clone(), epoch.token(), retry.clone());
                 tasks.spawn(async move {
                     let when = tokio::time::Instant::now();
-                    if let Err(_e) = data(app, stop.clone(), &retry).await {
+                    if let Err(_e) = data(app, stop.clone(), &retry, pairs).await {
                         #[cfg(feature = "diagnostics")]
                         eprintln!("carrier ended {_e}");
                     }

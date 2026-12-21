@@ -17,4 +17,5 @@ jobs:
       - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/descriptors.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/recovery.py
       - run: SILENT=1 WSSMUX_BIN=target/debug/wssmux python3 -u tests/lab.py
+      - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/stripe.py
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings

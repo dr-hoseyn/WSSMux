@@ -7,6 +7,7 @@ mod ops;
 mod relay;
 mod server;
 mod settings;
+mod stripe;
 mod tuning;
 use settings::{Config, Security};
 use std::{
@@ -149,7 +150,7 @@ fn main() -> Result<()> {
     }
     let rt = runtime(RuntimeConfig::new(cfg.workers, cfg.max)?)?;
     let budget = descriptors::Budget::detect(&cfg)?;
-    if cfg.role == "client" || cfg.negotiate {
+    if cfg.role == "client" || cfg.negotiate || cfg.opts.stripe {
         cfg.opts.capacity = Some(ws::Capacity {
             sessions: cfg.sessions,
             users: budget.users,

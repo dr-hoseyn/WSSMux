@@ -6,6 +6,14 @@ on:
         description: Full baseline commit SHA
         required: true
         type: string
+      first_seed:
+        description: First of twelve consecutive netem seeds
+        type: string
+        default: "81"
+      stripe:
+        description: Compare striping with equal warm pools, including four users under loss
+        type: boolean
+        default: false
       require_identical:
         description: Require byte-identical releases for a timing control
         type: boolean
@@ -50,14 +58,19 @@ jobs:
           name: wan-pair
           path: pair/
   retest:
-    if: inputs.retest
+    if: inputs.retest || inputs.stripe
     needs: builds
     runs-on: ubuntu-latest
     timeout-minutes: 22
     strategy:
       fail-fast: false
       matrix:
-        loss: [0, 3, 5]
+        include:
+          - {loss: 0, users: 4}
+          - {loss: 3, users: 1}
+          - {loss: 5, users: 1}
+          - {loss: 3, users: 4}
+          - {loss: 5, users: 4}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -66,12 +79,14 @@ jobs:
         with:
           name: wan-pair
           path: pair
-      - run: |
+      - env:
+          FIRST_SEED: ${{ inputs.first_seed }}
+        run: |
           chmod +x pair/*
           sh fixtures/generate.sh
-          bash tests/paired.sh ${{ matrix.loss }}
+          STRIPE_TEST=${{ inputs.stripe }} bash tests/paired.sh ${{ matrix.loss }} ${{ matrix.users }}
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: trials-${{ matrix.loss }}
+          name: trials-${{ matrix.loss }}-${{ matrix.users }}
           path: trials/*.log

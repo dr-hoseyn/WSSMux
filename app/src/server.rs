@@ -12,6 +12,7 @@ struct Epoch {
     capacity: Arc<Semaphore>,
 }
 struct Carrier {
+    stripe: bool,
     session: Arc<Session>,
     epoch: Arc<Epoch>,
     assigned: AtomicUsize,
@@ -98,6 +99,31 @@ impl Pool {
             .as_ref()
             .is_some_and(|v| Arc::ptr_eq(v, epoch))
     }
+    fn companion(&self, first: &Carrier) -> Option<Assignment<'_>> {
+        if !first.stripe {
+            return None;
+        }
+        let mut state = self.state.lock().unwrap();
+        // Each lane consumes a client permit. Serialize this check with acquire
+        // and fall back to one lane when only the primary fits.
+        let epoch = state.current.as_ref()?;
+        if !Arc::ptr_eq(epoch, &first.epoch)
+            || first.assigned.load(Relaxed) != 1
+            || epoch
+                .agreed
+                .is_some_and(|c| epoch.assigned.load(Relaxed) >= c.users)
+        {
+            return None;
+        }
+        let other = state.entries.iter_mut().find(|e| {
+            e.link.stripe
+                && Arc::ptr_eq(&e.link.epoch, &first.epoch)
+                && e.link.assigned.load(Relaxed) == 0
+                && !e.link.session.deprioritized()
+        })?;
+        Some(self.assign(other))
+    }
+
     fn retire_idle(&self, now: Instant) {
         let mut retired = Vec::new();
         {
@@ -361,6 +387,7 @@ async fn incoming(app: &App, pool: &Pool, tcp: Tcp) -> Result<()> {
                 .map(|n| n as usize);
             let can_expand = ready.info.data_heartbeat_4s && floor.is_some();
             let carrier = Arc::new(Carrier {
+                stripe: ready.info.stripe,
                 session: app.start(ready, Role::Client)?,
                 epoch: epoch.clone(),
                 assigned: AtomicUsize::new(0),
@@ -407,7 +434,7 @@ async fn forward(
     target: &str,
 ) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(12);
-    let (assignment, stream) = loop {
+    let (assignment, stream, side) = loop {
         let acquire = pool.acquire(app.cfg.per, app.budget.users.min(128));
         let assignment = match tokio::time::timeout_at(deadline, acquire).await {
             Ok(Ok(a)) => a,
@@ -450,13 +477,20 @@ async fn forward(
             && pool.owns(&assignment.link.epoch)
         {
             // Once the prelude starts, never replay a target or user bytes.
-            let early = tokio::time::timeout(
-                Duration::from_secs(3),
-                relay::prelude(&st, &mut endpoint.tcp, target, app.cfg.proxy, compact),
-            )
+            let side = pool.companion(&assignment.link).and_then(|other| {
+                let lane = other.link.session.open_for_write().ok()?;
+                Some((other, lane))
+            });
+            let early = tokio::time::timeout(Duration::from_secs(3), async {
+                if let Some((_, lane)) = &side {
+                    stripe::prefix(&st, lane).await?;
+                    app.metrics.striped.fetch_add(1, Relaxed);
+                }
+                relay::prelude(&st, &mut endpoint.tcp, target, app.cfg.proxy, compact).await
+            })
             .await??;
             app.metrics.sent.fetch_add(early as u64, Relaxed);
-            break (assignment, st);
+            break (assignment, st, side);
         }
         drop(assignment);
         if Instant::now() >= deadline {
@@ -478,8 +512,21 @@ async fn forward(
         }
     }
     let mut stop = assignment.link.epoch.end.token();
-    stop.until(relay::bridge(endpoint, &stream, stop.clone(), app))
-        .await??;
+    let extra = side.as_ref().map(|(_, lane)| lane);
+    let work = relay::bridge(endpoint, &stream, stop.clone(), app, None, extra);
+    if let Some((other, _)) = &side {
+        // A read on one carrier cannot detect loss of the idle partner.
+        let lost = either(
+            assignment.link.session.closed(),
+            other.link.session.closed(),
+        );
+        match stop.until(either(work, lost)).await? {
+            Side::First(result) => result?,
+            Side::Second(_) => return Err("stripe carrier lost".into()),
+        }
+    } else {
+        stop.until(work).await??;
+    }
     Ok(())
 }
 async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Option<Arc<str>>) {
@@ -639,6 +686,7 @@ mod tests {
         let mut cfg = MuxConfig::new(Version::V2, false);
         cfg.keepalive = timed.then_some((Duration::from_millis(40), Duration::from_secs(10)));
         let link = Arc::new(Carrier {
+            stripe: false,
             session: Arc::new(Session::start(up, Role::Client, cfg).unwrap()),
             epoch: epoch.clone(),
             assigned: AtomicUsize::new(0),

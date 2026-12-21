@@ -1,6 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 loss=$1
+count=${2:-1}
+if ((loss == 0)); then count=4; fi
+mode=${STRIPE_TEST:-false}
 mkdir trials
 tc -V
 pids=()
@@ -12,8 +15,13 @@ run() {
     cp -r fixtures/pki "trials/$name/fixtures/"
     (
         cd "trials/$name" || exit 1
-        sudo bash tests/speed.sh "../../pair/$tag" "$delay" "$loss" "$i" \
-            "$users" "$blocks" "$rounds"
+        local stripe=0 pool=1
+        if [[ $mode == true ]]; then
+            pool=$((users * 2))
+            if [[ $tag == after ]]; then stripe=1; fi
+        fi
+        sudo WSSMUX_STRIPE="$stripe" WSSMUX_POOL="$pool" bash tests/speed.sh \
+            "../../pair/$tag" "$delay" "$loss" "$i" "$users" "$blocks" "$rounds"
     ) > "trials/$name.log" 2>&1 || {
         tail "trials/$name.log"
         return 1
@@ -28,14 +36,16 @@ run() {
     fi
     echo "$name complete"
 }
-for i in {81..92}; do
+first=${FIRST_SEED:-81}
+[[ $first =~ ^[1-9][0-9]{0,7}$ ]] || exit 2
+for ((i=first; i<first+12; i++)); do
     order="before after"
     if ((i%2 == 0)); then order="after before"; fi
     for tag in $order; do
         if ((loss == 0)); then
-            run "$tag" "$i" 10 4 64 4
+            run "$tag" "$i" 10 "$count" 64 4
         else
-            run "$tag" "$i" 80 1 2 3 &
+            run "$tag" "$i" 80 "$count" 2 3 &
             pids+=("$!")
         fi
     done

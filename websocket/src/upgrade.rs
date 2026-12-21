@@ -95,6 +95,7 @@ pub struct Options {
     pub data_heartbeat_4s: bool,
     /// An empty smux PUSH signals abnormal stream termination.
     pub stream_reset: bool,
+    pub stripe: bool,
     pub allow_raw: bool,
     pub limits: Limits,
 }
@@ -109,6 +110,7 @@ impl Default for Options {
             heartbeat_3s: false,
             data_heartbeat_4s: false,
             stream_reset: false,
+            stripe: false,
             allow_raw: false,
             limits: Limits::DATA,
         }
@@ -128,6 +130,7 @@ pub struct Negotiated {
     pub data_heartbeat_4s: bool,
     /// An empty smux PUSH signals abnormal stream termination.
     pub stream_reset: bool,
+    pub stripe: bool,
 }
 pub enum Carrier {
     Framed(Socket),
@@ -370,6 +373,7 @@ fn validate_response(
         heartbeat_3s: false,
         data_heartbeat_4s: false,
         stream_reset: false,
+        stripe: false,
     };
     if path == Route::Control
         && secure
@@ -400,6 +404,10 @@ fn validate_response(
                 && !raw
                 && opts.stream_reset
                 && field(h, "X-Backpack-Mux-Reset")? == Some("1");
+            info.stripe = info.stream_reset
+                && info.version == Version::V2
+                && opts.stripe
+                && field(h, "X-Backpack-Mux-Stripe")? == Some("1");
             let floor = field(h, "X-Backpack-Mux-Pool")?;
             info.floor = opts.floor.filter(|n| Some(n.to_string().as_str()) == floor);
             info.idle = secure
@@ -498,6 +506,9 @@ async fn connect_inner(
         write!(req, "{MUX}Versions: {offer}\r\n").unwrap();
         if let Some(n) = opts.floor {
             write!(req, "{MUX}Pool: {n}\r\n").unwrap()
+        }
+        if link.secure && binary && opts.stripe && opts.stream_reset {
+            write!(req, "{MUX}Stripe: 1\r\n").unwrap()
         }
         if link.secure && binary && opts.stream_reset {
             write!(req, "{MUX}Reset: 1\r\n").unwrap()
@@ -629,6 +640,7 @@ fn response(
         heartbeat_3s: false,
         data_heartbeat_4s: false,
         stream_reset: false,
+        stripe: false,
     };
     let mut raw = false;
     if path == Route::Probe {
@@ -686,6 +698,13 @@ fn response(
                 && binary
                 && opts.stream_reset
                 && field(h, "X-Backpack-Mux-Reset")? == Some("1");
+            info.stripe = info.stream_reset
+                && info.version == Version::V2
+                && opts.stripe
+                && field(h, "X-Backpack-Mux-Stripe")? == Some("1");
+            if info.stripe {
+                write!(res, "{MUX}Stripe: 1\r\n").unwrap()
+            }
             if info.stream_reset {
                 write!(res, "{MUX}Reset: 1\r\n").unwrap()
             }
