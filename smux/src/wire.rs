@@ -163,10 +163,14 @@ async fn heartbeat(c: Arc<Core>, ping: Duration, check: Duration) -> Result<()> 
             let tx = smooth(h.tx_completed, (previous >> 32) as u32);
             let rx = smooth(h.rx_delivered, previous as u32);
             c.rates.store((tx << 32) | rx, Ordering::Relaxed);
-            c.writer_stalled.store(
-                pending && h.output_bytes > 0 && h.tx_completed == 0,
-                Ordering::Relaxed,
-            );
+            let stalled = if pending && h.output_bytes > 0 && h.tx_completed == 0 {
+                c.write_stall_ms
+                    .load(Ordering::Relaxed)
+                    .saturating_add(ms.min(u128::from(u32::MAX)) as u32)
+            } else {
+                0
+            };
+            c.write_stall_ms.store(stalled, Ordering::Relaxed);
             pending = h.output_bytes > 0;
             h.tx_completed = 0;
             h.rx_delivered = 0;
@@ -753,7 +757,7 @@ mod tests {
         let core = Arc::new(Core {
             backlog: AtomicU64::new(0),
             rates: AtomicU64::new(0),
-            writer_stalled: AtomicBool::new(false),
+            write_stall_ms: AtomicU32::new(0),
             deprioritized: AtomicBool::new(false),
             peer_stalled: AtomicBool::new(false),
             hints: false,

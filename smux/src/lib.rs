@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -397,7 +397,7 @@ impl Hub {
 struct Core {
     backlog: AtomicU64,
     rates: AtomicU64,
-    writer_stalled: AtomicBool,
+    write_stall_ms: AtomicU32,
     deprioritized: AtomicBool,
     peer_stalled: AtomicBool,
     hints: bool,
@@ -522,7 +522,7 @@ impl Session {
         let core = Arc::new(Core {
             backlog: AtomicU64::new(0),
             rates: AtomicU64::new(0),
-            writer_stalled: AtomicBool::new(false),
+            write_stall_ms: AtomicU32::new(0),
             deprioritized: AtomicBool::new(false),
             peer_stalled: AtomicBool::new(false),
             hints,
@@ -564,8 +564,13 @@ impl Session {
         let delay = |bytes: u32, rate: u32| {
             (u64::from(bytes) / 65536 * 65536 * 32) / u64::from(rate.max(1 << 20))
         };
-        delay((q >> 32) as u32, (rates >> 32) as u32).max(delay(q as u32, rates as u32))
-            + u64::from(self.core.writer_stalled.load(Ordering::Relaxed)) * 128
+        let tx = (q >> 32) as u32;
+        let stall = if tx == 0 {
+            0
+        } else {
+            self.core.write_stall_ms.load(Ordering::Relaxed) / 32
+        };
+        (delay(tx, (rates >> 32) as u32) + u64::from(stall)).max(delay(q as u32, rates as u32))
     }
 
     /// Recent delivered receive bytes per second. Zero includes unknown/idle.
