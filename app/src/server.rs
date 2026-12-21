@@ -67,13 +67,18 @@ struct Pool {
     state: Mutex<State>,
     changed: Notify,
     waiting: AtomicUsize,
+    paired: AtomicUsize,
 }
 struct Assignment<'a> {
     pool: &'a Pool,
+    budgeted_pair: bool,
     link: Arc<Carrier>,
 }
 impl Drop for Assignment<'_> {
     fn drop(&mut self) {
+        if self.budgeted_pair {
+            self.pool.paired.fetch_sub(1, Relaxed);
+        }
         self.link.epoch.assigned.fetch_sub(1, Relaxed);
         self.link.assigned.fetch_sub(1, Relaxed);
         self.pool.changed.notify_waiters()
@@ -126,7 +131,7 @@ impl Pool {
             .as_ref()
             .is_some_and(|v| Arc::ptr_eq(v, epoch))
     }
-    fn companion(&self, first: &Carrier) -> Option<Assignment<'_>> {
+    fn companion(&self, first: &Carrier, adaptive: bool) -> Option<Assignment<'_>> {
         if !first.stripe {
             return None;
         }
@@ -142,13 +147,41 @@ impl Pool {
         {
             return None;
         }
-        let other = state.entries.iter_mut().find(|e| {
-            e.link.stripe
-                && Arc::ptr_eq(&e.link.epoch, &first.epoch)
-                && e.link.assigned.load(Relaxed) == 0
-                && !e.link.session.deprioritized()
-        })?;
-        Some(self.assign(other))
+        if adaptive && (self.waiting.load(Relaxed) != 0
+            || first.session.deprioritized()
+            || first.session.queue_delay_band() != 0
+            || epoch.agreed.is_some_and(|c| c.users.saturating_sub(epoch.assigned.load(Relaxed)) < 2)) {
+            return None;
+        }
+        let primary_rate = first.session.recent_receive_rate();
+        let mut idle = 0;
+        let mut live = 0;
+        let mut best = None;
+        for (i, entry) in state.entries.iter().enumerate() {
+            let link = &entry.link;
+            if !Arc::ptr_eq(&link.epoch, &first.epoch) { continue; }
+            live += 1;
+            if link.assigned.load(Relaxed) != 0 || link.session.deprioritized() { continue; }
+            let delay = link.session.queue_delay_band();
+            if adaptive && delay != 0 { continue; }
+            idle += 1;
+            if !link.stripe { continue; }
+            let rate = link.session.recent_receive_rate();
+            // Idle throughput is unknown. Only compare two substantive samples.
+            if adaptive && rate >= 65536 && primary_rate >= 65536
+                && rate.max(primary_rate) / rate.min(primary_rate) >= 4 { continue; }
+            let key = (delay, std::cmp::Reverse(rate), i);
+            if best.is_none_or(|old| key < old) { best = Some(key); }
+        }
+        if adaptive && (idle < 2 || self.paired.load(Relaxed) >= (live / 4).max(1)) {
+            return None;
+        }
+        let mut assignment = self.assign(&mut state.entries[best?.2]);
+        if adaptive {
+            self.paired.fetch_add(1, Relaxed);
+            assignment.budgeted_pair = true;
+        }
+        Some(assignment)
     }
 
     fn retire_idle(&self, now: Instant) {
@@ -201,6 +234,7 @@ impl Pool {
         entry.link.assigned.fetch_add(1, Relaxed);
         Assignment {
             pool: self,
+            budgeted_pair: false,
             link: entry.link.clone(),
         }
     }
