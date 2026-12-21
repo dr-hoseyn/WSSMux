@@ -96,9 +96,42 @@ fn spare_count(users: usize, carriers: usize, target: usize) -> usize {
     users.div_ceil(target).saturating_sub(carriers).min(4)
 }
 
+#[cfg(feature = "scheduler-profile")]
+pub(super) mod scheduler_profile {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    pub enum Path {
+        Exact,
+        Probe,
+        Fallback,
+    }
+    static SAMPLES: [(AtomicU64, AtomicU64); 3] =
+        [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 3];
+
+    pub fn record(path: Path, start: Instant) {
+        let nanos = start.elapsed().as_nanos() as u64;
+        let (calls, elapsed) = &SAMPLES[path as usize];
+        elapsed.fetch_add(nanos, Relaxed);
+        calls.fetch_add(1, Relaxed);
+    }
+
+    pub fn snapshot() -> serde_json::Value {
+        let read = |path: Path| {
+            let (calls, elapsed) = &SAMPLES[path as usize];
+            [calls.load(Relaxed), elapsed.load(Relaxed)]
+        };
+        serde_json::json!({
+            "exact": read(Path::Exact), "probe": read(Path::Probe), "fallback": read(Path::Fallback)
+        })
+    }
+}
+
 // Small pools benefit from an exact choice. In larger pools rotate two
 // probes so every entry gets sampled. Fall back before waiting or growing.
 fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> Option<usize> {
+    #[cfg(feature = "scheduler-profile")]
+    let started = std::time::Instant::now();
     let rank = |i: usize| {
         let link = &entries[i].link;
         let assigned = link.assigned.load(Relaxed);
@@ -112,7 +145,10 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
     };
     // At low occupancy an exact tie-break reuses a compact working set.
     // Rotating idle winners warms buffers on otherwise unused sessions.
-    if entries.len() >= 32 && epoch.assigned.load(Relaxed) >= entries.len() {
+    let probe = !cfg!(feature = "bench-exact-scheduler")
+        && entries.len() >= 32
+        && epoch.assigned.load(Relaxed) >= entries.len();
+    if probe {
         let n = entries.len();
         let a = turn % n;
         let b = (a + 1 + (n / 2 + turn / n) % (n - 1)) % n;
@@ -121,13 +157,25 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
             .filter_map(|i| rank(i).map(|key| (key, i)))
             .min()
         {
+            #[cfg(feature = "scheduler-profile")]
+            scheduler_profile::record(scheduler_profile::Path::Probe, started);
             return Some(i);
         }
     }
-    (0..entries.len())
+    let selected = (0..entries.len())
         .filter_map(|i| rank(i).map(|key| (key, i)))
         .min()
-        .map(|(_, i)| i)
+        .map(|(_, i)| i);
+    #[cfg(feature = "scheduler-profile")]
+    scheduler_profile::record(
+        if probe {
+            scheduler_profile::Path::Fallback
+        } else {
+            scheduler_profile::Path::Exact
+        },
+        started,
+    );
+    selected
 }
 
 impl Pool {

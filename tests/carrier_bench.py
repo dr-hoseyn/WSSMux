@@ -1,6 +1,8 @@
 """Compare release binaries with short opens competing with sustained downloads."""
 import asyncio
+import itertools
 import json
+import random
 import statistics
 import sys
 import time
@@ -51,7 +53,7 @@ def switches(pair):
     return total
 
 
-async def trial(binary, pool, users):
+async def trial(binary, pool, users, profile=False):
     server = lab.start("server", binary=binary, sessions=pool, version="2")
     try:
         client = lab.start("client", binary=binary, sessions=pool, pool=pool, version="2")
@@ -60,6 +62,15 @@ async def trial(binary, pool, users):
             await lab.wait_for(lambda: status.exists() and
                                json.loads(status.read_text())["carriers"] == pool)
             await asyncio.gather(*(request(False) for _ in range(16)))
+            def counters():
+                return json.loads(status.read_text())["scheduler_profile"]
+
+            def total(snapshot):
+                return sum(row[0] for row in snapshot.values())
+
+            if profile:
+                await lab.wait_for(lambda: total(counters()) >= 16)
+                initial = counters()
             pair = (server, client)
             def resources():
                 return [sum(col) for col in zip(*map(lab.sample, pair))]
@@ -83,6 +94,12 @@ async def trial(binary, pool, users):
             after, rss, fds, threads = resources()
             times = sorted(t for group in groups for t in group)
             delivered = ((bulk_a + bulk_b) * 16 * 1048576 + len(times))
+            if profile:
+                calls = len(times) + bulk_a + bulk_b
+                await lab.wait_for(lambda: total(counters()) >= total(initial) + calls)
+                final = counters()
+                return {key: [end - start for end, start in zip(final[key], initial[key])]
+                        for key in final}
             return dict(short_p99_ms=times[int(len(times)*.99)],
                         mbps=8 * delivered / elapsed / 1e6,
                         cpu_s_per_gib=(after-cpu) * (1 << 30) / delivered, rss_mib=rss/1048576, fds=fds,
@@ -93,20 +110,41 @@ async def trial(binary, pool, users):
         await lab.stop(server)
 
 
+def paired_interval(baseline, candidate, key):
+    # Resample whole matched trials. Individual requests in one run share a
+    # runner, backend and carrier pool, and are not independent replicates.
+    changes = [100 * (b[key] / a[key] - 1) for a, b in zip(baseline, candidate, strict=True)]
+    rng = random.Random(20261221)
+    boot = sorted(statistics.median(rng.choices(changes, k=len(changes)))
+                  for _ in range(10000))
+    return [round(x, 3) for x in (statistics.median(changes), boot[249], boot[9749])]
+
+
 async def main():
-    before, after = sys.argv[1:]
+    before, after, exact, profiled, workers = sys.argv[1:]
+    users = int(workers)
+    pool = 32
+    # Twelve matched triplets. Each variant occupies each position four times.
+    orders = list(itertools.permutations((before, after, exact))) * 2
+    random.Random(20261221).shuffle(orders)
+    rows = {binary: [] for binary in orders[0]}
     async with await asyncio.start_server(backend, lab.HOST, lab.TARGET):
-        for pool, users in ((4, 16), (32, 16), (32, 48)):
-            rows = {before: [], after: []}
-            for i in range(4):
-                for binary in ((before, after) if i % 2 == 0 else (after, before)):
-                    sample = await asyncio.wait_for(trial(binary, pool, users), 60)
-                    rows[binary].append(sample)
-                    print("TRIAL", pool, users, binary, json.dumps(sample), flush=True)
-            for binary, samples in rows.items():
-                print("MEDIAN", pool, users, binary, json.dumps({
-                    key: round(statistics.median(s[key] for s in samples), 3)
-                    for key in samples[0]}), flush=True)
+        for i, order in enumerate(orders):
+            for binary in order:
+                row = await asyncio.wait_for(trial(binary, pool, users), 60)
+                rows[binary].append(row)
+                print("TRIAL", users, i, binary, json.dumps(row), flush=True)
+        for binary, samples in rows.items():
+            print("MEDIAN", users, binary, json.dumps({
+                key: round(statistics.median(s[key] for s in samples), 3)
+                for key in samples[0]}), flush=True)
+        for control in (before, exact):
+            print("PAIRED_PERCENT", users, control, json.dumps({
+                key: paired_interval(rows[control], rows[after], key)
+                for key in ("short_p99_ms", "mbps", "cpu_s_per_gib")}), flush=True)
+        for i in range(3):
+            counts = await asyncio.wait_for(trial(profiled, pool, users, profile=True), 60)
+            print("PROFILE", users, i, json.dumps(counts), flush=True)
 
 
 if __name__ == "__main__":

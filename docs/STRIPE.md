@@ -53,7 +53,9 @@ smooths single and paired delivery rates for completed downloads of at least
 1 MiB. If paired rate falls below 110% of single rate, only one of eight
 eligible decisions can try a pair. One of eight stays single even with good
 samples. Different payload sizes, application pacing and destination read
-speed can bias this comparison.
+speed can bias this comparison. For future validation, compare single and
+paired samples within response-size bands on the same backend, controlling
+backend pacing and client read rate before changing the online policy.
 
 Pair setup requires zero ordinary waiters, a healthy primary without measured
 queue delay, an idle eligible companion and one other idle, healthy carrier.
