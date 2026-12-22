@@ -3,9 +3,7 @@
 struct Sample {
     cookie: u64,
     sent: u32,
-    received: u32,
     retrans: u32,
-    ooo: u32,
     rtt: u32,
     min_rtt: u32,
     lost: u32,
@@ -17,11 +15,9 @@ impl Sample {
             return 0;
         }
         let tx = self.sent.wrapping_sub(prev.sent);
-        let rx = self.received.wrapping_sub(prev.received);
+
         let retrans = self.retrans.wrapping_sub(prev.retrans);
-        let reordered = self.ooo.wrapping_sub(prev.ooo);
-        // Out-of-order delivery is weaker evidence than local retransmission.
-        // Require recent activity and forget history after one idle interval.
+        // Only the sender knows its own retransmission counters.
         let loss = if (tx >= 16 && retrans > tx / 50) || (self.lost > 0 && retrans > 0) {
             3
         } else if tx >= 16 && retrans > 0 {
@@ -32,11 +28,12 @@ impl Sample {
         let delay = self.min_rtt > 0
             && self.rtt > self.min_rtt.saturating_add((self.min_rtt / 2).max(5000))
             && tx >= 8;
-        let disorder = rx >= 32 && reordered > rx / 20;
-        (loss + usize::from(delay) + usize::from(disorder)).min(4)
+        loss + usize::from(delay)
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) use linux::publish;
 #[cfg(target_os = "linux")]
 pub(super) use linux::run;
 
@@ -104,16 +101,15 @@ mod linux {
             let size = u16::from_ne_bytes([attrs[0], attrs[1]]) as usize;
             let data = attrs.get(4..size)?;
             if u16::from_ne_bytes([attrs[2], attrs[3]]) == 2 {
-                // Fixed offsets in linux/tcp.h struct tcp_info. Older kernels
-                // may omit the receive-side out-of-order counter.
+                // Fixed offsets in linux/tcp.h struct tcp_info.
                 let field =
                     |i: usize| Some(u32::from_ne_bytes(data.get(i..i + 4)?.try_into().ok()?));
                 return Some(Sample {
                     cookie: u64::from_ne_bytes(b[60..68].try_into().ok()?),
                     sent: field(156)?,
-                    received: field(152)?,
+
                     retrans: field(100)?,
-                    ooo: field(224).unwrap_or(0),
+
                     rtt: field(68)?,
                     min_rtt: field(148)?,
                     lost: field(32)?,
@@ -130,45 +126,90 @@ mod linux {
         Ok(socket)
     }
 
+    // One snapshot per process, no per-session task or retained TCP handle.
+    pub(crate) async fn publish(app: Arc<App>) {
+        sample(app, None).await
+    }
     pub(in crate::server) async fn run(app: Arc<App>, pool: Arc<Pool>) {
-        let mut halt = app.halt.token();
-        let mut previous = HashMap::new();
-        while tokio::time::timeout(Duration::from_secs(1), halt.cancelled())
-            .await
-            .is_err()
-        {
-            let links: Vec<_> = pool
-                .state
-                .lock()
-                .unwrap()
-                .entries
-                .iter()
-                .map(|e| e.link.clone())
-                .collect();
-            let metrics = app.clone();
-            let result = tokio::task::spawn_blocking(move || {
+        sample(app, Some(pool)).await
+    }
+    async fn sample(app: Arc<App>, pool: Option<Arc<Pool>>) {
+        let mut previous: HashMap<Pair, (Sample, u8, u8)> = HashMap::new();
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if pool.is_some() && app.halt.token().requested() {
+                return;
+            }
+            let links: Vec<_> = if let Some(pool) = &pool {
+                pool.state
+                    .lock()
+                    .unwrap()
+                    .entries
+                    .iter()
+                    .filter_map(|e| {
+                        Some((
+                            e.link.endpoints?,
+                            e.link.session.clone(),
+                            Some(e.link.clone()),
+                        ))
+                    })
+                    .collect()
+            } else {
+                app.sessions
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|t| {
+                        let session = t.session.upgrade()?;
+                        if !session.tcp_score_requested() {
+                            return None;
+                        }
+                        Some((t.endpoints?, session, None))
+                    })
+                    .collect()
+            };
+            if links.is_empty() {
+                previous.clear();
+                continue;
+            }
+            let owner = app.clone();
+            previous = tokio::task::spawn_blocking(move || {
                 let sock = open().ok();
                 let mut next = HashMap::new();
-                for (i, link) in links.iter().enumerate() {
-                    let mut penalty = 0;
-                    if let Some(pair) = link.endpoints
-                        && let Some(s) = sock.as_ref().and_then(|fd| query(fd, pair, i as u32 + 1))
-                    {
-                        metrics.metrics.tcp_samples.fetch_add(1, Relaxed);
-                        if let Some(old) = previous.get(&pair) {
-                            penalty = s.penalty(*old);
+                for (i, (pair, session, link)) in links.into_iter().enumerate() {
+                    let mut local = 0;
+                    let mut remote = 0;
+                    let current = sock.as_ref().and_then(|fd| query(fd, pair, i as u32 + 1));
+                    if let Some(s) = current {
+                        owner.metrics.tcp_samples.fetch_add(1, Relaxed);
+                        if let Some(&(old, score, peer)) = previous.get(&pair)
+                            && old.cookie == s.cookie
+                        {
+                            local = super::smooth(score, s.penalty(old) as u8);
+                            remote = peer / 2;
                         }
-                        next.insert(pair, s);
                     }
-                    if penalty > 0 {
-                        metrics.metrics.tcp_penalized.fetch_add(1, Relaxed);
+                    if let Some(link) = link {
+                        if let Some(value) = session.take_tcp_score() {
+                            remote = value;
+                            owner.metrics.peer_scores.fetch_add(1, Relaxed);
+                        }
+                        let penalty = super::combined(local, remote);
+                        if penalty > 0 {
+                            owner.metrics.tcp_penalized.fetch_add(1, Relaxed);
+                        }
+                        link.penalty.store(penalty, Relaxed);
+                    } else if current.is_some() {
+                        session.report_tcp_score(local);
                     }
-                    link.penalty.store(penalty, Relaxed);
+                    if let Some(s) = current {
+                        next.insert(pair, (s, local, remote));
+                    }
                 }
                 next
             })
-            .await;
-            previous = result.unwrap_or_default();
+            .await
+            .unwrap_or_default();
         }
     }
 }
@@ -179,8 +220,7 @@ fn feedback_is_bounded_and_expires() {
     let mut s = Sample {
         sent: 100,
         retrans: 5,
-        received: 100,
-        ooo: 10,
+
         min_rtt: 20000,
         rtt: 40000,
         ..prev
@@ -188,7 +228,27 @@ fn feedback_is_bounded_and_expires() {
     assert_eq!(s.penalty(prev), 4);
     assert_eq!(s.penalty(s), 0);
     s.retrans = 0;
-    assert_eq!(s.penalty(prev), 2);
+    assert_eq!(s.penalty(prev), 1);
     s.cookie = 1;
     assert_eq!(s.penalty(prev), 0);
+}
+
+// EWMA alpha=1/2, in quarter-slot units. A missing peer update decays independently.
+fn smooth(old: u8, current: u8) -> u8 {
+    old / 2 + current * 2
+}
+// Direction is unknown at admission. Favor the worse sender without adding
+// two full penalties for the same path.
+fn combined(up: u8, down: u8) -> usize {
+    usize::from(up.max(down) + up.min(down) / 2)
+        .div_ceil(4)
+        .min(4)
+}
+#[test]
+fn sender_feedback_decays_and_is_symmetric() {
+    assert_eq!(smooth(0, 4), 8);
+    assert_eq!(smooth(8, 0), 4);
+    assert_eq!(smooth(1, 0), 0);
+    assert_eq!(combined(0, 12), combined(12, 0));
+    assert_eq!(combined(16, 16), 4);
 }

@@ -44,6 +44,7 @@ pub struct Metrics {
     pub half_expired: AtomicU64,
     buffered_peak: AtomicU64,
     pub queue_abandoned: AtomicU64,
+    pub peer_scores: AtomicU64,
     pub tcp_samples: AtomicU64,
     pub tcp_penalized: AtomicU64,
     pub queue_full: AtomicU64,
@@ -252,6 +253,7 @@ impl Metrics {
             }
             snapshot.insert("spread_routes".into(), app.cfg.spread_routes.into());
             snapshot.insert("control_silence".into(), app.cfg.control_silence.into());
+            snapshot.insert("peer_scores".into(), self.peer_scores.load(Relaxed).into());
             snapshot.insert("tcp_samples".into(), self.tcp_samples.load(Relaxed).into());
             snapshot.insert(
                 "tcp_penalized".into(),

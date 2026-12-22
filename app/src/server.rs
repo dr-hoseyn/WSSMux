@@ -1,5 +1,5 @@
 #[cfg(any(target_os = "linux", test))]
-mod feedback;
+pub(crate) mod feedback;
 use super::*;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -135,7 +135,7 @@ pub(super) mod scheduler_profile {
     }
 }
 
-// Small pools benefit from an exact choice. In larger pools rotate two
+// Small pools benefit from an exact choice. In larger pools rotate four
 // probes so every entry gets sampled. Fall back before waiting or growing.
 fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> Option<usize> {
     #[cfg(feature = "scheduler-profile")]
@@ -162,12 +162,41 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
     if probe {
         let n = entries.len();
         let a = turn % n;
-        let b = (a + 1 + (n / 2 + turn / n) % (n - 1)) % n;
-        if let Some(((false, 0, _, 0), i)) = [a, b]
-            .into_iter()
-            .filter_map(|i| rank(i).map(|key| (key, i)))
-            .min()
-        {
+        // A rotating anchor plus three distinct probes. Use a deterministic
+        // mixer for scheduling only. Weighted reservoir sampling among
+        // equally loaded healthy links avoids a low-index tie bias.
+        let mut seed = (turn as u64).wrapping_add(1);
+        let mut draw = |limit: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 32) as usize) % limit
+        };
+        let stride = n / 4;
+        let mut best = usize::MAX;
+        let mut selected = None;
+        let mut total = 0;
+        for k in 0..4 {
+            let i = if k == 0 {
+                a
+            } else {
+                (a + k * stride + draw(stride)) % n
+            };
+            if let Some((false, 0, load, 0)) = rank(i)
+                && load <= best
+            {
+                if load < best {
+                    total = 0;
+                    best = load;
+                }
+                let weight = 5 - entries[i].link.penalty.load(Relaxed).min(4);
+                total += weight;
+                if draw(total) < weight {
+                    selected = Some(i);
+                }
+            }
+        }
+        if let Some(i) = selected {
             #[cfg(feature = "scheduler-profile")]
             scheduler_profile::record(scheduler_profile::Path::Probe, started);
             return Some(i);
@@ -609,11 +638,15 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp) -> Result<()> {
                 downloads: AtomicUsize::new(0),
                 stripe: ready.info.stripe,
                 stripe_upload: ready.info.stripe_upload,
-                session: app.start(ready, Role::Client, &epoch.generation, None)?,
+                session: app.start(ready, Role::Client, &epoch.generation, None, None)?,
                 epoch: epoch.clone(),
                 assigned: AtomicUsize::new(0),
             });
             {
+                #[cfg(target_os = "linux")]
+                if pool.load_aware {
+                    carrier.session.request_tcp_score();
+                }
                 let mut s = pool.state.lock().unwrap();
                 if !s.current.as_ref().is_some_and(|v| Arc::ptr_eq(v, &epoch)) {
                     return Err("stale epoch".into());
