@@ -224,6 +224,8 @@ pub struct Config {
     pub maps: Vec<(SocketAddr, String)>,
     pub allowed: Option<Vec<String>>,
     pub frame: u16,
+    pub receive_total: u64,
+    pub receive_total_auto: bool,
     pub receive: u32,
     pub backend_parallel: usize,
     pub backend_rate: u32,
@@ -337,6 +339,7 @@ impl Config {
             Security::Dial(Client::new(store, tls, false)?)
         };
         let tuning::Plan {
+            default_receive_total,
             max_workers,
             workers,
             sessions,
@@ -362,7 +365,7 @@ impl Config {
         }
         // Divide credit across the worst-case overlap, including draining
         // sessions. Retain the configured stream-to-bucket invariant.
-        let total = f.receive_total.unwrap_or(512 << 20);
+        let total = f.receive_total.unwrap_or(default_receive_total);
         let share = total / carrier_limit(sessions) as u64;
         if share < 65536 {
             return Err(
@@ -488,6 +491,8 @@ impl Config {
             maps,
             allowed,
             frame: MuxConfig::frame_size(f.frame.unwrap_or(32768), true)?,
+            receive_total: total,
+            receive_total_auto: f.receive_total.is_none(),
             receive,
             backend_parallel,
             backend_rate,
