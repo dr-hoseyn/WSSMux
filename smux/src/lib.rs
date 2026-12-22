@@ -412,11 +412,42 @@ struct Drain {
     received: Notify,
 }
 
+// Both writers run under the hub lock. Admission reads without locking.
+// Keep the current and previous heartbeat interval, never a lifetime total.
+#[derive(Default)]
+struct BulkHistory(AtomicU64);
+impl BulkHistory {
+    fn record(&self, before: u64, after: u64) {
+        const BULK: u64 = 512 << 10;
+        if before < BULK && after >= BULK {
+            self.0.store(2, Ordering::Relaxed);
+        }
+    }
+    fn tick(&self) {
+        let age = self.0.load(Ordering::Relaxed);
+        self.0.store(age.saturating_sub(1), Ordering::Relaxed);
+    }
+}
+
+fn drain_band(bytes: u32, rate: u32) -> u64 {
+    if bytes < 16384 {
+        return 0;
+    }
+    // A cold carrier has no rate sample. Limit the penalty for demand-limited traffic.
+    let rate = if rate == 0 {
+        1 << 20
+    } else {
+        rate.max(256 << 10)
+    };
+    (u64::from(bytes) * 32).div_ceil(u64::from(rate))
+}
+
 struct Core {
     drain: Option<Drain>,
     track_load: bool,
     backlog: AtomicU64,
     rates: AtomicU64,
+    bulk: BulkHistory,
     write_stall_ms: AtomicU32,
     deprioritized: AtomicBool,
     peer_stalled: AtomicBool,
@@ -594,6 +625,7 @@ impl Session {
             track_load,
             backlog: AtomicU64::new(0),
             rates: AtomicU64::new(0),
+            bulk: BulkHistory::default(),
             write_stall_ms: AtomicU32::new(0),
             deprioritized: AtomicBool::new(false),
             peer_stalled: AtomicBool::new(false),
@@ -634,6 +666,11 @@ impl Session {
         let q = self.core.backlog.load(Ordering::Relaxed);
         (((q >> 32) + u64::from(q as u32)) >> 16) as usize
     }
+    /// At least 512 KiB moved in either direction in a recent sampling interval.
+    pub fn recent_bulk(&self) -> bool {
+        self.core.bulk.0.load(Ordering::Relaxed) != 0
+    }
+
     /// Queue drain time in coarse 32 ms bands. Low rates use a conservative
     /// prior because observed application throughput is demand-limited.
     pub fn queue_delay_band(&self) -> u64 {
@@ -642,16 +679,14 @@ impl Session {
             return 0;
         }
         let rates = self.core.rates.load(Ordering::Relaxed);
-        let delay = |bytes: u32, rate: u32| {
-            (u64::from(bytes) / 65536 * 65536 * 32) / u64::from(rate.max(1 << 20))
-        };
         let tx = (q >> 32) as u32;
         let stall = if tx == 0 {
             0
         } else {
             self.core.write_stall_ms.load(Ordering::Relaxed) / 32
         };
-        (delay(tx, (rates >> 32) as u32) + u64::from(stall)).max(delay(q as u32, rates as u32))
+        (drain_band(tx, (rates >> 32) as u32) + u64::from(stall))
+            .max(drain_band(q as u32, rates as u32))
     }
 
     /// Recent completed transmit bytes per second. Zero includes unknown/idle.
@@ -897,7 +932,9 @@ impl Stream {
                         h.rx_pool.push(buf)
                     }
                     if self.core.track_load {
-                        h.rx_delivered = h.rx_delivered.saturating_add(n as u64);
+                        let before = h.rx_delivered;
+                        h.rx_delivered = before.saturating_add(n as u64);
+                        self.core.bulk.record(before, h.rx_delivered);
                     }
                     h.release(n, &self.core);
                     if update.is_some() {
@@ -1130,6 +1167,21 @@ impl Drop for Stream {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn history_expires_and_slow_drains_cost_more() {
+        let history = BulkHistory::default();
+        history.record(0, 511 << 10);
+        assert_eq!(history.0.load(Ordering::Relaxed), 0);
+        history.record(511 << 10, 512 << 10);
+        history.tick();
+        assert_eq!(history.0.load(Ordering::Relaxed), 1);
+        history.tick();
+        assert_eq!(history.0.load(Ordering::Relaxed), 0);
+        assert!(drain_band(65536, 300000) > drain_band(65536, 4000000));
+        assert_eq!(drain_band(4096, 0), 0);
+        assert_eq!(drain_band(65536, 0), 2);
+    }
+
     use super::*;
     pub(super) fn hub(next: u32) -> Hub {
         Hub {

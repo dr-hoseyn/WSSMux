@@ -145,7 +145,9 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
                     link.session.queue_delay_band(),
                     // Prefer a quiet connection even when its assignment count
                     // is slightly higher. Cap the penalty for long-lived streams.
-                    assigned + 4 * link.downloads.load(Relaxed).min(1),
+                    assigned
+                        + 4 * link.downloads.load(Relaxed).min(1)
+                        + 2 * usize::from(link.session.recent_bulk()),
                     link.session.backlog_band(),
                 )
             },
@@ -168,10 +170,19 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
             return Some(i);
         }
     }
-    let selected = (0..entries.len())
-        .filter_map(|i| rank(i).map(|key| (key, i)))
-        .min()
-        .map(|(_, i)| i);
+    // Stop at the first optimal quiet session, avoiding a full scan on sparse pools.
+    let mut best = None;
+    for i in 0..entries.len() {
+        if let Some(key) = rank(i) {
+            if best.is_none_or(|(old, _)| key < old) {
+                best = Some((key, i));
+            }
+            if key == (false, 0, 0, 0) {
+                break;
+            }
+        }
+    }
+    let selected = best.map(|(_, i)| i);
     #[cfg(feature = "scheduler-profile")]
     scheduler_profile::record(
         if probe {

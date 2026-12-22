@@ -249,6 +249,7 @@ async fn heartbeat(c: Arc<Core>, ping: Duration, check: Duration) -> Result<()> 
             };
             c.write_stall_ms.store(stalled, Ordering::Relaxed);
             pending = h.output_bytes > 0;
+            c.bulk.tick();
             h.tx_completed = 0;
             h.rx_delivered = 0;
             sampled = now;
@@ -752,7 +753,9 @@ impl Hub {
         let id = match item {
             Item::Data(id, buf) => {
                 if c.track_load {
-                    self.tx_completed = self.tx_completed.saturating_add(buf.len() as u64);
+                    let before = self.tx_completed;
+                    self.tx_completed = before.saturating_add(buf.len() as u64);
+                    c.bulk.record(before, self.tx_completed);
                     self.output_bytes -= buf.len();
                     self.publish_backlog(c);
                 }
@@ -985,6 +988,7 @@ mod tests {
             track_load: false,
             backlog: AtomicU64::new(0),
             rates: AtomicU64::new(0),
+            bulk: BulkHistory::default(),
             write_stall_ms: AtomicU32::new(0),
             deprioritized: AtomicBool::new(false),
             peer_stalled: AtomicBool::new(false),
