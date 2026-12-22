@@ -160,7 +160,7 @@ impl ReceiveWindow {
         }
         self.since = 0;
         self.threshold = if self.grant >= 1 << 20 {
-            self.grant / 4
+            (self.grant / 8).max(256 << 10)
         } else {
             self.grant / 2
         };
@@ -261,9 +261,9 @@ mod tests {
             w.consume(1 << 19, 3 << 20).unwrap().unwrap().window,
             3 << 20
         );
-        assert_eq!(w.consume(1 << 19, 4 << 20).unwrap(), None);
+        assert_eq!(w.consume((3 << 17) - 1, 4 << 20).unwrap(), None);
         assert_eq!(
-            w.consume(1 << 18, 4 << 20).unwrap().unwrap().window,
+            w.consume(1, 4 << 20).unwrap().unwrap().window,
             3 << 20
         );
     }
