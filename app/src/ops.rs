@@ -105,6 +105,8 @@ impl Metrics {
         #[cfg(not(all(feature = "profile-alloc", not(target_env = "musl"))))]
         let allocations: Option<usize> = None;
         let mut buffered = 0u64;
+        let mut promoted_opens = 0u64;
+        let mut grouped_opens = 0u64;
         let mut streams = 0;
         let mut current_streams = 0;
         let mut carriers = 0;
@@ -114,6 +116,8 @@ impl Metrics {
         let mut routes = std::collections::BTreeMap::<SocketAddr, (usize, usize)>::new();
         for (session, generation, route) in sessions {
             let status = session.status();
+            promoted_opens += status.promoted_opens;
+            grouped_opens += status.grouped_opens;
             if status.error.is_none() {
                 // A retained session still owns its streams and memory,
                 // but cannot carry traffic until offset exchange completes.
@@ -213,6 +217,8 @@ impl Metrics {
                 app.cfg.drain_idle.as_secs().into(),
             );
             snapshot.insert("restart_id".into(), app.cfg.restart_id.clone().into());
+            snapshot.insert("promoted_opens".into(), promoted_opens.into());
+            snapshot.insert("grouped_opens".into(), grouped_opens.into());
             snapshot.insert("current_streams".into(), current_streams.into());
             snapshot.insert("maintenance".into(), maintenance.into());
             snapshot.insert(

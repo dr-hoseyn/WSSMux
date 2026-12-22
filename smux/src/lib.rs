@@ -158,6 +158,8 @@ pub struct Counters {
 }
 #[derive(Debug, Clone, Copy)]
 pub struct Status {
+    pub promoted_opens: u64,
+    pub grouped_opens: u64,
     pub active: usize,
     pub pending_accept: usize,
     pub ready: usize,
@@ -286,6 +288,8 @@ struct Hub {
     active: bool,
     last_nop: Option<Instant>,
     promoted: bool,
+    promoted_opens: u64,
+    grouped_opens: u64,
     pong: Option<Vec<u8>>,
     nop: bool,
     peer_close: Option<Vec<u8>>,
@@ -614,6 +618,8 @@ impl Session {
             active: false,
             last_nop: None,
             promoted: false,
+            promoted_opens: 0,
+            grouped_opens: 0,
             pong: None,
             nop: false,
             peer_close: None,
@@ -737,6 +743,8 @@ impl Session {
         let h = self.core.lock();
         Status {
             active: h.slots.len(),
+            promoted_opens: h.promoted_opens,
+            grouped_opens: h.grouped_opens,
             ready: h.ready.len(),
             payloads: h.payloads,
             pending_accept: h.accept.len(),
@@ -1236,6 +1244,8 @@ mod tests {
             active: false,
             last_nop: None,
             promoted: false,
+            promoted_opens: 0,
+            grouped_opens: 0,
             pong: None,
             nop: false,
             peer_close: None,

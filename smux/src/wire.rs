@@ -665,11 +665,13 @@ impl Hub {
                 .skip(1)
                 .find(|(_, id)| {
                     let s = &self.slots[id];
-                    !s.syn
-                        && s.update.is_none()
-                        && s.packet.as_ref().is_some_and(|p| p.len() <= SHORT_MAX)
+                    // Select the earliest SYN, never a later opener ahead of it.
+                    s.syn
+                        || (s.update.is_none()
+                            && s.packet.as_ref().is_some_and(|p| p.len() <= SHORT_MAX))
                 });
-            if let Some((i, _)) = found {
+            if let Some((i, target)) = found {
+                self.promoted_opens += u64::from(self.slots[target].syn);
                 self.promoted = true;
                 return self.ready.remove(i);
             }
@@ -712,6 +714,10 @@ impl Hub {
             }
         }
         let id = self.choose(c.cfg)?;
+        Some(self.take_ready(c, id))
+    }
+    // The caller has removed this stream's unique ready entry.
+    fn take_ready(&mut self, c: &Core, id: u32) -> Item {
         let solo = self.slots.len() == 1;
         let st = self.slots.get_mut(&id).unwrap();
         st.queued = false;
@@ -755,7 +761,7 @@ impl Hub {
             }
         }
         self.enqueue(id, c);
-        Some(item)
+        item
     }
     fn complete(&mut self, item: Item, c: &Core) {
         let id = match item {
@@ -821,6 +827,21 @@ fn select_batch(c: &Core, batch: &mut Vec<Item>, give_data: &mut bool) -> Result
                 && !matches!(batch[0], Item::Close(_))
                 && size <= 520
             {
+                // Keep a compact opening prelude with its SYN instead of
+                // sending it to the back of a busy queue. Only the first
+                // opener can do this. An owed bulk turn stays at the front.
+                if let Item::Control(id, Command::Syn, _) = &batch[0]
+                    && h.ready.len() > 1
+                    && h.ready.back() == Some(id)
+                    && h.slots[id].update.is_none()
+                    && h.slots[id].packet.as_ref().is_some_and(|p| p.len() <= 520)
+                {
+                    let id = h.ready.pop_back().unwrap();
+                    h.grouped_opens += 1;
+                    let payload = h.take_ready(c, id);
+                    size += payload.data().len();
+                    batch.push(payload);
+                }
                 // Drain ready setup, credit, FIN and small data turns
                 // without a timer. 16 * 520 fits in one TLS record.
                 while batch.len() < 16 && h.compact_head() {
@@ -1120,6 +1141,49 @@ mod tests {
                     assert!(h.slots[&5].rx.iter().all(|&v| v == 7));
                 }
             });
+    }
+
+    #[test]
+    fn compact_open_bypasses_bulk_once_and_retries_in_order() {
+        for size in [520, 521] {
+            let mut cfg = Config::new(Version::V2, true);
+            cfg.policy = Policy::Short;
+            let core = test_core(cfg, false);
+            let mut out = Outbound {
+                core: core.clone(),
+                batch: Vec::new(),
+                give_data: false,
+            };
+            {
+                let mut h = core.lock();
+                for (id, syn, n) in [(3, false, 20000), (5, true, size), (7, true, 64)] {
+                    h.register(id, cfg, syn).unwrap();
+                    let slot = h.slots.get_mut(&id).unwrap();
+                    slot.packet = Some(vec![id as u8; n]);
+                    slot.busy = true;
+                    h.payloads += 1;
+                    h.enqueue(id, &core);
+                }
+            }
+            for _ in 0..2 {
+                assert!(out.try_batch().unwrap());
+                assert!(matches!(out.batch[0], Item::Control(5, Command::Syn, _)));
+                assert_eq!(core.lock().promoted_opens, 1);
+                assert_eq!(core.lock().grouped_opens, u64::from(size == 520));
+                assert_eq!(out.batch.len(), if size == 520 { 2 } else { 1 });
+                if size == 520 {
+                    assert!(matches!(out.batch[1], Item::Data(5, _)));
+                }
+            }
+            out.complete().unwrap();
+            assert!(out.try_batch().unwrap());
+            assert!(matches!(out.batch[0], Item::Data(3, _)));
+            out.complete().unwrap();
+            while out.try_batch().unwrap() {
+                out.complete().unwrap();
+            }
+            assert_eq!(core.lock().payloads, 0);
+        }
     }
 
     #[test]
