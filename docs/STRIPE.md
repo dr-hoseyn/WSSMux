@@ -203,3 +203,23 @@ gh workflow run wan.yml --ref codex/striped-wan -f baseline="$(git rev-parse 990
 gh run download RUN_ID -p 'trials-*' -D logs
 python3 tests/paired.py logs rates.csv
 ```
+
+### Linux TCP feedback for load-aware placement
+
+A Linux server with `load_aware = true` samples the kernel TCP_INFO for
+each carrier once a second with exact INET_DIAG queries. Compatible peers
+can exchange a request and bounded sender scores using smux heartbeat
+hints. Neither peer transmits raw kernel data. The local scheduler uses
+the worse sender score plus half the better one, capped at four extra
+assignment units. A carrier remains eligible while its penalty decays.
+Existing streams stay on their original carrier.
+
+The score considers recent retransmissions relative to transmitted data
+segments, RTT growth above the connection minimum, and an active sender
+with at least three quarters of its congestion window occupied or a
+window shrinking by half with data outstanding. Small idle windows do
+not trigger a penalty. A socket cookie change discards previous samples.
+Missing samples or unsupported kernels leave the normal smux ranking in
+place. The status counters `tcp_samples`, `peer_scores` and `tcp_penalized`
+count successful observations, received scores and penalized carrier
+observations respectively. They do not measure packet loss percentages.
