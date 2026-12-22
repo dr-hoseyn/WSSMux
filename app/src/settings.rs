@@ -337,6 +337,7 @@ impl Config {
             Security::Dial(Client::new(store, tls, false)?)
         };
         let tuning::Plan {
+            max_workers,
             workers,
             sessions,
             floor,
@@ -345,6 +346,8 @@ impl Config {
             growth_target,
             negotiate,
         } = tuning::Settings {
+            server,
+            max_workers: f.max_workers,
             workers: f.workers,
             sessions: f.sessions,
             pool: f.pool,
@@ -352,10 +355,6 @@ impl Config {
             per: f.per,
         }
         .detect()?;
-        let max_workers = f.max_workers.unwrap_or(workers);
-        if !(workers..=128).contains(&max_workers) {
-            return Err("max_workers must be between workers and 128".into());
-        }
         let receive = f.receive.unwrap_or(32 << 20);
         let stream = f.stream.unwrap_or(16 << 20);
         if stream == 0 || stream > receive || receive > i32::MAX as u32 {

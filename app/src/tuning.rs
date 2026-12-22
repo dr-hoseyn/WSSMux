@@ -9,19 +9,38 @@ pub enum Setting {
     Fixed(usize),
 }
 
-impl Setting {
-    fn workers(self, cpus: usize) -> Result<usize> {
-        match self {
-            Self::Auto if cpus >= 8 => Ok(8),
-            Self::Auto => Ok(cpus.clamp(1, 4)),
-            Self::Fixed(n @ 1..=128) => Ok(n),
-            Self::Fixed(_) => Err("workers must be between 1 and 128".into()),
+// A sizing heuristic for small hosts, not a reservation per thread.
+// Use the stable memory limit, never transient free memory at startup.
+fn worker_range(settings: &Settings, cpus: usize, memory: Option<u64>) -> Result<(usize, usize)> {
+    let (base, ceiling) = match settings.workers.unwrap_or(Setting::Auto) {
+        Setting::Fixed(n @ 1..=128) => (n, n),
+        Setting::Fixed(_) => return Err("workers must be between 1 and 128".into()),
+        Setting::Auto => {
+            let role_max = if settings.server { 6 } else { 8 };
+            let memory_max =
+                memory.map_or(role_max, |bytes| (bytes / (512 << 20)).clamp(1, 8) as usize);
+            let ceiling = cpus.clamp(1, role_max).min(memory_max);
+            // Start at two thirds of capacity, rounding up. A dual-core
+            // host can add its second worker only if sustained demand warrants it.
+            let base = if ceiling == 2 {
+                1
+            } else {
+                (ceiling * 2).div_ceil(3)
+            };
+            (base.min(settings.max_workers.unwrap_or(ceiling)), ceiling)
         }
+    };
+    let max = settings.max_workers.unwrap_or(ceiling);
+    if max == 0 || max > 128 || max < base {
+        return Err("max_workers must be between workers and 128".into());
     }
+    Ok((base, max))
 }
 
 #[derive(Default)]
 pub struct Settings {
+    pub server: bool,
+    pub max_workers: Option<usize>,
     pub workers: Option<Setting>,
     pub sessions: Option<usize>,
     pub pool: Option<usize>,
@@ -30,6 +49,7 @@ pub struct Settings {
 }
 
 pub struct Plan {
+    pub max_workers: usize,
     pub workers: usize,
     pub sessions: usize,
     pub floor: usize,
@@ -111,7 +131,7 @@ pub fn memory() -> Memory {
 impl Settings {
     pub fn detect(&self) -> Result<Plan> {
         let cpus = std::thread::available_parallelism().map_or(1, usize::from);
-        let memory = if self.limit.is_none() {
+        let memory = if self.limit.is_none() || !matches!(self.workers, Some(Setting::Fixed(_))) {
             memory().limit
         } else {
             None
@@ -120,7 +140,7 @@ impl Settings {
     }
 
     fn plan(&self, cpus: usize, memory: Option<u64>) -> Result<Plan> {
-        let workers = self.workers.unwrap_or(Setting::Auto).workers(cpus)?;
+        let (workers, max_workers) = worker_range(self, cpus, memory)?;
         let Self {
             limit,
             sessions,
@@ -170,6 +190,7 @@ impl Settings {
         let spread = if cpus >= 8 && workers >= 4 { 32 } else { 128 };
         let growth_target = sessions_auto.then_some((per / 2).clamp(1, spread));
         Ok(Plan {
+            max_workers,
             workers,
             sessions,
             floor,
@@ -186,9 +207,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn role_defaults_obey_cpu_and_memory_caps() {
+        for server in [true, false] {
+            let settings = Settings {
+                server,
+                ..Default::default()
+            };
+            for (cpu, expected) in [
+                (1, (1, 1)),
+                (2, (1, 2)),
+                (3, (2, 3)),
+                (4, (3, 4)),
+                (6, (4, 6)),
+                (8, if server { (4, 6) } else { (6, 8) }),
+            ] {
+                let plan = settings.plan(cpu, Some(8 << 30)).unwrap();
+                assert_eq!((plan.workers, plan.max_workers), expected);
+            }
+            assert_eq!(worker_range(&settings, 16, Some(1 << 30)).unwrap(), (1, 2));
+            assert_eq!(
+                worker_range(&settings, 16, Some(256 << 20)).unwrap(),
+                (1, 1)
+            );
+            assert_eq!(worker_range(&settings, 0, None).unwrap(), (1, 1));
+        }
+    }
+
+    #[test]
+    fn manual_bounds_take_precedence() {
+        let mut settings = Settings {
+            workers: Some(Setting::Fixed(4)),
+            ..Default::default()
+        };
+        assert_eq!(worker_range(&settings, 1, None).unwrap(), (4, 4));
+        settings.max_workers = Some(6);
+        assert_eq!(worker_range(&settings, 1, None).unwrap(), (4, 6));
+        settings.max_workers = Some(3);
+        assert!(worker_range(&settings, 1, None).is_err());
+        settings.workers = Some(Setting::Auto);
+        assert_eq!(worker_range(&settings, 8, None).unwrap(), (3, 3));
+        for n in [0, 129] {
+            settings.max_workers = Some(n);
+            assert!(worker_range(&settings, 8, None).is_err());
+        }
+    }
+
+    #[test]
     fn small_hosts_and_missing_telemetry() {
-        let defaults = Settings::default();
-        for (cpu, expected) in [(1, 1), (2, 2), (3, 3), (4, 4), (7, 4)] {
+        let defaults = Settings {
+            server: true,
+            ..Default::default()
+        };
+        for (cpu, expected) in [(1, 1), (2, 1), (3, 2), (4, 3), (7, 4)] {
             let plan = defaults.plan(cpu, Some(16 << 30)).unwrap();
             assert_eq!(plan.workers, expected);
             assert_eq!(plan.max, expected * 8192);
@@ -198,7 +268,7 @@ mod tests {
         }
         assert_eq!(defaults.plan(8, None).unwrap().max, 4096);
         let tiny = defaults.plan(8, Some(256 << 20)).unwrap();
-        assert_eq!((tiny.max, tiny.sessions, tiny.floor), (682, 2, 2));
+        assert_eq!((tiny.max, tiny.sessions, tiny.floor), (682, 1, 1));
     }
 
     #[test]
@@ -206,7 +276,7 @@ mod tests {
         let mut settings = Settings::default();
         for cpu in [8, 16, 256] {
             let p = settings.plan(cpu, Some(16 << 30)).unwrap();
-            assert_eq!((p.workers, p.floor, p.sessions, p.per), (8, 8, 64, 1024));
+            assert_eq!((p.workers, p.floor, p.sessions, p.per), (6, 8, 64, 1024));
             assert_eq!((p.max, p.growth_target), (32768, Some(32)));
         }
         settings.per = Some(1024);
@@ -220,7 +290,7 @@ mod tests {
     #[test]
     fn early_growth_requires_cpu_headroom_and_respects_limits() {
         let mut settings = Settings::default();
-        for (cpus, target) in [(4, 128), (7, 128)] {
+        for (cpus, target) in [(5, 128), (6, 128)] {
             let plan = settings.plan(cpus, Some(16 << 30)).unwrap();
             assert_eq!(plan.growth_target, Some(target));
             assert_eq!((plan.floor, plan.sessions, plan.workers), (8, 32, 4));

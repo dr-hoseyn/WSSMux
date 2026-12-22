@@ -103,7 +103,7 @@ For high RTT or packet loss, see the [WAN settings and reproducible comparison](
 
 Both endpoints size themselves on startup. Omit `workers`, `sessions`, `pool`, `per` and `limit` to use the defaults. Each explicit integer overrides its own setting. Restart after changing resource limits. A previously omitted value now follows the new defaults. To reproduce the old fixed defaults set workers=2, sessions=4, pool=1, per=4096 and limit=4096.
 
-* With eight or more available CPUs the runtime starts 8 workers. Smaller hosts use up to four workers. Failed detection selects one. Explicit values from 1 to 128 are supported.
+* Omitting `workers` or setting `workers = "auto"` selects a live range at startup. See the table below. CPU detection falls back to one worker. Explicit counts from 1 to 128 take precedence.
 * The automatic user target is the smaller of 8192 per worker (up to 32768) and one third of detected RAM divided by 128 KiB. Linux uses the lower of host RAM and visible cgroup v2 memory limits. Unknown memory gives a 4096-user target. This is a planning estimate. Actual memory depends on traffic, socket queues and receive windows. The descriptor budget further limits admissions.
 * With at least eight available CPUs and six workers, the session ceiling targets 512 users per carrier. Otherwise it targets 1024. Explicit `per` takes precedence. The client starts up to two warm carriers per worker, capped at eight by default. Automatic sizing on these larger hosts retains room for up to 1024 users per session in case the peer negotiates fewer sessions. The total user limit still applies. A fixed session count and fixed `per` bound the automatic user target.
 * An automatically sized server exchanges capacity on authenticated control setup with compatible clients. Each side honors the smaller session and user ceilings. The server also enforces its per-carrier cap. Older peers use local settings. Check `agreed_sessions` and `agreed_limit` in status alongside local settings, `effective_limit` and live `carriers`.
@@ -111,14 +111,22 @@ Both endpoints size themselves on startup. Omit `workers`, `sessions`, `pool`, `
 
 #### Live relay workers
 
-Fresh installations enable live scaling in the packaged TOML files. The installer preserves existing configuration files on upgrade.
+Fresh installations use `workers = "auto"` on both endpoints. With enough memory, the following ranges apply.
 
-| Role | Base workers | Maximum workers |
-| --- | ---: | ---: |
-| Server (ingress) | 4 | 6 |
-| Client (egress) | 6 | 8 |
+| Available CPUs | Server (ingress) | Client (egress) |
+| ---: | ---: | ---: |
+| 1 | 1 | 1 |
+| 2 | 1-2 | 1-2 |
+| 3 | 2-3 | 2-3 |
+| 4 | 3-4 | 3-4 |
+| 5 | 4-5 | 4-5 |
+| 6 | 4-6 | 4-6 |
+| 7 | 4-6 | 5-7 |
+| 8 or more | 4-6 | 6-8 |
 
-These are explicit settings. On smaller hosts adjust both values before starting the service. Remove both keys for startup CPU detection, or set both equal for a fixed count.
+The automatic ceiling uses the smallest of available parallelism, the role cap and one worker per 512 MiB of detected total memory, with a minimum of one. Linux includes cgroup v2 memory limits. If memory detection fails, only CPU and role apply. This is a sizing heuristic and does not allocate memory. The base is two thirds of the ceiling rounded up, except that a ceiling of two starts at one.
+
+The installer preserves existing TOML files. To use the new defaults on upgrade, remove both numeric worker settings and restart the service. Previously omitted or automatic worker counts now use these role-specific ranges. A numeric `max_workers` overrides the automatic ceiling and can cap the starting count. A numeric `workers` without a ceiling keeps the count fixed.
 
 Set a floor and a ceiling independently on each endpoint. For example, to start with four runtime workers and allow two additional relay threads, use these top-level TOML keys.
 
@@ -127,7 +135,7 @@ workers = 4
 max_workers = 6
 ```
 
-Omitting `max_workers` keeps the fixed runtime and disables sampling. The ceiling must be between the resolved startup worker count and 128. Choose it to leave CPU for other services. Changing the bounds requires starting the process with the new configuration.
+Equal bounds disable sampling. The ceiling must be between the resolved startup worker count and 128. Choose it to leave CPU for other services. Changing the bounds requires starting the process with the new configuration.
 
 Growth pauses during maintenance, admission pauses or exhaustion of user slots or Linux memory/file descriptor credits. A blocked sample resets the growth streak. When reducing capacity, the controller first retires the extra worker with the fewest tasks. With logging enabled, `relay_workers_changed` records each transition.
 
