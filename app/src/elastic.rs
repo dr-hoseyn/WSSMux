@@ -247,7 +247,7 @@ impl Pool {
                         );
                     }
                 }
-                pool.state.lock().unwrap().report = guard.report(usage);
+                pool.state.lock().unwrap().report = guard.report(load, usage);
                 old = now;
             }
         });

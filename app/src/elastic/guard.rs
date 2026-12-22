@@ -115,9 +115,16 @@ pub(super) struct Guard {
     comparison: Option<f64>,
 }
 
-fn allowed(usage: Option<(f64, f64)>) -> bool {
+// Permit a trial closer to saturation only when relay workers are
+// consistently busy. Steal reduces available headroom even below its veto.
+fn host_limit(load: f64, steal: f64) -> f64 {
+    let demand = ((load - 0.85) / 0.15).clamp(0.0, 1.0);
+    (0.80 + 0.14 * demand).min(0.94) - 2.0 * steal
+}
+
+fn allowed(usage: Option<(f64, f64)>, load: f64) -> bool {
     match usage {
-        Some((busy, steal)) => busy < 0.80 && steal < 0.05,
+        Some((busy, steal)) => steal < 0.05 && busy < host_limit(load, steal),
         None => !cfg!(target_os = "linux"),
     }
 }
@@ -158,7 +165,7 @@ impl Guard {
         if self.policy.hot == 0 {
             self.start = Some(old);
         }
-        let grow = can_grow && self.cooldown == 0 && allowed(now.usage(old));
+        let grow = can_grow && self.cooldown == 0 && allowed(now.usage(old), load);
         match self.policy.step(load, grow) {
             1 => Some(Action::Grow),
             -1 => Some(Action::Retire),
@@ -183,11 +190,13 @@ impl Guard {
         }
     }
 
-    pub fn report(&self, usage: Option<(f64, f64)>) -> serde_json::Value {
+    pub fn report(&self, load: f64, usage: Option<(f64, f64)>) -> serde_json::Value {
         serde_json::json!({
             "host_busy_percent":usage.map(|u|u.0*100.0),
             "steal_percent":usage.map(|u|u.1*100.0),
-            "host_allows_growth":allowed(usage),
+            "host_allows_growth":allowed(usage,load),
+            "host_limit_percent":usage.map(|u|host_limit(load,u.1)*100.0),
+            "relay_busy_percent":100.0*load.clamp(0.0,1.0),
             "cooldown_samples":self.cooldown,
             "evaluating_growth":self.trial.is_some(),
             "last_cost_ratio":self.comparison,
@@ -204,13 +213,23 @@ mod tests {
         let start = Host::parse("cpu 10 0 0 0 0 0 0 0").unwrap();
         let end = Host::parse("cpu 70 0 5 20 5 3 2 5 22 3").unwrap();
         assert_eq!(end.usage(start), Some((0.70, 0.05)));
-        assert!(!allowed(end.usage(start)));
-        assert!(!allowed(Some((0.80, 0.0))));
-        assert!(allowed(Some((0.799, 0.049))));
+        assert!(!allowed(end.usage(start), 1.0));
+        assert!(!allowed(Some((0.80, 0.0)), 0.85));
+        assert!(allowed(Some((0.799, 0.049)), 1.0));
         assert!(start.usage(end).is_none());
         assert!(end.usage(end).is_none());
         assert!(Host::parse("cpu0 1 2 3").is_none());
-        assert_eq!(allowed(None), !cfg!(target_os = "linux"));
+        assert_eq!(allowed(None, 1.0), !cfg!(target_os = "linux"));
+    }
+
+    #[test]
+    fn headroom_tracks_demand_with_a_hard_ceiling() {
+        assert!(!allowed(Some((0.88, 0.0)), 0.90));
+        assert!(allowed(Some((0.88, 0.0)), 0.97));
+        assert!(!allowed(Some((0.88, 0.04)), 0.97));
+        assert!(!allowed(Some((0.941, 0.0)), 1.5));
+        assert!(allowed(Some((0.939, 0.0)), 1.0));
+        assert!(!allowed(Some((0.75, 0.05)), 1.0));
     }
 
     fn sample(at: Instant, i: u64, ticks: u64, mib: u64) -> Snapshot {

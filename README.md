@@ -97,7 +97,7 @@ Client handshakes for data are limited to eight at once, with at most seven fres
 
 Mapped connections hold an effective user slot until the relay finishes, including while half-closed. By default up to 512 admitted connections across all mappings can wait for a carrier, within the effective user limit. For example, `queue_limit = 512` and `queue_per_map = 256` prevent one mapping from filling the shared wait queue. The user budget still applies across all mappings. Route setup has a configurable 12-second default deadline, followed by up to 3 seconds for the forwarding prelude. The status snapshot reports capacity refusals in `capacity_rejected` (also `rejected_users`), excess waiters in `queue_full`, and expired waits in `control_timeout` or `data_timeout`. While waiting for assignment, a TCP reset releases both queue reservations on the next check (every 200 ms) and increments `queue_abandoned`. A write half-close keeps its place. A prelude that may have delivered bytes is never replayed.
 
-For high RTT or packet loss, see the [WAN settings and reproducible comparison](docs/WAN.md). See also [download rates with automatic carrier growth](docs/SPEED.md). The early response window requires smux v2. Auto negotiation still prefers v1.
+For high RTT or packet loss, see the [WAN settings and reproducible comparison](docs/WAN.md). See also [download rates with automatic carrier growth](docs/SPEED.md). The early response window requires smux v2. For new authenticated, resumable data links between updated peers, auto mode prefers v2 so each stream has independent flow control. Earlier WSSMux auto peers retain v1. Explicit version settings still win and reconnects keep the negotiated version. Upgrade both ends for the new automatic preference.
 
 ### Automatic sizing
 
@@ -137,7 +137,7 @@ Listeners and carrier drivers stay on the original runtime. New user relay tasks
 
 #### Growth safeguards
 
-On Linux each growth sample requires host CPU below 80% and steal below 5%. The controller uses aggregate `/proc/stat` deltas, excluding idle, I/O wait and steal from busy time. These values include other processes and may reflect the entire host in containers. Missing or reset host counters block growth until valid samples return. Other platforms retain the scheduler and admission checks.
+On Linux the host CPU cutoff rises linearly from 80% at 85% relay utilization to 94% at full relay utilization. Each percentage point of steal lowers the cutoff by two points. Steal at or above 5% always blocks growth. Each of the six hot samples must pass its own cutoff. For example, 100% relay utilization with 2% steal permits growth below 90% host CPU. Status exposes `host_limit_percent` and `relay_busy_percent` in `worker_guard`. The controller uses aggregate `/proc/stat` deltas, excluding idle, I/O wait and steal from busy time. These values include other processes and may reflect the entire host in containers. Missing or reset host counters block growth until valid samples return. Other platforms retain the scheduler and admission checks.
 
 After adding a worker, Linux compares process CPU ticks per MiB of relayed payload with the preceding six hot samples. It skips five seconds, then measures two consecutive 15-second windows. Both must show a cost increase above 15% at throughput within 20% of baseline to roll back. Each window and baseline require at least 1 MiB and ten CPU ticks. A rollback stops assigning new relays to the last worker added and lets existing tasks finish. No application restart is involved.
 

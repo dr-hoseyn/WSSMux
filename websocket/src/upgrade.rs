@@ -563,6 +563,10 @@ async fn connect_inner(
     }
     if purpose == Route::Data {
         let offer = match opts.version {
+            // Older servers ignore ordering and retain their original selection.
+            None if opts.resume && link.binding.is_some() && binary && opts.rejoin.is_none() => {
+                "2,1"
+            }
             None => "1,2",
             Some(Version::V1) => "1",
             Some(Version::V2) => "2",
@@ -764,8 +768,17 @@ fn response(
             return Err(BAD);
         }
         let versions = field(h, "X-Backpack-Mux-Versions")?.filter(|s| !s.is_empty());
-        let choice =
-            negotiate(opts.version, versions, field(h, "X-Backpack-Mux-Pool")?).map_err(|_| BAD)?;
+        // Mutual preference for per-stream credit on new, resumable data links.
+        // Old clients advertise "1,2". A reconnect pins the established version.
+        let prefer_credit = opts.resume
+            && opts.admission
+            && opts.data_heartbeat_4s
+            && binary
+            && link.binding.is_some()
+            && versions == Some("2,1")
+            && field(h, RESUME)? == Some("1");
+        let pin = opts.version.or(prefer_credit.then_some(Version::V2));
+        let choice = negotiate(pin, versions, field(h, "X-Backpack-Mux-Pool")?).map_err(|_| BAD)?;
         info.version = choice.version;
         info.floor = choice.floor;
         if versions.is_some() {

@@ -271,3 +271,40 @@ fn client_keeps_prefetched_payload() {
         }
     })
 }
+
+#[test]
+fn credit_preference_preserves_legacy_offers_and_pins() {
+    run(async {
+        let g = Supervisor::new(cfg());
+        let mut s = scope(&g, 5000);
+        let (a, _b) = pair(&mut s).await;
+        let mut link = Link::plain(a);
+        link.secure = true;
+        link.binding = Some([7; 32]);
+        let base = SAMPLE.replace(
+            "Bearer token",
+            &format!("Bearer {}", proof("token", &[7; 32], false)),
+        );
+        for (offer, pin, resume, want) in [
+            ("2,1", None, true, Version::V2),
+            ("1,2", None, true, Version::V1),
+            ("2,1", None, false, Version::V1),
+            ("2,1", Some(Version::V1), true, Version::V1),
+            ("1,2", Some(Version::V2), true, Version::V2),
+            ("1", None, true, Version::V1),
+        ] {
+            let req = format!(
+                "{base}{MUX}Versions: {offer}\r\n{MUX}Admission: 1\r\n{MUX}Heartbeat: 4\r\n{RESUME}: 1\r\n\r\n"
+            );
+            let opts = Options {
+                version: pin,
+                resume,
+                admission: true,
+                data_heartbeat_4s: true,
+                ..Default::default()
+            };
+            let (_, info, _) = response(&link, req.as_bytes(), "token", opts).unwrap();
+            assert_eq!(info.version, want);
+        }
+    })
+}
