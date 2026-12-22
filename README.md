@@ -131,9 +131,17 @@ Omitting `max_workers` keeps the fixed runtime and disables sampling. The ceilin
 
 Growth pauses during maintenance, admission pauses or exhaustion of user slots or Linux memory/file descriptor credits. A blocked sample resets the growth streak. When reducing capacity, the controller first retires the extra worker with the fewest tasks. With logging enabled, `relay_workers_changed` records each transition.
 
-Every five seconds the controller measures average Tokio busy time across workers accepting new work. Six consecutive samples at or above 85% add one worker. Thirty consecutive samples at or below 35% retire one. This measures scheduler activity, not host CPU or bandwidth. Carrier, session and admission limits stay fixed during scaling.
+Every five seconds the controller measures average Tokio busy time across workers accepting new work. Six consecutive samples at or above 85% add one worker. Thirty consecutive samples at or below 35% retire one. This measures scheduler activity. Linux also checks host CPU as described below. Carrier, session and admission limits stay fixed during scaling.
 
 Listeners and carrier drivers stay on the original runtime. New user relay tasks rotate across the base runtime and additional single-thread runtimes. Existing tasks keep their runtime and sockets. A retiring worker stops accepting tasks and exits after its last task finishes, which can take indefinitely. A rise in demand reuses a draining worker before creating another. The status snapshot reports the `base_workers` floor, `workers` accepting work, additional `draining_workers` and the configured `max_workers`. Adding workers cannot speed up an existing single stream.
+
+#### Growth safeguards
+
+On Linux each growth sample requires host CPU below 80% and steal below 5%. The controller uses aggregate `/proc/stat` deltas, excluding idle, I/O wait and steal from busy time. These values include other processes and may reflect the entire host in containers. Missing or reset host counters block growth until valid samples return. Other platforms retain the scheduler and admission checks.
+
+After adding a worker, Linux compares process CPU ticks per MiB of relayed payload with the preceding six hot samples. It skips five seconds, then measures two consecutive 15-second windows. Both must show a cost increase above 15% at throughput within 20% of baseline to roll back. Each window and baseline require at least 1 MiB and ten CPU ticks. A rollback stops assigning new relays to the last worker added and lets existing tasks finish. No application restart is involved.
+
+After a change the controller waits at least 60 seconds before growing again, or 180 seconds after rollback. Normal low-load retirement continues. The status field `worker_guard` includes host activity, steal, remaining cooldown samples, trial state and the last comparable cost ratio. It is null before sampling or with a fixed worker count. The ratio compares CPU costs, so 1.2 means 20% more CPU per MiB. Changes in traffic mix may affect this estimate.
 
 When status_file is configured, the process keeps one extra file descriptor open for a lock beside the snapshot. Do not remove the .lock file while the service is running. An existing snapshot must belong to WSSMux and match the role. A second process using the same status path fails before it can connect or bind. This does not prevent replacement by a client with a different status path.
 

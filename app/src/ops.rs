@@ -6,6 +6,13 @@ use std::{
     sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
 };
 
+pub(super) fn cpu_ticks() -> Option<u64> {
+    let proc = fs::read_to_string("/proc/self/stat").ok()?;
+    let mut fields = proc.rsplit_once(')')?.1.split_whitespace();
+    let user = fields.nth(11)?.parse::<u64>().ok()?;
+    user.checked_add(fields.next()?.parse().ok()?)
+}
+
 #[derive(Default, serde::Serialize)]
 pub struct Attempts {
     pub success: u64,
@@ -129,14 +136,7 @@ impl Metrics {
             }
         }
         self.buffered_peak.fetch_max(buffered, Relaxed);
-        let proc = fs::read_to_string("/proc/self/stat").unwrap_or_default();
-        let fields: Vec<_> = proc
-            .rsplit_once(')')
-            .map_or("", |(_, s)| s)
-            .split_whitespace()
-            .collect();
-        let ticks = |i: usize| fields.get(i)?.parse::<u64>().ok();
-        let cpu = ticks(11).zip(ticks(12)).map(|(a, b)| a + b);
+        let cpu = cpu_ticks();
         let rss = fs::read_to_string("/proc/self/status")
             .unwrap_or_default()
             .lines()
@@ -168,6 +168,7 @@ impl Metrics {
           "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),
           "switches":self.switches.load(Relaxed),"health":*self.health.lock().unwrap()});
         status["draining_workers"] = json!(draining);
+        status["worker_guard"] = app.pool.guard_status();
         status["base_workers"] = json!(app.cfg.workers);
         status["max_workers"] = json!(app.cfg.max_workers);
         let resources = json!({
