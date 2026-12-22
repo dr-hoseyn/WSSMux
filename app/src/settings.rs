@@ -36,6 +36,8 @@ pub struct File {
     limit: Option<usize>,
     per: Option<usize>,
     workers: Option<tuning::Setting>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_workers: Option<usize>,
     #[serde(default)]
     map: Vec<String>,
     #[serde(default)]
@@ -239,6 +241,7 @@ pub struct Config {
     pub half: Duration,
     pub proxy: bool,
     pub workers: usize,
+    pub max_workers: usize,
     pub growth_target: Option<usize>,
     pub negotiate: bool,
 }
@@ -349,6 +352,10 @@ impl Config {
             per: f.per,
         }
         .detect()?;
+        let max_workers = f.max_workers.unwrap_or(workers);
+        if !(workers..=128).contains(&max_workers) {
+            return Err("max_workers must be between workers and 128".into());
+        }
         let receive = f.receive.unwrap_or(32 << 20);
         let stream = f.stream.unwrap_or(16 << 20);
         if stream == 0 || stream > receive || receive > i32::MAX as u32 {
@@ -498,6 +505,7 @@ impl Config {
             route_timeout: Duration::from_secs(route_timeout),
             half: Duration::from_secs(half),
             proxy: f.proxy.unwrap_or(false),
+            max_workers,
             workers,
             growth_target,
             negotiate,

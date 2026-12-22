@@ -378,7 +378,8 @@ async fn data(
         let app = app.clone();
         let mut alive = group.token();
         let pairs = pairs.clone();
-        tasks.spawn(async move {
+        let pool = app.pool.clone();
+        pool.spawn(&mut tasks, true, async move {
             let token = alive.clone();
             let result = alive
                 .until(stripe::serve(

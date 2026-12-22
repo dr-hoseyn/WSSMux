@@ -2,6 +2,7 @@
 mod client;
 mod control;
 mod descriptors;
+mod elastic;
 mod health;
 mod ops;
 mod relay;
@@ -159,6 +160,7 @@ fn carrier_limit(sessions: usize) -> usize {
 }
 
 struct App {
+    pool: elastic::Pool,
     registry: resume::Registry,
     resume_retry: Mutex<client::Retry>,
     carriers: Semaphore,
@@ -326,6 +328,7 @@ fn main() -> Result<()> {
         );
     }
     let app = Arc::new(App {
+        pool: elastic::Pool::new(cfg.workers, cfg.max_workers),
         registry: resume::Registry::default(),
         resume_retry: Mutex::default(),
         carriers: Semaphore::new(carrier_limit(cfg.sessions)),
@@ -370,6 +373,7 @@ fn main() -> Result<()> {
             println!("verified {}", app.cfg.hubs[index]);
             return Ok(());
         }
+        app.pool.start();
         ops::serve(app, path, &f).await
     })
 }

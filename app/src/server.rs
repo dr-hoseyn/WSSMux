@@ -919,7 +919,7 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
             continue;
         }
         let (cfg, pool) = (app.clone(), pool.clone());
-        tasks.spawn(async move {
+        app.pool.spawn(&mut tasks, target.is_some(), async move {
             let _lease = permit;
             let target_is_user = matches!(&connection, Connection::User(..));
             let response = match connection {
