@@ -157,6 +157,7 @@ impl Metrics {
           "policy":*app.cfg.policy.borrow(),"allocations":allocations,"cpu_ticks":cpu,"rss_kib":rss,"carriers":carriers,"streams":streams,
           "striped":self.striped.load(Relaxed),"duplex":self.duplex.load(Relaxed),
           "fd_soft_limit":app.budget.soft,"fd_current_limit":descriptors::current_limit(),"fd_open":descriptors::open_count(),
+          "credit_waits_us":wssmux_smux::credit_waits(),
           "queue_full":self.queue_full.load(Relaxed),"control_timeout":self.control_timeout.load(Relaxed),
           "data_timeout":self.data_timeout.load(Relaxed),"capacity_rejected":self.rejected_users.load(Relaxed),
           "growth_target":app.cfg.growth_target,"sessions":app.cfg.sessions,"pool":app.cfg.floor,"per":app.cfg.per,

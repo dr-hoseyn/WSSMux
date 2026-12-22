@@ -1,6 +1,17 @@
 #![forbid(unsafe_code)]
 //! Native BackPack smux sessions over a binary WebSocket carrier.
 mod wire;
+
+static CREDIT_US: AtomicU64 = AtomicU64::new(0);
+static CREDIT_WAITS: AtomicU64 = AtomicU64::new(0);
+
+/// Completed waits for peer credit, summed across streams in this process.
+pub fn credit_waits() -> (u64, u64) {
+    (
+        CREDIT_WAITS.load(Ordering::Relaxed),
+        CREDIT_US.load(Ordering::Relaxed),
+    )
+}
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
@@ -928,7 +939,6 @@ impl Stream {
             let wake = self.sig.write.notified();
             let space = self.core.space.notified();
             let full;
-            #[cfg(feature = "diagnostics")]
             let no_credit;
             {
                 let mut h = self.core.lock();
@@ -997,18 +1007,23 @@ impl Stream {
                     h.enqueue(self.id, &self.core);
                     return Ok((n, serial));
                 }
+                no_credit = n == 0;
                 #[cfg(feature = "diagnostics")]
                 {
-                    no_credit = n == 0;
                     h.stats.waits += 1;
                 }
             }
             #[cfg(feature = "diagnostics")]
             let tick = std::time::Instant::now();
+            let started = no_credit.then(std::time::Instant::now);
             if full {
                 space.await
             } else {
                 wake.await
+            }
+            if let Some(t) = started {
+                CREDIT_US.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+                CREDIT_WAITS.fetch_add(1, Ordering::Relaxed);
             }
             #[cfg(feature = "diagnostics")]
             {
