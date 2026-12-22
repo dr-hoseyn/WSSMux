@@ -33,6 +33,17 @@ pub(super) struct History {
 }
 
 impl History {
+    // A previous slow, substantive single-lane transfer is required.
+    // Avoid sticking to a pair that lost to a single lane.
+    pub fn loss_trial(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let single = self.single_rate.load(Relaxed);
+        let paired = self.paired_rate.load(Relaxed);
+        self.recent.load(Relaxed) & 1 != 0
+            && single > 0
+            && single < 1 << 20
+            && (paired == 0 || u64::from(paired) * 10 > u64::from(single) * 11)
+    }
     pub fn should_pair(&self, first: bool) -> bool {
         if first
             && !self
@@ -290,4 +301,14 @@ mod tests {
         history.record(200, Duration::from_secs(1), false);
         assert!(!history.expects_bulk());
     }
+}
+
+#[test]
+fn lossy_trials_need_a_slow_download_and_stop_on_regression() {
+    let h = History::default();
+    assert!(!h.loss_trial());
+    h.record(3 << 20, Duration::from_secs(10), false);
+    assert!(h.loss_trial());
+    h.record(3 << 20, Duration::from_secs(12), true);
+    assert!(!h.loss_trial());
 }

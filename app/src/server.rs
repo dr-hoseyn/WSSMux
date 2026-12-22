@@ -14,6 +14,7 @@ struct Epoch {
     capacity: Arc<Semaphore>,
 }
 struct Carrier {
+    lossy_download: AtomicUsize,
     penalty: AtomicUsize,
     #[cfg(target_os = "linux")]
     endpoints: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
@@ -227,7 +228,13 @@ impl Pool {
             .as_ref()
             .is_some_and(|v| Arc::ptr_eq(v, epoch))
     }
-    fn companion(&self, first: &Carrier, adaptive: bool) -> Option<Assignment<'_>> {
+    fn companion(
+        &self,
+        first: &Carrier,
+        adaptive: bool,
+        share: bool,
+        per: usize,
+    ) -> Option<Assignment<'_>> {
         if !first.stripe {
             return None;
         }
@@ -236,7 +243,11 @@ impl Pool {
         // and fall back to one lane when only the primary fits.
         let epoch = state.current.as_ref()?;
         if !Arc::ptr_eq(epoch, &first.epoch)
-            || first.assigned.load(Relaxed) != 1
+            || (!share && first.assigned.load(Relaxed) != 1)
+            || (share
+                && (first.session.recent_receive_rate() >= 65536
+                    || first.session.backlog_band() > 0
+                    || first.penalty.load(Relaxed) > 1))
             || epoch
                 .agreed
                 .is_some_and(|c| epoch.assigned.load(Relaxed) >= c.users)
@@ -262,6 +273,11 @@ impl Pool {
             return None;
         }
         let primary_rate = first.session.recent_receive_rate();
+        // Keep at least half the stream slots free on a shared lane.
+        let limit = if share { (per / 2).max(1) } else { 1 };
+        if share && first.assigned.load(Relaxed) > limit {
+            return None;
+        }
         let mut idle = 0;
         let mut live = 0usize;
         let mut best = None;
@@ -271,7 +287,14 @@ impl Pool {
                 continue;
             }
             live += 1;
-            if link.assigned.load(Relaxed) != 0 || link.session.deprioritized() {
+            if std::ptr::eq(first, link.as_ref())
+                || link.assigned.load(Relaxed) >= limit
+                || link.session.deprioritized()
+                || (share
+                    && (link.session.recent_receive_rate() >= 65536
+                        || link.session.backlog_band() > 0
+                        || link.penalty.load(Relaxed) > 1))
+            {
                 continue;
             }
             let delay = link.session.queue_delay_band();
@@ -290,7 +313,11 @@ impl Pool {
             {
                 continue;
             }
-            let key = (delay, std::cmp::Reverse(rate), i);
+            let key = (
+                (link.penalty.load(Relaxed), link.assigned.load(Relaxed)),
+                std::cmp::Reverse(rate),
+                i,
+            );
             if best.is_none_or(|old| key < old) {
                 best = Some(key);
             }
@@ -632,6 +659,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp) -> Result<()> {
                 .map(|n| n as usize);
             let can_expand = ready.info.data_heartbeat_4s && floor.is_some();
             let carrier = Arc::new(Carrier {
+                lossy_download: AtomicUsize::new(0),
                 penalty: AtomicUsize::new(0),
                 #[cfg(target_os = "linux")]
                 endpoints,
@@ -777,18 +805,21 @@ async fn forward(
         {
             // Once the prelude starts, never replay a target or user bytes.
             let adaptive = endpoint.history.is_some();
+            let share = assignment.link.lossy_download.load(Relaxed) != 0
+                && endpoint.history.as_ref().is_some_and(|h| h.loss_trial());
             let side = endpoint
                 .history
                 .as_ref()
                 .is_none_or(|h| {
-                    h.should_pair(app.cfg.stripe_first)
+                    share
+                        || h.should_pair(app.cfg.stripe_first)
                         || (assignment.link.stripe_upload
                             && endpoint
                                 .upload_history
                                 .as_ref()
                                 .is_some_and(|up| up.expects_bulk()))
                 })
-                .then(|| pool.companion(&assignment.link, adaptive))
+                .then(|| pool.companion(&assignment.link, adaptive, share, app.cfg.per))
                 .flatten()
                 .and_then(|other| {
                     let lane = other.link.session.open_for_write().ok()?;
@@ -1121,6 +1152,7 @@ mod tests {
         let mut cfg = MuxConfig::new(Version::V2, false);
         cfg.keepalive = timed.then_some((Duration::from_millis(40), Duration::from_secs(10)));
         let link = Arc::new(Carrier {
+            lossy_download: AtomicUsize::new(0),
             penalty: AtomicUsize::new(0),
             #[cfg(target_os = "linux")]
             endpoints: None,

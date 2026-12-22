@@ -176,6 +176,7 @@ mod linux {
             previous = tokio::task::spawn_blocking(move || {
                 let sock = open().ok();
                 let mut next = HashMap::new();
+                let mut scores = Vec::new();
                 for (i, (pair, session, link)) in links.into_iter().enumerate() {
                     let mut local = 0;
                     let mut remote = 0;
@@ -194,17 +195,27 @@ mod linux {
                             remote = value;
                             owner.metrics.peer_scores.fetch_add(1, Relaxed);
                         }
-                        let penalty = super::combined(local, remote);
-                        if penalty > 0 {
-                            owner.metrics.tcp_penalized.fetch_add(1, Relaxed);
-                        }
-                        link.penalty.store(penalty, Relaxed);
+                        scores.push((link, local, remote));
                     } else if current.is_some() {
                         session.report_tcp_score(local);
                     }
                     if let Some(s) = current {
                         next.insert(pair, (s, local, remote));
                     }
+                }
+                // Score excess congestion only, so a path-wide spike does not
+                // make every carrier look equally unsuitable.
+                let mut tx: Vec<_> = scores.iter().map(|x| x.1).collect();
+                let mut rx: Vec<_> = scores.iter().map(|x| x.2).collect();
+                let base = (super::median(&mut tx), super::median(&mut rx));
+                for (link, up, down) in scores {
+                    let penalty = super::relative(up, down, base);
+                    if penalty > 0 {
+                        owner.metrics.tcp_penalized.fetch_add(1, Relaxed);
+                    }
+                    link.penalty.store(penalty, Relaxed);
+                    link.lossy_download
+                        .store(usize::from(base.1 >= 4 && down >= 2), Relaxed);
                 }
                 next
             })
@@ -251,4 +262,22 @@ fn sender_feedback_decays_and_is_symmetric() {
     assert_eq!(smooth(1, 0), 0);
     assert_eq!(combined(0, 12), combined(12, 0));
     assert_eq!(combined(16, 16), 4);
+}
+
+fn median(samples: &mut [u8]) -> u8 {
+    if samples.is_empty() {
+        return 0;
+    }
+    let i = (samples.len() - 1) / 2;
+    *samples.select_nth_unstable(i).1
+}
+fn relative(up: u8, down: u8, base: (u8, u8)) -> usize {
+    combined(up.saturating_sub(base.0), down.saturating_sub(base.1))
+}
+#[test]
+fn shared_congestion_only_penalizes_outliers() {
+    assert_eq!(median(&mut []), 0);
+    assert_eq!(median(&mut [3, 12, 8, 7]), 7);
+    assert_eq!(relative(3, 8, (3, 8)), 0);
+    assert_eq!(relative(2, 14, (3, 8)), 2);
 }
