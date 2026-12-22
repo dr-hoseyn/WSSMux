@@ -43,9 +43,9 @@ for ((i=first; i<first+12; i++)); do
     if ((i%2 == 0)); then order="after before"; fi
     for tag in $order; do
         if ((loss == 0)); then
-            run "$tag" "$i" 10 "$count" 64 4
+            run "$tag" "$i" 40 "$count" 4 2
         else
-            run "$tag" "$i" 80 "$count" 2 3 &
+            run "$tag" "$i" 40 "$count" 4 2 &
             pids+=("$!")
         fi
     done

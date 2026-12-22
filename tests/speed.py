@@ -28,10 +28,10 @@ async def main(binary, users, blocks, rounds):
     lab.BIN = binary
     pool = int(os.getenv("WSSMUX_POOL", "1"))
     async with await a.start_server(wan.serve, lab.HOST, lab.TARGET):
-        server = lab.start("server", hub=wan.HUB, version="2", sessions=max(4, pool))
+        server = lab.start("server", hub=wan.HUB, version="2", sessions=512)
         try:
             await a.sleep(.2)
-            client = lab.start("client", hub=wan.HUB, version="2", sessions=max(4, pool), pool=pool)
+            client = lab.start("client", hub=wan.HUB, version="2", sessions=512, pool=pool)
             try:
                 for _ in range(120):
                     status = lab.ROOT / "server.json"

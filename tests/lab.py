@@ -67,6 +67,7 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
                W7_PER="1024", W7_SESSIONS="16", W7_DIAL="3")
     env["W7_WORKERS"]=str(workers)
     opts = dict(role=role, version=version, workers=workers, hub=hub, token_file=str(KEY), limit=limit,
+                receive_total=2147483648,
                 per=per, sessions=sessions, dial=dial, status_file=str(status))
     if drain_seconds is not None:
         opts["drain_seconds"] = drain_seconds
