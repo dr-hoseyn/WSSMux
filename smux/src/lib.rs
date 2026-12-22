@@ -185,6 +185,12 @@ impl Signal {
         self.write.notify_waiters()
     }
 }
+// Medium reads are common on long-lived connections. Once drained, keep
+// their storage in the bounded session pool instead of on each idle stream.
+const MIN_POOLED_RX: usize = 4096;
+const SHORT_MAX: usize = 1032;
+const MEDIUM_MAX: usize = 16384;
+
 struct Slot {
     sig: Arc<Signal>,
     rx: VecDeque<u8>,
@@ -255,7 +261,9 @@ impl Slot {
         self.syn || self.update.is_some() || self.packet.is_some() || self.fin_pending
     }
     fn large(&self) -> bool {
-        !self.syn && self.update.is_none() && self.packet.as_ref().is_some_and(|p| p.len() > 16384)
+        !self.syn
+            && self.update.is_none()
+            && self.packet.as_ref().is_some_and(|p| p.len() > MEDIUM_MAX)
     }
 }
 struct Hub {
@@ -866,7 +874,7 @@ impl Stream {
                     }
                     let cache = if self.core.cfg.cache_rx
                         && st.rx.is_empty()
-                        && (16384..=262144).contains(&st.rx.capacity())
+                        && (MIN_POOLED_RX..=262144).contains(&st.rx.capacity())
                     {
                         Some(std::mem::take(&mut st.rx))
                     } else {

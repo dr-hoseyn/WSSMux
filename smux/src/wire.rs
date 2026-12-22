@@ -437,7 +437,7 @@ fn deliver(c: &Core, h: &mut Hub, id: u32, payload: &[u8]) -> Result<()> {
         #[cfg(feature = "diagnostics")]
         let copy = std::time::Instant::now();
         // A short prelude may have left a tiny allocation in this slot.
-        let cacheable = c.cfg.cache_rx && st.rx.is_empty() && n >= 16384;
+        let cacheable = c.cfg.cache_rx && st.rx.is_empty() && n >= MIN_POOLED_RX;
         if cacheable
             && st.rx.capacity() < n
             && let Some(buf) = rx_pool.pop()
@@ -619,6 +619,11 @@ impl Item {
         Self::Control(id, op, b)
     }
 }
+// Between the short-packet promotion threshold and the large-head bypass.
+// Leave space for the resume and WebSocket headers in two TLS records.
+const MEDIUM_PACKET: std::ops::RangeInclusive<usize> = SHORT_MAX + 1..=MEDIUM_MAX;
+const MEDIUM_BATCH: usize = 32768 - 32;
+
 impl Hub {
     // Only the ready head may join. If it has pending data, bound that
     // packet too, even if an update would normally be sent first. A small
@@ -627,6 +632,17 @@ impl Hub {
         self.ready.front().is_some_and(|id| {
             let slot = &self.slots[id];
             slot.has_turn() && slot.packet.as_ref().is_none_or(|p| p.len() <= 520)
+        })
+    }
+    fn medium_head(&self, room: usize) -> bool {
+        self.ready.front().is_some_and(|id| {
+            let st = &self.slots[id];
+            !st.syn
+                && st.update.is_none()
+                && st
+                    .packet
+                    .as_ref()
+                    .is_some_and(|p| p.len() <= room && MEDIUM_PACKET.contains(&p.len()))
         })
     }
     fn choose(&mut self, cfg: Config) -> Option<u32> {
@@ -642,7 +658,7 @@ impl Hub {
                     let s = &self.slots[id];
                     !s.syn
                         && s.update.is_none()
-                        && s.packet.as_ref().is_some_and(|p| p.len() <= 1032)
+                        && s.packet.as_ref().is_some_and(|p| p.len() <= SHORT_MAX)
                 });
             if let Some((i, _)) = found {
                 self.promoted = true;
@@ -802,6 +818,17 @@ fn select_batch(c: &Core, batch: &mut Vec<Item>, give_data: &mut bool) -> Result
                     batch.push(x);
                 }
                 debug_assert!(size <= 8320);
+            } else if c.cfg.policy == Policy::Short
+                && matches!(batch[0], Item::Data(..))
+                && MEDIUM_PACKET.contains(&size)
+            {
+                // Combine only adjacent, already queued data. Never wait for
+                // more work or jump past a control or a latency-sensitive turn.
+                while batch.len() < 4 && h.medium_head(MEDIUM_BATCH - size) {
+                    let Some(x) = h.take(c, false) else { break };
+                    size += x.data().len();
+                    batch.push(x);
+                }
             } else if c.cfg.policy == Policy::Batch
                 && !*give_data
                 && !matches!(batch[0], Item::Close(_))
@@ -952,14 +979,8 @@ mod tests {
             });
     }
 
-    async fn stalled_writer(version: Version, reset: bool) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
-        let mut cfg = Config::new(version, true);
-        cfg.max_streams = 1;
-        cfg.keepalive = None;
-        let mut hub = super::super::tests::hub(0);
-        hub.register(3, cfg, false).unwrap();
-        let core = Arc::new(Core {
+    fn test_core(cfg: Config, reset: bool) -> Arc<Core> {
+        Arc::new(Core {
             drain: None,
             track_load: false,
             backlog: AtomicU64::new(0),
@@ -972,13 +993,22 @@ mod tests {
             hints: false,
             stream_reset: reset,
             cfg,
-            hub: Mutex::new(hub),
+            hub: Mutex::new(super::super::tests::hub(0)),
             writer: Notify::new(),
             capacity: Notify::new(),
             incoming: Notify::new(),
             space: Notify::new(),
             stop: Supervisor::new(RuntimeConfig::new(1, 3).unwrap()),
-        });
+        })
+    }
+
+    async fn stalled_writer(version: Version, reset: bool) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+        let mut cfg = Config::new(version, true);
+        cfg.max_streams = 1;
+        cfg.keepalive = None;
+        let core = test_core(cfg, reset);
+        core.lock().register(3, cfg, false).unwrap();
         let (mut input, reader) = duplex(32768);
         // Exactly one response fits. A second write cannot complete before a read.
         let (writer, mut output) = duplex(8);
@@ -1038,6 +1068,101 @@ mod tests {
                 .is_err()
         );
         drivers.shutdown().await;
+    }
+
+    #[test]
+    fn medium_rx_recycles_only_after_the_last_byte() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                for cache_rx in [false, true] {
+                    let mut cfg = Config::new(Version::V2, true);
+                    cfg.cache_rx = cache_rx;
+                    let core = test_core(cfg, false);
+                    let sig = core.lock().register(3, cfg, false).unwrap();
+                    let stream = Stream {
+                        id: 3,
+                        sig,
+                        core: core.clone(),
+                    };
+                    let data = vec![42; 8192];
+                    deliver(&core, &mut core.lock(), 3, &data).unwrap();
+                    let mut out = vec![0; data.len()];
+                    assert_eq!(stream.read(&mut out[..1]).await.unwrap(), 1);
+                    assert!(core.lock().rx_pool.is_empty());
+                    assert_eq!(stream.read(&mut out[1..]).await.unwrap(), 8191);
+                    assert_eq!(out, data);
+                    let mut h = core.lock();
+                    assert_eq!(h.budget.used(), 0);
+                    assert_eq!(h.rx_pool.len(), usize::from(cache_rx));
+                    assert_eq!(h.slots[&3].rx.capacity() == 0, cache_rx);
+                    h.register(5, cfg, false).unwrap();
+                    deliver(&core, &mut h, 5, &vec![7; 8192]).unwrap();
+                    assert!(h.rx_pool.is_empty());
+                    assert_eq!(h.slots[&5].rx.len(), 8192);
+                    assert!(h.slots[&5].rx.iter().all(|&v| v == 7));
+                }
+            });
+    }
+
+    #[test]
+    fn ready_medium_batches_preserve_turns_and_retry_boundaries() {
+        let mut cfg = Config::new(Version::V2, true);
+        cfg.policy = Policy::Short;
+        let core = test_core(cfg, false);
+        let mut out = Outbound {
+            core: core.clone(),
+            batch: Vec::new(),
+            give_data: false,
+        };
+        {
+            let mut h = core.lock();
+            for (i, size) in [8200, 8200, 8200, 8200, 128, 2048, 2048, 2048, 2048, 2048]
+                .into_iter()
+                .enumerate()
+            {
+                let id = 3 + 2 * i as u32;
+                h.register(id, cfg, false).unwrap();
+                let st = h.slots.get_mut(&id).unwrap();
+                st.packet = Some(vec![id as u8; size]);
+                st.busy = true;
+                h.payloads += 1;
+                h.enqueue(id, &core);
+            }
+        }
+        for ids in [&[3, 5, 7][..], &[9], &[11], &[13, 15, 17, 19], &[21]] {
+            for _ in 0..2 {
+                assert!(out.try_batch().unwrap());
+                assert_eq!(out.payloads().map(|p| p[0]).collect::<Vec<_>>(), ids);
+            }
+            out.complete().unwrap();
+        }
+        assert!(!out.try_batch().unwrap());
+        assert_eq!(core.lock().payloads, 0);
+    }
+
+    #[test]
+    fn medium_turn_stops_at_control_and_size_boundaries() {
+        let mut h = super::super::tests::hub(1);
+        h.register(2, Config::new(Version::V2, true), true).unwrap();
+        h.ready.push_back(2);
+        h.slots.get_mut(&2).unwrap().packet = Some(vec![0; 8192]);
+        assert!(!h.medium_head(8192)); // SYN before data
+        h.slots.get_mut(&2).unwrap().syn = false;
+        assert!(h.medium_head(8192));
+        assert!(!h.medium_head(8191));
+        h.slots.get_mut(&2).unwrap().update = Some(Update {
+            consumed: 1,
+            window: 4096,
+        });
+        assert!(!h.medium_head(8192));
+        h.slots.get_mut(&2).unwrap().update = None;
+        for n in [SHORT_MAX, MEDIUM_MAX + 1] {
+            h.slots.get_mut(&2).unwrap().packet = Some(vec![0; n]);
+            assert!(!h.medium_head(MEDIUM_BATCH));
+        }
     }
 
     #[test]
