@@ -166,6 +166,7 @@ struct App {
     fresh_handshakes: Semaphore,
     backend_dials: Semaphore,
     backend_pacer: relay::Pacer,
+    resources: descriptors::Resources,
     pressure: tokio::sync::watch::Sender<bool>,
     cfg: Config,
     metrics: ops::Metrics,
@@ -229,6 +230,17 @@ impl App {
     }
 }
 async fn run(app: Arc<App>) -> Result<()> {
+    if cfg!(target_os = "linux") {
+        match either(descriptors::monitor(&app), run_role(app.clone())).await {
+            Side::Second(result) => result,
+            Side::First(()) => unreachable!(),
+        }
+    } else {
+        run_role(app).await
+    }
+}
+
+async fn run_role(app: Arc<App>) -> Result<()> {
     if app.cfg.role == "server" {
         server::serve(app).await
     } else {
@@ -322,6 +334,7 @@ fn main() -> Result<()> {
         fresh_handshakes: Semaphore::new(7),
         backend_dials: Semaphore::new(cfg.backend_parallel),
         backend_pacer: relay::Pacer::default(),
+        resources: Default::default(),
         pressure: tokio::sync::watch::Sender::new(false),
         metrics: ops::Metrics::default(),
         grants: relay::Grants::new(),

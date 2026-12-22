@@ -370,6 +370,11 @@ async fn data(
             stream.reset();
             continue;
         }
+        if !app.resources.admit() {
+            app.metrics.rejected_users.fetch_add(1, Relaxed);
+            stream.reset();
+            continue;
+        }
         let app = app.clone();
         let mut alive = group.token();
         let pairs = pairs.clone();
