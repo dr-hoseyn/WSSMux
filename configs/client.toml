@@ -7,6 +7,9 @@ name = "tunnel.example.org"
 ca = "/etc/wssmux/ca.pem"
 token_file = "/etc/wssmux/token"
 allow = ["127.0.0.1:9000"]
+# Optional Linux loopback rotation. Replace the active line above on BOTH peers.
+# Verify the same service listens on all four addresses first. See README.
+# allow = ["127.0.0.1:9000|127.0.0.2:9000|127.0.0.3:9000|127.0.0.4:9000"]
 interval = 5
 probe_timeout = 3
 improvement = 15

@@ -57,8 +57,9 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
           version="auto", sessions=16, pool=1, limit=16384, binary=None, per=1024, stripe_adaptive=False,
           load_aware=False, stripe_upload=False, probe_payload=None, stripe_first=False,
           spread_routes=None, control_silence=None, dial=3, probe_timeout=1, drain_seconds=None,
-          drain_idle_seconds=None, queue_per_map=None):
+          drain_idle_seconds=None, queue_per_map=None, target=None):
     binary = binary or BIN
+    target = target or TARGET_ADDR
     cfg = ROOT / (role + ".toml")
     status = ROOT / (role + ".json")
     status.unlink(missing_ok=True)
@@ -90,12 +91,12 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
     if stripe_adaptive:
         opts["stripe_adaptive"] = True
     if role == "server":
-        rule = f"{HOST}:{USER}={TARGET_ADDR}"
+        rule = f"{HOST}:{USER}={target}"
         env.update(W7_CERT=str(ROOT/"valid.der"), W7_KEY=str(ROOT/"valid-key.der"), W7_MAP=rule)
         opts.update(cert=env["W7_CERT"], key=env["W7_KEY"], map=[rule])
     else:
-        env.update(W7_CA=str(ROOT/"root.der"), W7_ALLOW=TARGET_ADDR)
-        opts.update(pool=pool, ca=env["W7_CA"], allow=[TARGET_ADDR], backups=backups,
+        env.update(W7_CA=str(ROOT/"root.der"), W7_ALLOW=target)
+        opts.update(pool=pool, ca=env["W7_CA"], allow=[target], backups=backups,
                     name="test.local", interval=interval, probe_timeout=probe_timeout,
                     leaf_sha256=hashlib.sha256((ROOT/"valid.der").read_bytes()).hexdigest())
     if role == "client" and health is not None:

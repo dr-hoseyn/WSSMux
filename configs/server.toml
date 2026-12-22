@@ -6,6 +6,9 @@ token_file = "/etc/wssmux/token"
 cert = "/etc/wssmux/fullchain.pem"
 key = "/etc/wssmux/private.key"
 map = ["127.0.0.1:8080=127.0.0.1:9000"]
+# Optional Linux loopback rotation. Replace the active line above on BOTH peers.
+# Verify the same service listens on all four addresses first. See README.
+# map = ["127.0.0.1:8080=127.0.0.1:9000|127.0.0.2:9000|127.0.0.3:9000|127.0.0.4:9000"]
 proxy = false
 version = "auto"
 tls = "both"

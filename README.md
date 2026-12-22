@@ -54,6 +54,33 @@ the user limit.
 
 Unknown keys fail validation. Times are seconds. Server map entries use listener=target. The client must allow the exact target string. A target can be a local port, host:port, [IPv6]:port or up to 32 ordered alternatives joined with |. Only enable proxy on the server when the backend expects PROXY v2.
 
+**High connection counts on Linux loopback.** When many streams connect to one
+local TCP endpoint, finding a free source port can consume significant kernel
+CPU. Compare the number of sockets to that destination with the local port
+range on the client. Include sockets that are closing.
+
+```sh
+cat /proc/sys/net/ipv4/ip_local_port_range
+ss -Htan dst 127.0.0.1:9000 | wc -l
+```
+
+If the same backend already serves `127.0.0.1` through `127.0.0.4` on that
+port, each destination address gives TCP a separate set of connection tuples.
+Verify the expected application response on every address. Keep the listener
+private. A service bound only to `127.0.0.1` needs additional loopback
+listeners before using this option.
+
+Replace the active `map` in [server.toml](configs/server.toml) and `allow`
+in [client.toml](configs/client.toml) with the commented four-address examples.
+Keep your ingress listener and use the same target string in the same order
+on both peers. The client rotates the first choice for each new stream and
+tries alternatives on connection failure. A single stream stays on one socket.
+
+Validate both files with `wssmux check --config FILE` and coordinate the
+restart because the allowed target changes. Check the socket counts for all
+four addresses, CPU at comparable connection rates and changes in
+`backend_failures`. To revert, restore both original lines and restart both peers.
+
 |Key|Default and meaning|
 |---|---|
 |role, hub, token_file|Required role, literal IP:port and shared secret file|
