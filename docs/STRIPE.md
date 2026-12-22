@@ -5,6 +5,34 @@ paths with random loss. A download can use two independent TCP congestion
 windows. A missing packet on one carrier can still delay in-order delivery.
 Target selection and proxy headers stay on the primary stream. Uploads use one lane by default.
 
+### Delayed download striping
+
+Set `version = "2"` and `stripe = true` on both peers. Enable
+`bulk_download = true` on the server only. Keep `stripe_upload` and
+`stripe_first` off. This mode supersedes source history for new flows.
+Use at least three carriers. Check for spare client permits and idle
+carriers before interpreting performance results.
+
+Peers advertise `X-Backpack-Mux-Bulk: 1` on the authenticated upgrade.
+Without mutual support the server sends ordinary single-lane traffic.
+Role 4 identifies the primary with a random 16-byte key. After receiving
+512 KiB, the server may offer an idle role-5 stream in the same generation,
+subject to the adaptive capacity checks. This stream sends only the join
+header and FIN toward the backend. Upload payload stays on the primary.
+
+The first 1 MiB of download payload is unchanged. Only if more data follows,
+the backend side waits up to 900 ms for a join and writes one decision byte
+on the primary. Zero keeps all remaining bytes on the primary. One switches
+to alternating 64 KiB runs starting on the primary. The server removes the
+decision byte and increments `striped` for accepted switches. `duplex`
+must stay zero. A late offer cannot switch an already decided stream.
+After switching, data is never replayed on another lane on failure.
+A missing spare can add up to the join timeout, and a response between
+512 KiB and 1 MiB may reserve a companion without sending payload on it.
+
+Run `python tests/bulk_download.py` with the loopback fixtures and
+`WSSMUX_BIN` pointing to the test binary.
+
 ### Optional upload and first-transfer trials
 
 Enable `stripe_upload = true` on both peers with v2 and striping enabled. This works with `lossy_wan = true` or manual configuration. A missing upload capability on either carrier preserves download-only operation. The server counts negotiated bidirectional setups in `duplex`, a subset of `striped`. With adaptive striping, uploads have their own bounded per-source history and can trigger a trial without a large download. A clean upload half-close records the sample. The upload measurement includes time waiting for the sender.

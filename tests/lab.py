@@ -57,7 +57,7 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
           version="auto", sessions=16, pool=1, limit=16384, binary=None, per=1024, stripe_adaptive=False,
           load_aware=False, stripe_upload=False, probe_payload=None, stripe_first=False,
           spread_routes=None, control_silence=None, dial=3, probe_timeout=1, drain_seconds=None,
-          drain_idle_seconds=None, queue_per_map=None, target=None):
+          drain_idle_seconds=None, queue_per_map=None, target=None, bulk_download=False):
     binary = binary or BIN
     target = target or TARGET_ADDR
     cfg = ROOT / (role + ".toml")
@@ -80,6 +80,8 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
         opts["control_silence"] = control_silence
     if os.getenv("WSSMUX_STRIPE") == "1":
         opts["stripe"] = True
+    if bulk_download:
+        opts["bulk_download"] = True
     if stripe_first:
         opts["stripe_first"] = True
     if stripe_upload:
