@@ -106,14 +106,13 @@ async def probe():
 
 
 async def loopback_rotation():
-    def example(role, key):
-        lines = Path(f"configs/{role}.toml").read_text().splitlines()
-        line, = [line[2:] for line in lines if line.startswith(f"# {key} = ")]
-        return tomllib.loads(line)[key][0]
-
-    target = example("server", "map").split("=", 1)[1]
+    server = tomllib.loads(Path("configs/server.toml").read_text())
+    client = tomllib.loads(Path("configs/client.toml").read_text())
+    (rule,) = server["map"]
+    target = rule.split("=", 1)[1]
     hosts = [f"127.0.0.{i}" for i in range(1, 5)]
-    assert target == example("client", "allow") == "|".join(f"{h}:9000" for h in hosts)
+    assert client["allow"] == [target]
+    assert target == "|".join(f"{h}:9000" for h in hosts)
     target = target.replace(":9000", f":{lab.TARGET}")
     hits = Counter()
 
@@ -122,8 +121,10 @@ async def loopback_rotation():
         await lab.echo(reader, writer)
 
     async with AsyncExitStack() as stack:
+        listeners = []
         for host in hosts:
-            await stack.enter_async_context(await a.start_server(backend, host, lab.TARGET))
+            listener = await a.start_server(backend, host, lab.TARGET)
+            listeners.append(await stack.enter_async_context(listener))
         for role in ("server", "client"):
             peer = lab.start(role, sessions=1, target=target)
             stack.push_async_callback(lab.stop, peer)
@@ -133,6 +134,16 @@ async def loopback_rotation():
             await lab.transfer()
         assert hits == Counter({h: 4 for h in hosts}), hits
         print("loopback backend rotation", hits)
+
+        # A backend bound only on the first address still accepts new streams.
+        for listener in listeners[1:]:
+            listener.close()
+            await listener.wait_closed()
+        hits.clear()
+        for _ in range(8):
+            await lab.transfer()
+        assert hits == Counter({hosts[0]: 8}), hits
+        print("single listener fallback", hits)
 
 
 if __name__ == "__main__":

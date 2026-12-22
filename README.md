@@ -32,7 +32,7 @@ The installer creates the service account and installs the binary, systemd templ
 
 1. Choose a DNS identity in the server certificate SAN, such as tunnel.example.org. On the server, install a PEM certificate chain (leaf first) at /etc/wssmux/fullchain.pem and its private key at /etc/wssmux/private.key. On the client, install the issuing CA at /etc/wssmux/ca.pem. Use a securely provisioned CA or a public CA bundle. Never deploy fixtures/pki.
 2. Generate one high-entropy token on a trusted host with `(umask 077 && openssl rand -hex 32 > token)`. Transfer the identical file privately to both machines. On each, use `sudo install -o wssmux -g wssmux -m 0400 token /etc/wssmux/token`. Apply the same owner and mode to the server private key. Certificates must be readable by the service. Keep the configuration and trust store under administrator control.
-3. Edit [server.toml](configs/server.toml) on the ingress machine and [client.toml](configs/client.toml) near the backend. Replace all example addresses and names. The example listens on TCP 8443 for WSS and exposes TCP 8080 only on server loopback. Traffic exits at client loopback TCP 9000. The backend must already be listening. Only open the intended ports in the host firewall. For IPv6, configure a listener or forwarding path that actually reaches the same server. An IPv4 wildcard alone cannot receive IPv6.
+3. Edit [server.toml](configs/server.toml) on the ingress machine and [client.toml](configs/client.toml) near the backend. Replace all example addresses and names. The example listens on TCP 8443 for WSS and exposes TCP 8080 only on server loopback. New installations rotate connections across client loopback addresses 127.0.0.1 through 127.0.0.4 on TCP 9000. Verify that every address serves the intended backend before starting either peer. Only open the intended ports in the host firewall. For IPv6, configure a listener or forwarding path that actually reaches the same server. An IPv4 wildcard alone cannot receive IPv6.
 4. Start the server first, then the client. On each host set ROLE to the appropriate value.
 
 ```sh
@@ -54,32 +54,36 @@ the user limit.
 
 Unknown keys fail validation. Times are seconds. Server map entries use listener=target. The client must allow the exact target string. A target can be a local port, host:port, [IPv6]:port or up to 32 ordered alternatives joined with |. Only enable proxy on the server when the backend expects PROXY v2.
 
-**High connection counts on Linux loopback.** When many streams connect to one
-local TCP endpoint, finding a free source port can consume significant kernel
-CPU. Compare the number of sockets to that destination with the local port
-range on the client. Include sockets that are closing.
+**Loopback rotation is enabled by default in both installation templates.**
+For each new stream the client rotates the first destination and tries
+alternatives on connection failure. Each stream stays on one socket. Using
+four destination addresses gives TCP four separate sets of connection tuples,
+which can reduce source port contention and kernel CPU on busy Linux clients.
+
+Verify the expected application response at every address. Another service
+on the same port at a different loopback address could otherwise receive
+traffic. Keep listeners private. If only one address serves the intended
+backend, use that exact address and port in both files. A refused connection
+can fall back to another address, but an unexpected service that accepts TCP
+cannot be detected by the rotation logic.
+
+The installer preserves existing configuration files. To migrate a pair,
+copy the target list from [server.toml](configs/server.toml) and
+[client.toml](configs/client.toml), keeping your ingress listener and backend
+port. The complete target string must match in both files, including order.
+Validate both files with `wssmux check --config FILE` and coordinate a restart.
+Restore both original files and restart both peers to roll back.
+
+On the client, compare CPU at similar connection rates and check changes in
+`backend_failures`. Inspect socket counts with the configured backend port.
 
 ```sh
 cat /proc/sys/net/ipv4/ip_local_port_range
-ss -Htan dst 127.0.0.1:9000 | wc -l
+for ip in 127.0.0.1 127.0.0.2 127.0.0.3 127.0.0.4; do
+    printf '%s ' "$ip"
+    ss -Htan dst "$ip:9000" | wc -l
+done
 ```
-
-If the same backend already serves `127.0.0.1` through `127.0.0.4` on that
-port, each destination address gives TCP a separate set of connection tuples.
-Verify the expected application response on every address. Keep the listener
-private. A service bound only to `127.0.0.1` needs additional loopback
-listeners before using this option.
-
-Replace the active `map` in [server.toml](configs/server.toml) and `allow`
-in [client.toml](configs/client.toml) with the commented four-address examples.
-Keep your ingress listener and use the same target string in the same order
-on both peers. The client rotates the first choice for each new stream and
-tries alternatives on connection failure. A single stream stays on one socket.
-
-Validate both files with `wssmux check --config FILE` and coordinate the
-restart because the allowed target changes. Check the socket counts for all
-four addresses, CPU at comparable connection rates and changes in
-`backend_failures`. To revert, restore both original lines and restart both peers.
 
 |Key|Default and meaning|
 |---|---|
