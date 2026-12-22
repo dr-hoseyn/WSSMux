@@ -50,6 +50,11 @@ fn recovery_bytes(sessions: usize) -> u64 {
 }
 
 impl Resources {
+    // A scaling decision must never spend a user's admission credits.
+    pub fn has_capacity(&self) -> bool {
+        !cfg!(target_os = "linux") || self.credits.load(Relaxed) >= 2
+    }
+
     pub fn admit(&self) -> bool {
         !cfg!(target_os = "linux") || self.take()
     }

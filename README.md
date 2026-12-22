@@ -62,7 +62,7 @@ Unknown keys fail validation. Times are seconds. Server map entries use listener
 |leaf_sha256|Optional client leaf DER SHA-256, 64 hex digits, in addition to CA and name|
 |tls, version|Strings both / 12 / 13 and auto / 1 / 2|
 |sessions, pool, per, limit|Derived at startup from CPU, memory and explicit limits. The client maintains the pool floor.|
-|workers, frame, receive, stream|Up to 8 workers by default, 32768 configured frame, 32 MiB receive, 16 MiB stream windows in bytes|
+|workers, frame, receive, stream|Automatic sizing when omitted, packaged settings below, 32768 configured frame, 32 MiB receive, 16 MiB stream windows in bytes|
 |drain_seconds|0–86400. Default 60 seconds. Zero on both peers disables timed retirement.|
 |drain_idle_seconds|0–86400. With drain_seconds=0, retire a carrier after an inactive sampling interval (default 300 seconds). Zero disables idle expiry.|
 |queue_limit, queue_per_map|Server only. Shared waiting limit 1–65536 (default 512). Optional cap per listener from 1 to queue_limit, default queue_limit.|
@@ -108,6 +108,32 @@ Both endpoints size themselves on startup. Omit `workers`, `sessions`, `pool`, `
 * With at least eight available CPUs and six workers, the session ceiling targets 512 users per carrier. Otherwise it targets 1024. Explicit `per` takes precedence. The client starts up to two warm carriers per worker, capped at eight by default. Automatic sizing on these larger hosts retains room for up to 1024 users per session in case the peer negotiates fewer sessions. The total user limit still applies. A fixed session count and fixed `per` bound the automatic user target.
 * An automatically sized server exchanges capacity on authenticated control setup with compatible clients. Each side honors the smaller session and user ceilings. The server also enforces its per-carrier cap. Older peers use local settings. Check `agreed_sessions` and `agreed_limit` in status alongside local settings, `effective_limit` and live `carriers`.
 * With automatic sessions and at least eight available CPUs and four workers, the server requests extra carriers above 32 users per carrier. Otherwise the threshold is 128. Both thresholds are capped at half the per-carrier limit, rounded down with a minimum of one. Status reports this threshold as `growth_target`. It bounds background requests to four outstanding and retires unused surplus carriers after at least 60 seconds. Active streams stay on their original carrier.
+
+#### Live relay workers
+
+Fresh installations enable live scaling in the packaged TOML files. The installer preserves existing configuration files on upgrade.
+
+| Role | Base workers | Maximum workers |
+| --- | ---: | ---: |
+| Server (ingress) | 4 | 6 |
+| Client (egress) | 6 | 8 |
+
+These are explicit settings. On smaller hosts adjust both values before starting the service. Remove both keys for startup CPU detection, or set both equal for a fixed count.
+
+Set a floor and a ceiling independently on each endpoint. For example, to start with four runtime workers and allow two additional relay threads, use these top-level TOML keys.
+
+```toml
+workers = 4
+max_workers = 6
+```
+
+Omitting `max_workers` keeps the fixed runtime and disables sampling. The ceiling must be between the resolved startup worker count and 128. Choose it to leave CPU for other services. Changing the bounds requires starting the process with the new configuration.
+
+Growth pauses during maintenance, admission pauses or exhaustion of user slots or Linux memory/file descriptor credits. A blocked sample resets the growth streak. When reducing capacity, the controller first retires the extra worker with the fewest tasks. With logging enabled, `relay_workers_changed` records each transition.
+
+Every five seconds the controller measures average Tokio busy time across workers accepting new work. Six consecutive samples at or above 85% add one worker. Thirty consecutive samples at or below 35% retire one. This measures scheduler activity, not host CPU or bandwidth. Carrier, session and admission limits stay fixed during scaling.
+
+Listeners and carrier drivers stay on the original runtime. New user relay tasks rotate across the base runtime and additional single-thread runtimes. Existing tasks keep their runtime and sockets. A retiring worker stops accepting tasks and exits after its last task finishes, which can take indefinitely. A rise in demand reuses a draining worker before creating another. The status snapshot reports the `base_workers` floor, `workers` accepting work, additional `draining_workers` and the configured `max_workers`. Adding workers cannot speed up an existing single stream.
 
 When status_file is configured, the process keeps one extra file descriptor open for a lock beside the snapshot. Do not remove the .lock file while the service is running. An existing snapshot must belong to WSSMux and match the role. A second process using the same status path fails before it can connect or bind. This does not prevent replacement by a client with a different status path.
 

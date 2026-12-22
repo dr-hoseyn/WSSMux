@@ -375,10 +375,11 @@ async fn data(
             stream.reset();
             continue;
         }
-        let app = app.clone();
+        let relay_app = app.clone();
         let mut alive = group.token();
         let pairs = pairs.clone();
-        tasks.spawn(async move {
+        app.pool.spawn(&mut tasks, true, async move {
+            let app = relay_app;
             let token = alive.clone();
             let result = alive
                 .until(stripe::serve(

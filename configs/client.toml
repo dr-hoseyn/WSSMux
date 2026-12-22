@@ -1,4 +1,7 @@
 role = "client"
+# Live relay scaling. Set max_workers equal to workers for a fixed pool.
+workers = 6
+max_workers = 8
 hub = "192.0.2.10:8443"
 backups = ["192.0.2.11", "[2001:db8::11]:8443"]
 name = "tunnel.example.org"

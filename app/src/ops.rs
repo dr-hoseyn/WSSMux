@@ -150,6 +150,7 @@ impl Metrics {
         let agreed = *self.agreed.lock().unwrap();
         let maintenance = app.in_maintenance();
         let connections = app.budget.users - app.users.available_permits();
+        let (workers, draining) = app.pool.counts();
         let mut status = json!({"wssmux":true,"state":state,"pid":std::process::id(),"role":app.cfg.role,
           "unix":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
           "peer":*self.peer.lock().unwrap(),"preferred":app.cfg.hubs[self.preferred.load(Relaxed)],
@@ -160,12 +161,15 @@ impl Metrics {
           "data_timeout":self.data_timeout.load(Relaxed),"capacity_rejected":self.rejected_users.load(Relaxed),
           "growth_target":app.cfg.growth_target,"sessions":app.cfg.sessions,"pool":app.cfg.floor,"per":app.cfg.per,
           "agreed_sessions":agreed.map(|c| c.sessions),"agreed_limit":agreed.map(|c| c.users),
-          "workers":app.cfg.workers,"configured_limit":app.cfg.max,"effective_limit":app.budget.users,
+          "workers":workers,"configured_limit":app.cfg.max,"effective_limit":app.budget.users,
           "fd_accept_errors":self.fd_errors.load(Relaxed),"rejected_users":self.rejected_users.load(Relaxed),
           "connections":connections,"sent":self.sent.load(Relaxed),
           "received":self.received.load(Relaxed),"reconnects":self.established.load(Relaxed).saturating_sub(1),
           "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),
           "switches":self.switches.load(Relaxed),"health":*self.health.lock().unwrap()});
+        status["draining_workers"] = json!(draining);
+        status["base_workers"] = json!(app.cfg.workers);
+        status["max_workers"] = json!(app.cfg.max_workers);
         let resources = json!({
           "recovering_carriers":recovering,
           "carrier_resumes":self.resumed.load(Relaxed),"resume_failures":self.resume_failed.load(Relaxed),
@@ -174,7 +178,7 @@ impl Metrics {
           "carrier_slots_used":carrier_limit(app.cfg.sessions)-app.carriers.available_permits(),
           "carrier_slots_peak":self.carrier_slots_peak.load(Relaxed),
           "pressure_retirements":self.pressure_retirements.load(Relaxed),
-          "runtime_tasks":tokio::runtime::Handle::current().metrics().num_alive_tasks(),
+          "runtime_tasks":tokio::runtime::Handle::current().metrics().num_alive_tasks()+app.pool.extra_tasks(),
           "fd_paused":*app.pressure.borrow(),"fd_pauses":self.fd_pauses.load(Relaxed),
           "buffered_bytes":buffered,"sampled_peak_bytes":self.buffered_peak.load(Relaxed),
           "receive_per_carrier":app.cfg.receive,"stream_window":app.cfg.stream,

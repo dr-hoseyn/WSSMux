@@ -48,9 +48,12 @@ async def exercise():
             try:
                 start("server")
                 await snapshot("server", lambda s: s["state"] == "running")
-                client = start("client", limit=8, sessions=1)
+                client = start("client", limit=8, sessions=1, workers=1, max_workers=2)
+                live = await snapshot("client", lambda s: s["carriers"] == 1)
+                assert (live["workers"], live["max_workers"], live["draining_workers"]) == (1, 2, 0)
                 server = await snapshot("server", lambda s: s["carriers"] == 1)
                 assert server["workers"] in (1, 2, 3, 4, 8)
+                assert server["workers"] == server["max_workers"] and not server["draining_workers"]
                 assert server["assignment_limit"] == 8
                 assert server["queue_limit"] == min(512, server["effective_limit"])
                 assert server["agreed_sessions"] == 1 and server["agreed_limit"] == 8
