@@ -182,6 +182,7 @@ impl Metrics {
           "runtime_tasks":tokio::runtime::Handle::current().metrics().num_alive_tasks()+app.pool.extra_tasks(),
           "fd_paused":*app.pressure.borrow(),"fd_pauses":self.fd_pauses.load(Relaxed),
           "buffered_bytes":buffered,"sampled_peak_bytes":self.buffered_peak.load(Relaxed),
+          "receive_total":app.cfg.receive_total,"receive_total_auto":app.cfg.receive_total_auto,
           "receive_per_carrier":app.cfg.receive,"stream_window":app.cfg.stream,
           "backend_failures":self.backend_failures.load(Relaxed),
           "backend_timeouts":self.backend_timeouts.load(Relaxed),

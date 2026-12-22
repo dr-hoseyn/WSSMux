@@ -73,7 +73,7 @@ Unknown keys fail validation. Times are seconds. Server map entries use listener
 |lossy_wan|Experimental, off by default. Enable on both upgraded peers. See [WAN tradeoffs](docs/WAN.md).|
 |dial, half|10 s total dial budget, 300 s inactivity after either half closes. Explicit half=0 disables expiry|
 |backend_parallel, backend_rate|Client defaults to 64 concurrent backend setups and 2,048 TCP attempts/s including address retries and dual-stack fallback with an initial burst of 32. Set backend_rate=0 to disable pacing|
-|receive_total|512 MiB nominal payload credit per process in bytes, divided over sessions plus up to eight retiring carriers|
+|receive_total|Nominal payload credit in bytes per process. Automatic sizing ranges from 512 MiB to 2 GiB. An explicit byte count takes priority.|
 |primary_first|Client only. False by default. True starts each control reconnect at the configured hub.|
 |spread_routes|Client only, off by default. Rotate new data carriers across reachable addresses of the same server. Start with pool=2 and sessions=2 for two routes.|
 |control_silence|7–12 seconds, default 12. Local receive deadline for negotiated 3-second control heartbeats. Shorter deadlines increase false reconnects under jitter.|
@@ -82,6 +82,10 @@ Unknown keys fail validation. Times are seconds. Server map entries use listener
 |log, status_file|Lifecycle events on by default. Optional private JSON file refreshed each second. Use a separate path per process.|
 
 The backend dial budget includes queueing and pacing. All mappings share these client limits. Size them for the backend accept queues and expected arrival rate. Requests that cannot start within the dial budget fail without replay. Status reports backend_failures, backend_timeouts, backend_refused, dns_failures and relay_failures. Attempt counters can include failed alternatives even when another address succeeds.
+
+With `receive_total` omitted, each endpoint targets 4 MiB per planned session at startup. The automatic budget takes the smaller of this target and one third of the detected memory limit, then clamps the result to 512 MiB through 2 GiB. If memory detection fails it stays at 512 MiB. The limit uses host memory and any detected cgroup v2 ceiling. This is a per-process budget. Set an explicit value when sharing a host across many processes.
+
+For example, with `sessions = 512` and at least 6 GiB of detected memory, 2 GiB divided among 520 slots allows 4,129,776 bytes per carrier. To pin that same budget on both endpoints, set `receive_total = 2147483648` on each. To retain the earlier budget, set `receive_total = 536870912`. Check `receive_total` and `receive_total_auto` in status after restart. Increasing credit can raise peak memory use when many streams stall.
 
 The effective receive window is the smaller of receive and receive_total divided by sessions + min(2 * sessions, 8). Allow at least 65,536 bytes per carrier in receive_total. The stream window is limited to the resulting receive window. Check receive_per_carrier, stream_window, buffered_bytes and sampled_peak_bytes in status. Credit excludes allocation overhead, a possible last-frame overshoot, TLS and socket buffers.
 

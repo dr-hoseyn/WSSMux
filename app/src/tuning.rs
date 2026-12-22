@@ -49,6 +49,7 @@ pub struct Settings {
 }
 
 pub struct Plan {
+    pub default_receive_total: u64,
     pub max_workers: usize,
     pub workers: usize,
     pub sessions: usize,
@@ -131,12 +132,8 @@ pub fn memory() -> Memory {
 impl Settings {
     pub fn detect(&self) -> Result<Plan> {
         let cpus = std::thread::available_parallelism().map_or(1, usize::from);
-        let memory = if self.limit.is_none() || !matches!(self.workers, Some(Setting::Fixed(_))) {
-            memory().limit
-        } else {
-            None
-        };
-        self.plan(cpus, memory)
+        // Large pools need the memory bound even with fixed workers and limit.
+        self.plan(cpus, memory().limit)
     }
 
     fn plan(&self, cpus: usize, memory: Option<u64>) -> Result<Plan> {
@@ -189,7 +186,14 @@ impl Settings {
         // initial pool. Extra CPU headroom helps absorb the TLS handshakes.
         let spread = if cpus >= 8 && workers >= 4 { 32 } else { 128 };
         let growth_target = sessions_auto.then_some((per / 2).clamp(1, spread));
+        // Size credit from the configured ceiling, never the number of live
+        // sessions. Retiring carriers still share this total at admission.
+        const BASE: u64 = 512 << 20;
+        let target_credit = sessions as u64 * (4 << 20);
+        let memory_cap = memory.unwrap_or_default() / 3;
+        let default_receive_total = target_credit.min(memory_cap).clamp(BASE, 2 << 30);
         Ok(Plan {
+            default_receive_total,
             max_workers,
             workers,
             sessions,
@@ -205,6 +209,47 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_pool_credit_tracks_sessions_and_memory_even_with_fixed_workers() {
+        for server in [false, true] {
+            let mut cfg = Settings {
+                server,
+                workers: Some(Setting::Fixed(4)),
+                limit: Some(65536),
+                per: Some(512),
+                ..Default::default()
+            };
+            for (sessions, mib) in [
+                (64, 512),
+                (128, 512),
+                (256, 1024),
+                (512, 2048),
+                (1024, 2048),
+            ] {
+                cfg.sessions = Some(sessions);
+                let p = cfg.plan(8, Some(8 << 30)).unwrap();
+                assert_eq!(p.default_receive_total, mib << 20);
+                assert_eq!(p.max, 65536);
+                if sessions == 512 {
+                    assert_eq!(
+                        p.default_receive_total / carrier_limit(sessions) as u64,
+                        4_129_776
+                    );
+                }
+            }
+            cfg.sessions = Some(512);
+            for (memory, mib) in [
+                (None, 512),
+                (Some(1 << 30), 512),
+                (Some(3 << 30), 1024),
+                (Some(6 << 30), 2048),
+            ] {
+                let p = cfg.plan(8, memory).unwrap();
+                assert_eq!(p.default_receive_total, mib << 20);
+            }
+        }
+    }
 
     #[test]
     fn role_defaults_obey_cpu_and_memory_caps() {
