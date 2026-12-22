@@ -169,6 +169,7 @@ pub struct Negotiated {
     pub stream_reset: bool,
     pub stripe: bool,
     pub stripe_upload: bool,
+    pub bulk_download: bool,
     pub probe_payload: bool,
     pub ticket: Option<Ticket>,
     pub rejoining: bool,
@@ -416,6 +417,7 @@ fn validate_response(
         stream_reset: false,
         stripe: false,
         stripe_upload: false,
+        bulk_download: false,
         probe_payload: false,
         ticket: None,
         rejoining: false,
@@ -457,6 +459,7 @@ fn validate_response(
                 && info.version == Version::V2
                 && opts.stripe
                 && field(h, "X-Backpack-Mux-Stripe")? == Some("1");
+            info.bulk_download = info.stripe && field(h, "X-Backpack-Mux-Bulk")? == Some("1");
             info.stripe_upload = info.stripe
                 && opts.stripe_upload
                 && field(h, "X-Backpack-Mux-Stripe-Upload")? == Some("1");
@@ -591,7 +594,7 @@ async fn connect_inner(
             }
         }
         if link.secure && binary && opts.stripe && opts.stream_reset {
-            write!(req, "{MUX}Stripe: 1\r\n").unwrap();
+            write!(req, "{MUX}Bulk: 1\r\n{MUX}Stripe: 1\r\n").unwrap();
             if opts.stripe_upload {
                 write!(req, "{MUX}Stripe-Upload: 1\r\n").unwrap();
             }
@@ -728,6 +731,7 @@ fn response(
         stream_reset: false,
         stripe: false,
         stripe_upload: false,
+        bulk_download: false,
         probe_payload: false,
         ticket: None,
         rejoining: false,
@@ -806,6 +810,7 @@ fn response(
                 && info.version == Version::V2
                 && opts.stripe
                 && field(h, "X-Backpack-Mux-Stripe")? == Some("1");
+            info.bulk_download = info.stripe && field(h, "X-Backpack-Mux-Bulk")? == Some("1");
             info.stripe_upload = info.stripe
                 && opts.stripe_upload
                 && field(h, "X-Backpack-Mux-Stripe-Upload")? == Some("1");
@@ -826,6 +831,9 @@ fn response(
             }
             if info.stripe {
                 write!(res, "{MUX}Stripe: 1\r\n").unwrap();
+                if info.bulk_download {
+                    write!(res, "{MUX}Bulk: 1\r\n").unwrap();
+                }
                 if info.stripe_upload {
                     write!(res, "{MUX}Stripe-Upload: 1\r\n").unwrap();
                 }

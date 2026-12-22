@@ -15,6 +15,7 @@ struct Carrier {
     downloads: AtomicUsize,
     stripe: bool,
     stripe_upload: bool,
+    bulk: bool,
     session: Arc<Session>,
     epoch: Arc<Epoch>,
     assigned: AtomicUsize,
@@ -184,6 +185,28 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
     selected
 }
 
+pub(super) struct Offer<'a>(&'a Assignment<'a>, pub stripe::Key);
+pub(super) struct Reserved<'a>(Assignment<'a>, pub Stream);
+impl Reserved<'_> {
+    pub fn downloads(&self) -> &AtomicUsize {
+        &self.0.link.downloads
+    }
+}
+impl<'a> Offer<'a> {
+    pub async fn reserve(&self) -> Option<Reserved<'a>> {
+        let lane = self.0.pool.companion(&self.0.link, true, true)?;
+        let stream = lane.link.session.open_for_write().ok()?;
+        timeout(Duration::from_millis(250), async {
+            stripe::bulk_header(&stream, self.1, 5).await?;
+            stream.close_write().await?;
+            Result::Ok(())
+        })
+        .await
+        .ok()?
+        .ok()?;
+        Some(Reserved(lane, stream))
+    }
+}
 impl Pool {
     fn owns(&self, epoch: &Arc<Epoch>) -> bool {
         self.state
@@ -193,7 +216,7 @@ impl Pool {
             .as_ref()
             .is_some_and(|v| Arc::ptr_eq(v, epoch))
     }
-    fn companion(&self, first: &Carrier, adaptive: bool) -> Option<Assignment<'_>> {
+    fn companion(&self, first: &Carrier, adaptive: bool, bulk: bool) -> Option<Assignment<'_>> {
         if !first.stripe {
             return None;
         }
@@ -245,7 +268,7 @@ impl Pool {
                 continue;
             }
             idle += 1;
-            if !link.stripe {
+            if !link.stripe || (bulk && !link.bulk) {
                 continue;
             }
             let rate = link.session.recent_receive_rate();
@@ -599,6 +622,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp) -> Result<()> {
                 downloads: AtomicUsize::new(0),
                 stripe: ready.info.stripe,
                 stripe_upload: ready.info.stripe_upload,
+                bulk: ready.info.bulk_download,
                 session: app.start(ready, Role::Client, &epoch.generation, None)?,
                 epoch: epoch.clone(),
                 assigned: AtomicUsize::new(0),
@@ -660,7 +684,7 @@ async fn forward(
     local: &AtomicUsize,
 ) -> Result<()> {
     let deadline = Instant::now() + app.cfg.route_timeout;
-    let (assignment, stream, side, duplex) = loop {
+    let (assignment, stream, side, duplex, bulk_key) = loop {
         let acquire = pool.acquire_for(
             app.cfg.per,
             app.budget.users.min(app.cfg.queue_limit),
@@ -734,28 +758,39 @@ async fn forward(
         {
             // Once the prelude starts, never replay a target or user bytes.
             let adaptive = endpoint.history.is_some();
-            let side = endpoint
-                .history
-                .as_ref()
-                .is_none_or(|h| {
-                    h.should_pair(app.cfg.stripe_first)
-                        || (assignment.link.stripe_upload
-                            && endpoint
-                                .upload_history
-                                .as_ref()
-                                .is_some_and(|up| up.expects_bulk()))
-                })
-                .then(|| pool.companion(&assignment.link, adaptive))
-                .flatten()
-                .and_then(|other| {
-                    let lane = other.link.session.open_for_write().ok()?;
-                    Some((other, lane))
-                });
+            let side = if app.cfg.bulk_download {
+                None
+            } else {
+                endpoint
+                    .history
+                    .as_ref()
+                    .is_none_or(|h| {
+                        h.should_pair(app.cfg.stripe_first)
+                            || (assignment.link.stripe_upload
+                                && endpoint
+                                    .upload_history
+                                    .as_ref()
+                                    .is_some_and(|up| up.expects_bulk()))
+                    })
+                    .then(|| pool.companion(&assignment.link, adaptive, false))
+                    .flatten()
+                    .and_then(|other| {
+                        let lane = other.link.session.open_for_write().ok()?;
+                        Some((other, lane))
+                    })
+            };
             let duplex = assignment.link.stripe_upload
                 && side
                     .as_ref()
                     .is_some_and(|(other, _)| other.link.stripe_upload);
+            let mut bulk_key = None;
             let (early, body) = tokio::time::timeout(Duration::from_secs(3), async {
+                if app.cfg.bulk_download
+                    && assignment.link.bulk
+                    && pool.state.lock().unwrap().entries.len() >= 3
+                {
+                    bulk_key = Some(stripe::start_bulk(&st).await?);
+                }
                 if let Some((_, lane)) = &side {
                     stripe::prefix(&st, lane, duplex).await?;
                     if duplex {
@@ -771,7 +806,7 @@ async fn forward(
             if duplex {
                 endpoint.upload_prefix = body;
             }
-            break (assignment, st, side, duplex);
+            break (assignment, st, side, duplex, bulk_key);
         }
         drop(assignment);
         if Instant::now() >= deadline {
@@ -805,7 +840,11 @@ async fn forward(
         app,
         extra.filter(|_| duplex),
         extra,
-        lanes,
+        relay::Download {
+            lanes,
+            offer: bulk_key.map(|key| Offer(&assignment, key)),
+            join: None,
+        },
     );
     if let Some((other, _)) = &side {
         // A read on one carrier cannot detect loss of the idle partner.
@@ -1077,6 +1116,7 @@ mod tests {
             downloads: AtomicUsize::new(0),
             stripe: false,
             stripe_upload: false,
+            bulk: false,
             session: Arc::new(
                 Session::start_with_load_tracking(up, Role::Client, cfg, true).unwrap(),
             ),

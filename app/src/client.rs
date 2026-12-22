@@ -319,7 +319,7 @@ async fn data(
     let established = tokio::time::Instant::now();
     #[cfg(feature = "diagnostics")]
     let init = std::time::Instant::now();
-    let striped = up.info.stripe;
+    let striped = (up.info.stripe, up.info.bulk_download);
     let duplex = up.info.stripe_upload;
     let sess = app.start(up, Role::Server, &epoch, Some(route))?;
     // A successful upgrade alone is insufficient during rapid flapping.
@@ -405,7 +405,7 @@ async fn data(
             }
             // A companion lane can be owned by the other carrier's relay
             // after its local pairing task has finished.
-            while striped && sess.status().active != 0 {
+            while striped.0 && sess.status().active != 0 {
                 sleep(Duration::from_millis(50)).await;
             }
         };

@@ -88,13 +88,19 @@ impl History {
     }
 }
 
-type Key = [u8; 16];
-type Lane = (Stream, OwnedSemaphorePermit, u8, Stop);
+pub(super) type Key = [u8; 16];
+pub(super) type Lane = (Stream, OwnedSemaphorePermit, u8, Stop);
 type Waiters = HashMap<Key, Option<oneshot::Sender<Lane>>>;
 
 // Shared only by authenticated carriers of one control generation.
 #[derive(Default)]
-pub(super) struct Pairs(Mutex<Waiters>);
+pub(super) struct Pairs(Mutex<Waiters>, Mutex<HashMap<Key, oneshot::Sender<Lane>>>);
+struct BulkPending<'a>(&'a Pairs, Key);
+impl Drop for BulkPending<'_> {
+    fn drop(&mut self) {
+        self.0.1.lock().unwrap().remove(&self.1);
+    }
+}
 
 struct Pending<'a> {
     pairs: &'a Pairs,
@@ -107,6 +113,31 @@ impl Drop for Pending<'_> {
     }
 }
 
+// Both endpoints count only download payload. The dialer writes the
+// decision byte only when there is data beyond the first MiB.
+pub(super) const OFFER: usize = 512 * 1024;
+pub(super) const SWITCH: usize = 1024 * 1024;
+pub(super) async fn start_bulk(first: &Stream) -> Result<Key> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut key = [0; 16];
+    SystemRandom::new()
+        .fill(&mut key)
+        .map_err(|_| "bulk ID unavailable")?;
+    bulk_header(first, key, 4).await?;
+    Ok(key)
+}
+pub(super) async fn bulk_header(st: &Stream, key: Key, role: u8) -> Result<()> {
+    let mut header = [0; 19];
+    header[2] = role;
+    header[3..].copy_from_slice(&key);
+    st.write_relay(&header).await?;
+    Ok(())
+}
+pub(super) enum Backend<'a> {
+    Single,
+    Pair(&'a Stream, bool),
+    Bulk(oneshot::Receiver<Lane>),
+}
 pub(super) async fn prefix(first: &Stream, second: &Stream, duplex: bool) -> Result<()> {
     use ring::rand::{SecureRandom, SystemRandom};
     // A zero-length target is invalid in the legacy protocol.
@@ -130,21 +161,45 @@ pub(super) async fn serve(
     permit: OwnedSemaphorePermit,
     stop: Stop,
     pairs: &Pairs,
-    enabled: bool,
+    capabilities: (bool, bool),
     allow_upload: bool,
 ) -> Result<()> {
     let limit = Instant::now() + Duration::from_secs(15);
     let mut len = [0; 2];
     timeout_at(limit, relay::exact(&stream, &mut len)).await??;
     if len != [0; 2] {
-        return relay::backend(app, &stream, stop, len, None, false, limit).await;
+        return relay::backend(app, &stream, stop, len, Backend::Single, limit).await;
     }
-    if !enabled {
+    if !capabilities.0 {
         return Err("unnegotiated stripe".into());
     }
     let mut header = [0; 17];
     timeout_at(limit, relay::exact(&stream, &mut header)).await??;
     let role = header[0];
+    if capabilities.1 && matches!(role, 4 | 5) {
+        let key: Key = header[1..].try_into()?;
+        if role == 5 {
+            if timeout_at(limit, stream.read(&mut [0])).await?? != 0 {
+                return Err("secondary upload".into());
+            }
+            // A late offer after primary completion is harmless.
+            if let Some(tx) = pairs.1.lock().unwrap().remove(&key) {
+                let _ = tx.send((stream, permit, role, stop));
+            }
+            return Ok(());
+        }
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut map = pairs.1.lock().unwrap();
+            let std::collections::hash_map::Entry::Vacant(slot) = map.entry(key) else {
+                return Err("duplicate bulk key".into());
+            };
+            slot.insert(tx);
+        }
+        let _pending = BulkPending(pairs, key);
+        timeout_at(limit, relay::exact(&stream, &mut len)).await??;
+        return relay::backend(app, &stream, stop, len, Backend::Bulk(rx), limit).await;
+    }
     let duplex = role & 2 != 0;
     if role > 3 || (duplex && !allow_upload) {
         return Err("unknown stripe lane".into());
@@ -178,7 +233,15 @@ pub(super) async fn serve(
                 return Err("unexpected secondary upload".into());
             }
             timeout_at(limit, relay::exact(&first, &mut len)).await??;
-            relay::backend(app, &first, stop, len, Some(&second), duplex, limit).await
+            relay::backend(
+                app,
+                &first,
+                stop,
+                len,
+                Backend::Pair(&second, duplex),
+                limit,
+            )
+            .await
         })
         .await?
 }
@@ -191,7 +254,7 @@ pub(super) struct Cursor<'a> {
 }
 
 impl<'a> Cursor<'a> {
-    const RUN: usize = 64 * 1024;
+    pub const RUN: usize = 64 * 1024;
 
     pub fn new(first: &'a Stream, second: Option<&'a Stream>) -> Self {
         Self {

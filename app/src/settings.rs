@@ -32,6 +32,7 @@ pub struct File {
     probe_payload: Option<bool>,
     stripe_adaptive: Option<bool>,
     stripe_first: Option<bool>,
+    bulk_download: Option<bool>,
     load_aware: Option<bool>,
     limit: Option<usize>,
     per: Option<usize>,
@@ -220,6 +221,7 @@ pub struct Config {
     pub opts: ws::Options,
     pub stripe_adaptive: bool,
     pub stripe_first: bool,
+    pub bulk_download: bool,
     pub load_aware: bool,
     pub maps: Vec<(SocketAddr, String)>,
     pub allowed: Option<Vec<String>>,
@@ -420,6 +422,16 @@ impl Config {
             return Err("stripe_upload requires stripe=true and mux version 2".into());
         }
         let stripe_first = f.stripe_first.unwrap_or(false);
+        let bulk_download = f.bulk_download.unwrap_or(false);
+        if bulk_download
+            && (!server
+                || f.stripe != Some(true)
+                || version != Some(Version::V2)
+                || f.stripe_upload == Some(true)
+                || stripe_first)
+        {
+            return Err("bulk_download requires v2 server, stripe=true and single-lane uploads without stripe_first".into());
+        }
         if stripe_first && (!stripe_adaptive || version != Some(Version::V2)) {
             return Err("stripe_first requires adaptive striping on a v2 server".into());
         }
@@ -487,6 +499,7 @@ impl Config {
             opts,
             stripe_adaptive,
             stripe_first,
+            bulk_download,
             load_aware: f.load_aware.unwrap_or(false),
             maps,
             allowed,

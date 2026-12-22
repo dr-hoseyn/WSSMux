@@ -71,8 +71,7 @@ pub async fn backend(
     stream: &Stream,
     stop: Stop,
     len: [u8; 2],
-    second: Option<&Stream>,
-    duplex: bool,
+    mode: stripe::Backend<'_>,
     limit: Instant,
 ) -> Result<()> {
     let target = tokio::time::timeout_at(limit, async {
@@ -99,6 +98,11 @@ pub async fn backend(
         .inspect_err(|_| {
             app.metrics.backend_failures.fetch_add(1, Relaxed);
         })?;
+    let (second, duplex, join) = match mode {
+        stripe::Backend::Single => (None, false, None),
+        stripe::Backend::Pair(st, both) => (Some(st), both, None),
+        stripe::Backend::Bulk(rx) => (None, false, Some(rx)),
+    };
     bridge(
         Endpoint::new(tcp, true),
         stream,
@@ -106,7 +110,11 @@ pub async fn backend(
         app,
         second,
         second.filter(|_| duplex),
-        [None; 2],
+        Download {
+            lanes: [None; 2],
+            offer: None,
+            join,
+        },
     )
     .await
     .inspect_err(|_| {
@@ -589,6 +597,11 @@ impl Drop for BulkDownload<'_> {
     }
 }
 
+pub(super) struct Download<'a> {
+    pub lanes: [Option<&'a AtomicUsize>; 2],
+    pub offer: Option<server::Offer<'a>>,
+    pub join: Option<tokio::sync::oneshot::Receiver<stripe::Lane>>,
+}
 /// Poll both directions independently. EOF seals only that half.
 /// Drop on error cancels the opposite future and the owner resets this stream.
 pub(super) async fn bridge(
@@ -598,8 +611,13 @@ pub(super) async fn bridge(
     app: &App,
     extra_tx: Option<&Stream>,
     extra_rx: Option<&Stream>,
-    download_lanes: [Option<&AtomicUsize>; 2],
+    download: Download<'_>,
 ) -> Result<()> {
+    let Download {
+        lanes: download_lanes,
+        offer,
+        mut join,
+    } = download;
     let half = app.cfg.half;
     use tokio::io::AsyncWriteExt;
     let (r, mut writer) = endpoint.tcp.relay_halves();
@@ -617,6 +635,12 @@ pub(super) async fn bridge(
         }
     };
     let mut up = pin!(async {
+        let joined = std::sync::OnceLock::new();
+        let mut remaining = if join.is_some() {
+            stripe::SWITCH
+        } else {
+            usize::MAX
+        };
         let mut tx = stripe::Cursor::new(stream, extra_tx);
         // PROXY and coalesced user bytes after the target belong to the first run.
         tx.advance(endpoint.upload_prefix);
@@ -628,6 +652,11 @@ pub(super) async fn bridge(
             r.readable().await?;
             let mut b = app.grants.take(bulk);
             b.len = tx.cap(relay_limit(b.len, tx.current().frame_size()));
+            if remaining != 0 {
+                b.len = b.len.min(remaining);
+            } else {
+                b.len = b.len.min(stripe::Cursor::RUN);
+            }
             let n = match r.try_read(b.as_mut()) {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                 other => other?,
@@ -635,7 +664,9 @@ pub(super) async fn bridge(
             if n == 0 {
                 drop(b);
                 stream.close_write().await?;
-                if let Some(side) = extra_tx {
+                if let Some(side) =
+                    extra_tx.or_else(|| joined.get().map(|lane: &stripe::Lane| &lane.0))
+                {
                     side.close_write().await?;
                 }
                 if let Some(history) = &endpoint.upload_history {
@@ -646,6 +677,25 @@ pub(super) async fn bridge(
                     );
                 }
                 return Result::Ok(());
+            }
+            // Exactly one decision byte, only if the response exceeds SWITCH.
+            // A late or unavailable companion leaves the rest on lane zero.
+            if remaining == 0 {
+                let rx = join.take().ok_or("missing bulk receiver")?;
+                let lane = timeout(Duration::from_millis(900), rx)
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .filter(|lane| !lane.3.requested());
+                stream.write_relay(&[u8::from(lane.is_some())]).await?;
+                if let Some(lane) = lane {
+                    let side = joined.get_or_init(|| lane);
+                    tx = stripe::Cursor::new(stream, Some(&side.0));
+                }
+                remaining = usize::MAX;
+            }
+            if remaining != usize::MAX {
+                remaining -= n;
             }
             bulk = n >= relay_limit(NORMAL, app.cfg.frame);
             b.len = n;
@@ -663,13 +713,48 @@ pub(super) async fn bridge(
         let mut download_bytes = 0u64;
         let mut _bulk_guard = None;
         let mut first_byte = None;
+        let mut reserved = None;
+        let active = std::sync::OnceLock::new();
+        let mut _extra_guard = None;
+        let mut boundary = if offer.is_some() {
+            stripe::OFFER
+        } else {
+            usize::MAX
+        };
         let mut rx = stripe::Cursor::new(stream, extra_rx);
         loop {
+            if boundary == 0 {
+                if download_bytes == stripe::OFFER as u64 {
+                    if let Some(ref offer) = offer {
+                        reserved = offer.reserve().await;
+                    }
+                    boundary = stripe::SWITCH - stripe::OFFER;
+                } else {
+                    let mut marker = [0];
+                    if stream.read(&mut marker).await? != 0 {
+                        match marker[0] {
+                            0 => {
+                                reserved.take();
+                            }
+                            1 => {
+                                let accepted = reserved.take().ok_or("unexpected bulk switch")?;
+                                let lane = active.get_or_init(|| accepted);
+                                rx = stripe::Cursor::new(stream, Some(&lane.1));
+                                _extra_guard =
+                                    Some(BulkDownload::mark([Some(lane.downloads()), None]));
+                                app.metrics.striped.fetch_add(1, Relaxed);
+                            }
+                            _ => return Err("invalid bulk decision".into()),
+                        }
+                    }
+                    boundary = usize::MAX;
+                }
+            }
             let next = rx
                 .current()
                 .read_sized(|available| {
                     let mut b = app.grants.for_read(rx.cap(available));
-                    b.len = rx.cap(b.len);
+                    b.len = rx.cap(b.len).min(boundary);
                     b
                 })
                 .await?;
@@ -687,6 +772,9 @@ pub(super) async fn bridge(
                 }
                 return Result::Ok(());
             };
+            if boundary != usize::MAX {
+                boundary -= n;
+            }
             rx.advance(n);
             if download_lanes[0].is_some() || endpoint.history.is_some() {
                 const THRESHOLD: u64 = 256 * 1024;
