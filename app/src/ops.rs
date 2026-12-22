@@ -13,6 +13,7 @@ pub struct Attempts {
 }
 #[derive(Default)]
 pub struct Metrics {
+    pub saturated: tokio::sync::Notify,
     pub agreed: Mutex<Option<ws::Capacity>>,
     pub routes: Mutex<std::collections::BTreeMap<SocketAddr, Attempts>>,
     pub resumed: AtomicU64,
@@ -35,6 +36,7 @@ pub struct Metrics {
     pub half_open: AtomicUsize,
     pub half_expired: AtomicU64,
     buffered_peak: AtomicU64,
+    pub queue_abandoned: AtomicU64,
     pub queue_full: AtomicU64,
     reload_ok: AtomicU64,
     reload_rejected: AtomicU64,
@@ -94,6 +96,7 @@ impl Metrics {
         let allocations: Option<usize> = None;
         let mut buffered = 0u64;
         let mut streams = 0;
+        let mut current_streams = 0;
         let mut carriers = 0;
         let mut recovering = 0;
         let mut retiring = 0;
@@ -105,6 +108,9 @@ impl Metrics {
                 // A retained session still owns its streams and memory,
                 // but cannot carry traffic until offset exchange completes.
                 streams += status.active;
+                if generation.deadline.get().is_none() {
+                    current_streams += status.active;
+                }
                 buffered += u64::from(status.buffered);
                 if session.recovering() {
                     recovering += 1;
@@ -186,6 +192,16 @@ impl Metrics {
         });
         if let (Value::Object(snapshot), Value::Object(extra)) = (&mut status, resources) {
             snapshot.extend(extra);
+            snapshot.insert(
+                "queue_abandoned".into(),
+                self.queue_abandoned.load(Relaxed).into(),
+            );
+            snapshot.insert(
+                "drain_idle_seconds".into(),
+                app.cfg.drain_idle.as_secs().into(),
+            );
+            snapshot.insert("restart_id".into(), app.cfg.restart_id.clone().into());
+            snapshot.insert("current_streams".into(), current_streams.into());
             snapshot.insert("maintenance".into(), maintenance.into());
             snapshot.insert(
                 "maintenance_rejected".into(),
@@ -315,6 +331,23 @@ fn publish(app: &App, state: &str) -> Result<()> {
     }
     Ok(())
 }
+pub fn admitting(v: &Value, file: &settings::File) -> Result<()> {
+    if v["restart_id"] != file.restart_id()? || v["policy"] != json!(file.policy()?) {
+        return Err("configuration differs from running service".into());
+    }
+    let users = v["connections"].as_u64().ok_or("missing user count")?;
+    let limit = v["effective_limit"].as_u64().ok_or("missing user limit")?;
+    let agreed = v["agreed_limit"].as_u64().unwrap_or(limit);
+    let slots = v["assignment_limit"].as_u64().unwrap_or(agreed);
+    let streams = v["current_streams"]
+        .as_u64()
+        .ok_or("missing stream count")?;
+    if users >= limit.min(agreed) || streams >= slots {
+        return Err("admission capacity exhausted".into());
+    }
+    Ok(())
+}
+
 pub fn ready(v: &Value) -> Result<()> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -322,6 +355,7 @@ pub fn ready(v: &Value) -> Result<()> {
     let stamp = v["unix"].as_u64().ok_or("missing timestamp")?;
     if v["state"] != "running"
         || v["maintenance"] == true
+        || v["fd_paused"] == true
         || stamp > now
         || now - stamp > 5
         || v["peer"].is_null()
@@ -352,8 +386,14 @@ pub fn reload_service(cfg: &Config) -> Result<()> {
         }
         Ok(v)
     };
-    let path = cfg.status_file.as_deref();
-    let before = path.map(read).transpose()?;
+    let path = cfg
+        .status_file
+        .as_deref()
+        .ok_or("verified reload requires status_file")?;
+    let before = read(path)?;
+    if !before["reload_ok"].is_u64() || !before["reload_rejected"].is_u64() {
+        return Err("service cannot confirm reload".into());
+    }
     if !std::process::Command::new("/bin/kill")
         .arg("-HUP")
         .arg(pid.to_string())
@@ -362,10 +402,6 @@ pub fn reload_service(cfg: &Config) -> Result<()> {
     {
         return Err("cannot signal service".into());
     }
-    let (Some(path), Some(before)) = (path, before) else {
-        eprintln!("No status_file configured, check the reload event in the journal");
-        return Ok(());
-    };
     let expected = json!(*cfg.policy.borrow());
     let until = std::time::Instant::now() + Duration::from_secs(6);
     while std::time::Instant::now() < until {
@@ -459,7 +495,10 @@ pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<(
             if let Err(e) = result.unwrap_or_else(|e| Err(e.into())) {
                 eprintln!("{}", json!({"event":"status_error","error":e.to_string()}));
             }
-            sleep(Duration::from_secs(1)).await;
+            // Coalesce bursts at the admission boundary. Do not write a
+            // status file for every short-lived connection at capacity.
+            sleep(Duration::from_millis(100)).await;
+            let _ = timeout(Duration::from_millis(900), app.metrics.saturated.notified()).await;
         }
     };
     let mut service = pin!(run(app.clone()));
@@ -467,6 +506,14 @@ pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<(
         Side::First(r) => r,
         Side::Second(event) => {
             app.users.close();
+            let prior = pending.take();
+            let stopping = app.clone();
+            pending = Some(tokio::spawn(async move {
+                if let Some(job) = prior {
+                    let _ = job.await;
+                }
+                tokio::task::spawn_blocking(move || publish(&stopping, "stopping")).await?
+            }));
             let drain = async {
                 while app.users.available_permits() != app.budget.users {
                     sleep(Duration::from_millis(25)).await;
@@ -497,6 +544,19 @@ pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paused_admission_is_not_ready() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut v = json!({"pid":std::process::id(), "state":"running", "unix":now,
+                           "peer":"localhost", "current_carriers":1, "fd_paused":false});
+        assert!(ready(&v).is_ok());
+        v["fd_paused"] = true.into();
+        assert!(ready(&v).is_err());
+    }
+
     #[test]
     fn exclusive_snapshot_and_stale_temporary_file() -> Result<()> {
         let dir = std::env::temp_dir().join(format!(

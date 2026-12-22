@@ -144,12 +144,15 @@ impl Budget {
             // Reserve a listener and a socket awaiting admission per bind.
             // Pending includes established carriers, control and handshakes.
             let spare = free.saturating_sub(2 * listeners);
-            let extra = (spare / 4).clamp(4, 64).max(sessions.min(8) + 2);
+            let extra = (spare / 4).clamp(4, 64).max(overlap_slots(sessions) + 2);
             (spare.saturating_sub(extra), sessions + extra)
         } else {
             // One control connection, concurrent probes and two backend
             // sockets per user during IPv4/IPv6 racing.
-            (free.saturating_sub(1 + routes + sessions.min(8)) / 2, 0)
+            (
+                free.saturating_sub(1 + routes + overlap_slots(sessions)) / 2,
+                0,
+            )
         };
         if users == 0 {
             return Err(format!("NOFILE {limit} too low for tunnel and listener reserves").into());

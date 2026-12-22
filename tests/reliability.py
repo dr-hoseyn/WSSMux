@@ -86,7 +86,8 @@ async def relay_limits():
     client = subprocess.Popen([lab.BIN, "client", "--config", cfg])
     try:
         state = await snapshot("client", lambda s: s["pid"] == client.pid and s["carriers"])
-        assert state["receive_per_carrier"] == state["stream_window"] == 2097152
+        assert state["carrier_limit"] == 6
+        assert state["receive_per_carrier"] == state["stream_window"] == 8388608 // 6
         async with await a.start_server(stalled, lab.HOST, lab.TARGET):
             reader, writer = await a.open_connection(lab.HOST, lab.USER)
             try:

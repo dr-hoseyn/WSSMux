@@ -266,6 +266,7 @@ struct Hub {
     refusal: Option<u32>,
     budget: Bucket,
     payloads: usize,
+    progress: u64,
     output_bytes: usize,
     tx_completed: u64,
     rx_delivered: u64,
@@ -559,6 +560,7 @@ impl Session {
             refusal: None,
             budget: Bucket::new(cfg.receive).unwrap(),
             payloads: 0,
+            progress: 0,
             output_bytes: 0,
             tx_completed: 0,
             rx_delivered: 0,
@@ -651,6 +653,10 @@ impl Session {
     /// Recent delivered receive bytes per second. Zero includes unknown/idle.
     pub fn recent_receive_rate(&self) -> u32 {
         self.core.rates.load(Ordering::Relaxed) as u32
+    }
+    /// Payload consumed or submitted, excluding control frames.
+    pub fn progress(&self) -> u64 {
+        self.core.lock().progress
     }
     pub fn status(&self) -> Status {
         let h = self.core.lock();
@@ -876,6 +882,7 @@ impl Stream {
                     if let Some(u) = update {
                         st.update = Some(u)
                     }
+                    h.progress = h.progress.wrapping_add(n as u64);
                     if let Some(buf) = cache
                         && h.rx_pool.len() < 16
                     {
@@ -975,6 +982,7 @@ impl Stream {
                     }
                     h.payloads += 1;
                     if self.core.track_load {
+                        h.progress = h.progress.wrapping_add(n as u64);
                         h.output_bytes += encoded;
                         h.publish_backlog(&self.core);
                     }
@@ -1124,6 +1132,7 @@ mod tests {
             refusal: None,
             budget: Bucket::new(1 << 20).unwrap(),
             payloads: 0,
+            progress: 0,
             output_bytes: 0,
             tx_completed: 0,
             rx_delivered: 0,

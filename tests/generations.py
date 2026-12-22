@@ -19,8 +19,8 @@ async def settled(generation, users, old=0, groups=0, current=2):
         states = [status(role) for role in ("server", "client")]
         for s in states:
             if "carrier_limit" in s:
-                assert s["carrier_limit"] == 4
-                assert max(s["carriers"], s["carrier_slots_used"], s["carrier_slots_peak"]) <= 4
+                assert s["carrier_limit"] == 6
+                assert max(s["carriers"], s["carrier_slots_used"], s["carrier_slots_peak"]) <= 6
                 assert s["fd_accept_errors"] == s["fd_pauses"] == 0
         if (states[1]["reconnects"] == generation - 1
                 and all(s["carriers"] == current + old and s["connections"] == users
@@ -205,12 +205,23 @@ async def overlap():
             async with users(2) as second:
                 await settled(2, 4, 2, 1)
                 route.cut_control()
-                states = await settled(3, 3, 3, 2, current=1)
-                assert sum(s["pressure_retirements"] for s in states) == 1
-                assert await survivors(first, "oldest") == 1
+                states = await settled(3, 4, 4, 2)
+                assert all(s["pressure_retirements"] == 0 for s in states)
+                assert await survivors(first, "oldest") == 2
                 assert await survivors(second, "newer") == 2
                 await a.wait_for(lab.transfer(), 5)
-        await settled(3, 0)
+                async with users(2) as third:
+                    await settled(3, 6, 4, 2)
+                    route.cut_control()
+                    await settled(4, 6, 6, 3, current=0)
+                    assert await survivors(first + second + third, "at hard cap") == 6
+                    pending = a.create_task(lab.transfer(64))
+                    await a.sleep(.5)
+                    assert not pending.done()
+                await a.wait_for(pending, 8)
+                await settled(4, 4, 4, 2)
+                assert await survivors(first + second, "refilled") == 4
+        await settled(4, 0)
 
 
 def sample(states):

@@ -43,16 +43,22 @@ async def verify(primary, backup):
                 lab.BIN, name, "--config", cfg, env={**os.environ, "MAINPID": str(client.pid)},
                 stdout=a.subprocess.DEVNULL)
             assert (await a.wait_for(proc.wait(), 9) == 0) == success
-        await command("ready", True)
+        await command("ready", False)
         await command("systemd-reload", True)
+        await command("ready", True)
         await lab.wait_for(lambda: lab.status()["policy"]["interval"] == 1)
         await a.sleep(2.2)
         refreshed = not lab.status()["health"][1]["sample"]["reachable"]
         saved = cfg.read_text()
+        cfg.write_text("".join(line for line in saved.splitlines(True)
+                               if not line.startswith("status_file")))
+        await command("systemd-reload", False)
         cfg.write_text(saved + "\ncontrol_silence = 9\n")
         await command("systemd-reload", False)
         assert lab.status()["reload_rejected"] == 1
+        await command("ready", False)
         cfg.write_text(saved)
+        await command("ready", True)
         primary.cut()
         await lab.wait_for(lambda: lab.status()["peer"] is None)
         cleared = lab.status()["health"] is None

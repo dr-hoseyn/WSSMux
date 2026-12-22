@@ -1,7 +1,7 @@
 use super::*;
 use std::fs;
 
-#[derive(Clone, Copy, PartialEq, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, serde::Deserialize, serde::Serialize)]
 pub enum Setting {
     #[serde(rename = "auto")]
     Auto,

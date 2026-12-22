@@ -572,14 +572,10 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp) -> Result<()> {
                 let _ = pending.admit(false, &mut ctx).await;
                 return Err("capacity".into());
             };
-            // A replacement may race the FIN of a carrier already displaced
-            // by the client. Allow that slot to return before selecting a
-            // second victim. Waiters are bounded by epoch and hub permits.
+            // Allow a closing carrier to return its slot. Never evict a live
+            // carrier to refill the new generation.
             let slot = timeout(SLOT_GRACE, app.carriers.acquire());
             let Ok(acquired) = epoch.generation.end.token().until(slot).await? else {
-                if pool.owns(&epoch) {
-                    app.make_room();
-                }
                 let _ = pending.admit(false, &mut ctx).await;
                 return Err("carrier overlap limit".into());
             };
@@ -667,7 +663,32 @@ async fn forward(
             local,
             app.cfg.queue_per_map,
         );
-        let assignment = match tokio::time::timeout_at(deadline, acquire).await {
+        // Keep the original waiter and its queue position. SO_ERROR detects
+        // a reset without consuming early data or mistaking a FIN for cancellation.
+        let abandoned = async {
+            loop {
+                sleep(Duration::from_millis(200)).await;
+                let (reader, _) = endpoint.tcp.relay_halves();
+                let socket = reader.as_ref();
+                // Winsock may surface a reset only on a receive operation.
+                #[cfg(windows)]
+                if let Ok(Err(e)) = timeout(Duration::from_millis(5), socket.peek(&mut [0])).await {
+                    return e;
+                }
+                match socket.take_error() {
+                    Ok(None) => continue,
+                    Ok(Some(e)) | Err(e) => return e,
+                }
+            }
+        };
+        let result = match either(tokio::time::timeout_at(deadline, acquire), abandoned).await {
+            Side::First(r) => r,
+            Side::Second(_) => {
+                app.metrics.queue_abandoned.fetch_add(1, Relaxed);
+                return Ok(());
+            }
+        };
+        let assignment = match result {
             Ok(Ok(a)) => a,
             Ok(Err(Refusal::Capacity)) => {
                 app.metrics.rejected_users.fetch_add(1, Relaxed);
@@ -885,6 +906,9 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
             }
             continue;
         };
+        if target.is_some() && app.users.available_permits() == 0 {
+            app.metrics.saturated.notify_one();
+        }
         // Check after reserving so a drain cannot miss an accepted user.
         if target.is_some() && app.in_maintenance() {
             app.metrics.maintenance_rejected.fetch_add(1, Relaxed);

@@ -6,7 +6,7 @@ use rustls::{
 use std::{fs, net::SocketAddr};
 use wssmux_transport::tls::{Client, Server, Versions};
 
-#[derive(serde::Deserialize, Clone, PartialEq)]
+#[derive(serde::Deserialize, serde::Serialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct File {
     pub role: String,
@@ -48,15 +48,20 @@ pub struct File {
     stream: Option<u32>,
     dial: Option<u64>,
     drain_seconds: Option<u64>,
+    drain_idle_seconds: Option<u64>,
     queue_limit: Option<usize>,
     queue_per_map: Option<usize>,
     route_timeout: Option<u64>,
     half: Option<u64>,
     proxy: Option<bool>,
     health: Option<bool>,
+    #[serde(skip_serializing)]
     interval: Option<u64>,
+    #[serde(skip_serializing)]
     probe_timeout: Option<u64>,
+    #[serde(skip_serializing)]
     improvement: Option<u32>,
+    #[serde(skip_serializing)]
     streak: Option<usize>,
     pub status_file: Option<String>,
     log: Option<bool>,
@@ -70,6 +75,14 @@ pub struct Policy {
     pub streak: usize,
 }
 impl File {
+    // Policy is compared independently because it can change without a restart.
+    // Hash parsed settings, never secret file contents or the original TOML.
+    pub fn restart_id(&self) -> Result<String> {
+        use ring::digest::{SHA256, digest};
+        let sum = digest(&SHA256, &serde_json::to_vec(self)?);
+        Ok(sum.as_ref().iter().map(|v| format!("{v:02x}")).collect())
+    }
+
     // A coordinated opt-in. Honor explicit resource caps and policy overrides.
     fn apply_wan(&mut self) -> Result<()> {
         if self.lossy_wan != Some(true) {
@@ -187,6 +200,7 @@ pub enum Security {
     Dial(Client),
 }
 pub struct Config {
+    pub restart_id: String,
     pub hub: SocketAddr,
     pub role: String,
     pub health: bool,
@@ -218,6 +232,7 @@ pub struct Config {
     pub per: usize,
     pub floor: usize,
     pub drain: Duration,
+    pub drain_idle: Duration,
     pub queue_limit: usize,
     pub queue_per_map: usize,
     pub route_timeout: Duration,
@@ -229,6 +244,7 @@ pub struct Config {
 }
 impl Config {
     pub fn parse(mut f: File) -> Result<Self> {
+        let restart_id = f.restart_id()?;
         f.apply_wan()?;
         let policy = tokio::sync::watch::Sender::new(f.policy()?);
         let role = f.role;
@@ -413,6 +429,10 @@ impl Config {
             allow_raw: false,
             ..Default::default()
         };
+        let drain_idle = f.drain_idle_seconds.unwrap_or(300);
+        if drain_idle > 86400 {
+            return Err("drain_idle_seconds must be 0..86400".into());
+        }
         let drain = f.drain_seconds.unwrap_or(60);
         if drain > 86400 {
             return Err("drain_seconds must be 0..86400".into());
@@ -440,6 +460,7 @@ impl Config {
             ops::check_status_path(path, &role)?;
         }
         Ok(Self {
+            restart_id,
             role,
             hub,
             name,
@@ -471,6 +492,7 @@ impl Config {
             per,
             floor,
             drain: Duration::from_secs(drain),
+            drain_idle: Duration::from_secs(drain_idle),
             queue_limit,
             queue_per_map,
             route_timeout: Duration::from_secs(route_timeout),

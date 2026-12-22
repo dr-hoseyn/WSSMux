@@ -5,6 +5,13 @@ import lab
 from generations import echo, status
 
 
+async def admission_ready(role, expected):
+    proc = await a.create_subprocess_exec(
+        lab.BIN, "ready", "--config", lab.ROOT / (role + ".toml"),
+        stdout=a.subprocess.DEVNULL)
+    assert (await a.wait_for(proc.wait(), 6) == 0) == expected
+
+
 async def run():
     route = lab.Route()
     async with await a.start_server(route.accept, lab.HOST, lab.V4), \
@@ -21,6 +28,8 @@ async def run():
                         pairs.append(pair)
                         assert await echo(pair, b"before")
                     await lab.wait_for(lambda: status("client")["connections"] == 2)
+                    await lab.wait_for(lambda: status("server")["connections"] == 2)
+                    await admission_ready("client", False)
                     links = tuple(route.links)
                     assert len(links) == 2
 
@@ -54,6 +63,10 @@ async def run():
                     for _, writer in pairs:
                         writer.close()
                 await lab.ready("slots released")
+                await lab.wait_for(lambda: all(status(role)["connections"] == 0
+                                               for role in ("server", "client")))
+                await admission_ready("client", True)
+                await admission_ready("server", True)
                 assert tuple(route.links) == links
             finally:
                 await lab.stop(client)
