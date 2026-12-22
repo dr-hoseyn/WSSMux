@@ -100,7 +100,9 @@ estimates, not measurements of TCP congestion windows or socket RTT.
 
 A carrier moving at least 512 KiB in either direction within a heartbeat
 interval also receives a two-assignment penalty for that interval and the
-next. This counts aggregate bytes, including concurrent small streams.
+next while assigned or delayed. Idle, fully drained carriers with recent bulk
+activity and a measured rate of at least 512 KiB/s win otherwise equal ties.
+This counts aggregate bytes, including concurrent small streams.
 The penalty can overlap the active download penalty. Neither consumes slots.
 
 Each direction ignores queues below 16 KiB, then divides the queued bytes by

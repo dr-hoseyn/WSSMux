@@ -140,15 +140,25 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
         let assigned = link.assigned.load(Relaxed);
         (Arc::ptr_eq(&link.epoch, epoch) && assigned < per && !link.session.recovering()).then(
             || {
+                let delay = link.session.queue_delay_band();
+                let recent = link.session.recent_bulk();
+                // Do not discard a fast, fully drained TCP connection just
+                // because it recently completed a large transfer.
+                let busy = assigned > 0 || delay > 0;
+                let rate = link
+                    .session
+                    .recent_receive_rate()
+                    .max(link.session.recent_send_rate());
                 (
                     link.session.deprioritized(),
-                    link.session.queue_delay_band(),
+                    delay,
                     // Prefer a quiet connection even when its assignment count
                     // is slightly higher. Cap the penalty for long-lived streams.
                     assigned
                         + 4 * link.downloads.load(Relaxed).min(1)
-                        + 2 * usize::from(link.session.recent_bulk()),
+                        + 2 * usize::from(recent && busy),
                     link.session.backlog_band(),
+                    usize::from(!recent || busy || rate < 512 << 10),
                 )
             },
         )
@@ -160,7 +170,7 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
         let n = entries.len();
         let a = turn % n;
         let b = (a + 1 + (n / 2 + turn / n) % (n - 1)) % n;
-        if let Some(((false, 0, _, 0), i)) = [a, b]
+        if let Some(((false, 0, _, 0, _), i)) = [a, b]
             .into_iter()
             .filter_map(|i| rank(i).map(|key| (key, i)))
             .min()
@@ -177,7 +187,7 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
             if best.is_none_or(|(old, _)| key < old) {
                 best = Some((key, i));
             }
-            if key == (false, 0, 0, 0) {
+            if key == (false, 0, 0, 0, 0) {
                 break;
             }
         }
