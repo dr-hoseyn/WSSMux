@@ -253,7 +253,10 @@ impl Metrics {
             snapshot.insert("spread_routes".into(), app.cfg.spread_routes.into());
             snapshot.insert("control_silence".into(), app.cfg.control_silence.into());
             snapshot.insert("tcp_samples".into(), self.tcp_samples.load(Relaxed).into());
-            snapshot.insert("tcp_penalized".into(), self.tcp_penalized.load(Relaxed).into());
+            snapshot.insert(
+                "tcp_penalized".into(),
+                self.tcp_penalized.load(Relaxed).into(),
+            );
             snapshot.insert("load_aware".into(), app.cfg.load_aware.into());
             snapshot.insert("stripe_adaptive".into(), app.cfg.stripe_adaptive.into());
             #[cfg(feature = "scheduler-profile")]
