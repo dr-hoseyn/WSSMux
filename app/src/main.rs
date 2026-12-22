@@ -373,7 +373,7 @@ fn main() -> Result<()> {
             println!("verified {}", app.cfg.hubs[index]);
             return Ok(());
         }
-        app.pool.start();
+        app.pool.start(Arc::downgrade(&app));
         ops::serve(app, path, &f).await
     })
 }

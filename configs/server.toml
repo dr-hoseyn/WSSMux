@@ -1,4 +1,7 @@
 role = "server"
+# Live relay scaling. Set max_workers equal to workers for a fixed pool.
+workers = 4
+max_workers = 6
 hub = "0.0.0.0:8443"
 token_file = "/etc/wssmux/token"
 cert = "/etc/wssmux/fullchain.pem"

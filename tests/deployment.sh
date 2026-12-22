@@ -15,6 +15,13 @@ cp fixtures/pki/root.der "$tmp/ca.pem"
 for role in client server; do
   sed "s|/etc/wssmux|$tmp|g" "configs/$role.toml" > "$tmp/$role.toml"
   target/debug/wssmux check --config "$tmp/$role.toml"
+  if [ "$role" = server ]; then base=4; else base=6; fi
+  grep -qx "workers = $base" "$tmp/$role.toml"
+  grep -qx "max_workers = $((base + 2))" "$tmp/$role.toml"
+  for invalid in "$((base - 1))" 129; do
+    sed "s/^max_workers = .*/max_workers = $invalid/" "$tmp/$role.toml" > "$tmp/bad.toml"
+    if target/debug/wssmux check --config "$tmp/bad.toml"; then exit 1; fi
+  done
   echo 'lossy_wan = true' >> "$tmp/$role.toml"
   echo 'drain_seconds = 180' >> "$tmp/$role.toml"
   target/debug/wssmux check --config "$tmp/$role.toml"

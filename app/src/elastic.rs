@@ -1,6 +1,7 @@
 //! Keep listeners and carriers on the original runtime. Only new user
 //! relays can move to an extra single-thread runtime.
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use tokio::{
     runtime::{Builder, Handle},
     sync::oneshot,
@@ -59,6 +60,7 @@ impl State {
 pub(super) struct Pool {
     base: usize,
     max: usize,
+    enabled: Arc<AtomicBool>,
     state: Arc<Mutex<State>>,
 }
 
@@ -69,8 +71,12 @@ struct Policy {
 }
 
 impl Policy {
-    fn step(&mut self, load: f64) -> i8 {
-        self.hot = if load >= 0.85 { self.hot + 1 } else { 0 };
+    fn step(&mut self, load: f64, can_grow: bool) -> i8 {
+        self.hot = if can_grow && load >= 0.85 {
+            self.hot + 1
+        } else {
+            0
+        };
         self.cold = if load <= 0.35 { self.cold + 1 } else { 0 };
         if self.hot == 6 {
             self.hot = 0;
@@ -96,6 +102,7 @@ impl Pool {
         Self {
             base,
             max,
+            enabled: Default::default(),
             state: Default::default(),
         }
     }
@@ -105,13 +112,24 @@ impl Pool {
         (self.base + s.active, s.extra.len() - s.active)
     }
 
+    pub fn extra_tasks(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .extra
+            .iter()
+            .map(|w| w.handle.metrics().num_alive_tasks())
+            .sum()
+    }
+
     pub fn spawn(
         &self,
         tasks: &mut JoinSet<()>,
         relay: bool,
         task: impl Future<Output = ()> + Send + 'static,
     ) {
-        if relay && self.max > self.base {
+        // This flag is a hint only. The lock protects the actual membership.
+        if relay && self.enabled.load(Relaxed) {
             let mut s = self.state.lock().unwrap();
             let slot = s.next % (self.base + s.active);
             s.next = s.next.wrapping_add(1);
@@ -130,7 +148,15 @@ impl Pool {
         {
             let mut s = self.state.lock().unwrap();
             if direction < 0 {
-                s.active = s.active.saturating_sub(1);
+                let Some(index) =
+                    (0..s.active).min_by_key(|&i| s.extra[i].handle.metrics().num_alive_tasks())
+                else {
+                    return;
+                };
+                s.active -= 1;
+                let last = s.active;
+                s.extra.swap(index, last);
+                self.enabled.store(last > 0, Relaxed);
                 s.reap();
                 return;
             }
@@ -139,6 +165,7 @@ impl Pool {
             }
             if s.active < s.extra.len() {
                 s.active += 1;
+                self.enabled.store(true, Relaxed);
                 return;
             }
         }
@@ -146,6 +173,7 @@ impl Pool {
             let mut s = self.state.lock().unwrap();
             s.extra.push(worker);
             s.active += 1;
+            self.enabled.store(true, Relaxed);
         } else {
             eprintln!(r#"{{"event":"relay_worker_unavailable"}}"#);
         }
@@ -161,7 +189,7 @@ impl Pool {
         (total, self.base + s.active)
     }
 
-    pub fn start(&self) {
+    pub fn start(&self, app: Weak<App>) {
         if self.base >= self.max {
             return;
         }
@@ -178,9 +206,25 @@ impl Pool {
                 let load = after.saturating_sub(before).as_secs_f64()
                     / start.elapsed().as_secs_f64()
                     / n as f64;
-                let direction = policy.step(load);
+                let Some(app) = app.upgrade() else { return };
+                if app.halt.token().requested() {
+                    return;
+                }
+                let can_grow = !app.in_maintenance()
+                    && !*app.pressure.borrow()
+                    && app.resources.has_capacity()
+                    && app.users.available_permits() > 0;
+                let direction = policy.step(load, can_grow);
                 if direction != 0 {
                     pool.resize(direction).await;
+                    let (workers, draining) = pool.counts();
+                    if n != workers && app.cfg.log {
+                        eprintln!(
+                            "{}",
+                            serde_json::json!({"event":"relay_workers_changed",
+                            "previous":n,"workers":workers,"draining_workers":draining,"busy_percent":(100.0*load).round()})
+                        );
+                    }
                 }
             }
         });
@@ -199,18 +243,50 @@ mod tests {
     fn sustained_load_only() {
         let mut policy = Policy::default();
         for _ in 0..5 {
-            assert_eq!(policy.step(0.9), 0);
+            assert_eq!(policy.step(0.9, true), 0);
         }
-        assert_eq!(policy.step(0.5), 0);
+        assert_eq!(policy.step(0.99, false), 0);
         for _ in 0..5 {
-            assert_eq!(policy.step(0.85), 0);
+            assert_eq!(policy.step(0.85, true), 0);
         }
-        assert_eq!(policy.step(0.85), 1);
+        assert_eq!(policy.step(0.85, true), 1);
         for _ in 0..29 {
-            assert_eq!(policy.step(0.3), 0);
+            assert_eq!(policy.step(0.3, true), 0);
         }
-        assert_eq!(policy.step(0.35), -1);
-        assert_eq!(policy.step(0.35), 0);
+        assert_eq!(policy.step(0.35, true), -1);
+        assert_eq!(policy.step(0.35, true), 0);
+    }
+
+    #[test]
+    fn retire_idle_before_busy_and_release_cancelled_tasks() {
+        Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let pool = Pool::new(1, 3);
+                pool.resize(1).await;
+                pool.resize(1).await;
+                let mut jobs = JoinSet::new();
+                // The first extra is idle, the last has a live relay.
+                pool.state.lock().unwrap().next = 2;
+                pool.spawn(&mut jobs, true, std::future::pending());
+                pool.resize(-1).await;
+                assert_eq!(pool.counts(), (2, 0));
+                assert_eq!(pool.extra_tasks(), 1);
+                pool.resize(-1).await;
+                assert_eq!(pool.counts(), (1, 1));
+                timeout(Duration::from_secs(5), async {
+                    jobs.shutdown().await;
+                    while pool.counts() != (1, 0) {
+                        pool.sample(&Handle::current());
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(pool.extra_tasks(), 0);
+            });
     }
 
     #[test]
@@ -246,6 +322,7 @@ mod tests {
             });
             sockets.push(client);
         }
+        assert_eq!(pool.extra_tasks(), 1);
         for (i, direction) in [-1, 1, -1].into_iter().enumerate() {
             pool.resize(direction).await;
             assert_eq!(pool.counts(), if direction < 0 { (1, 1) } else { (2, 0) });

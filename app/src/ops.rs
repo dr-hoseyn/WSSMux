@@ -168,6 +168,7 @@ impl Metrics {
           "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),
           "switches":self.switches.load(Relaxed),"health":*self.health.lock().unwrap()});
         status["draining_workers"] = json!(draining);
+        status["base_workers"] = json!(app.cfg.workers);
         status["max_workers"] = json!(app.cfg.max_workers);
         let resources = json!({
           "recovering_carriers":recovering,
@@ -177,7 +178,7 @@ impl Metrics {
           "carrier_slots_used":carrier_limit(app.cfg.sessions)-app.carriers.available_permits(),
           "carrier_slots_peak":self.carrier_slots_peak.load(Relaxed),
           "pressure_retirements":self.pressure_retirements.load(Relaxed),
-          "runtime_tasks":tokio::runtime::Handle::current().metrics().num_alive_tasks(),
+          "runtime_tasks":tokio::runtime::Handle::current().metrics().num_alive_tasks()+app.pool.extra_tasks(),
           "fd_paused":*app.pressure.borrow(),"fd_pauses":self.fd_pauses.load(Relaxed),
           "buffered_bytes":buffered,"sampled_peak_bytes":self.buffered_peak.load(Relaxed),
           "receive_per_carrier":app.cfg.receive,"stream_window":app.cfg.stream,
