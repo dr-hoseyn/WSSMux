@@ -395,9 +395,9 @@ impl Pool {
                         })
                     } else {
                         // No later entry can beat a healthy, idle carrier.
-                        // Keep the first minimum, including ties on busy pools.
+                        // Use bulk counts only to break ties on occupied carriers.
                         let mut best = None;
-                        let mut rank = (true, usize::MAX);
+                        let mut rank = (true, usize::MAX, usize::MAX);
                         for e in entries.iter_mut() {
                             if !Arc::ptr_eq(&e.link.epoch, epoch) {
                                 continue;
@@ -406,11 +406,15 @@ impl Pool {
                             if load >= per || e.link.session.recovering() {
                                 continue;
                             }
-                            let key = (e.link.session.deprioritized(), load);
+                            let key = (
+                                e.link.session.deprioritized(),
+                                load,
+                                e.link.downloads.load(Relaxed),
+                            );
                             if key < rank {
                                 rank = key;
                                 best = Some((load, e));
-                                if key == (false, 0) {
+                                if key == (false, 0, 0) {
                                     break;
                                 }
                             }
@@ -791,7 +795,7 @@ async fn forward(
     let mut stop = app.halt.token();
     let extra = side.as_ref().map(|(_, lane)| lane);
     let lanes = [
-        pool.load_aware.then_some(&assignment.link.downloads),
+        Some(&assignment.link.downloads),
         side.as_ref().map(|(other, _)| &other.link.downloads),
     ];
     let work = relay::bridge(
@@ -1089,6 +1093,55 @@ mod tests {
             },
             peer.await.unwrap(),
         )
+    }
+
+    #[test]
+    fn default_placement_breaks_assignment_ties_by_bulk_downloads() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let epoch = Arc::new(Epoch {
+                    agreed: None,
+                    growth_target: None,
+                    assigned: AtomicUsize::new(0),
+                    ask: mpsc::channel(1).0,
+                    generation: Generation::new(),
+                    capacity: Arc::new(Semaphore::new(2)),
+                });
+                let (busy, _peer_a) = quiet_link(&epoch, false).await;
+                let (quiet, _peer_b) = quiet_link(&epoch, false).await;
+                let busy_link = busy.link.clone();
+                let quiet_link = quiet.link.clone();
+                let pool = Pool::default();
+                {
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(epoch);
+                    state.entries.extend([busy, quiet]);
+                }
+                let mut users = Vec::new();
+                for _ in 0..800 {
+                    users.push(pool.acquire(512, 8).await.unwrap());
+                }
+                assert_eq!(busy_link.assigned.load(Relaxed), 400);
+                assert_eq!(quiet_link.assigned.load(Relaxed), 400);
+                let first = relay::BulkDownload::mark([Some(&busy_link.downloads), None]);
+                let second = relay::BulkDownload::mark([Some(&busy_link.downloads), None]);
+                let third = relay::BulkDownload::mark([Some(&quiet_link.downloads), None]);
+                let next = pool.acquire(512, 8).await.unwrap();
+                assert!(Arc::ptr_eq(&next.link, &quiet_link));
+                // Assignment count still takes priority over bulk activity.
+                let balanced = pool.acquire(512, 8).await.unwrap();
+                assert!(Arc::ptr_eq(&balanced.link, &busy_link));
+                drop(second);
+                // Equal bulk counts preserve stable ordering.
+                assert!(Arc::ptr_eq(
+                    &pool.acquire(512, 8).await.unwrap().link,
+                    &busy_link
+                ));
+                drop((first, third, next, balanced, users));
+                busy_link.session.shutdown().await.unwrap();
+                quiet_link.session.shutdown().await.unwrap();
+            })
     }
 
     #[test]

@@ -76,7 +76,11 @@ not per-data-socket RTT. No new RTT probe is sent.
 
 ### Scheduling and ordering
 
-By default admission uses the established health and least-assigned policy.
+By default admission prefers healthy carriers, then the fewest assignments.
+For equal counts it prefers the carrier with fewer open downloads that have
+crossed 256 KiB. Each lane counts until download EOF or cancellation, even
+during idle gaps. Remaining ties keep pool order. This hint affects new
+assignments only. It cannot move or accelerate an existing stream.
 Set `load_aware = true` on the server to opt into the alternative ranking.
 This works independently of `stripe` and `stripe_adaptive`. Only servers
 using load-aware placement or adaptive pairing collect load snapshots.
