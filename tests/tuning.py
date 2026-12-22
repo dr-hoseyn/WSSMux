@@ -1,6 +1,7 @@
 """Run after fixtures/generate.sh with WSSMUX_BIN set to the candidate."""
 import asyncio
 import json
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -14,7 +15,7 @@ async def exercise():
         processes = []
         held = []
 
-        def start(role, **extra):
+        def start(role, single_cpu=False, **extra):
             cfg = dict(role=role, hub=f"{lab.HOST}:{lab.HUB}", token_file=str(lab.KEY),
                        status_file=str(root / f"{role}.json"), **extra)
             if role == "server":
@@ -24,7 +25,10 @@ async def exercise():
                 cfg.update(ca=str(lab.ROOT / "root.der"), name="test.local", allow=[lab.TARGET_ADDR])
             path = root / f"{role}.toml"
             path.write_text("\n".join(f"{key} = {json.dumps(value)}" for key, value in cfg.items()))
-            process = subprocess.Popen([lab.BIN, role, "--config", path])
+            cmd = [lab.BIN, role, "--config", path]
+            if single_cpu:
+                cmd = ["taskset", "-c", str(min(os.sched_getaffinity(0))), *cmd]
+            process = subprocess.Popen(cmd)
             processes.append(process)
             return process
 
@@ -52,8 +56,9 @@ async def exercise():
                 live = await snapshot("client", lambda s: s["carriers"] == 1)
                 assert (live["workers"], live["max_workers"], live["draining_workers"]) == (1, 2, 0)
                 server = await snapshot("server", lambda s: s["carriers"] == 1)
-                assert server["workers"] in (1, 2, 3, 4, 8)
-                assert server["workers"] == server["max_workers"] and not server["draining_workers"]
+                assert 1 <= server["base_workers"] <= 4
+                assert server["base_workers"] == server["workers"] <= server["max_workers"] <= 6
+                assert not server["draining_workers"]
                 assert server["assignment_limit"] == 8
                 assert server["queue_limit"] == min(512, server["effective_limit"])
                 assert server["agreed_sessions"] == 1 and server["agreed_limit"] == 8
@@ -72,8 +77,12 @@ async def exercise():
                 client.kill()
                 client.wait(5)
                 await snapshot("server", lambda s: s["agreed_limit"] is None)
-                start("client")
+                pinned = hasattr(os, "sched_getaffinity")
+                client = start("client", single_cpu=pinned, workers="auto")
                 await snapshot("server", lambda s: (s["agreed_limit"] or 0) > 8 and s["carriers"])
+                auto = await snapshot("client", lambda s: s["pid"] == client.pid and s["carriers"] > 0)
+                if pinned:
+                    assert (auto["base_workers"], auto["max_workers"]) == (1, 1)
                 await lab.transfer()
             finally:
                 for writer in held:
