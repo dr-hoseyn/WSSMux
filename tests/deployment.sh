@@ -18,7 +18,9 @@ for role in client server; do
   echo 'lossy_wan = true' >> "$tmp/$role.toml"
   echo 'drain_seconds = 180' >> "$tmp/$role.toml"
   target/debug/wssmux check --config "$tmp/$role.toml"
-  for invalid in 0 86401; do
+  sed "s/drain_seconds = 180/drain_seconds = 0/" "$tmp/$role.toml" > "$tmp/open.toml"
+  target/debug/wssmux check --config "$tmp/open.toml"
+  for invalid in -1 86401; do
     sed "s/drain_seconds = 180/drain_seconds = $invalid/" "$tmp/$role.toml" > "$tmp/bad.toml"
     if target/debug/wssmux check --config "$tmp/bad.toml"; then exit 1; fi
   done

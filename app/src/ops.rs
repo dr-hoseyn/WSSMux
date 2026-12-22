@@ -36,9 +36,12 @@ pub struct Metrics {
     pub half_expired: AtomicU64,
     buffered_peak: AtomicU64,
     pub queue_full: AtomicU64,
+    reload_ok: AtomicU64,
+    reload_rejected: AtomicU64,
     pub control_timeout: AtomicU64,
     pub data_timeout: AtomicU64,
     pub rejected_users: AtomicU64,
+    pub maintenance_rejected: AtomicU64,
     pub striped: AtomicU64,
     pub duplex: AtomicU64,
     pub sent: AtomicU64,
@@ -75,7 +78,13 @@ impl Metrics {
             .lock()
             .unwrap()
             .iter()
-            .filter_map(|v| Some((v.session.upgrade()?, v.generation.upgrade()?)))
+            .filter_map(|v| {
+                Some((
+                    v.session.upgrade()?,
+                    v.generation.upgrade()?,
+                    v.route.as_ref().map(|r| r.load(Relaxed)),
+                ))
+            })
             .collect();
         #[cfg(all(feature = "profile-alloc", not(target_env = "musl")))]
         let stats = COUNTS.stats();
@@ -89,7 +98,8 @@ impl Metrics {
         let mut recovering = 0;
         let mut retiring = 0;
         let mut generations = std::collections::HashSet::new();
-        for (session, generation) in sessions {
+        let mut routes = std::collections::BTreeMap::<SocketAddr, (usize, usize)>::new();
+        for (session, generation, route) in sessions {
             let status = session.status();
             if status.error.is_none() {
                 // A retained session still owns its streams and memory,
@@ -101,6 +111,11 @@ impl Metrics {
                     continue;
                 }
                 carriers += 1;
+                if let Some(i) = route {
+                    let counts = routes.entry(app.cfg.hubs[i]).or_default();
+                    counts.0 += 1;
+                    counts.1 += status.active;
+                }
                 if generation.deadline.get().is_some() {
                     retiring += 1;
                     generations.insert(Arc::as_ptr(&generation));
@@ -127,6 +142,8 @@ impl Metrics {
                     .ok()
             });
         let agreed = *self.agreed.lock().unwrap();
+        let maintenance = app.in_maintenance();
+        let connections = app.budget.users - app.users.available_permits();
         let mut status = json!({"wssmux":true,"state":state,"pid":std::process::id(),"role":app.cfg.role,
           "unix":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
           "peer":*self.peer.lock().unwrap(),"preferred":app.cfg.hubs[self.preferred.load(Relaxed)],
@@ -139,7 +156,7 @@ impl Metrics {
           "agreed_sessions":agreed.map(|c| c.sessions),"agreed_limit":agreed.map(|c| c.users),
           "workers":app.cfg.workers,"configured_limit":app.cfg.max,"effective_limit":app.budget.users,
           "fd_accept_errors":self.fd_errors.load(Relaxed),"rejected_users":self.rejected_users.load(Relaxed),
-          "connections":app.budget.users-app.users.available_permits(),"sent":self.sent.load(Relaxed),
+          "connections":connections,"sent":self.sent.load(Relaxed),
           "received":self.received.load(Relaxed),"reconnects":self.established.load(Relaxed).saturating_sub(1),
           "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),
           "switches":self.switches.load(Relaxed),"health":*self.health.lock().unwrap()});
@@ -169,6 +186,43 @@ impl Metrics {
         });
         if let (Value::Object(snapshot), Value::Object(extra)) = (&mut status, resources) {
             snapshot.extend(extra);
+            snapshot.insert("maintenance".into(), maintenance.into());
+            snapshot.insert(
+                "maintenance_rejected".into(),
+                self.maintenance_rejected.load(Relaxed).into(),
+            );
+            snapshot.insert("drained".into(), (maintenance && connections == 0).into());
+            snapshot.insert("reload_ok".into(), self.reload_ok.load(Relaxed).into());
+            snapshot.insert(
+                "reload_rejected".into(),
+                self.reload_rejected.load(Relaxed).into(),
+            );
+            snapshot.insert("drain_seconds".into(), app.cfg.drain.as_secs().into());
+            if app.cfg.role == "server" {
+                snapshot.insert(
+                    "queue_per_map".into(),
+                    app.cfg.queue_per_map.min(app.budget.users).into(),
+                );
+                let slots = agreed.map_or(app.cfg.sessions, |a| a.sessions);
+                let users = agreed.map_or(app.budget.users, |a| a.users);
+                snapshot.insert(
+                    "assignment_limit".into(),
+                    users.min(slots * app.cfg.per).into(),
+                );
+                snapshot.insert(
+                    "queue_limit".into(),
+                    app.cfg.queue_limit.min(app.budget.users).into(),
+                );
+                snapshot.insert(
+                    "route_timeout".into(),
+                    app.cfg.route_timeout.as_secs().into(),
+                );
+            } else {
+                let load = routes.into_iter().map(|(addr, (carriers, streams))| {
+                    json!({"addr": addr, "carriers": carriers, "streams": streams})
+                }).collect();
+                snapshot.insert("route_load".into(), Value::Array(load));
+            }
             snapshot.insert("spread_routes".into(), app.cfg.spread_routes.into());
             snapshot.insert("control_silence".into(), app.cfg.control_silence.into());
             snapshot.insert("load_aware".into(), app.cfg.load_aware.into());
@@ -261,14 +315,94 @@ fn publish(app: &App, state: &str) -> Result<()> {
     }
     Ok(())
 }
+pub fn ready(v: &Value) -> Result<()> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let stamp = v["unix"].as_u64().ok_or("missing timestamp")?;
+    if v["state"] != "running"
+        || v["maintenance"] == true
+        || stamp > now
+        || now - stamp > 5
+        || v["peer"].is_null()
+        || v["current_carriers"].as_u64().unwrap_or_default() == 0
+    {
+        return Err("no fresh connected tunnel".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let pid = v["pid"].as_u64().ok_or("missing pid")?;
+        if !std::path::Path::new(&format!("/proc/{pid}")).is_dir() {
+            return Err("tunnel process no longer present".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn reload_service(cfg: &Config) -> Result<()> {
+    let pid = std::env::var("MAINPID")?.parse::<u32>()?;
+    if pid <= 1 {
+        return Err("invalid service pid".into());
+    }
+    let read = |path: &str| -> Result<Value> {
+        let v: Value = serde_json::from_slice(&fs::read(path)?)?;
+        if v["pid"] != pid || v["role"] != cfg.role || v["state"] != "running" {
+            return Err("wrong service snapshot".into());
+        }
+        Ok(v)
+    };
+    let path = cfg.status_file.as_deref();
+    let before = path.map(read).transpose()?;
+    if !std::process::Command::new("/bin/kill")
+        .arg("-HUP")
+        .arg(pid.to_string())
+        .status()?
+        .success()
+    {
+        return Err("cannot signal service".into());
+    }
+    let (Some(path), Some(before)) = (path, before) else {
+        eprintln!("No status_file configured, check the reload event in the journal");
+        return Ok(());
+    };
+    let expected = json!(*cfg.policy.borrow());
+    let until = std::time::Instant::now() + Duration::from_secs(6);
+    while std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+        let v = read(path)?;
+        if v["reload_rejected"] != before["reload_rejected"] {
+            return Err("live reload rejected, check for changes requiring restart".into());
+        }
+        if v["reload_ok"] != before["reload_ok"] && v["policy"] == expected {
+            return Ok(());
+        }
+    }
+    Err("reload acknowledgment timed out".into())
+}
+
 async fn signal(_app: &App, _path: &str, _file: &settings::File) -> Result<()> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         let mut term = signal(SignalKind::terminate())?;
         let mut hup = signal(SignalKind::hangup())?;
+        let mut pause = signal(SignalKind::user_defined1())?;
+        let mut resume = signal(SignalKind::user_defined2())?;
         loop {
-            match either(term.recv(), either(tokio::signal::ctrl_c(), hup.recv())).await {
+            let control = either(term.recv(), either(tokio::signal::ctrl_c(), hup.recv()));
+            let event = match either(control, either(pause.recv(), resume.recv())).await {
+                Side::First(event) => event,
+                Side::Second(Side::First(None) | Side::Second(None)) => break,
+                Side::Second(change) => {
+                    let enabled = matches!(change, Side::First(_));
+                    _app.maintenance
+                        .store(enabled, std::sync::atomic::Ordering::SeqCst);
+                    eprintln!("{}", json!({"event":"maintenance","enabled":enabled}));
+                    continue;
+                }
+            };
+            match event {
                 Side::First(_) => break,
                 Side::Second(Side::First(r)) => {
                     r?;
@@ -287,6 +421,12 @@ async fn signal(_app: &App, _path: &str, _file: &settings::File) -> Result<()> {
                         }
                         Err(_) => false,
                     };
+                    let counter = if accepted {
+                        &_app.metrics.reload_ok
+                    } else {
+                        &_app.metrics.reload_rejected
+                    };
+                    counter.fetch_add(1, Relaxed);
                     eprintln!("{}", json!({"event":"reload","accepted":accepted}));
                 }
             }

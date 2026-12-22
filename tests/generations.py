@@ -97,15 +97,15 @@ def start(role, **opts):
 
 
 @asynccontextmanager
-async def peers(label, server_binary=lab.BIN, client_binary=lab.BIN):
+async def peers(label, server_binary=lab.BIN, client_binary=lab.BIN, drain_seconds=None):
     print("PAIR", label, flush=True)
     route = Route()
     async with await a.start_server(route.backend, lab.HOST, lab.TARGET), \
                await a.start_server(route.accept, lab.HOST, lab.V4):
-        server = start("server", sessions=2, pool=2, version="2", binary=server_binary)
+        server = start("server", sessions=2, pool=2, version="2", binary=server_binary, drain_seconds=drain_seconds)
         try:
             client = start("client", hub=f"{lab.HOST}:{lab.V4}", sessions=2, pool=2,
-                           version="2", binary=client_binary)
+                           version="2", binary=client_binary, drain_seconds=drain_seconds)
             try:
                 await lab.ready(label)
                 route.base = await settled(1, 0)
@@ -253,6 +253,17 @@ async def churn(profile=False):
             assert not (all(x < y for x, y in zip(rss, rss[1:])) and rss[-1] - rss[1] > 2048)
 
 
+async def open_drain():
+    async with peers("open drain", drain_seconds=0) as route:
+        async with users(1) as pairs:
+            await settled(1, 1)
+            route.cut_control()
+            states = await settled(2, 1, 1, 1)
+            assert all(s["drain_seconds"] == 0 for s in states)
+            assert await echo(pairs[0], b"kept after retirement")
+        await settled(2, 0)
+
+
 async def expiry():
     async with peers("D expiry and shutdown") as route:
         baseline = sample(route.base)
@@ -293,6 +304,7 @@ async def main():
     await consecutive()
     await overlap()
     await churn()
+    await open_drain()
     await expiry()
     for previous in sys.argv[1:]:
         for server, client in ((previous, lab.BIN), (lab.BIN, previous), (previous, previous)):

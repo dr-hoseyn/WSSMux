@@ -106,6 +106,8 @@ async def run(binary, baseline, pki, tmp):
                    token_file=str(token), sessions=2, pool=1, limit=limit, per=256,
                    version="2", status_file=str(tmp / f"{role}.json"))
         if role == "server":
+            if not baseline:
+                cfg["queue_limit"] = 136
             cfg.update(cert=str(pem), key=str(pki / "valid.key"),
                        map=[f"{HOST}:8443={HOST}:{tls_port}", f"{HOST}:{plain_bind}={HOST}:{plain}"])
         else:
@@ -220,15 +222,15 @@ async def run(binary, baseline, pki, tmp):
             peak = max(peak, status().get("connections", 0))
             await asyncio.sleep(.05)
         if not baseline:
-            assert peak == 128 and status()["queue_full"] == 16, (peak, status())
+            assert peak == 136 and status()["queue_full"] == 8, (peak, status())
         opened = time.monotonic()
         release.set()
         results = await asyncio.gather(*requests)
         from collections import Counter
         fresh = await asyncio.gather(*(tls() for _ in range(24)))
         assert fresh.count("success") == 24
-        assert results.count("success") == (0 if baseline else 128)
-        assert peak == (144 if baseline else 128)
+        assert results.count("success") == (0 if baseline else 136)
+        assert peak == (144 if baseline else 136)
         assert status()["rejected_users"] == 0
         print("recovery", dict(Counter(results)), "peak", peak, "fresh", dict(Counter(fresh)),
               "gate_to_final_fresh_response_s", round(time.monotonic()-opened, 3),

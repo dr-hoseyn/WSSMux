@@ -51,6 +51,8 @@ async def exercise():
                 client = start("client", limit=8, sessions=1)
                 server = await snapshot("server", lambda s: s["carriers"] == 1)
                 assert server["workers"] in (1, 2, 3, 4, 8)
+                assert server["assignment_limit"] == 8
+                assert server["queue_limit"] == min(512, server["effective_limit"])
                 assert server["agreed_sessions"] == 1 and server["agreed_limit"] == 8
                 await asyncio.gather(*(connect() for _ in range(8)))
                 try:

@@ -1122,7 +1122,14 @@ fn lazy_destination_cancel_short_read_and_fin() {
         assert_eq!(y.read_when_ready(Vec::<u8>::new).await, Err(Error::Config));
         let mut read = 0;
         while read < bytes.len() {
-            let (block, n) = y.read_when_ready(|| vec![0; 717]).await.unwrap().unwrap();
+            let (block, n) = y
+                .read_sized(|queued| {
+                    assert!(queued > 0 && queued <= bytes.len() - read);
+                    vec![0; queued.min(717)]
+                })
+                .await
+                .unwrap()
+                .unwrap();
             assert!(n > 0);
             assert_eq!(block[..n], bytes[read..read + n]);
             read += n;

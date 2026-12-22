@@ -325,10 +325,22 @@ impl Pool {
         }
     }
 
+    #[cfg(test)]
     async fn acquire(
         &self,
         per: usize,
         queue_limit: usize,
+    ) -> std::result::Result<Assignment<'_>, Refusal> {
+        self.acquire_for(per, queue_limit, &AtomicUsize::new(0), queue_limit)
+            .await
+    }
+
+    async fn acquire_for(
+        &self,
+        per: usize,
+        queue_limit: usize,
+        local: &AtomicUsize,
+        local_limit: usize,
     ) -> std::result::Result<Assignment<'_>, Refusal> {
         let mut waiting = None;
         let mut spare_deadline = None;
@@ -382,12 +394,28 @@ impl Pool {
                             (entry.link.assigned.load(Relaxed), entry)
                         })
                     } else {
-                        entries
-                            .iter_mut()
-                            .filter(|e| Arc::ptr_eq(&e.link.epoch, epoch))
-                            .map(|e| (e.link.assigned.load(Relaxed), e))
-                            .filter(|(load, e)| *load < per && !e.link.session.recovering())
-                            .min_by_key(|(load, e)| (e.link.session.deprioritized(), *load))
+                        // No later entry can beat a healthy, idle carrier.
+                        // Keep the first minimum, including ties on busy pools.
+                        let mut best = None;
+                        let mut rank = (true, usize::MAX);
+                        for e in entries.iter_mut() {
+                            if !Arc::ptr_eq(&e.link.epoch, epoch) {
+                                continue;
+                            }
+                            let load = e.link.assigned.load(Relaxed);
+                            if load >= per || e.link.session.recovering() {
+                                continue;
+                            }
+                            let key = (e.link.session.deprioritized(), load);
+                            if key < rank {
+                                rank = key;
+                                best = Some((load, e));
+                                if key == (false, 0) {
+                                    break;
+                                }
+                            }
+                        }
+                        best
                     };
                     if let Some((load, entry)) = choice {
                         // Only negotiated Rust peers can report stalls and retire
@@ -444,8 +472,12 @@ impl Pool {
                         };
                         return Err(Refusal::Queue(reason));
                     }
+                    if local.load(Relaxed) >= local_limit {
+                        return Err(Refusal::Queue("mapping_queue_full"));
+                    }
                     self.waiting.fetch_add(1, Relaxed);
-                    waiting = Some(Waiting(&self.waiting));
+                    local.fetch_add(1, Relaxed);
+                    waiting = Some((Waiting(&self.waiting), Waiting(local)));
                 }
                 if let Some(epoch) = current {
                     demand.request(Instant::now(), self.waiting.load(Relaxed), per, epoch);
@@ -625,10 +657,16 @@ async fn forward(
     pool: &Pool,
     mut endpoint: relay::Endpoint,
     target: &str,
+    local: &AtomicUsize,
 ) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + app.cfg.route_timeout;
     let (assignment, stream, side, duplex) = loop {
-        let acquire = pool.acquire(app.cfg.per, app.budget.users.min(128));
+        let acquire = pool.acquire_for(
+            app.cfg.per,
+            app.budget.users.min(app.cfg.queue_limit),
+            local,
+            app.cfg.queue_per_map,
+        );
         let assignment = match tokio::time::timeout_at(deadline, acquire).await {
             Ok(Ok(a)) => a,
             Ok(Err(Refusal::Capacity)) => {
@@ -759,7 +797,12 @@ async fn forward(
     }
     Ok(())
 }
-async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Option<Arc<str>>) {
+struct Mapping {
+    target: String,
+    waiting: AtomicUsize,
+}
+
+async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Option<Arc<Mapping>>) {
     let mut tasks = JoinSet::new();
     let mut histories = stripe::Histories::default();
     let mut uploads = stripe::Histories::default();
@@ -818,7 +861,7 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
             }
         };
         enum Connection {
-            User(relay::Endpoint, Arc<str>),
+            User(relay::Endpoint, Arc<Mapping>),
             Carrier(Tcp),
         }
         let (resource, connection) = match target.clone() {
@@ -842,6 +885,11 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
             }
             continue;
         };
+        // Check after reserving so a drain cannot miss an accepted user.
+        if target.is_some() && app.in_maintenance() {
+            app.metrics.maintenance_rejected.fetch_add(1, Relaxed);
+            continue;
+        }
         let (cfg, pool) = (app.clone(), pool.clone());
         tasks.spawn(async move {
             let _lease = permit;
@@ -850,7 +898,7 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
                 Connection::User(endpoint, addr) => cfg
                     .halt
                     .token()
-                    .until(forward(&cfg, &pool, endpoint, &addr))
+                    .until(forward(&cfg, &pool, endpoint, &addr.target, &addr.waiting))
                     .await
                     .unwrap_or(Ok(())),
                 Connection::Carrier(tcp) => {
@@ -882,7 +930,10 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
     for (addr, target) in &app.cfg.maps {
         sockets.push((
             Listener::bind(*addr).await?,
-            Some(Arc::<str>::from(target.as_str())),
+            Some(Arc::new(Mapping {
+                target: target.clone(),
+                waiting: AtomicUsize::new(0),
+            })),
         ))
     }
     let pool = Arc::new(Pool {
@@ -920,6 +971,40 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separate_mapping_queues_release_cancelled_waiters() {
+        runtime(RuntimeConfig::new(1, 4).unwrap())
+            .unwrap()
+            .block_on(async {
+                let pool = Pool::default();
+                let a = AtomicUsize::new(0);
+                let b = AtomicUsize::new(0);
+                {
+                    let mut first = pin!(pool.acquire_for(1, 2, &a, 1));
+                    assert!(
+                        timeout(Duration::from_millis(10), &mut first)
+                            .await
+                            .is_err()
+                    );
+                    assert!(matches!(
+                        pool.acquire_for(1, 2, &a, 1).await,
+                        Err(Refusal::Queue("mapping_queue_full"))
+                    ));
+                    let mut other = pin!(pool.acquire_for(1, 2, &b, 1));
+                    assert!(
+                        timeout(Duration::from_millis(10), &mut other)
+                            .await
+                            .is_err()
+                    );
+                    assert_eq!(pool.waiting.load(Relaxed), 2);
+                }
+                assert_eq!(
+                    pool.waiting.load(Relaxed) + a.load(Relaxed) + b.load(Relaxed),
+                    0
+                );
+            });
+    }
 
     #[test]
     fn growth_is_bounded_and_precedes_saturation() {

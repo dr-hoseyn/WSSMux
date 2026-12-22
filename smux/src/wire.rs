@@ -427,6 +427,45 @@ async fn incoming(c: &Core, id: u32) -> Result<()> {
         wake.await
     }
 }
+fn deliver(c: &Core, h: &mut Hub, id: u32, payload: &[u8]) -> Result<()> {
+    let n = payload.len();
+    let Hub { slots, rx_pool, .. } = h;
+    if let Some(st) = slots.get_mut(&id)
+        && !st.remote
+        && !st.sig.reset.load(Ordering::Acquire)
+    {
+        #[cfg(feature = "diagnostics")]
+        let copy = std::time::Instant::now();
+        // A short prelude may have left a tiny allocation in this slot.
+        let cacheable = c.cfg.cache_rx && st.rx.is_empty() && n >= 16384;
+        if cacheable
+            && st.rx.capacity() < n
+            && let Some(buf) = rx_pool.pop()
+        {
+            st.rx = buf;
+        }
+        #[cfg(feature = "diagnostics")]
+        let grow = st.rx.capacity() - st.rx.len() < n;
+        if cacheable && st.rx.capacity() < n {
+            // Leave room for the grouped tail of a TLS-aligned frame.
+            st.rx.reserve_exact(n.next_power_of_two());
+        }
+        st.rx.extend(payload);
+        st.sig.read.notify_waiters();
+        h.budget.admit(n as u16).map_err(|_| Error::Protocol)?;
+        if c.track_load {
+            h.publish_backlog(c);
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            h.stats.grows += u64::from(grow);
+            h.stats.copy_ns += copy.elapsed().as_nanos() as u64;
+            h.stats.peak_buffer = h.stats.peak_buffer.max(h.budget.used());
+        }
+    }
+    Ok(())
+}
+
 async fn receive(c: Arc<Core>, reader: Reader) -> Result<()> {
     let mut raw = Input {
         buf: if matches!(reader, Reader::Managed(..)) {
@@ -502,6 +541,22 @@ async fn receive(c: Arc<Core>, reader: Reader) -> Result<()> {
                     }
                     continue;
                 }
+                // Most secure pushes are already complete in the current record.
+                // Admit and deliver them under one lock without registering a
+                // capacity waiter. Fragmented or pressured reads retain the
+                // normal cancellation, discard and wakeup path below.
+                if c.cfg.secure && n <= raw.hi - raw.lo {
+                    let mut h = c.lock();
+                    h.check()?;
+                    if h.budget.remaining() > 0 {
+                        h.active = true;
+                        h.pressured = false;
+                        let start = raw.lo;
+                        raw.lo += n;
+                        deliver(&c, &mut h, id, &raw.buf[start..raw.lo])?;
+                        continue;
+                    }
+                }
                 let keep = !c.cfg.secure || capacity(&c, Some(id)).await?;
                 // Keep the staging buffer for fragmented payloads only.
                 // Both paths consume the payload even if the stream reset.
@@ -523,40 +578,7 @@ async fn receive(c: Arc<Core>, reader: Reader) -> Result<()> {
                 }
                 let mut h = c.lock();
                 h.check()?;
-                let Hub { slots, rx_pool, .. } = &mut *h;
-                if let Some(st) = slots.get_mut(&id)
-                    && !st.remote
-                    && !st.sig.reset.load(Ordering::Acquire)
-                {
-                    #[cfg(feature = "diagnostics")]
-                    let copy = std::time::Instant::now();
-                    // A short prelude may have left a tiny allocation in this slot.
-                    let cacheable = c.cfg.cache_rx && st.rx.is_empty() && n >= 16384;
-                    if cacheable
-                        && st.rx.capacity() < n
-                        && let Some(buf) = rx_pool.pop()
-                    {
-                        st.rx = buf;
-                    }
-                    #[cfg(feature = "diagnostics")]
-                    let grow = st.rx.capacity() - st.rx.len() < n;
-                    if cacheable && st.rx.capacity() < n {
-                        // Leave room for the grouped tail of a TLS-aligned frame.
-                        st.rx.reserve_exact(n.next_power_of_two());
-                    }
-                    st.rx.extend(payload);
-                    st.sig.read.notify_waiters();
-                    h.budget.admit(n as u16).map_err(|_| Error::Protocol)?;
-                    if c.track_load {
-                        h.publish_backlog(&c);
-                    }
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        h.stats.grows += u64::from(grow);
-                        h.stats.copy_ns += copy.elapsed().as_nanos() as u64;
-                        h.stats.peak_buffer = h.stats.peak_buffer.max(h.budget.used());
-                    }
-                }
+                deliver(&c, &mut h, id, payload)?;
             }
         }
     }

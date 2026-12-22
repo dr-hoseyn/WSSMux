@@ -100,14 +100,18 @@ impl Generation {
                 // A lost peer must not pin an empty generation indefinitely.
                 let _ = timeout(Duration::from_secs(2), session.finish_drain()).await;
             };
-            let _ = app
-                .halt
-                .token()
-                .until(tokio::time::timeout_at(
-                    due,
-                    either(drained, session.closed()),
-                ))
-                .await;
+            // Zero keeps the retirement timestamp for ordering and accounting.
+            // Shutdown, carrier eviction and transport failure still cancel the wait.
+            let work = either(drained, session.closed());
+            if app.cfg.drain.is_zero() {
+                let _ = app.halt.token().until(work).await;
+            } else {
+                let _ = app
+                    .halt
+                    .token()
+                    .until(tokio::time::timeout_at(due, work))
+                    .await;
+            }
         }
     }
 }
@@ -140,12 +144,14 @@ struct App {
     resume_retry: Mutex<client::Retry>,
     carriers: Semaphore,
     handshakes: Semaphore,
+    fresh_handshakes: Semaphore,
     backend_dials: Semaphore,
     backend_pacer: relay::Pacer,
     pressure: tokio::sync::watch::Sender<bool>,
     cfg: Config,
     metrics: ops::Metrics,
     halt: Supervisor,
+    maintenance: std::sync::atomic::AtomicBool,
     users: Arc<Semaphore>,
     budget: descriptors::Budget,
     grants: relay::Grants,
@@ -155,6 +161,10 @@ struct App {
     sessions: Mutex<Vec<Tracked>>,
 }
 impl App {
+    fn in_maintenance(&self) -> bool {
+        self.maintenance.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn report_peer(&self, peer: Option<std::net::SocketAddr>) {
         self.metrics.peer(peer, self);
     }
@@ -251,7 +261,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if args == ["--help"] || args.is_empty() {
-        println!("wssmux server|client|check|status|probe --config FILE\nwssmux version");
+        println!("wssmux server|client|check|status|ready|probe --config FILE\nwssmux version");
         return Ok(());
     }
     let [cmd, flag, path] = args.as_slice() else {
@@ -261,20 +271,27 @@ fn main() -> Result<()> {
         return Err("expected --config".into());
     }
     let f = settings::read(path)?;
-    if cmd == "status" {
+    if cmd == "status" || cmd == "ready" {
         let path = f.status_file.ok_or("no status_file configured")?;
         if !path.ends_with(".json") {
             return Err("invalid status path".into());
         }
         let data = std::fs::read_to_string(path)?;
         let v: serde_json::Value = serde_json::from_str(&data)?;
-        if v["wssmux"] != true {
+        if v["wssmux"] != true || v["role"] != f.role {
             return Err("invalid status".into());
+        }
+        if cmd == "ready" {
+            ops::ready(&v)?;
         }
         println!("{data}");
         return Ok(());
     }
     let mut cfg = Config::parse(f.clone())?;
+    #[cfg(unix)]
+    if cmd == "systemd-reload" {
+        return ops::reload_service(&cfg);
+    }
     if cmd == "check" {
         println!("valid {}", cfg.role);
         return Ok(());
@@ -302,6 +319,8 @@ fn main() -> Result<()> {
         resume_retry: Mutex::default(),
         carriers: Semaphore::new(carrier_limit(cfg.sessions)),
         handshakes: Semaphore::new(8),
+        // Keep one of the eight handshake permits available for recovery.
+        fresh_handshakes: Semaphore::new(7),
         backend_dials: Semaphore::new(cfg.backend_parallel),
         backend_pacer: relay::Pacer::default(),
         pressure: tokio::sync::watch::Sender::new(false),
@@ -311,6 +330,7 @@ fn main() -> Result<()> {
         #[cfg(feature = "diagnostics")]
         trace: std::env::var("WSSMUX_TRACE").as_deref() == Ok("1"),
         users: Arc::new(Semaphore::new(budget.users)),
+        maintenance: Default::default(),
         budget,
         cfg,
         halt: owner(),

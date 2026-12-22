@@ -424,7 +424,14 @@ impl Grants {
         }
     }
     fn take(&self, bulk: bool) -> Buffer<'_> {
-        let (tier, len, lease) = if bulk && let Ok(g) = self.bulk.try_acquire() {
+        self.for_read(if bulk { BULK } else { NORMAL })
+    }
+    fn for_read(&self, available: usize) -> Buffer<'_> {
+        let (tier, len, lease) = if available <= SMALL {
+            (0, SMALL, None)
+        } else if available > NORMAL
+            && let Ok(g) = self.bulk.try_acquire()
+        {
             (2, BULK, Some(g))
         } else if let Ok(g) = self.normal.try_acquire() {
             (1, NORMAL, Some(g))
@@ -474,6 +481,18 @@ mod grant_tests {
         assert_eq!(relay_limit(BULK, 32744), 4 * 32744);
         assert!(n + 4 * 8 + 14 <= BULK);
         assert_eq!(relay_limit(BULK, 8192), BULK);
+    }
+    #[test]
+    fn queued_size_selects_the_smallest_available_tier() {
+        let g = Grants::new();
+        let small = g.for_read(1);
+        assert_eq!(small.len, SMALL);
+        assert_eq!(g.normal.available_permits(), 1024);
+        assert_eq!(g.for_read(SMALL + 1).len, NORMAL);
+        assert_eq!(g.for_read(NORMAL).len, NORMAL);
+        assert_eq!(g.for_read(NORMAL + 1).len, BULK);
+        let _busy = g.bulk.try_acquire_many(8).unwrap();
+        assert_eq!(g.for_read(BULK).len, NORMAL);
     }
     #[test]
     fn bounded_fallback_and_release() {
@@ -630,12 +649,11 @@ pub(super) async fn bridge(
         let mut _bulk_guard = None;
         let mut first_byte = None;
         let mut rx = stripe::Cursor::new(stream, extra_rx);
-        let mut bulk = false;
         loop {
             let next = rx
                 .current()
-                .read_when_ready(|| {
-                    let mut b = app.grants.take(bulk);
+                .read_sized(|available| {
+                    let mut b = app.grants.for_read(rx.cap(available));
                     b.len = rx.cap(b.len);
                     b
                 })
@@ -654,7 +672,6 @@ pub(super) async fn bridge(
                 }
                 return Result::Ok(());
             };
-            bulk = n >= relay_limit(NORMAL, app.cfg.frame);
             rx.advance(n);
             if download_lanes[0].is_some() || endpoint.history.is_some() {
                 const THRESHOLD: u64 = 256 * 1024;
