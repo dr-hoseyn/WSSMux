@@ -1,15 +1,18 @@
 """Linux loopback regression checks for abandoned waiters and readiness."""
 import asyncio as a
+import json
+from contextlib import AsyncExitStack
 import os
 import socket
 import struct
+import subprocess
 
 import lab
 from generations import Route, echo, status
 
 
-async def check(name, success):
-    p = await a.create_subprocess_exec(lab.BIN, name, "--config", lab.ROOT / "client.toml",
+async def check(name, success, role="client"):
+    p = await a.create_subprocess_exec(lab.BIN, name, "--config", lab.ROOT / (role + ".toml"),
                                        stdout=a.subprocess.DEVNULL)
     assert (await a.wait_for(p.wait(), 7) == 0) == success
 
@@ -67,5 +70,45 @@ async def run():
             await lab.stop(server)
 
 
+async def capacity_and_pacing():
+    async with AsyncExitStack() as stack:
+        targets = []
+        for port in (lab.TARGET, 0, 0, 0):
+            listener = await stack.enter_async_context(await a.start_server(lab.echo, lab.HOST, port))
+            targets.append(f"{lab.HOST}:{listener.sockets[0].getsockname()[1]}")
+        server = lab.start("server", sessions=1, limit=2, per=2)
+        stack.push_async_callback(lab.stop, server)
+        client = lab.start("client", sessions=1, limit=2, per=2)
+        try:
+            await lab.ready("capacity baseline")
+        finally:
+            await lab.stop(client)
+        cfg = lab.ROOT / "client.toml"
+        cfg.write_text(cfg.read_text().replace(json.dumps([lab.TARGET_ADDR]), json.dumps(targets))
+                       + "backend_rate = 1\n")
+        client = subprocess.Popen([lab.BIN, "client", "--config", cfg])
+        stack.push_async_callback(lab.stop, client)
+        await lab.wait_for(lambda: status("client")["pid"] == client.pid
+                           and status("client")["current_carriers"] == 1)
+        await check("ready", True)
+        pairs = []
+        for _ in range(2):
+            pair = await a.open_connection(lab.HOST, lab.USER)
+            stack.callback(pair[1].close)
+            pairs.append(pair)
+            assert await echo(pair, b"busy")
+        await lab.wait_for(lambda: all(status(role)["connections"] == 2 for role in ("client","server")))
+        for role in ("client", "server"):
+            await check("ready", False, role)
+            await check("tunnel-ready", True, role)
+        for _, writer in pairs:
+            writer.close()
+        await lab.wait_for(lambda: all(status(role)["connections"] == 0 for role in ("client","server")))
+        for role in ("client", "server"):
+            await check("ready", True, role)
+        print("PASS four targets at rate one, capacity and release")
+
+
 if __name__ == "__main__":
     a.run(a.wait_for(run(), 45))
+    a.run(a.wait_for(capacity_and_pacing(), 35))

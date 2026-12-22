@@ -272,16 +272,9 @@ async fn data(
         let Some(until) = until else { break };
         stop.until(tokio::time::sleep_until(until)).await?;
     }
-    // Give idle carriers time to return their permits. Keep the same
-    // semaphore waiter so a floor refill cannot jump ahead in the queue.
-    let mut permit = pin!(app.carriers.acquire());
-    let _carrier = match stop.until(timeout(SLOT_GRACE, &mut permit)).await? {
-        Ok(result) => result?,
-        Err(_) => {
-            app.make_room();
-            stop.until(permit).await??
-        }
-    };
+    // A retiring carrier owns its slot until it drains. Never evict live
+    // users just to refill the pool. Cancellation still follows the epoch.
+    let _carrier = stop.until(app.carriers.acquire()).await??;
     app.record_slots();
     let preferred = app
         .metrics
@@ -369,6 +362,9 @@ async fn data(
             stream.reset();
             continue;
         };
+        if app.users.available_permits() == 0 {
+            app.metrics.saturated.notify_one();
+        }
         if app.in_maintenance() {
             app.metrics.maintenance_rejected.fetch_add(1, Relaxed);
             stream.reset();

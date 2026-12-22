@@ -150,8 +150,12 @@ fn generation_retirement_keeps_first_deadline() {
 }
 
 // Bound overlap across all control generations.
+fn overlap_slots(sessions: usize) -> usize {
+    (sessions * 2).min(8)
+}
+
 fn carrier_limit(sessions: usize) -> usize {
-    sessions + sessions.min(8)
+    sessions + overlap_slots(sessions)
 }
 
 struct App {
@@ -189,44 +193,6 @@ impl App {
         self.metrics
             .carrier_slots_peak
             .fetch_max(used, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    // Only sacrifice an active link if every slot belongs to a retiring
-    // session. Serialize selection with registration. A closing session or
-    // in-flight handshake must release its slot before another eviction.
-    fn make_room(&self) {
-        let all = self.sessions.lock().unwrap();
-        let limit = carrier_limit(self.cfg.sessions);
-        if self.carriers.available_permits() != 0 {
-            return;
-        }
-        let mut candidates = Vec::new();
-        for entry in all.iter() {
-            let Some(session) = entry.session.upgrade() else {
-                continue;
-            };
-            let status = session.status();
-            if status.error.is_some() {
-                continue;
-            }
-            let Some(generation) = entry.generation.upgrade() else {
-                return;
-            };
-            let Some(&due) = generation.deadline.get() else {
-                return;
-            };
-            candidates.push((status.active, due, session));
-        }
-        if candidates.len() == limit
-            && let Some((_, _, victim)) = candidates
-                .into_iter()
-                .min_by_key(|(active, due, _)| (*active, *due))
-        {
-            victim.evict();
-            self.metrics
-                .pressure_retirements
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
     }
 
     fn start(
@@ -305,11 +271,14 @@ fn main() -> Result<()> {
         if cmd != "status" {
             ops::ready(&v)?;
         }
+        if cmd == "ready" {
+            ops::admitting(&v, &f)?;
+        }
         if cmd != "ready" || f.role != "client" {
             println!("{data}");
             return Ok(());
         }
-        snapshot = Some((data, v));
+        snapshot = Some(v["pid"].clone());
     }
     let mut cfg = Config::parse(f.clone())?;
     #[cfg(unix)]
@@ -322,6 +291,12 @@ fn main() -> Result<()> {
     }
     if cmd != &cfg.role && !(matches!(cmd.as_str(), "probe" | "ready") && cfg.role == "client") {
         return Err("command and config role mismatch".into());
+    }
+    // A short-lived health probe has its own bounded pacing. Never inherit
+    // a low user-traffic rate that would consume the whole readiness budget.
+    if cmd == "ready" {
+        cfg.backend_rate = 2048;
+        cfg.workers = 1;
     }
     let rt = runtime(RuntimeConfig::new(cfg.workers, cfg.max)?)?;
     let budget = descriptors::Budget::detect(&cfg)?;
@@ -361,9 +336,16 @@ fn main() -> Result<()> {
         sessions: Mutex::new(Vec::new()),
     });
     rt.block_on(async {
-        if let Some((data, v)) = snapshot {
+        if let Some(pid) = snapshot {
             relay::check_backends(&app).await?;
+            let path = f.status_file.as_ref().ok_or("no status_file configured")?;
+            let data = std::fs::read_to_string(path)?;
+            let v: serde_json::Value = serde_json::from_str(&data)?;
+            if v["pid"] != pid || v["role"] != f.role || v["wssmux"] != true {
+                return Err("service changed during readiness check".into());
+            }
             ops::ready(&v)?;
+            ops::admitting(&v, &f)?;
             println!("{data}");
             return Ok(());
         }

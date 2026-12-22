@@ -13,6 +13,7 @@ pub struct Attempts {
 }
 #[derive(Default)]
 pub struct Metrics {
+    pub saturated: tokio::sync::Notify,
     pub agreed: Mutex<Option<ws::Capacity>>,
     pub routes: Mutex<std::collections::BTreeMap<SocketAddr, Attempts>>,
     pub resumed: AtomicU64,
@@ -95,6 +96,7 @@ impl Metrics {
         let allocations: Option<usize> = None;
         let mut buffered = 0u64;
         let mut streams = 0;
+        let mut current_streams = 0;
         let mut carriers = 0;
         let mut recovering = 0;
         let mut retiring = 0;
@@ -106,6 +108,9 @@ impl Metrics {
                 // A retained session still owns its streams and memory,
                 // but cannot carry traffic until offset exchange completes.
                 streams += status.active;
+                if generation.deadline.get().is_none() {
+                    current_streams += status.active;
+                }
                 buffered += u64::from(status.buffered);
                 if session.recovering() {
                     recovering += 1;
@@ -195,6 +200,8 @@ impl Metrics {
                 "drain_idle_seconds".into(),
                 app.cfg.drain_idle.as_secs().into(),
             );
+            snapshot.insert("restart_id".into(), app.cfg.restart_id.clone().into());
+            snapshot.insert("current_streams".into(), current_streams.into());
             snapshot.insert("maintenance".into(), maintenance.into());
             snapshot.insert(
                 "maintenance_rejected".into(),
@@ -324,6 +331,23 @@ fn publish(app: &App, state: &str) -> Result<()> {
     }
     Ok(())
 }
+pub fn admitting(v: &Value, file: &settings::File) -> Result<()> {
+    if v["restart_id"] != file.restart_id()? || v["policy"] != json!(file.policy()?) {
+        return Err("configuration differs from running service".into());
+    }
+    let users = v["connections"].as_u64().ok_or("missing user count")?;
+    let limit = v["effective_limit"].as_u64().ok_or("missing user limit")?;
+    let agreed = v["agreed_limit"].as_u64().unwrap_or(limit);
+    let slots = v["assignment_limit"].as_u64().unwrap_or(agreed);
+    let streams = v["current_streams"]
+        .as_u64()
+        .ok_or("missing stream count")?;
+    if users >= limit.min(agreed) || streams >= slots {
+        return Err("admission capacity exhausted".into());
+    }
+    Ok(())
+}
+
 pub fn ready(v: &Value) -> Result<()> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -471,7 +495,10 @@ pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<(
             if let Err(e) = result.unwrap_or_else(|e| Err(e.into())) {
                 eprintln!("{}", json!({"event":"status_error","error":e.to_string()}));
             }
-            sleep(Duration::from_secs(1)).await;
+            // Coalesce bursts at the admission boundary. Do not write a
+            // status file for every short-lived connection at capacity.
+            sleep(Duration::from_millis(100)).await;
+            let _ = timeout(Duration::from_millis(900), app.metrics.saturated.notified()).await;
         }
     };
     let mut service = pin!(run(app.clone()));
