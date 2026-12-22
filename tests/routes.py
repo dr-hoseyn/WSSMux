@@ -1,5 +1,6 @@
 """Loopback coverage for route placement, restart and health deadlines."""
 import asyncio as a
+import errno
 import json
 import signal
 import lab
@@ -23,6 +24,10 @@ async def maintenance(role, process):
                 await lab.transfer(64)
         except (ConnectionError, EOFError):
             pass
+        except OSError as exc:
+            # Linux may observe the rejection before transfer calls write_eof.
+            if exc.errno != errno.ENOTCONN:
+                raise
         else:
             raise AssertionError("new request admitted during maintenance")
         # Existing users survive beyond the normal termination grace period.
