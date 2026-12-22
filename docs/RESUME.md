@@ -40,8 +40,14 @@ target or reconstructs a request from an incomplete stream.
 
 ## Resource and time limits
 
-The outbound replay window per logical carrier is one quarter of the
-effective receive window, clamped to 64 KiB through 4 MiB. One additional
+The outbound replay window per logical carrier uses the larger of
+one quarter of the effective receive window (64 KiB to 4 MiB) and
+half that receive window capped at 1792 KiB. This allows more data
+in flight while cumulative acknowledgements cross a high-RTT path.
+At 4 MiB of receive credit, the threshold rises from 1 MiB to 1.75 MiB.
+Across 256 saturated carriers that permits an additional 192 MiB of
+outstanding payload per process. Memory is allocated on demand.
+One additional
 smux batch can cross the threshold. A full window applies backpressure.
 The window is shared by all streams on that carrier. Budget additional
 memory for container capacity, reusable record buffers, the selected

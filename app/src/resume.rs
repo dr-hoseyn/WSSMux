@@ -84,7 +84,7 @@ pub(super) fn start(
                 port,
                 rx: 0,
                 tx: Replay::default(),
-                limit: (cfg.receive as usize / 4).clamp(CHUNK, 4 << 20),
+                limit: replay_limit(cfg.receive),
             };
             let result = app
                 .halt
@@ -102,6 +102,15 @@ pub(super) fn start(
             }
         },
     )?)
+}
+
+// Keep more than one MiB in flight on busy WAN carriers. Limit the
+// boost to leave room for a final batch below the 2 MiB allocation
+// boundary. Preserve larger existing windows and the small-peer floor.
+fn replay_limit(receive: u32) -> usize {
+    let bytes = receive as usize;
+    let base = (bytes / 4).clamp(CHUNK, 4 << 20);
+    base.max((bytes / 2).min(1792 << 10))
 }
 
 #[derive(Default)]
@@ -466,6 +475,15 @@ async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replay_window_grows_with_budget_and_preserves_large_windows() {
+        assert_eq!(replay_limit(65536), CHUNK);
+        assert_eq!(replay_limit(1 << 20), 512 << 10);
+        assert_eq!(replay_limit(4_129_776), 1792 << 10);
+        assert_eq!(replay_limit(8 << 20), 2 << 20);
+        assert_eq!(replay_limit(32 << 20), 4 << 20);
+    }
+
     #[test]
     fn replay_matches_every_committed_prefix_and_rejects_invalid_offsets() {
         let payload: Vec<_> = (0..CHUNK * 2 + 31).map(|i| i as u8).collect();
