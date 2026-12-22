@@ -395,7 +395,26 @@ impl Pool {
                     } else {
                         0
                     };
-                    let choice = if self.load_aware {
+                    // A fixed first idle winner repeatedly exposes short bursts to
+                    // the same lossy TCP queues. Rotate a bounded working set
+                    // without warming every socket in a large idle pool.
+                    let idle = if entries.len() >= 32 && active < 16 {
+                        let start = *turn % 16;
+                        (0..16).map(|k| (start + k) % 16).find(|&i| {
+                            let link = &entries[i].link;
+                            Arc::ptr_eq(&link.epoch, epoch)
+                                && link.assigned.load(Relaxed) == 0
+                                && !link.session.deprioritized()
+                                && link.session.backlog_band() == 0
+                                && link.session.queue_delay_band() == 0
+                        })
+                    } else {
+                        None
+                    };
+                    let choice = if let Some(i) = idle {
+                        *turn = i + 1;
+                        Some((0, &mut entries[i]))
+                    } else if self.load_aware {
                         *turn = turn.wrapping_add(1);
                         candidate(entries, epoch, per, *turn).map(|i| {
                             let entry = &mut entries[i];
@@ -1101,6 +1120,41 @@ mod tests {
             },
             peer.await.unwrap(),
         )
+    }
+
+    #[test]
+    fn large_idle_pool_rotates_a_bounded_working_set() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let epoch = Arc::new(Epoch {
+                    agreed: None,
+                    growth_target: None,
+                    assigned: AtomicUsize::new(0),
+                    ask: mpsc::channel(1).0,
+                    generation: Generation::new(),
+                    capacity: Arc::new(Semaphore::new(32)),
+                });
+                let pool = Pool::default();
+                let mut peers = Vec::new();
+                for _ in 0..32 {
+                    let (entry, peer) = quiet_link(&epoch, false).await;
+                    peers.push(peer);
+                    pool.state.lock().unwrap().entries.push(entry);
+                }
+                pool.state.lock().unwrap().current = Some(epoch);
+                for i in 0..32 {
+                    let user = pool.acquire(512, 8).await.unwrap();
+                    assert!(Arc::ptr_eq(
+                        &user.link,
+                        &pool.state.lock().unwrap().entries[i % 16].link
+                    ));
+                }
+                let entries = std::mem::take(&mut pool.state.lock().unwrap().entries);
+                for entry in entries {
+                    entry.link.session.shutdown().await.unwrap();
+                }
+            });
     }
 
     #[test]
