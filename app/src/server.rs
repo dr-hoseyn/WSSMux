@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod feedback;
 use super::*;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -12,6 +14,9 @@ struct Epoch {
     capacity: Arc<Semaphore>,
 }
 struct Carrier {
+    penalty: AtomicUsize,
+    #[cfg(target_os = "linux")]
+    endpoints: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
     downloads: AtomicUsize,
     stripe: bool,
     stripe_upload: bool,
@@ -156,7 +161,8 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
                     // is slightly higher. Cap the penalty for long-lived streams.
                     assigned
                         + 4 * link.downloads.load(Relaxed).min(1)
-                        + 2 * usize::from(recent && busy),
+                        + 2 * usize::from(recent && busy)
+                        + link.penalty.load(Relaxed),
                     link.session.backlog_band(),
                     usize::from(!recent || busy || rate < 512 << 10),
                 )
@@ -523,6 +529,8 @@ impl Pool {
 async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp) -> Result<()> {
     let mut ctx = scope(app.halt.token(), 15);
     let peer = tcp.peer_addr().ok();
+    #[cfg(target_os = "linux")]
+    let endpoints = tcp.local_addr().ok().zip(peer);
     let started = Instant::now();
     let link = match &app.cfg.security {
         Security::Listen(tls) => ws::Link::secure(tls.accept(tcp, &mut ctx).await?, true)?,
@@ -625,14 +633,21 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp) -> Result<()> {
                 .map(|n| n as usize);
             let can_expand = ready.info.data_heartbeat_4s && floor.is_some();
             let carrier = Arc::new(Carrier {
+                penalty: AtomicUsize::new(0),
+                #[cfg(target_os = "linux")]
+                endpoints,
                 downloads: AtomicUsize::new(0),
                 stripe: ready.info.stripe,
                 stripe_upload: ready.info.stripe_upload,
-                session: app.start(ready, Role::Client, &epoch.generation, None)?,
+                session: app.start(ready, Role::Client, &epoch.generation, None, None)?,
                 epoch: epoch.clone(),
                 assigned: AtomicUsize::new(0),
             });
             {
+                #[cfg(target_os = "linux")]
+                if pool.load_aware {
+                    carrier.session.request_tcp_score();
+                }
                 let mut s = pool.state.lock().unwrap();
                 if !s.current.as_ref().is_some_and(|v| Arc::ptr_eq(v, &epoch)) {
                     return Err("stale epoch".into());
@@ -1002,6 +1017,10 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
         ..Pool::default()
     });
     let mut tasks = JoinSet::new();
+    #[cfg(target_os = "linux")]
+    if pool.load_aware {
+        tasks.spawn(feedback::run(app.clone(), pool.clone()));
+    }
     for (socket, target) in sockets {
         tasks.spawn(listen(app.clone(), pool.clone(), socket, target));
     }
@@ -1103,6 +1122,9 @@ mod tests {
         let mut cfg = MuxConfig::new(Version::V2, false);
         cfg.keepalive = timed.then_some((Duration::from_millis(40), Duration::from_secs(10)));
         let link = Arc::new(Carrier {
+            penalty: AtomicUsize::new(0),
+            #[cfg(target_os = "linux")]
+            endpoints: None,
             downloads: AtomicUsize::new(0),
             stripe: false,
             stripe_upload: false,
@@ -1146,6 +1168,12 @@ mod tests {
                     let mut state = pool.state.lock().unwrap();
                     state.current = Some(epoch);
                     state.entries.extend([busy, quiet]);
+                    busy_link.penalty.store(3, Relaxed);
+                    assert_eq!(
+                        candidate(&state.entries, state.current.as_ref().unwrap(), 4, 0),
+                        Some(1)
+                    );
+                    busy_link.penalty.store(0, Relaxed);
                 }
                 let mut users = Vec::new();
                 for _ in 0..800 {
