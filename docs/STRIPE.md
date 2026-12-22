@@ -98,12 +98,18 @@ each rate with the previous sample. A pending writer with no completions across
 samples accumulates a stall penalty. These are service-rate and progress
 estimates, not measurements of TCP congestion windows or socket RTT.
 
-Each direction estimates drain delay from its queue rounded down to 64 KiB,
-with a 1 MiB/s rate floor for cold or demand-limited sessions. The worse
-direction sets the score, with sampled stall time applied to pending writes.
-Delay is quantized to approximately 32 ms. For fewer than 32 entries admission
-scans all eligible carriers. Larger pools also scan while assignments are fewer than pool entries; this
-reuses a compact working set under light load. At higher occupancy they
+A carrier moving at least 512 KiB in either direction within a heartbeat
+interval also receives a two-assignment penalty for that interval and the
+next. This counts aggregate bytes, including concurrent small streams.
+The penalty can overlap the active download penalty. Neither consumes slots.
+
+Each direction ignores queues below 16 KiB, then divides the queued bytes by
+the smoothed service rate. Cold sessions use 1 MiB/s and measured nonzero
+rates have a 256 KiB/s floor. The worse direction sets the score, with
+sampled stall time applied to pending writes. Delay rounds up in steps of
+about 32 ms. Under light load or with fewer than 32 entries admission scans
+until the first optimal healthy idle carrier, keeping ties in pool order.
+At higher occupancy they
 rotate two probes and fall back to
 the full scan if neither is eligible, healthy and free of measured delay.
 This bounds the usual selection work; growth bookkeeping and fallback can
