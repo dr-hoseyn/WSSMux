@@ -262,10 +262,7 @@ mod tests {
             3 << 20
         );
         assert_eq!(w.consume((3 << 17) - 1, 4 << 20).unwrap(), None);
-        assert_eq!(
-            w.consume(1, 4 << 20).unwrap().unwrap().window,
-            3 << 20
-        );
+        assert_eq!(w.consume(1, 4 << 20).unwrap().unwrap().window, 3 << 20);
     }
     #[test]
     fn zero_after_wrap_is_an_update() {
