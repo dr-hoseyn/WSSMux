@@ -363,12 +363,20 @@ impl Pool {
                     }
                     let can_spread = entries.len() < 8;
                     if let Some(target) = epoch.growth_target
+                        && active >= target
                         && epoch.capacity.available_permits() > 0
                     {
-                        let ready = entries
-                            .iter()
-                            .filter(|e| Arc::ptr_eq(&e.link.epoch, epoch) && e.can_expand)
-                            .count();
+                        // Discount recovering queues, but never let transient
+                        // pressure alone more than double the density target.
+                        let mut ready = 0usize;
+                        let mut recovering = 0;
+                        for e in entries.iter() {
+                            if e.can_expand && Arc::ptr_eq(&e.link.epoch, epoch) {
+                                ready += 1;
+                                recovering += usize::from(e.link.session.recovering());
+                            }
+                        }
+                        let ready = ready - recovering.min(ready / 2);
                         let extra = spare_count(active + 1, ready, target);
                         if ready > 0 && extra > 0 {
                             demand.request(Instant::now(), extra, 1, epoch);
