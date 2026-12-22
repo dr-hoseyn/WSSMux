@@ -325,20 +325,19 @@ impl Hub {
         }
     }
     fn reap(&mut self, id: u32) {
-        if let Some(st) = self.slots.get_mut(&id)
-            && st.queued
-            && !st.has_turn()
-        {
+        let Some(st) = self.slots.get_mut(&id) else {
+            return;
+        };
+        if st.queued && !st.has_turn() {
             st.queued = false;
             self.ready.retain(|&sid| sid != id);
         }
 
-        if self.slots.get(&id).is_some_and(|s| {
-            s.sig.fin.load(Ordering::Acquire)
-                && (s.remote || s.sig.reset.load(Ordering::Acquire))
-                && s.rx.is_empty()
-                && !s.queued
-        }) {
+        if st.sig.fin.load(Ordering::Acquire)
+            && (st.remote || st.sig.reset.load(Ordering::Acquire))
+            && st.rx.is_empty()
+            && !st.queued
+        {
             let s = self.slots.remove(&id).unwrap();
             s.sig.eof.store(true, Ordering::Release);
             s.sig.wake();
@@ -822,6 +821,15 @@ impl Stream {
         &self,
         buffer: impl FnOnce() -> B,
     ) -> Result<Option<(B, usize)>> {
+        self.read_sized(|_| buffer()).await
+    }
+
+    /// Like read_when_ready, with the queued byte count at the point of
+    /// consumption. The callback runs under the same lock as the copy.
+    pub async fn read_sized<B: AsMut<[u8]>>(
+        &self,
+        buffer: impl FnOnce(usize) -> B,
+    ) -> Result<Option<(B, usize)>> {
         loop {
             let wake = self.sig.read.notified();
             {
@@ -835,7 +843,7 @@ impl Stream {
                 let free = h.budget.remaining();
                 let st = self.slot(&mut h)?;
                 if !st.rx.is_empty() {
-                    let mut buf = buffer();
+                    let mut buf = buffer(st.rx.len());
                     let out = buf.as_mut();
                     let n = out.len().min(st.rx.len());
                     if n == 0 {
@@ -1098,7 +1106,10 @@ impl Stream {
 }
 impl Drop for Stream {
     fn drop(&mut self) {
-        self.reset()
+        // Reaping sets EOF only after removing this slot from the hub.
+        if !self.sig.eof.load(Ordering::Acquire) {
+            self.reset()
+        }
     }
 }
 #[cfg(test)]
