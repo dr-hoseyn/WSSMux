@@ -149,6 +149,21 @@ impl Pacer {
     }
 }
 
+/// A client readiness check opens one TCP connection per configured group.
+/// Reuse the normal fallback policy and a single bounded budget.
+pub(super) async fn check_backends(app: &App) -> Result<()> {
+    let targets = app.cfg.allowed.as_ref().ok_or("client targets required")?;
+    let budget = Deadline::after(Duration::from_secs(app.cfg.dial.min(3)))
+        .ok_or("invalid readiness budget")?;
+    let stop = app.halt.token();
+    for target in targets {
+        connect_target(app, target, &stop, budget)
+            .await
+            .map_err(|_| "backend not ready")?;
+    }
+    Ok(())
+}
+
 async fn connect_target(app: &App, target: &str, stop: &Stop, budget: Deadline) -> Result<Tcp> {
     let Ok(permit) = budget.run(app.backend_dials.acquire()).await else {
         app.metrics.backend_queue_timeouts.fetch_add(1, Relaxed);

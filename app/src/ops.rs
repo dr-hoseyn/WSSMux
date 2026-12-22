@@ -35,6 +35,7 @@ pub struct Metrics {
     pub half_open: AtomicUsize,
     pub half_expired: AtomicU64,
     buffered_peak: AtomicU64,
+    pub queue_abandoned: AtomicU64,
     pub queue_full: AtomicU64,
     reload_ok: AtomicU64,
     reload_rejected: AtomicU64,
@@ -186,6 +187,14 @@ impl Metrics {
         });
         if let (Value::Object(snapshot), Value::Object(extra)) = (&mut status, resources) {
             snapshot.extend(extra);
+            snapshot.insert(
+                "queue_abandoned".into(),
+                self.queue_abandoned.load(Relaxed).into(),
+            );
+            snapshot.insert(
+                "drain_idle_seconds".into(),
+                app.cfg.drain_idle.as_secs().into(),
+            );
             snapshot.insert("maintenance".into(), maintenance.into());
             snapshot.insert(
                 "maintenance_rejected".into(),
@@ -322,6 +331,7 @@ pub fn ready(v: &Value) -> Result<()> {
     let stamp = v["unix"].as_u64().ok_or("missing timestamp")?;
     if v["state"] != "running"
         || v["maintenance"] == true
+        || v["fd_paused"] == true
         || stamp > now
         || now - stamp > 5
         || v["peer"].is_null()
@@ -352,8 +362,14 @@ pub fn reload_service(cfg: &Config) -> Result<()> {
         }
         Ok(v)
     };
-    let path = cfg.status_file.as_deref();
-    let before = path.map(read).transpose()?;
+    let path = cfg
+        .status_file
+        .as_deref()
+        .ok_or("verified reload requires status_file")?;
+    let before = read(path)?;
+    if !before["reload_ok"].is_u64() || !before["reload_rejected"].is_u64() {
+        return Err("service cannot confirm reload".into());
+    }
     if !std::process::Command::new("/bin/kill")
         .arg("-HUP")
         .arg(pid.to_string())
@@ -362,10 +378,6 @@ pub fn reload_service(cfg: &Config) -> Result<()> {
     {
         return Err("cannot signal service".into());
     }
-    let (Some(path), Some(before)) = (path, before) else {
-        eprintln!("No status_file configured, check the reload event in the journal");
-        return Ok(());
-    };
     let expected = json!(*cfg.policy.borrow());
     let until = std::time::Instant::now() + Duration::from_secs(6);
     while std::time::Instant::now() < until {
@@ -467,6 +479,14 @@ pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<(
         Side::First(r) => r,
         Side::Second(event) => {
             app.users.close();
+            let prior = pending.take();
+            let stopping = app.clone();
+            pending = Some(tokio::spawn(async move {
+                if let Some(job) = prior {
+                    let _ = job.await;
+                }
+                tokio::task::spawn_blocking(move || publish(&stopping, "stopping")).await?
+            }));
             let drain = async {
                 while app.users.available_permits() != app.budget.users {
                     sleep(Duration::from_millis(25)).await;
@@ -497,6 +517,19 @@ pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paused_admission_is_not_ready() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut v = json!({"pid":std::process::id(), "state":"running", "unix":now,
+                           "peer":"localhost", "current_carriers":1, "fd_paused":false});
+        assert!(ready(&v).is_ok());
+        v["fd_paused"] = true.into();
+        assert!(ready(&v).is_err());
+    }
+
     #[test]
     fn exclusive_snapshot_and_stale_temporary_file() -> Result<()> {
         let dir = std::env::temp_dir().join(format!(

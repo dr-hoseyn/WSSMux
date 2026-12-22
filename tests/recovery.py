@@ -49,6 +49,9 @@ async def verify(primary, backup):
         await a.sleep(2.2)
         refreshed = not lab.status()["health"][1]["sample"]["reachable"]
         saved = cfg.read_text()
+        cfg.write_text("".join(line for line in saved.splitlines(True)
+                               if not line.startswith("status_file")))
+        await command("systemd-reload", False)
         cfg.write_text(saved + "\ncontrol_silence = 9\n")
         await command("systemd-reload", False)
         assert lab.status()["reload_rejected"] == 1

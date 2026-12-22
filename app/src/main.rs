@@ -104,7 +104,22 @@ impl Generation {
             // Shutdown, carrier eviction and transport failure still cancel the wait.
             let work = either(drained, session.closed());
             if app.cfg.drain.is_zero() {
-                let _ = app.halt.token().until(work).await;
+                let expiry = async {
+                    let interval = app.cfg.drain_idle;
+                    if interval.is_zero() {
+                        return std::future::pending::<()>().await;
+                    }
+                    let mut progress = session.progress();
+                    loop {
+                        sleep(interval).await;
+                        let next = session.progress();
+                        if progress == next && !session.recovering() {
+                            return;
+                        }
+                        progress = next;
+                    }
+                };
+                let _ = app.halt.token().until(either(work, expiry)).await;
             } else {
                 let _ = app
                     .halt
@@ -261,7 +276,9 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if args == ["--help"] || args.is_empty() {
-        println!("wssmux server|client|check|status|ready|probe --config FILE\nwssmux version");
+        println!(
+            "wssmux server|client|check|status|ready|tunnel-ready|probe --config FILE\nwssmux version"
+        );
         return Ok(());
     }
     let [cmd, flag, path] = args.as_slice() else {
@@ -271,8 +288,12 @@ fn main() -> Result<()> {
         return Err("expected --config".into());
     }
     let f = settings::read(path)?;
-    if cmd == "status" || cmd == "ready" {
-        let path = f.status_file.ok_or("no status_file configured")?;
+    let mut snapshot = None;
+    if matches!(cmd.as_str(), "status" | "ready" | "tunnel-ready") {
+        let path = f
+            .status_file
+            .as_deref()
+            .ok_or("no status_file configured")?;
         if !path.ends_with(".json") {
             return Err("invalid status path".into());
         }
@@ -281,11 +302,14 @@ fn main() -> Result<()> {
         if v["wssmux"] != true || v["role"] != f.role {
             return Err("invalid status".into());
         }
-        if cmd == "ready" {
+        if cmd != "status" {
             ops::ready(&v)?;
         }
-        println!("{data}");
-        return Ok(());
+        if cmd != "ready" || f.role != "client" {
+            println!("{data}");
+            return Ok(());
+        }
+        snapshot = Some((data, v));
     }
     let mut cfg = Config::parse(f.clone())?;
     #[cfg(unix)]
@@ -296,7 +320,7 @@ fn main() -> Result<()> {
         println!("valid {}", cfg.role);
         return Ok(());
     }
-    if cmd != &cfg.role && !(cmd == "probe" && cfg.role == "client") {
+    if cmd != &cfg.role && !(matches!(cmd.as_str(), "probe" | "ready") && cfg.role == "client") {
         return Err("command and config role mismatch".into());
     }
     let rt = runtime(RuntimeConfig::new(cfg.workers, cfg.max)?)?;
@@ -337,6 +361,12 @@ fn main() -> Result<()> {
         sessions: Mutex::new(Vec::new()),
     });
     rt.block_on(async {
+        if let Some((data, v)) = snapshot {
+            relay::check_backends(&app).await?;
+            ops::ready(&v)?;
+            println!("{data}");
+            return Ok(());
+        }
         if cmd == "probe" {
             let (up, index) = client::dial(&app, "/probe", app.halt.token(), 0).await?;
             if let Some(ms) = health::measure(up, app.halt.token(), app.cfg.dial).await? {

@@ -667,7 +667,32 @@ async fn forward(
             local,
             app.cfg.queue_per_map,
         );
-        let assignment = match tokio::time::timeout_at(deadline, acquire).await {
+        // Keep the original waiter and its queue position. SO_ERROR detects
+        // a reset without consuming early data or mistaking a FIN for cancellation.
+        let abandoned = async {
+            loop {
+                sleep(Duration::from_millis(200)).await;
+                let (reader, _) = endpoint.tcp.relay_halves();
+                let socket = reader.as_ref();
+                // Winsock may surface a reset only on a receive operation.
+                #[cfg(windows)]
+                if let Ok(Err(e)) = timeout(Duration::from_millis(5), socket.peek(&mut [0])).await {
+                    return e;
+                }
+                match socket.take_error() {
+                    Ok(None) => continue,
+                    Ok(Some(e)) | Err(e) => return e,
+                }
+            }
+        };
+        let result = match either(tokio::time::timeout_at(deadline, acquire), abandoned).await {
+            Side::First(r) => r,
+            Side::Second(_) => {
+                app.metrics.queue_abandoned.fetch_add(1, Relaxed);
+                return Ok(());
+            }
+        };
+        let assignment = match result {
             Ok(Ok(a)) => a,
             Ok(Err(Refusal::Capacity)) => {
                 app.metrics.rejected_users.fetch_add(1, Relaxed);

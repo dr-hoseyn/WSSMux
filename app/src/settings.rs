@@ -48,6 +48,7 @@ pub struct File {
     stream: Option<u32>,
     dial: Option<u64>,
     drain_seconds: Option<u64>,
+    drain_idle_seconds: Option<u64>,
     queue_limit: Option<usize>,
     queue_per_map: Option<usize>,
     route_timeout: Option<u64>,
@@ -218,6 +219,7 @@ pub struct Config {
     pub per: usize,
     pub floor: usize,
     pub drain: Duration,
+    pub drain_idle: Duration,
     pub queue_limit: usize,
     pub queue_per_map: usize,
     pub route_timeout: Duration,
@@ -413,6 +415,10 @@ impl Config {
             allow_raw: false,
             ..Default::default()
         };
+        let drain_idle = f.drain_idle_seconds.unwrap_or(300);
+        if drain_idle > 86400 {
+            return Err("drain_idle_seconds must be 0..86400".into());
+        }
         let drain = f.drain_seconds.unwrap_or(60);
         if drain > 86400 {
             return Err("drain_seconds must be 0..86400".into());
@@ -471,6 +477,7 @@ impl Config {
             per,
             floor,
             drain: Duration::from_secs(drain),
+            drain_idle: Duration::from_secs(drain_idle),
             queue_limit,
             queue_per_map,
             route_timeout: Duration::from_secs(route_timeout),
