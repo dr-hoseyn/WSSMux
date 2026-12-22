@@ -1,5 +1,6 @@
 """Exercise both admission limits and transient EMFILE on isolated Linux children."""
 import asyncio as a
+import errno
 import json
 import os
 import resource
@@ -112,6 +113,36 @@ async def exercise(limited, server):
             live_w.close()
 
 
+async def client_pressure(client):
+    r, w = await a.open_connection(lab.HOST, lab.USER)
+    limits = resource.prlimit(client.pid, NOFILE)
+    try:
+        w.write(b"a")
+        assert await r.readexactly(1) == b"a"
+        before = await snapshot("client", lambda s: s["connections"] == 1)
+        used = len(list(Path(f"/proc/{client.pid}/fd").iterdir()))
+        resource.prlimit(client.pid, NOFILE, (used + 5, limits[1]))
+        await snapshot("client", lambda s: s["fd_paused"] and not s["resource_remaining"])
+        try:
+            await a.wait_for(lab.transfer(64), 3)
+        except (ConnectionError, a.IncompleteReadError):
+            pass
+        except OSError as exc:
+            # The reset can arrive before asyncio writes the FIN.
+            if exc.errno != errno.ENOTCONN:
+                raise
+        else:
+            raise AssertionError("admitted under client FD pressure")
+        await snapshot("client", lambda s: s["fd_rejected"] > before["fd_rejected"])
+        w.write(b"b")
+        assert await r.readexactly(1) == b"b"
+    finally:
+        resource.prlimit(client.pid, NOFILE, limits)
+        w.close()
+    await snapshot("client", lambda s: not s["fd_paused"] and s["resource_remaining"])
+    await lab.transfer(64)
+
+
 async def main():
     async with await a.start_server(lab.echo, lab.HOST, lab.TARGET):
         for role in ("server", "client"):
@@ -120,6 +151,8 @@ async def main():
                 client = start("client", role)
                 try:
                     await a.wait_for(exercise(role, server), 60)
+                    if role == "client":
+                        await a.wait_for(client_pressure(client), 45)
                 finally:
                     await lab.stop(client)
             finally:

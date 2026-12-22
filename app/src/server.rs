@@ -914,6 +914,10 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
             app.metrics.maintenance_rejected.fetch_add(1, Relaxed);
             continue;
         }
+        if target.is_some() && !app.resources.admit() {
+            app.metrics.rejected_users.fetch_add(1, Relaxed);
+            continue;
+        }
         let (cfg, pool) = (app.clone(), pool.clone());
         tasks.spawn(async move {
             let _lease = permit;
@@ -965,16 +969,6 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
         ..Pool::default()
     });
     let mut tasks = JoinSet::new();
-    if cfg!(target_os = "linux") {
-        let monitored = app.clone();
-        tasks.spawn(async move {
-            let _ = monitored
-                .halt
-                .token()
-                .until(descriptors::monitor(&monitored))
-                .await;
-        });
-    }
     for (socket, target) in sockets {
         tasks.spawn(listen(app.clone(), pool.clone(), socket, target));
     }

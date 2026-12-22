@@ -192,6 +192,9 @@ impl Metrics {
         });
         if let (Value::Object(snapshot), Value::Object(extra)) = (&mut status, resources) {
             snapshot.extend(extra);
+            if let Value::Object(fields) = app.resources.status(app) {
+                snapshot.extend(fields);
+            }
             snapshot.insert(
                 "queue_abandoned".into(),
                 self.queue_abandoned.load(Relaxed).into(),
@@ -342,7 +345,7 @@ pub fn admitting(v: &Value, file: &settings::File) -> Result<()> {
     let streams = v["current_streams"]
         .as_u64()
         .ok_or("missing stream count")?;
-    if users >= limit.min(agreed) || streams >= slots {
+    if users >= limit.min(agreed) || streams >= slots || v["resource_remaining"] == 0 {
         return Err("admission capacity exhausted".into());
     }
     Ok(())

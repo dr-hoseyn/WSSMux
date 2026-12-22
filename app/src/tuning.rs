@@ -39,20 +39,45 @@ pub struct Plan {
     pub growth_target: Option<usize>,
 }
 
-fn memory_bytes() -> Option<u64> {
-    let host = fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|s| {
-            s.lines().find_map(|line| {
-                line.strip_prefix("MemTotal:")?
-                    .split_whitespace()
-                    .next()?
-                    .parse::<u64>()
-                    .ok()
-            })
-        })
-        .and_then(|kb| kb.checked_mul(1024));
-    let mut bound = host;
+// Existing auto-tuning allowance. Charge only new streams between samples.
+// One bulk relay slab, one stream buffer and one socket allowance.
+pub const STREAM_BYTES: u64 = 3 * 128 * 1024;
+
+#[derive(Default)]
+pub struct Memory {
+    pub limit: Option<u64>,
+    pub available: Option<u64>,
+}
+
+fn constrain(bound: &mut Option<u64>, value: u64) {
+    *bound = Some(bound.map_or(value, |old| old.min(value)));
+}
+
+impl Memory {
+    fn group(&mut self, limit: u64, current: Option<u64>) {
+        constrain(&mut self.limit, limit);
+        if let Some(used) = current {
+            constrain(&mut self.available, limit.saturating_sub(used));
+        }
+    }
+}
+
+pub fn memory() -> Memory {
+    let mut sample = Memory::default();
+    if let Ok(info) = fs::read_to_string("/proc/meminfo") {
+        for line in info.lines() {
+            let mut fields = line.split_whitespace();
+            let dest = match fields.next() {
+                Some("MemTotal:") => &mut sample.limit,
+                Some("MemAvailable:") => &mut sample.available,
+                _ => continue,
+            };
+            *dest = fields
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .and_then(|kb| kb.checked_mul(1024));
+        }
+    }
     // Consider the service and its ancestors, including a namespaced cgroup root.
     if let Ok(groups) = fs::read_to_string("/proc/self/cgroup") {
         for line in groups.lines() {
@@ -65,7 +90,10 @@ fn memory_bytes() -> Option<u64> {
                     .ok()
                     .and_then(|s| s.trim().parse::<u64>().ok())
                 {
-                    bound = Some(bound.map_or(n, |v| v.min(n)));
+                    let current = fs::read_to_string(p.join("memory.current"))
+                        .ok()
+                        .and_then(|s| s.trim().parse().ok());
+                    sample.group(n, current);
                 }
             };
             visit(&dir);
@@ -77,14 +105,14 @@ fn memory_bytes() -> Option<u64> {
             }
         }
     }
-    bound
+    sample
 }
 
 impl Settings {
     pub fn detect(&self) -> Result<Plan> {
         let cpus = std::thread::available_parallelism().map_or(1, usize::from);
         let memory = if self.limit.is_none() {
-            memory_bytes()
+            memory().limit
         } else {
             None
         };
@@ -109,7 +137,7 @@ impl Settings {
         }
 
         // Planning allowance, not a reservation. Budget::detect applies the final FD cap.
-        let memory_users = memory.map_or(4096, |n| (n / (3 * 128 * 1024)).clamp(1, 32768) as usize);
+        let memory_users = memory.map_or(4096, |n| (n / STREAM_BYTES).clamp(1, 32768) as usize);
         let target = limit.unwrap_or(memory_users.min(workers.min(4) * 8192));
         // Spread sustained transfers across independent TLS connections. Keep
         // the user budget and idle pool bounded independently of this target.
@@ -226,4 +254,14 @@ mod tests {
         s.per = Some(0);
         assert!(s.plan(8, None).is_err());
     }
+}
+
+#[test]
+fn tightest_headroom_can_belong_to_parent() {
+    let mut m = Memory::default();
+    m.group(1000, Some(980));
+    m.group(500, Some(100));
+    assert_eq!((m.limit, m.available), (Some(500), Some(20)));
+    m.group(300, Some(310));
+    assert_eq!(m.available, Some(0));
 }
