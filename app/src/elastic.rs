@@ -1,6 +1,8 @@
 //! Keep listeners and carriers on the original runtime. Only new user
 //! relays can move to an extra single-thread runtime.
 use super::*;
+mod guard;
+use guard::{Action, Guard, Snapshot};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use tokio::{
     runtime::{Builder, Handle},
@@ -41,6 +43,7 @@ struct State {
     extra: Vec<Worker>,
     active: usize,
     next: usize,
+    report: serde_json::Value,
 }
 
 impl State {
@@ -107,6 +110,10 @@ impl Pool {
         }
     }
 
+    pub fn guard_status(&self) -> serde_json::Value {
+        self.state.lock().unwrap().report.clone()
+    }
+
     pub fn counts(&self) -> (usize, usize) {
         let s = self.state.lock().unwrap();
         (self.base + s.active, s.extra.len() - s.active)
@@ -144,14 +151,20 @@ impl Pool {
     }
 
     // Only the controller changes the active prefix.
-    async fn resize(&self, direction: i8) {
+    async fn resize(&self, action: Action) {
         {
             let mut s = self.state.lock().unwrap();
-            if direction < 0 {
-                let Some(index) =
-                    (0..s.active).min_by_key(|&i| s.extra[i].handle.metrics().num_alive_tasks())
-                else {
+            if action != Action::Grow {
+                if s.active == 0 {
                     return;
+                }
+                let index = if action == Action::Rollback {
+                    // Growth always appends to the active prefix.
+                    s.active - 1
+                } else {
+                    (0..s.active)
+                        .min_by_key(|&i| s.extra[i].handle.metrics().num_alive_tasks())
+                        .unwrap()
                 };
                 s.active -= 1;
                 let last = s.active;
@@ -196,7 +209,11 @@ impl Pool {
         let pool = self.clone();
         tokio::spawn(async move {
             let main = Handle::current();
-            let mut policy = Policy::default();
+            let mut guard = Guard::default();
+            let mut old = {
+                let Some(owner) = app.upgrade() else { return };
+                Snapshot::read(&owner.metrics).await
+            };
             loop {
                 // Reset the baseline after each change in membership.
                 let (before, n) = pool.sample(&main);
@@ -214,18 +231,24 @@ impl Pool {
                     && !*app.pressure.borrow()
                     && app.resources.has_capacity()
                     && app.users.available_permits() > 0;
-                let direction = policy.step(load, can_grow);
-                if direction != 0 {
-                    pool.resize(direction).await;
+                let now = Snapshot::read(&app.metrics).await;
+                let usage = now.usage(old);
+                if let Some(action) = guard.step(old, now, load, can_grow && n < pool.max) {
+                    pool.resize(action).await;
                     let (workers, draining) = pool.counts();
+                    if n != workers {
+                        guard.changed(action, now);
+                    }
                     if n != workers && app.cfg.log {
                         eprintln!(
                             "{}",
                             serde_json::json!({"event":"relay_workers_changed",
-                            "previous":n,"workers":workers,"draining_workers":draining,"busy_percent":(100.0*load).round()})
+                            "reason":format!("{action:?}"),"previous":n,"workers":workers,"draining_workers":draining,"busy_percent":(100.0*load).round()})
                         );
                     }
                 }
+                pool.state.lock().unwrap().report = guard.report(load, usage);
+                old = now;
             }
         });
     }
@@ -265,16 +288,16 @@ mod tests {
             .unwrap()
             .block_on(async {
                 let pool = Pool::new(1, 3);
-                pool.resize(1).await;
-                pool.resize(1).await;
+                pool.resize(Action::Grow).await;
+                pool.resize(Action::Grow).await;
                 let mut jobs = JoinSet::new();
                 // The first extra is idle, the last has a live relay.
                 pool.state.lock().unwrap().next = 2;
                 pool.spawn(&mut jobs, true, std::future::pending());
-                pool.resize(-1).await;
+                pool.resize(Action::Retire).await;
                 assert_eq!(pool.counts(), (2, 0));
                 assert_eq!(pool.extra_tasks(), 1);
-                pool.resize(-1).await;
+                pool.resize(Action::Retire).await;
                 assert_eq!(pool.counts(), (1, 1));
                 timeout(Duration::from_secs(5), async {
                     jobs.shutdown().await;
@@ -303,10 +326,10 @@ mod tests {
     async fn exercise() {
         let pool = Pool::new(1, 2);
         let mut jobs = JoinSet::new();
-        pool.resize(-1).await;
+        pool.resize(Action::Retire).await;
         assert_eq!(pool.counts(), (1, 0));
-        pool.resize(1).await;
-        pool.resize(1).await;
+        pool.resize(Action::Grow).await;
+        pool.resize(Action::Grow).await;
         assert_eq!(pool.counts(), (2, 0));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut sockets = Vec::new();
@@ -323,9 +346,19 @@ mod tests {
             sockets.push(client);
         }
         assert_eq!(pool.extra_tasks(), 1);
-        for (i, direction) in [-1, 1, -1].into_iter().enumerate() {
-            pool.resize(direction).await;
-            assert_eq!(pool.counts(), if direction < 0 { (1, 1) } else { (2, 0) });
+        for (i, action) in [Action::Rollback, Action::Grow, Action::Retire]
+            .into_iter()
+            .enumerate()
+        {
+            pool.resize(action).await;
+            assert_eq!(
+                pool.counts(),
+                if action == Action::Grow {
+                    (2, 0)
+                } else {
+                    (1, 1)
+                }
+            );
             for socket in &mut sockets {
                 socket.write_all(&[i as u8; 32]).await.unwrap();
                 let mut buf = [0; 32];
