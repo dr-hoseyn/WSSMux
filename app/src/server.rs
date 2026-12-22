@@ -1178,6 +1178,50 @@ mod tests {
     }
 
     #[test]
+    fn shared_lane_respects_admission_and_pair_budget() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let epoch = Arc::new(Epoch {
+                    agreed: None,
+                    growth_target: None,
+                    assigned: AtomicUsize::new(0),
+                    ask: mpsc::channel(1).0,
+                    generation: Generation::new(),
+                    capacity: Arc::new(Semaphore::new(4)),
+                });
+
+                let pool = Pool::default();
+                let mut peers = Vec::new();
+                for _ in 0..4 {
+                    let (mut entry, peer) = quiet_link(&epoch, false).await;
+                    Arc::get_mut(&mut entry.link).unwrap().stripe = true;
+                    peers.push(peer);
+                    pool.state.lock().unwrap().entries.push(entry);
+                }
+                pool.state.lock().unwrap().current = Some(epoch);
+                let mut holders = Vec::new();
+                for _ in 0..5 {
+                    holders.push(pool.acquire(8, 8).await.unwrap());
+                }
+                let primary = &holders[0].link;
+                assert_eq!(primary.assigned.load(Relaxed), 2);
+                assert!(pool.companion(primary, true, false, 8).is_none());
+                assert!(pool.companion(primary, true, true, 2).is_none());
+                pool.waiting.store(1, Relaxed);
+                assert!(pool.companion(primary, true, true, 8).is_none());
+                pool.waiting.store(0, Relaxed);
+                let lane = pool.companion(primary, true, true, 8).unwrap();
+                assert!(!Arc::ptr_eq(primary, &lane.link));
+                assert!(pool.companion(primary, true, true, 8).is_none());
+                drop(lane);
+                assert_eq!(pool.paired.load(Relaxed), 0);
+                for h in holders.iter().take(4) {
+                    h.link.session.shutdown().await.unwrap();
+                }
+            })
+    }
+    #[test]
     fn default_placement_breaks_assignment_ties_by_bulk_downloads() {
         runtime(RuntimeConfig::new(1, 8).unwrap())
             .unwrap()
