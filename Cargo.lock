@@ -489,7 +489,7 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "wssmux"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "mimalloc",
  "ring",
@@ -506,7 +506,7 @@ dependencies = [
 
 [[package]]
 name = "wssmux-engine"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bytes",
  "tokio",
@@ -515,11 +515,11 @@ dependencies = [
 
 [[package]]
 name = "wssmux-protocol"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "wssmux-smux"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "mimalloc",
  "rustls",
@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "wssmux-transport"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ring",
  "rustls",
@@ -546,7 +546,7 @@ dependencies = [
 
 [[package]]
 name = "wssmux-websocket"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64",
  "httparse",
