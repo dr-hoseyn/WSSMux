@@ -293,7 +293,8 @@ async fn handoff(
         let first = (route.load(Relaxed) + 1) % app.cfg.hubs.len();
         eprintln!("MODE attempt {:?}", std::time::SystemTime::now());
         let dial = client::dial_with(app, "/tunnel/resume", app.halt.token(), first, opts);
-        let Ok(((up, endpoints), index)) = dial.await else {
+        // Keep TLS handshake state out of the idle future on every carrier.
+        let Ok(((up, endpoints), index)) = Box::pin(dial).await else {
             continue;
         };
         if !up.info.rejoining || up.info.ticket != info.ticket {
