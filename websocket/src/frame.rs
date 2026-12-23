@@ -152,13 +152,16 @@ pub fn xor(data: &mut [u8], mut key: [u8; 4], offset: u64) {
 pub(crate) fn copy_masked(dst: &mut [u8], src: &[u8], mut key: [u8; 4], offset: u64) {
     debug_assert_eq!(dst.len(), src.len());
     key.rotate_left((offset % 4) as usize);
-    let word = u32::from_ne_bytes(key);
-    let (out, tail) = dst.as_chunks_mut::<4>();
-    let (input, rest) = src.as_chunks::<4>();
+    // Fuse the copy and mask over two mask periods per word, including
+    // unaligned Replay slices. Keep the key phase across the final bytes.
+    let half = u64::from(u32::from_ne_bytes(key));
+    let word = half | (half << 32);
+    let (out, tail) = dst.as_chunks_mut::<8>();
+    let (input, rest) = src.as_chunks::<8>();
     for (out, input) in out.iter_mut().zip(input) {
-        *out = (u32::from_ne_bytes(*input) ^ word).to_ne_bytes();
+        *out = (u64::from_ne_bytes(*input) ^ word).to_ne_bytes();
     }
-    for ((v, b), k) in tail.iter_mut().zip(rest).zip(key) {
+    for ((v, b), k) in tail.iter_mut().zip(rest).zip(key.into_iter().cycle()) {
         *v = b ^ k;
     }
 }
