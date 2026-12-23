@@ -143,17 +143,15 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
     let rank = |i: usize| {
         let link = &entries[i].link;
         let assigned = link.assigned.load(Relaxed);
+        let pressure = link.path.penalty.load(Relaxed);
         (Arc::ptr_eq(&link.epoch, epoch) && assigned < per && !link.session.recovering()).then(
             || {
                 (
-                    link.session.deprioritized()
-                        || (enabled && link.path.penalty.load(Relaxed) >= 2),
+                    link.session.deprioritized() || (enabled && pressure >= 2),
                     link.session.queue_delay_band(),
                     // Prefer a quiet connection even when its assignment count
                     // is slightly higher. Cap the penalty for long-lived streams.
-                    assigned
-                        + 4 * link.downloads.load(Relaxed).min(1)
-                        + link.path.penalty.load(Relaxed),
+                    assigned + 4 * link.downloads.load(Relaxed).min(1) + pressure,
                     link.session.backlog_band(),
                 )
             },
@@ -166,8 +164,13 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
         let n = entries.len();
         let a = turn % n;
         let b = (a + 1 + (n / 2 + turn / n) % (n - 1)) % n;
-        if let Some(((false, 0, _, 0), i)) = [a, b]
-            .into_iter()
+        // Sample one extra distinct carrier under load before scanning.
+        let c = (a + 1 + usize::from((a + 1) % n == b)) % n;
+        let probes = [a, b, c];
+        let count = if enabled { 3 } else { 2 };
+        if let Some(((false, 0, _, 0), i)) = probes[..count]
+            .iter()
+            .copied()
             .filter_map(|i| rank(i).map(|key| (key, i)))
             .min()
         {

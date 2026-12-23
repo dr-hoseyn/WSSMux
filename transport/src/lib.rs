@@ -153,7 +153,9 @@ fn is_cubic(name: &[u8]) -> bool {
 #[cfg(target_os = "linux")]
 pub fn tune_data_carrier(rx: Rx, tx: Tx) -> (Rx, Tx) {
     use socket2::SockRef;
-    if !bbr_available(|path| std::fs::read_to_string(path)) {
+    let bbr = bbr_available(|path| std::fs::read_to_string(path));
+    let window = std::env::var_os("LAB_WINDOW").is_some();
+    if !bbr && !window {
         return (rx, tx);
     }
     match (rx, tx) {
@@ -167,7 +169,13 @@ pub fn tune_data_carrier(rx: Rx, tx: Tx) -> (Rx, Tx) {
         ) if r.is_pair_of(&w) => {
             let tls = r.unsplit(w);
             let socket = SockRef::from(tls.get_ref().0);
-            if socket.tcp_congestion().is_ok_and(|name| is_cubic(&name)) {
+            // Keep enough queued data for four replay frames. Leave ACKed
+            // and in-flight data outside this limit, unlike SO_SNDBUF.
+            if window {
+                socket.set_tcp_notsent_lowat(256 << 10).unwrap();
+                assert_eq!(socket.tcp_notsent_lowat().unwrap(), 256 << 10);
+            }
+            if bbr && socket.tcp_congestion().is_ok_and(|name| is_cubic(&name)) {
                 // A denied or unsupported option must not fail the tunnel.
                 let _ = socket.set_tcp_congestion(b"bbr");
             }
