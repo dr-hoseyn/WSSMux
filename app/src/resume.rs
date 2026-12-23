@@ -490,6 +490,13 @@ impl WriteBudget {
     }
 }
 
+fn pace_download(size: usize, pending: u64, limit: usize, elapsed: Duration) -> bool {
+    size >= 16384
+        && limit >= 1 << 20
+        && pending >= (limit * 3 / 4) as u64
+        && elapsed >= Duration::from_millis(2)
+}
+
 async fn send(
     app: &App,
     writer: &mut ws::Writer,
@@ -563,7 +570,17 @@ async fn send(
             if cursor == tx.end() {
                 input.complete()?;
             }
-            if budget.charge(size, cursor - tx.base, limit, elapsed) {
+            // After a slow bulk flush near saturation, let ACK progress
+            // release the next burst early. Never sleep on control records.
+            let pending = cursor - tx.base;
+            let turn = budget.charge(size, pending, limit, elapsed);
+            if input.sends_downloads() && pace_download(size, pending, limit, elapsed) {
+                if let Ok(result) =
+                    tokio::time::timeout(Duration::from_millis(1), changed.changed()).await
+                {
+                    result?;
+                }
+            } else if turn {
                 tokio::task::yield_now().await;
             }
             continue;
@@ -654,6 +671,15 @@ mod tests {
         tx.packet(&mut frame, tx.base, 0);
         assert_eq!(&frame[HEADER..], &[7; 17]);
         assert_eq!(tx.end(), CHUNK as u64);
+    }
+
+    #[test]
+    fn pacing_requires_slow_bulk_and_pressure() {
+        let slow = Duration::from_millis(2);
+        assert!(pace_download(CHUNK, 786432, 1 << 20, slow));
+        assert!(!pace_download(HEADER, 786432, 1 << 20, slow));
+        assert!(!pace_download(CHUNK, 786431, 1 << 20, slow));
+        assert!(!pace_download(CHUNK, 786432, 1 << 20, Duration::ZERO));
     }
 
     #[test]

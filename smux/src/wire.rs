@@ -838,6 +838,24 @@ fn select_batch(c: &Core, batch: &mut Vec<Item>, give_data: &mut bool) -> Result
                     size += x.data().len();
                     batch.push(x);
                 }
+            } else if c.cfg.policy == Policy::Short
+                && c.drain.as_ref().is_some_and(|d| d.closes_first)
+                && matches!(batch[0], Item::Data(..))
+                && (MEDIUM_MAX + 1..=32752).contains(&size)
+                && h.ready.len() == 1
+            {
+                // One adjacent data turn fits the same Replay frame and TLS
+                // flush. A sole head cannot displace a promoted short turn.
+                let next = &h.slots[&h.ready[0]];
+                if !next.syn
+                    && next.update.is_none()
+                    && let Some(packet) = &next.packet
+                    && packet.len() > SHORT_MAX
+                    && packet.len() <= 65504 - size
+                    && let Some(x) = h.take(c, false)
+                {
+                    batch.push(x);
+                }
             } else if c.cfg.policy == Policy::Batch
                 && !*give_data
                 && !matches!(batch[0], Item::Close(_))
@@ -863,6 +881,10 @@ pub struct Outbound {
     give_data: bool,
 }
 impl Outbound {
+    pub fn sends_downloads(&self) -> bool {
+        self.core.drain.as_ref().is_some_and(|d| d.closes_first)
+    }
+
     pub fn reset_tcp_hints(&self) {
         self.core.tcp_in.store(0, Ordering::Relaxed);
         self.core.tcp_out.store(0, Ordering::Relaxed);

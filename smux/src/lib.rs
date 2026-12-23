@@ -925,6 +925,12 @@ impl Stream {
                     // Reading can only create a new writer turn via credit.
                     // Only the last read after remote FIN can finish a live slot.
                     let drained = st.remote && st.rx.is_empty();
+                    if self.core.cfg.secure
+                        && self.core.drain.as_ref().is_some_and(|d| !d.closes_first)
+                        && st.rx.len() < 65536
+                    {
+                        st.grant.expedite_download(free);
+                    }
                     let update = st.credit(self.core.cfg, n as u32, free);
                     if let Some(u) = update {
                         st.update = Some(u)
