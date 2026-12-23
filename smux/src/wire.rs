@@ -656,9 +656,9 @@ impl Hub {
                 .skip(1)
                 .find(|(_, id)| {
                     let s = &self.slots[id];
-                    !s.syn
-                        && s.update.is_none()
-                        && s.packet.as_ref().is_some_and(|p| p.len() <= SHORT_MAX)
+                    // Preserve per-stream ordering in take(), including
+                    // SYN and credit before a waiting short payload.
+                    s.packet.as_ref().is_some_and(|p| p.len() <= SHORT_MAX)
                 });
             if let Some((i, _)) = found {
                 self.promoted = true;
@@ -854,6 +854,15 @@ pub struct Outbound {
     give_data: bool,
 }
 impl Outbound {
+    /// Release only spare buffers. No in-flight batch or live slot is touched.
+    pub fn trim_idle_buffers(&self) {
+        let retired = {
+            let mut h = self.core.lock();
+            (std::mem::take(&mut h.pool), std::mem::take(&mut h.rx_pool))
+        };
+        drop(retired);
+    }
+
     pub fn try_batch(&mut self) -> Result<bool> {
         if self.batch.is_empty() {
             select_batch(&self.core, &mut self.batch, &mut self.give_data)?;
@@ -1105,6 +1114,22 @@ mod tests {
                     assert!(h.slots[&5].rx.iter().all(|&v| v == 7));
                 }
             });
+    }
+
+    #[test]
+    fn short_open_can_pass_bulk_only_once() {
+        let mut h = super::super::tests::hub(3);
+        let mut cfg = Config::new(Version::V2, true);
+        cfg.policy = Policy::Short;
+        for id in [3, 5, 7] {
+            h.register(id, cfg, id != 3).unwrap();
+            let size = if id == 3 { 32768 } else { 128 };
+            h.slots.get_mut(&id).unwrap().packet = Some(vec![0; size]);
+            h.ready.push_back(id);
+        }
+        assert_eq!(h.choose(cfg), Some(5));
+        assert_eq!(h.choose(cfg), Some(3));
+        assert_eq!(h.choose(cfg), Some(7));
     }
 
     #[test]

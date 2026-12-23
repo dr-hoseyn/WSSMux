@@ -137,6 +137,12 @@ impl Replay {
         self.base = ack;
         Ok(())
     }
+    fn trim_cold(&mut self) {
+        if self.bytes.len() <= 4096 && self.bytes.capacity() > 16384 {
+            self.bytes.shrink_to(4096);
+        }
+    }
+
     fn packet(&self, buf: &mut Vec<u8>, cursor: u64, ack: u64) {
         buf.clear();
         buf.extend_from_slice(&cursor.to_be_bytes());
@@ -422,6 +428,8 @@ async fn send(
 ) -> Result<()> {
     let mut cursor = tx.base;
     let mut reported = changed.borrow().1;
+    let mut observed = reported;
+    let mut last_bulk = Some(Instant::now());
     let mut buf = Vec::new();
     loop {
         let (ack, received) = *changed.borrow_and_update();
@@ -429,6 +437,12 @@ async fn send(
             return Err("ack beyond write".into());
         }
         tx.accept(ack)?;
+        // Observe traffic in both directions. Use existing wakes, including
+        // heartbeats, so idle carriers need no extra timer or background task.
+        if received.saturating_sub(observed) >= 16384 {
+            last_bulk = Some(Instant::now());
+        }
+        observed = received;
         // Piggyback credits on ready data, even when inbound traffic is continuous.
         if cursor == tx.end() && tx.bytes.len() < limit && input.try_batch()? {
             for data in input.payloads() {
@@ -436,6 +450,9 @@ async fn send(
             }
         }
         if cursor < tx.end() || received - reported >= CREDIT_STEP {
+            if tx.end() - cursor >= 16384 {
+                last_bulk = Some(Instant::now());
+            }
             tx.packet(&mut buf, cursor, received);
             writer
                 .send(Kind::Binary, true, &buf, &mut scope(app.halt.token(), 13))
@@ -452,6 +469,16 @@ async fn send(
                 tokio::task::yield_now().await;
             }
             continue;
+        }
+        if last_bulk.is_some_and(|t| t.elapsed() >= Duration::from_secs(1))
+            && tx.bytes.len() <= 4096
+        {
+            tx.trim_cold();
+            if buf.capacity() > 16384 {
+                buf = Vec::new();
+            }
+            input.trim_idle_buffers();
+            last_bulk = None;
         }
         let next = async {
             if tx.bytes.len() >= limit {
@@ -475,6 +502,21 @@ async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cold_replay_preserves_the_unacknowledged_tail() {
+        let mut tx = Replay::default();
+        tx.append(&vec![7; CHUNK]).unwrap();
+        tx.trim_cold();
+        assert_eq!(tx.bytes.len(), CHUNK);
+        tx.accept((CHUNK - 17) as u64).unwrap();
+        tx.trim_cold();
+        assert!(tx.bytes.capacity() <= 4096);
+        let mut frame = Vec::new();
+        tx.packet(&mut frame, tx.base, 0);
+        assert_eq!(&frame[HEADER..], &[7; 17]);
+        assert_eq!(tx.end(), CHUNK as u64);
+    }
+
     #[test]
     fn replay_window_grows_with_budget_and_preserves_large_windows() {
         assert_eq!(replay_limit(65536), CHUNK);
