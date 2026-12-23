@@ -23,8 +23,10 @@ const SEND_CHUNK: usize = CHUNK - 32;
 const HEADER: usize = 16;
 const RETIRED: u16 = 4430;
 
+type Replacement = (ws::Socket, Endpoints);
+
 #[derive(Default)]
-pub(super) struct Registry(Mutex<HashMap<ws::Ticket, mpsc::Sender<ws::Socket>>>);
+pub(super) struct Registry(Mutex<HashMap<ws::Ticket, mpsc::Sender<Replacement>>>);
 struct Registration(Arc<App>, ws::Ticket);
 impl Drop for Registration {
     fn drop(&mut self) {
@@ -32,7 +34,12 @@ impl Drop for Registration {
     }
 }
 
-pub(super) async fn replace(app: &App, pending: ws::Pending, ctx: &mut Scope) -> Result<()> {
+pub(super) async fn replace(
+    app: &App,
+    pending: ws::Pending,
+    endpoints: Endpoints,
+    ctx: &mut Scope,
+) -> Result<()> {
     let id = pending.info().ticket.ok_or("missing resume ticket")?;
     let slot = app.registry.0.lock().unwrap().get(&id).cloned();
     let Some(slot) = slot else {
@@ -41,7 +48,7 @@ pub(super) async fn replace(app: &App, pending: ws::Pending, ctx: &mut Scope) ->
     };
     let permit = slot.try_reserve().map_err(|_| "replacement busy")?;
     let socket = pending.admit(true, ctx).await?.framed()?;
-    permit.send(socket);
+    permit.send((socket, endpoints));
     Ok(())
 }
 
@@ -52,6 +59,7 @@ pub(super) fn start(
     mut cfg: MuxConfig,
     route: Option<Arc<AtomicUsize>>,
     track: bool,
+    path: Arc<TcpPath>,
 ) -> Result<Session> {
     if cfg.frame == 32752 {
         cfg.frame = (SEND_CHUNK / 2 - 8) as u16;
@@ -84,7 +92,12 @@ pub(super) fn start(
                 port,
                 rx: 0,
                 tx: Replay::default(),
-                limit: replay_limit(cfg.receive),
+                path,
+                limit: if route.is_none() {
+                    upload_limit(cfg.receive)
+                } else {
+                    replay_limit(cfg.receive)
+                },
             };
             let result = app
                 .halt
@@ -159,14 +172,23 @@ impl Replay {
     }
 }
 
+// Upload senders can fill the old 1.75 MiB replay allowance in under
+// one WAN RTT. Grow on demand only and keep at least 1 MiB of headroom
+// for credit updates on large receive budgets.
+fn upload_limit(receive: u32) -> usize {
+    let extra = (receive as usize).saturating_sub(1 << 20).min(3 << 20);
+    replay_limit(receive).max(extra)
+}
+
 struct State {
+    path: Arc<TcpPath>,
     port: Port,
     rx: u64,
     tx: Replay,
     limit: usize,
 }
 
-async fn redial(app: &App, info: ws::Negotiated, route: &AtomicUsize) -> Result<ws::Socket> {
+async fn redial(app: &App, info: ws::Negotiated, route: &AtomicUsize) -> Result<Replacement> {
     let mut first = (route.load(Relaxed) + 1) % app.cfg.hubs.len();
     let mut opts = app.cfg.opts;
     opts.rejoin = info.ticket;
@@ -184,13 +206,13 @@ async fn redial(app: &App, info: ws::Negotiated, route: &AtomicUsize) -> Result<
             client::dial_with(app, "/tunnel/resume", app.halt.token(), first, opts).await
         };
         match result {
-            Ok(((up, _), index)) => {
+            Ok(((up, endpoints), index)) => {
                 if !up.info.rejoining || up.info.ticket != info.ticket {
                     return Err("lost resume negotiation".into());
                 }
                 *app.resume_retry.lock().unwrap() = client::Retry::default();
                 route.store(index, Relaxed);
-                return Ok(up.framed()?);
+                return Ok((up.framed()?, endpoints));
             }
             Err(e) if matches!(e.downcast_ref::<ws::Error>(), Some(ws::Error::Capacity)) => {
                 return Err(e);
@@ -209,8 +231,9 @@ impl State {
         info: ws::Negotiated,
         mut socket: ws::Socket,
         route: Option<Arc<AtomicUsize>>,
-        replacements: &mut mpsc::Receiver<ws::Socket>,
+        replacements: &mut mpsc::Receiver<Replacement>,
     ) -> Result<()> {
+        let mut replacement = None;
         let mut deadline = None;
         loop {
             let (mut reader, mut writer) = socket.split();
@@ -222,6 +245,9 @@ impl State {
                 self.tx.accept(ack)?;
                 if self.tx.bytes.is_empty() {
                     self.port.outbound.complete()?;
+                }
+                if let Some(pair) = replacement.take() {
+                    self.path.replace(pair);
                 }
                 self.port.recovering.store(false, Relaxed);
                 if deadline.take().is_some() {
@@ -266,7 +292,9 @@ impl State {
             }
             self.port.recovering.store(true, Relaxed);
             let due = *deadline.get_or_insert_with(|| Instant::now() + GRACE);
-            socket = if let Some(ref route) = route {
+            self.path.replace(None);
+            self.port.outbound.reset_tcp_hints();
+            let (next, endpoints) = if let Some(ref route) = route {
                 self.port
                     .stop
                     .until(timeout_at(due, Box::pin(redial(app, info, route))))
@@ -278,6 +306,8 @@ impl State {
                     .await?
                     .ok_or("registry closed")?
             };
+            socket = next;
+            replacement = Some(endpoints);
         }
     }
     async fn active(
@@ -541,6 +571,22 @@ async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reconnect_invalidates_old_scores_even_on_identical_addresses() {
+        let addr = "127.0.0.1:8000".parse().unwrap();
+        let pair = Some((addr, addr));
+        let path = TcpPath::new(pair);
+        path.penalty.store(4, Relaxed);
+        path.replace(None);
+        assert_eq!(path.penalty.load(Relaxed), 0);
+        assert_eq!(path.socket.lock().unwrap().0, None);
+        path.replace(pair);
+        assert_eq!(*path.socket.lock().unwrap(), (pair, 2));
+        assert_eq!(upload_limit(65536), CHUNK);
+        assert_eq!(upload_limit(4 << 20), 3 << 20);
+        assert_eq!(upload_limit(32 << 20), 4 << 20);
+    }
+
     #[test]
     fn adapt_turns_to_stalls_and_replay_pressure() {
         let mut b = WriteBudget::default();
