@@ -150,9 +150,7 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
                     link.session.queue_delay_band(),
                     // Prefer a quiet connection even when its assignment count
                     // is slightly higher. Cap the penalty for long-lived streams.
-                    assigned
-                        + 4 * link.downloads.load(Relaxed).min(1)
-                        + link.penalty.load(Relaxed),
+                    assigned + 4 * link.downloads.load(Relaxed).min(1) + link.penalty.load(Relaxed),
                     link.session.backlog_band(),
                 )
             },
