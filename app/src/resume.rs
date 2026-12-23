@@ -487,6 +487,37 @@ impl WriteBudget {
     }
 }
 
+// Reduce admission only. Previously queued replay bytes and acknowledgements
+// remain eligible even if the new window is smaller than the current queue.
+#[derive(Default)]
+struct Drain {
+    level: u8,
+    fast: usize,
+}
+
+impl Drain {
+    fn window(&self, cap: usize) -> usize {
+        cap.min((cap >> self.level).max(512 << 10))
+    }
+
+    fn observe(&mut self, bytes: usize, elapsed: Duration) -> Option<u32> {
+        let old = self.level;
+        if elapsed >= Duration::from_millis(80) {
+            self.level = (self.level + 1).min(2);
+            self.fast = 0;
+        } else if elapsed >= Duration::from_millis(20) {
+            self.fast = 0;
+        } else if self.level > 0 {
+            self.fast += bytes;
+            if self.fast >= 512 << 10 {
+                self.level -= 1;
+                self.fast = 0;
+            }
+        }
+        (self.level != old).then_some((128 << 10) >> self.level)
+    }
+}
+
 async fn send(
     app: &App,
     writer: &mut ws::Writer,
@@ -498,11 +529,15 @@ async fn send(
 ) -> Result<()> {
     let mut cursor = tx.base;
     let mut budget = WriteBudget::default();
+    let adaptive = std::env::var_os("LAB_GUARD").is_some();
+    let mut drain = Drain::default();
+    let cap = limit;
     let mut reported = changed.borrow().1;
     let mut observed = reported;
     let mut last_bulk = Some(Instant::now());
     let mut buf = Vec::new();
     loop {
+        let limit = drain.window(cap);
         let (ack, received) = *changed.borrow_and_update();
         if ack > cursor {
             return Err("ack beyond write".into());
@@ -557,6 +592,9 @@ async fn send(
                 SAMPLE[8].fetch_max(ns, Relaxed);
             }
             let elapsed = Duration::from_nanos(ns as u64);
+            if adaptive && let Some(bytes) = drain.observe(buf.len() - HEADER, elapsed) {
+                writer.backlog(bytes);
+            }
             cursor += (buf.len() - HEADER) as u64;
             reported = received;
             if cursor == tx.end() {
@@ -601,6 +639,19 @@ async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn drain_recovers_in_steps_and_preserves_small_caps() {
+        let mut d = Drain::default();
+        for n in [65536, 32768] {
+            assert_eq!(d.observe(CHUNK, Duration::from_millis(80)), Some(n));
+        }
+        assert_eq!(d.window(CHUNK), CHUNK);
+        assert_eq!(d.window(2 << 20), 512 << 10);
+        assert_eq!(d.observe(512 << 10, Duration::ZERO), Some(65536));
+        assert_eq!(d.observe(512 << 10, Duration::ZERO), Some(131072));
+        assert_eq!(d.window(2 << 20), 2 << 20);
+    }
+
     #[test]
     fn reconnect_invalidates_old_scores_even_on_identical_addresses() {
         let addr = "127.0.0.1:8000".parse().unwrap();

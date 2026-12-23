@@ -254,6 +254,9 @@ async fn frame_all(tx: &mut Tx, quantum: usize, mut data: &[u8], ctx: &mut Scope
 impl Writer {
     /// Gather a server header into the first plaintext block without a
     /// separate short TLS write. No change to frame boundaries or masking.
+    pub fn backlog(&self, bytes: u32) {
+        self.tx.backlog(bytes);
+    }
     pub fn lab_port(&self) -> u16 {
         self.tx.port
     }

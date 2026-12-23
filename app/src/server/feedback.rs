@@ -199,9 +199,6 @@ mod linux {
                         {
                             local = super::smooth(score, s.penalty(old));
                         }
-                        if s.unsent >= 128 << 10 && std::env::var_os("LAB_GUARD").is_some() {
-                            local = local.max(super::smooth(0, 4));
-                        }
                     }
                     if server {
                         if let Some(value) = session.take_tcp_score() {
