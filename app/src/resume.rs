@@ -417,6 +417,44 @@ async fn receive(
     }
 }
 
+// Each carrier bounds continuous work independently. This is a soft turn
+// budget: never split a record, sleep, or reduce the replay window.
+#[derive(Default)]
+struct WriteBudget {
+    bytes: usize,
+    records: usize,
+    pressure: u8,
+}
+
+impl WriteBudget {
+    fn charge(&mut self, size: usize, outstanding: u64, limit: usize, elapsed: Duration) -> bool {
+        if elapsed >= Duration::from_millis(1) || outstanding >= (limit / 2) as u64 {
+            self.pressure = 8;
+        } else if outstanding >= (limit / 4) as u64 || elapsed >= Duration::from_micros(250) {
+            self.pressure = self.pressure.max(4);
+        } else {
+            self.pressure = self.pressure.saturating_sub(1);
+        }
+        let shift = match self.pressure {
+            0 => 0,
+            1..=4 => 1,
+            _ => 2,
+        };
+        self.bytes += size;
+        self.records += 1;
+        if self.bytes >= (2 * SEND_CHUNK >> shift) || self.records >= (16 >> shift) {
+            self.reset_turn();
+            return true;
+        }
+        false
+    }
+
+    fn reset_turn(&mut self) {
+        self.bytes = 0;
+        self.records = 0;
+    }
+}
+
 async fn send(
     app: &App,
     writer: &mut ws::Writer,
@@ -427,6 +465,7 @@ async fn send(
     mut pong: mpsc::Receiver<(Kind, Vec<u8>)>,
 ) -> Result<()> {
     let mut cursor = tx.base;
+    let mut budget = WriteBudget::default();
     let mut reported = changed.borrow().1;
     let mut observed = reported;
     let mut last_bulk = Some(Instant::now());
@@ -454,18 +493,17 @@ async fn send(
                 last_bulk = Some(Instant::now());
             }
             tx.packet(&mut buf, cursor, received);
+            let started = std::time::Instant::now();
             writer
                 .send(Kind::Binary, true, &buf, &mut scope(app.halt.token(), 13))
                 .await?;
+            let elapsed = started.elapsed();
             cursor += (buf.len() - HEADER) as u64;
             reported = received;
             if cursor == tx.end() {
                 input.complete()?;
             }
-            // Give reads a turn between large batches. When outstanding
-            // bytes build up, also poll for credits within a grouped batch.
-            if buf.len() > CHUNK / 2 && (cursor == tx.end() || cursor - tx.base >= 4 * CHUNK as u64)
-            {
+            if budget.charge(buf.len(), cursor - tx.base, limit, elapsed) {
                 tokio::task::yield_now().await;
             }
             continue;
@@ -480,6 +518,7 @@ async fn send(
             input.trim_idle_buffers();
             last_bulk = None;
         }
+        budget.reset_turn();
         let next = async {
             if tx.bytes.len() >= limit {
                 std::future::pending::<()>().await;
@@ -502,6 +541,27 @@ async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn adapt_turns_to_stalls_and_replay_pressure() {
+        let mut b = WriteBudget::default();
+        let limit = CHUNK * 8;
+        let fast = Duration::ZERO;
+        assert!(!b.charge(CHUNK, 0, limit, fast));
+        assert!(b.charge(CHUNK, 0, limit, fast));
+        assert!(b.charge(CHUNK / 2, 0, limit, Duration::from_millis(1)));
+        for _ in 0..8 {
+            b.charge(HEADER, 0, limit, fast);
+        }
+        b.reset_turn();
+        assert!(!b.charge(CHUNK, 0, limit, fast));
+        b.reset_turn();
+        assert!(b.charge(CHUNK / 2, (limit / 2) as u64, limit, fast));
+        for _ in 0..3 {
+            assert!(!b.charge(HEADER, (limit / 2) as u64, limit, fast));
+        }
+        assert!(b.charge(HEADER, (limit / 2) as u64, limit, fast));
+    }
+
     #[test]
     fn cold_replay_preserves_the_unacknowledged_tail() {
         let mut tx = Replay::default();
