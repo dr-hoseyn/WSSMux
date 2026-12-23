@@ -322,6 +322,10 @@ impl Pool {
     fn assign(&self, entry: &mut Entry) -> Assignment<'_> {
         entry.idle_since = None;
         entry.link.epoch.assigned.fetch_add(1, Relaxed);
+        resume::SAMPLE[11].fetch_add(1, Relaxed);
+        if entry.link.downloads.load(Relaxed) > 0 {
+            resume::SAMPLE[12].fetch_add(1, Relaxed);
+        }
         entry.link.assigned.fetch_add(1, Relaxed);
         Assignment {
             pool: self,

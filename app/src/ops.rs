@@ -181,7 +181,7 @@ impl Metrics {
           "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),
           "switches":self.switches.load(Relaxed),"health":*self.health.lock().unwrap()});
         let replay = resume::SAMPLE.each_ref().map(|x| x.load(Relaxed));
-        status["timings"] = json!([sample, replay]);
+        status["timings"] = json!([sample, replay, ws::FLUSH_NS.load(Relaxed)]);
         status["draining_workers"] = json!(draining);
         status["worker_guard"] = app.pool.guard_status();
         status["base_workers"] = json!(app.cfg.workers);

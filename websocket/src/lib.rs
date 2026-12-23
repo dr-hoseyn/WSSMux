@@ -251,6 +251,7 @@ async fn frame_all(tx: &mut Tx, quantum: usize, mut data: &[u8], ctx: &mut Scope
     }
     Ok(())
 }
+pub static FLUSH_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 impl Writer {
     /// Gather a server header into the first plaintext block without a
     /// separate short TLS write. No change to frame boundaries or masking.
@@ -353,7 +354,9 @@ impl Writer {
             .await?;
             frame_all(&mut self.tx, self.scratch.len().max(STEP), data, ctx).await?;
         }
+        let flush = std::time::Instant::now();
         self.tx.flush(ctx).await?;
+        FLUSH_NS.fetch_add(flush.elapsed().as_nanos() as u64, Ordering::Relaxed);
         self.seq = seq;
         self.busy = false;
         Ok(())

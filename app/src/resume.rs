@@ -11,7 +11,7 @@ use tokio::{
 };
 use wssmux_smux::{Inbound, Outbound, Port};
 
-pub(super) static SAMPLE: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
+pub(super) static SAMPLE: [AtomicUsize; 13] = [const { AtomicUsize::new(0) }; 13];
 
 const GRACE: Duration = Duration::from_secs(30);
 const CHUNK: usize = 65536;
@@ -528,11 +528,13 @@ async fn send(
             if tx.end() - cursor >= 16384 {
                 last_bulk = Some(Instant::now());
             }
+            let copy = std::time::Instant::now();
             let cap = buf.capacity();
             tx.packet(&mut buf, cursor, received);
             if buf.capacity() > cap {
                 SAMPLE[1].fetch_add(1, Relaxed);
             }
+            SAMPLE[10].fetch_add(copy.elapsed().as_nanos() as usize, Relaxed);
             let start = std::time::Instant::now();
             writer
                 .send(Kind::Binary, true, &buf, &mut scope(app.halt.token(), 13))
@@ -585,7 +587,12 @@ async fn send(
             }
             input.notified().await
         };
-        match either(either(pong.recv(), next), changed.changed()).await {
+        let full = (tx.bytes.len() >= limit).then(std::time::Instant::now);
+        let event = either(either(pong.recv(), next), changed.changed()).await;
+        if let Some(t) = full {
+            SAMPLE[9].fetch_add(t.elapsed().as_nanos() as usize, Relaxed);
+        }
+        match event {
             Side::First(Side::First(p)) => {
                 let (kind, data) = p.ok_or("reader ended")?;
                 writer
