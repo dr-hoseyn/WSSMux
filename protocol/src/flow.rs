@@ -134,6 +134,11 @@ impl ReceiveWindow {
         })
     }
 
+    /// Only advance the next report. Never expand the advertised credit.
+    pub fn report_within(&mut self, bytes: u32) {
+        self.threshold = self.threshold.min(bytes.max(1));
+    }
+
     /// Supply the free bucket sampled immediately before returning this read.
     pub fn consume(&mut self, n: u32, free_before: i64) -> Result<Option<Update>, Error> {
         if n == 0 || self.version == Version::V1 {
@@ -266,6 +271,17 @@ mod tests {
             w.consume(1 << 18, 4 << 20).unwrap().unwrap().window,
             3 << 20
         );
+    }
+    #[test]
+    fn expedited_reports_keep_the_same_grant_and_restore_normal_cadence() {
+        let mut w = ReceiveWindow::ordinary(Version::V2, 4 << 20, 4 << 20).unwrap();
+        let initial = w.consume(257, 4 << 20).unwrap().unwrap();
+        w.report_within(128 << 10);
+        assert_eq!(w.consume((128 << 10) - 1, 0).unwrap(), None);
+        let update = w.consume(1, 0).unwrap().unwrap();
+        assert_eq!(update.window, initial.window);
+        assert_eq!(update.consumed, 257 + (128 << 10));
+        assert_eq!(w.consume(128 << 10, 0).unwrap(), None);
     }
     #[test]
     fn zero_after_wrap_is_an_update() {

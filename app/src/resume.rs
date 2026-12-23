@@ -173,10 +173,10 @@ impl Replay {
 }
 
 // Upload senders can fill the old 1.75 MiB replay allowance in under
-// one WAN RTT. Grow on demand only and keep at least 1 MiB of headroom
+// one WAN RTT. Grow on demand only and keep at least 512 KiB of headroom
 // for credit updates on large receive budgets.
 fn upload_limit(receive: u32) -> usize {
-    let extra = (receive as usize).saturating_sub(1 << 20).min(3 << 20);
+    let extra = (receive as usize).saturating_sub(512 << 10).min(5 << 20);
     replay_limit(receive).max(extra)
 }
 
@@ -583,8 +583,8 @@ mod tests {
         path.replace(pair);
         assert_eq!(*path.socket.lock().unwrap(), (pair, 2));
         assert_eq!(upload_limit(65536), CHUNK);
-        assert_eq!(upload_limit(4 << 20), 3 << 20);
-        assert_eq!(upload_limit(32 << 20), 4 << 20);
+        assert_eq!(upload_limit(4 << 20), 3584 << 10);
+        assert_eq!(upload_limit(32 << 20), 5 << 20);
     }
 
     #[test]

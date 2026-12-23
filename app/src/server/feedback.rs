@@ -4,6 +4,7 @@ struct Sample {
     cookie: u64,
     acked: u64,
     unsent: u32,
+    rtt: u32,
     at: Option<std::time::Instant>,
 }
 
@@ -107,6 +108,7 @@ mod linux {
                 return Some(Sample {
                     cookie: u64::from_ne_bytes(b[60..68].try_into().ok()?),
                     acked: u64::from_ne_bytes(data.get(120..128)?.try_into().ok()?),
+                    rtt: u32::from_ne_bytes(data.get(68..72)?.try_into().ok()?),
                     unsent: u32::from_ne_bytes(data.get(144..148)?.try_into().ok()?),
                     at: Some(std::time::Instant::now()),
                 });
@@ -193,6 +195,9 @@ mod linux {
                     let mut remote = prior.map_or(0, |(_, _, peer)| peer / 2);
                     let mut local = 0;
                     if let Some(s) = current {
+                        if !server {
+                            session.upload_rtt(s.rtt);
+                        }
                         owner.metrics.tcp_samples.fetch_add(1, Relaxed);
                         if let Some((old, score, _)) = prior
                             && old.cookie == s.cookie
@@ -233,6 +238,7 @@ fn slow_drain_requires_persistent_unsent_bytes_and_valid_ack_progress() {
         cookie: 1,
         acked: 100,
         unsent: 65536,
+        rtt: 0,
         at: Some(now),
     };
     let mut next = Sample {

@@ -198,6 +198,7 @@ struct Slot {
     grant: ReceiveWindow,
     plain_consumed: u32,
     plain_since: u32,
+    last_grant: Option<(std::time::Instant, u32)>,
     update: Option<Update>,
     credit_last: bool,
     syn: bool,
@@ -222,6 +223,7 @@ impl Slot {
                 .expect("validated limits"),
             plain_consumed: 0,
             plain_since: 0,
+            last_grant: None,
             update: None,
             credit_last: false,
             syn: local,
@@ -422,6 +424,8 @@ struct Core {
     peer_stalled: AtomicBool,
     tcp_out: AtomicU32,
     tcp_in: AtomicU32,
+    upload: bool,
+    srtt: AtomicU32,
     tcp_busy: AtomicBool,
     tcp_requested: AtomicBool,
     recovering: Arc<AtomicBool>,
@@ -603,6 +607,8 @@ impl Session {
             peer_stalled: AtomicBool::new(false),
             tcp_out: AtomicU32::new(0),
             tcp_in: AtomicU32::new(0),
+            upload: managed && role == Role::Server,
+            srtt: AtomicU32::new(0),
             tcp_busy: AtomicBool::new(false),
             tcp_requested: AtomicBool::new(false),
             recovering: Arc::default(),
@@ -645,6 +651,9 @@ impl Session {
         if self.tcp_score_requested() {
             self.tcp_hint(wire::TCP_SCORE + u32::from(penalty.min(16)))
         }
+    }
+    pub fn upload_rtt(&self, micros: u32) {
+        self.core.srtt.store(micros, Ordering::Relaxed);
     }
     pub fn take_tcp_activity(&self) -> bool {
         self.core.tcp_busy.swap(false, Ordering::Relaxed)
@@ -925,6 +934,23 @@ impl Stream {
                     let drained = st.remote && st.rx.is_empty();
                     let update = st.credit(self.core.cfg, n as u32, free);
                     if let Some(u) = update {
+                        if self.core.upload && self.core.cfg.secure && u.window >= 1 << 20 {
+                            self.core.tcp_busy.store(true, Ordering::Relaxed);
+                            let now = std::time::Instant::now();
+                            if let Some((then, prev)) = st.last_grant.replace((now, u.consumed)) {
+                                let us = now.duration_since(then).as_micros().max(1);
+                                let rtt = self.core.srtt.load(Ordering::Relaxed);
+                                let bdp = u128::from(u.consumed.wrapping_sub(prev))
+                                    * u128::from(rtt)
+                                    / us;
+                                if free >= i64::from(self.core.cfg.receive / 2)
+                                    && bdp >= u128::from(u.window / 3)
+                                {
+                                    st.grant
+                                        .report_within((u.window / 8).clamp(128 << 10, 256 << 10));
+                                }
+                            }
+                        }
                         st.update = Some(u)
                     }
                     h.progress = h.progress.wrapping_add(n as u64);

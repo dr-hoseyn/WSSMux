@@ -710,7 +710,21 @@ impl Hub {
                 return Some(Item::control(c.cfg, id, Command::Nop, None));
             }
         }
-        let id = self.choose(c.cfg)?;
+        // Promote one upload ACK ahead of bulk, then service the FIFO.
+        let urgent = if c.upload && !self.promoted && self.slots[self.ready.front()?].large() {
+            self.ready.iter().take(9).skip(1).position(|id| {
+                let s = &self.slots[id];
+                s.update.is_some() && !s.syn && !s.credit_last
+            })
+        } else {
+            None
+        };
+        let id = if let Some(i) = urgent {
+            self.promoted = true;
+            self.ready.remove(i + 1)?
+        } else {
+            self.choose(c.cfg)?
+        };
         let solo = self.slots.len() == 1;
         let st = self.slots.get_mut(&id).unwrap();
         st.queued = false;
@@ -1014,6 +1028,8 @@ mod tests {
             peer_stalled: AtomicBool::new(false),
             tcp_out: AtomicU32::new(0),
             tcp_in: AtomicU32::new(0),
+            upload: false,
+            srtt: AtomicU32::new(0),
             tcp_busy: AtomicBool::new(false),
             tcp_requested: AtomicBool::new(false),
             recovering: Arc::default(),
