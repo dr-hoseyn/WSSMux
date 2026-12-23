@@ -187,7 +187,7 @@ impl Signal {
 }
 // Medium reads are common on long-lived connections. Once drained, keep
 // their storage in the bounded session pool instead of on each idle stream.
-const MIN_POOLED_RX: usize = 4096;
+const MIN_POOLED_RX: usize = 128;
 const SHORT_MAX: usize = 1032;
 const MEDIUM_MAX: usize = 16384;
 
@@ -963,7 +963,7 @@ impl Stream {
                     let mut buf = existing.unwrap_or_default();
                     buf.clear();
                     let frame = usize::from(cfg.frame);
-                    buf.reserve(n + 8 * n.div_ceil(frame));
+                    buf.reserve((n + 8 * n.div_ceil(frame)).max(512));
                     let st = self.slot(&mut h)?;
                     // Each piece is still a real Go-compatible PSH with its
                     // own length. Credit is reserved once under the hub lock.
