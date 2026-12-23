@@ -165,6 +165,24 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
         {
             #[cfg(feature = "scheduler-profile")]
             scheduler_profile::record(scheduler_profile::Path::Probe, started);
+            // Unknown new flows start as interactive. Move only the new
+            // assignment, never an established stream. Keep the existing
+            // four-slot penalty as a bound on crowding quiet carriers.
+            if entries[i].link.downloads.load(Relaxed) != 0 {
+                let ceiling = entries[i].link.assigned.load(Relaxed) + 4;
+                let stride = n.div_ceil(7);
+                let alternate = (1..=6)
+                    .map(|step| (a + step * stride) % n)
+                    .filter(|&j| entries[j].link.downloads.load(Relaxed) == 0)
+                    .filter_map(|j| match rank(j) {
+                        Some((false, 0, load, 0)) if load <= ceiling => Some((load, j)),
+                        _ => None,
+                    })
+                    .min();
+                if let Some((_, quiet)) = alternate {
+                    return Some(quiet);
+                }
+            }
             return Some(i);
         }
     }
@@ -1104,6 +1122,44 @@ mod tests {
             },
             peer.await.unwrap(),
         )
+    }
+
+    #[test]
+    fn saturated_probes_isolate_short_opens_without_overloading_the_spare() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let epoch = Arc::new(Epoch {
+                    agreed: None,
+                    growth_target: None,
+                    assigned: AtomicUsize::new(32),
+                    ask: mpsc::channel(1).0,
+                    generation: Generation::new(),
+                    capacity: Arc::new(Semaphore::new(32)),
+                });
+                let mut entries = Vec::new();
+                let mut peers = Vec::new();
+                for _ in 0..32 {
+                    let (entry, peer) = quiet_link(&epoch, false).await;
+                    entry.link.assigned.store(1, Relaxed);
+                    entry.link.downloads.store(1, Relaxed);
+                    entries.push(entry);
+                    peers.push(peer);
+                }
+                let choose = |per| candidate(&entries, &epoch, per, 0);
+                assert_eq!(choose(8), Some(0));
+                let spare = &entries[5].link;
+                spare.downloads.store(0, Relaxed);
+                assert_eq!(choose(8), Some(5));
+                spare.assigned.store(5, Relaxed);
+                assert_eq!(choose(5), Some(0));
+                assert_eq!(choose(8), Some(5));
+                spare.assigned.store(6, Relaxed);
+                assert_eq!(choose(8), Some(0));
+                for entry in &entries {
+                    entry.link.session.shutdown().await.unwrap();
+                }
+            });
     }
 
     #[test]
