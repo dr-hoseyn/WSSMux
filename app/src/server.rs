@@ -138,13 +138,15 @@ pub(super) mod scheduler_profile {
 fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> Option<usize> {
     #[cfg(feature = "scheduler-profile")]
     let started = std::time::Instant::now();
-    let rank = |i: usize| {
+    static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ENABLE.get_or_init(|| cfg!(test) || std::env::var_os("LAB_GUARD").is_some());
+        let rank = |i: usize| {
         let link = &entries[i].link;
         let assigned = link.assigned.load(Relaxed);
         (Arc::ptr_eq(&link.epoch, epoch) && assigned < per && !link.session.recovering()).then(
             || {
                 (
-                    link.session.deprioritized(),
+                    link.session.deprioritized() || (enabled && link.path.penalty.load(Relaxed) >= 2),
                     link.session.queue_delay_band(),
                     // Prefer a quiet connection even when its assignment count
                     // is slightly higher. Cap the penalty for long-lived streams.

@@ -277,7 +277,16 @@ impl Tx {
         let buf = &buf[..buf.len().min(cap)];
         let r = match &mut self.inner {
             Output::Plain(w) => ctx.run(w.write(buf)).await,
-            Output::Tls(w) => ctx.run(w.write(buf)).await,
+            Output::Tls(w) => {
+                let t = std::time::Instant::now();
+                let result = ctx.run(w.write(buf)).await;
+                let ns = t.elapsed().as_nanos();
+                if ns >= 10000000 {
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                    eprintln!("TLS {} {} {} w", now.as_micros(), self.port, ns);
+                }
+                result
+            },
         };
         self.checked(match r {
             Ok(0) => Err(io::ErrorKind::WriteZero.into()),
@@ -288,7 +297,16 @@ impl Tx {
         self.ensure_open()?;
         let r = match &mut self.inner {
             Output::Plain(w) => ctx.run(w.flush()).await,
-            Output::Tls(w) => ctx.run(w.flush()).await,
+            Output::Tls(w) => {
+                let t = std::time::Instant::now();
+                let result = ctx.run(w.flush()).await;
+                let ns = t.elapsed().as_nanos();
+                if ns >= 10000000 {
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                    eprintln!("TLS {} {} {} f", now.as_micros(), self.port, ns);
+                }
+                result
+            },
         };
         self.checked(r)
     }
