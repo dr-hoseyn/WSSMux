@@ -29,9 +29,6 @@ def trial(n, loss, mode, rep, duration):
         os.environ["LAB_INTERVAL"] = "16"
     if "C" in method:
         os.environ["LAB_CHUNK"] = "compact"
-    os.environ.pop("LAB_PREFIX", None)
-    if "P" in method:
-        os.environ["LAB_PREFIX"] = "1"
     if "l" in method:
         os.environ["LAB_INTERVAL"] = "128"
     tuned = any(c in method for c in "ahqil")
@@ -68,7 +65,7 @@ def trial(n, loss, mode, rep, duration):
     if stock and os.getenv("ISOLATE"):
         os.environ["PIN"] = "0-1/2-3"
     plain = method == "22Nc"
-    cc = L.transport("native" if stock and not plain else "bbr7")
+    cc = L.transport("native" if method == "22c" else "bbr7")
     kernelq = L.qsetup()
     mode = "native" if stock else "seven"
     exe = Path("target/release/wssmux")
@@ -361,8 +358,6 @@ def trial(n, loss, mode, rep, duration):
             last = u
             prior = count
         endprofile = L.profile()
-        if "P" in method:
-            assert "LAB_PREFIX_ACTIVE" in Path("client.log").read_text()
         suites = sorted(
             set(
                 line

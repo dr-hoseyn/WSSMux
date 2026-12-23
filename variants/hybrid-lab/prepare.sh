@@ -2,14 +2,14 @@
 set -euo pipefail
 umask 077
 here=$(cd "$(dirname "$0")" && pwd)
-base=d93ef94979953b84208aa0824cbaaf3cde1f6c44
+base=4e5e4b0515e4b5a9abe8d3a630eb551524f6e32a
 lab=$(mktemp -d)
 echo "Lab directory: $lab" >&2
 git -C "$here/../.." archive "$base" | tar -xf - -C "$lab"
 cd "$lab"
 test ! -e .git
 git apply --check "$here/prototype.patch"
-cp "$here"/*.py "$here"/{launch,cubic,confirm,screen,cap,flow}.sh .
+cp "$here"/*.py "$here"/{launch,cubic,confirm,screen,cap,flow,lowat}.sh .
 touch LAB_ONLY
 if [[ ${1:-} != --check ]]; then
     cargo build --release --locked --features profile-alloc

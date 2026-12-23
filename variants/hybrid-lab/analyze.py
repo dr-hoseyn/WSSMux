@@ -20,8 +20,7 @@ screen = []
 runs = []
 windows = []
 groups = {}
-cpu_pair = []
-for f in sorted(D.glob("*.jsonl")):
+for f in sorted(D.glob("*.jsonl"), key=lambda path: path.name):
     r = parse(f)
     raw = [json.loads(line) for line in f.open()]
     data = [x for x in raw if "t" in x]
@@ -29,6 +28,8 @@ for f in sorted(D.glob("*.jsonl")):
     assert len(raw[-1]["blocks"]) == 4 and min(raw[-1]["blocks"]) > 0
     assert {z[0] for x in data for z in x["rtt"]} == {0, 1}
     assert meta["duration"] <= r["seconds"] < meta["duration"] + 1
+    assert all(flags == ["off"] * 3 for flags in meta["features"].values())
+    assert any("ports" in x for x in data)
     assert all(
         sum(z[0] == "bbr" for z in x["ports"].values())
         == (0 if r["mode"] == "22c" else 8)
@@ -41,37 +42,35 @@ for f in sorted(D.glob("*.jsonl")):
     r["suites"] = " ".join(raw[-1].get("suites", []))
     mode = r["mode"]
     r["limit"] = meta["limits"][0] if meta["limits"] else 0
+    if mode.startswith("22pife"):
+        assert r["limit"] == (131072 if "B" in mode else 65536)
+        bulk = [
+            port
+            for kind, *pair in meta["routes"]
+            if kind == "bulk"
+            for port in pair
+            if port
+        ]
+        echo = [port for kind, port, _ in meta["routes"] if kind == "echo"]
+        assert len(bulk) == len(set(bulk)) == 7
+        assert len(echo) == 2 and echo[0] == echo[1] and echo[0] not in bulk
     q0, q1 = raw[-1]["queue"]
     r["qdrops"] = q1["drops"] - q0["drops"]
     r["qpackets"] = q1["packets"] - q0["packets"]
     r["fds"] = max(x["resources"][1] for x in data if "resources" in x)
     w0, w1 = raw[-1]["workers"]
     for j, key in enumerate(["server", "client"]):
-        for task in ("lab-tls", "lab-io", "wssmux-net"):
-            ids = [tid for tid, v in w0[j].items() if v[0] == task]
-            if "S" in mode and task != "wssmux-net":
-                assert ids
-                mask = (
-                    [2 * j + int(task == "lab-io")]
-                    if "F" in mode
-                    else [2 * j, 2 * j + 1]
-                )
-                assert all(
-                    w0[j][tid][1] == mask
-                    and (tid not in w1[j] or w1[j][tid][1] == mask)
+        task = "wssmux-net"
+        ids = [tid for tid, v in w0[j].items() if v[0] == task]
+        if mode.startswith("22pife"):
+            for core in (2 * j, 2 * j + 1):
+                assert any(
+                    w0[j][tid][1] == [core] and tid in w1[j] and w1[j][tid][1] == [core]
                     for tid in ids
                 )
-            r[key + "_" + task] = (
-                sum(
-                    sum(w1[j][tid][2:]) - sum(w0[j][tid][2:])
-                    for tid in ids
-                    if tid in w1[j]
-                )
-                / meta["ticks"]
-                / r["seconds"]
-            )
     a, b = raw[-1]["network"]
     r["large"] = sum(y[1] - x[1] for x, y in zip(a, b))
+    assert r["large"] == 0, f
     r["netpackets"] = b[0][3] - a[0][3]
     r["drops"] = b[0][4] - a[0][4]
     r["cs"] = r["vol"] + r["forced"]
@@ -99,9 +98,6 @@ for f in sorted(D.glob("*.jsonl")):
     r["min5"] = min(vals)
     r["over5"] = sum(x > 900 for x in vals)
     r["n5"] = len(vals)
-    if r["rep"] in ("before", "after"):
-        cpu_pair.append(r)
-        continue
     if f.name.startswith(("scan", "sw", "prof", "try", "test")):
         screen.append(r)
         continue
@@ -109,9 +105,14 @@ for f in sorted(D.glob("*.jsonl")):
     groups.setdefault((meta["duration"], r["queue"], r["loss"], r["mode"]), []).append(
         (r, [z[2] for x in data for z in x["rtt"]])
     )
+if runs:
+    for rep in {x["rep"] for x in runs}:
+        modes = [x["mode"] for x in runs if x["rep"] == rep]
+        assert len(modes) == len(set(modes)) == 3 and {"22Nc", "22Ic"} <= set(modes), (
+            rep
+        )
 table("windows", windows)
 table("screen", screen)
-table("cpu_pair", cpu_pair)
 for r in runs:
     ref = next(x for x in runs if x["rep"] == r["rep"] and x["mode"] == "22Nc")
     assert (
@@ -143,10 +144,6 @@ for (duration, off, loss, mode), items in sorted(groups.items()):
         rss=max(x["rss"] for x in a),
     )
     for k in (
-        "server_lab-tls",
-        "server_lab-io",
-        "client_lab-tls",
-        "client_lab-io",
         "cores",
         "cs",
         "user",

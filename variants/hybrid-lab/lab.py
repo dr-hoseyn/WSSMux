@@ -438,6 +438,14 @@ def sample(duration):
 
 def qsetup():
     q = os.getenv("Q", "none")
+    if q in ("low16", "low64", "low256"):
+        # Restrict only the isolated sender namespace created for this run.
+        threshold = int(q[3:]) * 1024
+        sh(ns() + f"sysctl -qw net.ipv4.tcp_notsent_lowat={threshold}")
+        assert int(sh(ns() + "sysctl -n net.ipv4.tcp_notsent_lowat")) == threshold
+        sh(ns() + "tc qdisc replace dev vb root fq limit 2048 flow_limit 256")
+        assert qstate()["kind"] == "fq"
+        return q
     if q.startswith("flow"):
         rate = int(q[4:])
         assert 130 <= rate <= 200

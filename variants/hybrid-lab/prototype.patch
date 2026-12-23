@@ -121,66 +121,18 @@
              }
          }
      });
---- a/app/src/resume.rs
-+++ b/app/src/resume.rs
-@@ -130,6 +130,7 @@
-     }
-     fn packet(&self, buf: &mut Vec<u8>, cursor: u64, ack: u64) {
-         buf.clear();
-+        if lab_prefix() {buf.extend_from_slice(&[0;14]);}
-         buf.extend_from_slice(&cursor.to_be_bytes());
-         buf.extend_from_slice(&ack.to_be_bytes());
-         let pos = (cursor - self.base) as usize;
-@@ -402,6 +403,10 @@
-     }
- }
-
-+fn lab_prefix()->bool {
-+    static FAST:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-+    *FAST.get_or_init(||std::env::var_os("LAB_PREFIX").is_some())
-+}
- async fn send(
-     app: &App,
-     writer: &mut ws::Writer,
-@@ -428,17 +433,21 @@
-         }
-         if cursor < tx.end() || received - reported >= CREDIT_STEP {
-             tx.packet(&mut buf, cursor, received);
--            writer
--                .send(Kind::Binary, true, &buf, &mut scope(app.halt.token(), 13))
--                .await?;
--            cursor += (buf.len() - HEADER) as u64;
-+            let head=if lab_prefix() {
-+                writer.lab_send(&mut buf,&mut scope(app.halt.token(),13)).await?;
-+                14
-+            } else {
-+                writer.send(Kind::Binary,true,&buf,&mut scope(app.halt.token(),13)).await?;
-+                0
-+            };
-+            cursor += (buf.len() - head - HEADER) as u64;
-             reported = received;
-             if cursor == tx.end() {
-                 input.complete()?;
-             }
-             // Give reads a turn between large batches. When outstanding
-             // bytes build up, also poll for credits within a grouped batch.
--            if buf.len() > CHUNK / 2 && (cursor == tx.end() || cursor - tx.base >= 4 * CHUNK as u64)
-+            if buf.len()-head > CHUNK / 2 && (cursor == tx.end() || cursor - tx.base >= 4 * CHUNK as u64)
-             {
-                 tokio::task::yield_now().await;
-             }
 --- a/app/src/server.rs
 +++ b/app/src/server.rs
-@@ -12,6 +12,8 @@
+@@ -14,6 +14,8 @@
      capacity: Arc<Semaphore>,
  }
  struct Carrier {
 +    #[cfg(not(test))]
 +    lab_port: u16,
+     path: Arc<TcpPath>,
      downloads: AtomicUsize,
      stripe: bool,
-     stripe_upload: bool,
-@@ -335,6 +337,42 @@
+@@ -355,6 +357,42 @@
              .await
      }
 
@@ -223,16 +175,16 @@
      async fn acquire_for(
          &self,
          per: usize,
-@@ -596,6 +634,8 @@
-                 .map(|n| n as usize);
+@@ -628,6 +666,8 @@
              let can_expand = ready.info.data_heartbeat_4s && floor.is_some();
+             let path = TcpPath::new(endpoints);
              let carrier = Arc::new(Carrier {
 +                #[cfg(not(test))]
-+                lab_port: peer.unwrap().port(),
++                lab_port: peer.ok_or("missing lab peer")?.port(),
+                 path: path.clone(),
                  downloads: AtomicUsize::new(0),
                  stripe: ready.info.stripe,
-                 stripe_upload: ready.info.stripe_upload,
-@@ -661,12 +701,24 @@
+@@ -698,12 +738,24 @@
  ) -> Result<()> {
      let deadline = Instant::now() + app.cfg.route_timeout;
      let (assignment, stream, side, duplex) = loop {
@@ -258,7 +210,7 @@
          // Keep the original waiter and its queue position. SO_ERROR detects
          // a reset without consuming early data or mistaking a FIN for cancellation.
          let abandoned = async {
-@@ -745,12 +797,19 @@
+@@ -782,12 +834,19 @@
                                  .as_ref()
                                  .is_some_and(|up| up.expects_bulk()))
                  })
@@ -317,117 +269,19 @@
      }
 --- a/transport/src/lib.rs
 +++ b/transport/src/lib.rs
-@@ -21,16 +21,18 @@
-         Builder::new_current_thread()
-     } else {
-         let mut builder = Builder::new_multi_thread();
--        builder.worker_threads(cfg.workers());
-+        builder.worker_threads(if lab_split() {1} else {cfg.workers()});
+@@ -24,7 +24,9 @@
+         builder.worker_threads(cfg.workers());
          // Check for new socket readiness between shorter runs of already
          // runnable relay tasks when multiple carriers are busy.
 -        if cfg.workers() >= 4 {
-+        if let Ok(v)=std::env::var("LAB_INTERVAL") {
-+            builder.event_interval(v.parse::<u32>().unwrap());
++        if let Ok(v) = std::env::var("LAB_INTERVAL") {
++            builder.event_interval(v.parse().unwrap());
 +        } else if cfg.workers() >= 4 {
              builder.event_interval(16);
          }
          builder
-     };
-     builder
--        .thread_name("wssmux-net")
-+        .thread_name(if lab_split() {"lab-tls"} else {"wssmux-net"})
-         .enable_io()
-         .enable_time()
-         .build()
-@@ -114,7 +116,67 @@
-
- /// One operation touches at most one plaintext record's worth of caller storage.
- pub const STEP: usize = 16 * 1024;
--type Secure = TlsStream<TcpStream>;
-+
-+use std::{pin::Pin,task::{Context,Poll}};
-+use tokio::io::{AsyncRead,AsyncWrite,ReadBuf,DuplexStream};
-+fn lab_split()->bool { std::env::var_os("LAB_SPLIT").is_some() }
-+struct Pipe {
-+    stream:DuplexStream,
-+    fd:std::net::TcpStream,
-+    driver:tokio::task::JoinHandle<io::Result<(u64,u64)>>,
-+}
-+impl Drop for Pipe {
-+    fn drop(&mut self){ self.driver.abort(); }
-+}
-+enum CarrierIo {
-+    Direct(TcpStream),
-+    Pump(Pipe),
-+}
-+impl std::os::fd::AsFd for CarrierIo {
-+    fn as_fd(&self)->std::os::fd::BorrowedFd<'_>{
-+        match self {Self::Direct(t)=>t.as_fd(),Self::Pump(p)=>p.fd.as_fd()}
-+    }
-+}
-+impl CarrierIo {
-+    fn wrap(socket:TcpStream)->io::Result<Self>{
-+        if !lab_split(){return Ok(Self::Direct(socket))}
-+        static IO:std::sync::OnceLock<Runtime>=std::sync::OnceLock::new();
-+        let rt=IO.get_or_init(|| Builder::new_multi_thread().worker_threads(1)
-+            .thread_name("lab-io").event_interval(4).enable_all().build().unwrap());
-+        let fd=socket.into_std()?;
-+        let tcp=fd.try_clone()?;
-+        let cap=if std::env::var_os("LAB_SMALL").is_some(){32768}else{131072};
-+        let (stream,mut peer)=tokio::io::duplex(cap);
-+        let driver=rt.spawn(async move{
-+            let mut s=TcpStream::from_std(tcp)?;
-+            tokio::io::copy_bidirectional_with_sizes(&mut peer,&mut s,cap.min(65536),cap.min(65536)).await
-+        });
-+        Ok(Self::Pump(Pipe{stream,fd,driver}))
-+    }
-+}
-+impl AsyncRead for CarrierIo {
-+    fn poll_read(self:Pin<&mut Self>,cx:&mut Context<'_>,buf:&mut ReadBuf<'_>)->Poll<io::Result<()>>{
-+        match self.get_mut(){Self::Direct(t)=>Pin::new(t).poll_read(cx,buf),Self::Pump(p)=>Pin::new(&mut p.stream).poll_read(cx,buf)}
-+    }
-+}
-+impl AsyncWrite for CarrierIo {
-+    fn is_write_vectored(&self)->bool {
-+        match self {Self::Direct(t)=>t.is_write_vectored(),Self::Pump(p)=>p.stream.is_write_vectored()}
-+    }
-+    fn poll_write_vectored(self:Pin<&mut Self>,cx:&mut Context<'_>,buf:&[std::io::IoSlice<'_>])->Poll<io::Result<usize>>{
-+        match self.get_mut(){Self::Direct(t)=>Pin::new(t).poll_write_vectored(cx,buf),Self::Pump(p)=>Pin::new(&mut p.stream).poll_write_vectored(cx,buf)}
-+    }
-+    fn poll_write(self:Pin<&mut Self>,cx:&mut Context<'_>,buf:&[u8])->Poll<io::Result<usize>>{
-+        match self.get_mut(){Self::Direct(t)=>Pin::new(t).poll_write(cx,buf),Self::Pump(p)=>Pin::new(&mut p.stream).poll_write(cx,buf)}
-+    }
-+    fn poll_flush(self:Pin<&mut Self>,cx:&mut Context<'_>)->Poll<io::Result<()>>{
-+        match self.get_mut(){Self::Direct(t)=>Pin::new(t).poll_flush(cx),Self::Pump(p)=>Pin::new(&mut p.stream).poll_flush(cx)}
-+    }
-+    fn poll_shutdown(self:Pin<&mut Self>,cx:&mut Context<'_>)->Poll<io::Result<()>>{
-+        match self.get_mut(){Self::Direct(t)=>Pin::new(t).poll_shutdown(cx),Self::Pump(p)=>Pin::new(&mut p.stream).poll_shutdown(cx)}
-+    }
-+}
-+type Secure = TlsStream<CarrierIo>;
- fn split_secure(stream: Secure) -> (Rx, Tx) {
-     let (r, w) = tokio::io::split(stream);
-     (Rx(Input::Tls(r)), Tx::new(Output::Tls(w)))
 --- a/transport/src/tls.rs
 +++ b/transport/src/tls.rs
-@@ -91,7 +91,7 @@
-         let io = ctx
-             .run(
-                 self.0
--                    .connect_with(name, socket.0, |c| c.set_buffer_limit(Some(OUTPUT_LIMIT))),
-+                    .connect_with(name, super::CarrierIo::wrap(socket.0)?, |c| c.set_buffer_limit(Some(OUTPUT_LIMIT))),
-             )
-             .await?;
-         Ok(Tls(io.into()))
-@@ -126,7 +126,7 @@
-         let io = ctx
-             .run(
-                 self.0
--                    .accept_with(socket.0, |c| c.set_buffer_limit(Some(OUTPUT_LIMIT))),
-+                    .accept_with(super::CarrierIo::wrap(socket.0)?, |c| c.set_buffer_limit(Some(OUTPUT_LIMIT))),
-             )
-             .await?;
-         Ok(Tls(io.into()))
 @@ -161,10 +161,16 @@
      pub fn split(mut self) -> (Rx, Tx) {
          // Keep handshake buffering at OUTPUT_LIMIT. After the handshake,
@@ -448,31 +302,3 @@
          }
          split_secure(self.0)
      }
---- a/websocket/src/lib.rs
-+++ b/websocket/src/lib.rs
-@@ -254,6 +254,25 @@
- impl Writer {
-     /// Gather a server header into the first plaintext block without a
-     /// separate short TLS write. No change to frame boundaries or masking.
-+    pub async fn lab_send(&mut self, buf:&mut [u8], ctx:&mut Scope)->Result<()> {
-+        let mask=if self.client {let mut key=[0;4]; self.random.fill(&mut key).map_err(|_|Error::Entropy)?;Some(key)}else{None};
-+        if self.busy || self.flags.load(Ordering::Acquire)!=0 {return Err(Error::Closed)}
-+        let h=Header{kind:Kind::Binary,fin:true,len:(buf.len()-14) as u64,mask};
-+        let mut header=[0;14];
-+        let size=h.encode(&mut header)?;
-+        let mut seq=self.seq;
-+        let actual=seq.start(h,self.limits)?;
-+        seq.body(actual,&buf[14..],true)?; if let Some(key)=mask {frame::xor(&mut buf[14..],key,0);}
-+        buf[14-size..14].copy_from_slice(&header[..size]);
-+        static COUNT:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
-+        if COUNT.fetch_add(1,Ordering::Relaxed)==100 {eprintln!("LAB_PREFIX_ACTIVE");}
-+        self.busy=true;
-+        frame_all(&mut self.tx,PACKED_FRAME,&buf[14-size..],ctx).await?;
-+        self.tx.flush(ctx).await?;
-+        self.seq=seq;
-+        self.busy=false;
-+        Ok(())
-+    }
-     pub fn pack_prefix(&mut self) {
-         // Idle carriers only send small control messages. Defer allocation
-         // until a validated frame actually needs the larger write buffer.
