@@ -504,7 +504,6 @@ async fn send(
                 SAMPLE[1].fetch_add(1, Relaxed);
             }
             let start = std::time::Instant::now();
-            
             writer
                 .send(Kind::Binary, true, &buf, &mut scope(app.halt.token(), 13))
                 .await?;
