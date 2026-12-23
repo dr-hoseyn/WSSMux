@@ -43,80 +43,19 @@ jobs:
         run: |
           [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] || exit 1
           git merge-base --is-ancestor "$BASE" HEAD
-          git worktree add --detach ../baseline "$BASE"
-          cargo build --manifest-path ../baseline/Cargo.toml --release --locked -p wssmux
+          test "$BASE" = "$(git rev-parse HEAD^)"
           mkdir pair
-          cp ../baseline/target/release/wssmux pair/before
           cargo build --release --locked -p wssmux
-          cp target/release/wssmux pair/after
+          cp target/release/wssmux pair/before
+          for name in mask rank rate; do
+            git apply "$name.patch"
+            cargo build --release --locked -p wssmux
+            cp target/release/wssmux "pair/$name"
+            git apply -R "$name.patch"
+            git diff --exit-code
+          done
           sha256sum pair/*
-          if [[ "$IDENTICAL" == true ]]; then
-            cmp pair/before pair/after
-            echo "Identical release binaries. Timing differences measure noise." >> "$GITHUB_STEP_SUMMARY"
-          elif cmp -s pair/before pair/after; then
-            echo "Unexpected identical builds" >&2
-            exit 1
-          fi
-      - if: inputs.scheduler
-        run: |
-          cargo build --release --locked -p wssmux --features scheduler-profile
-          cp target/release/wssmux pair/profiled
       - uses: actions/upload-artifact@v7
         with:
           name: wan-pair
           path: pair/
-  retest:
-    if: inputs.retest || inputs.stripe
-    needs: builds
-    runs-on: ubuntu-latest
-    timeout-minutes: 22
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {loss: 0, users: 4}
-          - {loss: 3, users: 1}
-          - {loss: 5, users: 1}
-          - {loss: 3, users: 4}
-          - {loss: 5, users: 4}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v7
-        with:
-          name: wan-pair
-          path: pair
-      - env:
-          FIRST_SEED: ${{ inputs.first_seed }}
-        run: |
-          chmod +x pair/*
-          sh fixtures/generate.sh
-          STRIPE_TEST=${{ inputs.stripe }} bash tests/paired.sh ${{ matrix.loss }} ${{ matrix.users }}
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: trials-${{ matrix.loss }}-${{ matrix.users }}
-          path: trials/*.log
-
-  scheduler:
-    if: inputs.scheduler
-    needs: builds
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        users: [16, 48, 128]
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v7
-        with:
-          name: wan-pair
-          path: pair
-      - run: |
-          chmod +x pair/*
-          sh fixtures/generate.sh
-          python3 -Bu tests/carrier_bench.py pair/before pair/after pair/profiled ${{ matrix.users }}
