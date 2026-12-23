@@ -25,7 +25,7 @@ pub fn runtime(cfg: RuntimeConfig) -> io::Result<Runtime> {
         // Check for new socket readiness between shorter runs of already
         // runnable relay tasks when multiple carriers are busy.
         if cfg.workers() >= 4 {
-            builder.event_interval(16);
+            builder.event_interval(8).global_queue_interval(13);
         }
         builder
     };

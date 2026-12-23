@@ -417,6 +417,26 @@ async fn receive(
     }
 }
 
+// Limit continuous work on one socket without splitting a record or
+// delaying the first write. A pending socket already yields to the runtime.
+#[derive(Default)]
+struct WriteBudget {
+    bytes: usize,
+    records: usize,
+}
+
+impl WriteBudget {
+    fn charge(&mut self, size: usize) -> bool {
+        self.bytes += size;
+        self.records += 1;
+        if self.bytes >= CHUNK - HEADER || self.records >= 8 {
+            *self = Self::default();
+            return true;
+        }
+        false
+    }
+}
+
 async fn send(
     app: &App,
     writer: &mut ws::Writer,
@@ -427,6 +447,7 @@ async fn send(
     mut pong: mpsc::Receiver<(Kind, Vec<u8>)>,
 ) -> Result<()> {
     let mut cursor = tx.base;
+    let mut budget = WriteBudget::default();
     let mut reported = changed.borrow().1;
     let mut observed = reported;
     let mut last_bulk = Some(Instant::now());
@@ -462,10 +483,7 @@ async fn send(
             if cursor == tx.end() {
                 input.complete()?;
             }
-            // Give reads a turn between large batches. When outstanding
-            // bytes build up, also poll for credits within a grouped batch.
-            if buf.len() > CHUNK / 2 && (cursor == tx.end() || cursor - tx.base >= 4 * CHUNK as u64)
-            {
+            if budget.charge(buf.len()) {
                 tokio::task::yield_now().await;
             }
             continue;
@@ -480,6 +498,7 @@ async fn send(
             input.trim_idle_buffers();
             last_bulk = None;
         }
+        budget = WriteBudget::default();
         let next = async {
             if tx.bytes.len() >= limit {
                 std::future::pending::<()>().await;
@@ -502,6 +521,19 @@ async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn write_budget_bounds_both_short_and_bulk_bursts() {
+        let mut budget = WriteBudget::default();
+        for _ in 0..7 {
+            assert!(!budget.charge(128));
+        }
+        assert!(budget.charge(128));
+        assert!(!budget.charge(32768));
+        assert!(budget.charge(32768));
+        assert!(budget.charge(SEND_CHUNK + HEADER));
+        assert!(!budget.charge(HEADER));
+    }
+
     #[test]
     fn cold_replay_preserves_the_unacknowledged_tail() {
         let mut tx = Replay::default();
