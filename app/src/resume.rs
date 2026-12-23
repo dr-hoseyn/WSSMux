@@ -351,9 +351,8 @@ impl State {
                     let current = self.path.socket.lock().unwrap().0;
                     let active = self.active(app, reader, &mut writer, &signal);
                     if let Some(ref route) = route {
-                        let next = async {
-                            Some(handoff(app, info, route, &signal, cool, current).await)
-                        };
+                        let next =
+                            async { Some(handoff(app, info, route, &signal, cool, current).await) };
                         either(next, active).await
                     } else {
                         either(replacements.recv(), active).await

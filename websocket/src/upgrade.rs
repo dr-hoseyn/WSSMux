@@ -588,11 +588,7 @@ async fn connect_inner(
         {
             if let Some(ticket) = opts.rejoin {
                 // An older server must reject this ticket before replacing a live link.
-                let tag = if path == "/tunnel/rank" {
-                    "rank1."
-                } else {
-                    ""
-                };
+                let tag = if path == "/tunnel/rank" { "rank1." } else { "" };
                 let value = STANDARD.encode(ticket.0);
                 write!(req, "{RESUME}: {tag}1.{value}\r\n").unwrap();
             } else {
