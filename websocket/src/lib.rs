@@ -259,6 +259,43 @@ impl Writer {
         // until a validated frame actually needs the larger write buffer.
         self.scratch_limit = PACKED_FRAME;
     }
+    /// Consume a disposable binary packet with 14 bytes reserved for framing.
+    /// The caller retains an independent replay copy for retry after disconnect.
+    pub async fn send_packet(&mut self, packet: &mut [u8], ctx: &mut Scope) -> Result<()> {
+        if self.busy || self.flags.load(Ordering::Acquire) != 0 {
+            return Err(Error::Closed);
+        }
+        let (prefix, data) = packet.split_at_mut_checked(14).ok_or(Error::Protocol(1002))?;
+        let mask = if self.client {
+            let mut k = [0; 4];
+            self.random.fill(&mut k).map_err(|_| Error::Entropy)?;
+            Some(k)
+        } else {
+            None
+        };
+        let h = Header {
+            kind: Kind::Binary,
+            fin: true,
+            len: data.len() as u64,
+            mask,
+        };
+        let mut header = [0; 14];
+        let size = h.encode(&mut header)?;
+        let mut seq = self.seq;
+        let actual = seq.start(h, self.limits)?;
+        seq.body(actual, data, true)?;
+        let start = 14 - size;
+        prefix[start..].copy_from_slice(&header[..size]);
+        if let Some(key) = mask {
+            frame::xor(data, key, 0);
+        }
+        self.busy = true;
+        frame_all(&mut self.tx, PACKED_FRAME, &packet[start..], ctx).await?;
+        self.tx.flush(ctx).await?;
+        self.seq = seq;
+        self.busy = false;
+        Ok(())
+    }
     /// Each send is a frame transaction. If a partially polled send is dropped,
     /// discard the connection. Starting a new frame here could corrupt the wire.
     pub async fn send(
