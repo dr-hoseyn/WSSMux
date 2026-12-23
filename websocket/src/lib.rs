@@ -265,7 +265,9 @@ impl Writer {
         if self.busy || self.flags.load(Ordering::Acquire) != 0 {
             return Err(Error::Closed);
         }
-        let (prefix, data) = packet.split_at_mut_checked(14).ok_or(Error::Protocol(1002))?;
+        let (prefix, data) = packet
+            .split_at_mut_checked(14)
+            .ok_or(Error::Protocol(1002))?;
         let mask = if self.client {
             let mut k = [0; 4];
             self.random.fill(&mut k).map_err(|_| Error::Entropy)?;
