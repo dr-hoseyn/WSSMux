@@ -97,11 +97,7 @@ pub(super) fn start(
                 rx: 0,
                 tx: Replay::default(),
                 path,
-                limit: if route.is_none() {
-                    upload_limit(cfg.receive)
-                } else {
-                    replay_limit(cfg.receive)
-                },
+                limits: replay_bounds(cfg.receive, route.is_some()),
             };
             let result = app
                 .halt
@@ -185,12 +181,22 @@ fn upload_limit(receive: u32) -> usize {
     replay_limit(receive).max(extra)
 }
 
+fn replay_bounds(receive: u32, download: bool) -> (usize, usize) {
+    let ceiling = upload_limit(receive);
+    let initial = if download {
+        replay_limit(receive)
+    } else {
+        ceiling
+    };
+    (initial, ceiling)
+}
+
 struct State {
     path: Arc<TcpPath>,
     port: Port,
     rx: u64,
     tx: Replay,
-    limit: usize,
+    limits: (usize, usize),
 }
 
 async fn redial(app: &App, info: ws::Negotiated, route: &AtomicUsize) -> Result<Replacement> {
@@ -336,7 +342,7 @@ impl State {
             writer,
             &mut self.port.outbound,
             &mut self.tx,
-            self.limit,
+            self.limits,
             changed,
             pong,
         );
@@ -495,11 +501,13 @@ async fn send(
     writer: &mut ws::Writer,
     input: &mut Outbound,
     tx: &mut Replay,
-    limit: usize,
+    (initial, ceiling): (usize, usize),
     mut changed: watch::Receiver<(u64, u64)>,
     mut pong: mpsc::Receiver<(Kind, Vec<u8>)>,
 ) -> Result<()> {
     let mut cursor = tx.base;
+    let mut limit = initial;
+    let mut checkpoint = tx.base;
     let mut budget = WriteBudget::default();
     let mut reported = changed.borrow().1;
     let mut observed = reported;
@@ -511,6 +519,11 @@ async fn send(
             return Err("ack beyond write".into());
         }
         tx.accept(ack)?;
+        // Require a full window of fresh progress on this socket before
+        // allowing a saturated download to use the larger replay budget.
+        if limit < ceiling && tx.bytes.len() >= limit && ack - checkpoint >= initial as u64 {
+            limit = ceiling;
+        }
         // Observe traffic in both directions. Use existing wakes, including
         // heartbeats, so idle carriers need no extra timer or background task.
         if received.saturating_sub(observed) >= 16384 {
@@ -572,6 +585,8 @@ async fn send(
             && tx.bytes.len() <= 4096
         {
             SAMPLE[5].fetch_add(1, Relaxed);
+            limit = initial;
+            checkpoint = ack;
             tx.trim_cold();
             input.trim_idle_buffers();
             last_bulk = None;
@@ -654,6 +669,13 @@ mod tests {
         tx.packet(&mut frame, tx.base, 0);
         assert_eq!(&frame[HEADER..], &[7; 17]);
         assert_eq!(tx.end(), CHUNK as u64);
+    }
+
+    #[test]
+    fn download_growth_preserves_small_peers_and_uploads() {
+        assert_eq!(replay_bounds(65536, true), (CHUNK, CHUNK));
+        assert_eq!(replay_bounds(4 << 20, true), (1792 << 10, 3 << 20));
+        assert_eq!(replay_bounds(4 << 20, false), (3 << 20, 3 << 20));
     }
 
     #[test]
