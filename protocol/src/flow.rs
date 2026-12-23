@@ -134,6 +134,14 @@ impl ReceiveWindow {
         })
     }
 
+    /// Return credit sooner on a draining download with spare bucket space.
+    /// Never change the grant or bypass the initial consumption check.
+    pub fn expedite_download(&mut self, free: i64) {
+        if self.grant >= 1 << 20 && free >= i64::from(self.bucket / 2) {
+            self.threshold = self.threshold.min(self.grant / 8);
+        }
+    }
+
     /// Supply the free bucket sampled immediately before returning this read.
     pub fn consume(&mut self, n: u32, free_before: i64) -> Result<Option<Update>, Error> {
         if n == 0 || self.version == Version::V1 {
@@ -186,6 +194,18 @@ mod tests {
         assert_eq!((u.consumed, u.window), (0, 1 << 20));
         assert_eq!(w.early_credit(2 << 20), None);
         assert_eq!(w.consume(257, 0).unwrap().unwrap().window, u.window);
+    }
+
+    #[test]
+    fn download_credit_needs_headroom_and_preserves_grant() {
+        let mut w = ReceiveWindow::ordinary(Version::V2, 1 << 20, 4 << 20).unwrap();
+        let initial = w.consume(257, 4 << 20).unwrap().unwrap();
+        w.expedite_download(0);
+        assert_eq!(w.consume(131071, 0), Ok(None));
+        w.expedite_download(2 << 20);
+        let update = w.consume(1, 2 << 20).unwrap().unwrap();
+        assert_eq!(update.window, initial.window);
+        assert_eq!(update.consumed, 257 + 131072);
     }
 
     #[test]
