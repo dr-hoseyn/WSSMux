@@ -23,6 +23,8 @@ const SEND_CHUNK: usize = CHUNK - 32;
 const HEADER: usize = 16;
 const RETIRED: u16 = 4430;
 
+mod quality;
+
 type Replacement = (ws::Socket, Endpoints);
 
 #[derive(Default)]
@@ -46,6 +48,14 @@ pub(super) async fn replace(
         let _ = pending.admit(false, ctx).await;
         return Err("expired carrier".into());
     };
+    if pending.info().preflight {
+        // Do not reserve the emergency replacement slot during the probe.
+        let mut socket = pending.admit(true, ctx).await?.framed()?;
+        quality::check(app, endpoints, &mut socket, false).await?;
+        slot.try_send((socket, endpoints))
+            .map_err(|_| "replacement busy")?;
+        return Ok(());
+    }
     let permit = slot.try_reserve().map_err(|_| "replacement busy")?;
     let socket = pending.admit(true, ctx).await?.framed()?;
     permit.send((socket, endpoints));
@@ -289,7 +299,7 @@ async fn handoff(
         opts.rejoin = info.ticket;
         opts.version = Some(info.version);
         let first = (route.load(Relaxed) + 1) % app.cfg.hubs.len();
-        let dial = client::dial_with(app, "/tunnel/resume", app.halt.token(), first, opts);
+        let dial = client::dial_with(app, "/tunnel/check", app.halt.token(), first, opts);
         // Keep TLS handshake state out of the idle future on every carrier.
         let Ok(((up, endpoints), index)) = Box::pin(dial).await else {
             continue;
@@ -297,7 +307,11 @@ async fn handoff(
         if !up.info.rejoining || up.info.ticket != info.ticket {
             continue;
         }
-        if let Ok(socket) = up.framed() {
+        if let Ok(mut socket) = up.framed() {
+            let check = quality::check(app, endpoints, &mut socket, true);
+            if Box::pin(check).await.is_err() {
+                continue;
+            }
             route.store(index, Relaxed);
             return (socket, endpoints);
         }

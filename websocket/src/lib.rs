@@ -417,6 +417,9 @@ impl Socket {
             },
         }
     }
+    pub async fn send_binary(&mut self, data: &[u8], ctx: &mut Scope) -> Result<()> {
+        self.writer.send(Kind::Binary, true, data, ctx).await
+    }
     pub fn split(self) -> (Reader, Writer) {
         (self.reader, self.writer)
     }
