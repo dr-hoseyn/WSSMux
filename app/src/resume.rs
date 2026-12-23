@@ -158,19 +158,20 @@ impl Replay {
         }
     }
 
-    fn packet(&self, buf: &mut Vec<u8>, cursor: u64, ack: u64) {
-        buf.clear();
-        buf.extend_from_slice(&cursor.to_be_bytes());
-        buf.extend_from_slice(&ack.to_be_bytes());
+    fn parts<'a>(&'a self, cursor: u64, ack: u64, header: &'a mut [u8; HEADER]) -> [&'a [u8]; 3] {
+        header[..8].copy_from_slice(&cursor.to_be_bytes());
+        header[8..].copy_from_slice(&ack.to_be_bytes());
         let pos = (cursor - self.base) as usize;
         let end = (pos + SEND_CHUNK).min(self.bytes.len());
         let (a, b) = self.bytes.as_slices();
-        if pos < a.len() {
-            buf.extend_from_slice(&a[pos..end.min(a.len())]);
-        }
-        if end > a.len() {
-            buf.extend_from_slice(&b[pos.saturating_sub(a.len())..end - a.len()]);
-        }
+        let first = &a[pos.min(a.len())..end.min(a.len())];
+        let second = &b[pos.saturating_sub(a.len())..end.saturating_sub(a.len())];
+        [header, first, second]
+    }
+
+    #[cfg(test)]
+    fn packet(&self, buf: &mut Vec<u8>, cursor: u64, ack: u64) {
+        *buf = self.parts(cursor, ack, &mut [0; HEADER]).concat();
     }
 }
 
@@ -501,7 +502,7 @@ async fn send(
     let mut reported = changed.borrow().1;
     let mut observed = reported;
     let mut last_bulk = Some(Instant::now());
-    let mut buf = Vec::new();
+    let mut header = [0; HEADER];
     loop {
         let (ack, received) = *changed.borrow_and_update();
         if ack > cursor {
@@ -528,14 +529,11 @@ async fn send(
             if tx.end() - cursor >= 16384 {
                 last_bulk = Some(Instant::now());
             }
-            let cap = buf.capacity();
-            tx.packet(&mut buf, cursor, received);
-            if buf.capacity() > cap {
-                SAMPLE[1].fetch_add(1, Relaxed);
-            }
+            let parts = tx.parts(cursor, received, &mut header);
+            let size = HEADER + parts[1].len() + parts[2].len();
             let start = std::time::Instant::now();
             writer
-                .send(Kind::Binary, true, &buf, &mut scope(app.halt.token(), 13))
+                .send_parts(parts, &mut scope(app.halt.token(), 13))
                 .await?;
             let ns = start.elapsed().as_nanos() as usize;
             SAMPLE[2].fetch_add(1, Relaxed);
@@ -547,7 +545,6 @@ async fn send(
                         .unwrap_or_default()
                         .as_micros();
                     let port = writer.lab_port();
-                    let size = buf.len();
                     let pending = cursor - tx.base;
                     eprintln!("STALL {end} {port} {ns} {size} {pending}");
                 }
@@ -557,12 +554,12 @@ async fn send(
                 SAMPLE[8].fetch_max(ns, Relaxed);
             }
             let elapsed = Duration::from_nanos(ns as u64);
-            cursor += (buf.len() - HEADER) as u64;
+            cursor += (size - HEADER) as u64;
             reported = received;
             if cursor == tx.end() {
                 input.complete()?;
             }
-            if budget.charge(buf.len(), cursor - tx.base, limit, elapsed) {
+            if budget.charge(size, cursor - tx.base, limit, elapsed) {
                 tokio::task::yield_now().await;
             }
             continue;
@@ -572,9 +569,6 @@ async fn send(
         {
             SAMPLE[5].fetch_add(1, Relaxed);
             tx.trim_cold();
-            if buf.capacity() > 16384 {
-                buf = Vec::new();
-            }
             input.trim_idle_buffers();
             last_bulk = None;
         }
