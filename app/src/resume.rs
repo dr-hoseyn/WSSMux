@@ -226,6 +226,85 @@ async fn redial(app: &App, info: ws::Negotiated, route: &AtomicUsize) -> Result<
     }
 }
 
+// A Ping is advisory: older peers just echo it. Only the dialing peer
+// can replace a physical connection, never the logical mux or its offsets.
+const MOVE: &[u8] = b"wssmux/replay/slow";
+const COOL: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct Pressure {
+    start: Option<(Instant, u64)>,
+    last: Option<Instant>,
+    cool: Option<Instant>,
+}
+
+impl Pressure {
+    fn slow(&mut self, now: Instant, ack: u64, pending: u64) -> bool {
+        if pending < 192 * 1024 || self.cool.is_some_and(|t| now < t) {
+            self.start = None;
+            return false;
+        }
+        if self.last.replace(now).is_none_or(|t| now - t > PROBE_AFTER) {
+            self.start = None;
+        }
+        let (at, base) = *self.start.get_or_insert((now, ack));
+        if now - at < PROBE_AFTER {
+            return false;
+        }
+        self.start = Some((now, ack));
+        let advanced = ack.saturating_sub(base);
+        if !(CHUNK as u64..4 << 20).contains(&advanced) {
+            return false;
+        }
+        self.cool = Some(now + COOL);
+        true
+    }
+}
+
+// Continue driving the old socket while negotiating. A failed speculative
+// dial must not use the outage backoff or tear down a working connection.
+async fn handoff(
+    app: &App,
+    info: ws::Negotiated,
+    route: &AtomicUsize,
+    signal: &tokio::sync::Notify,
+    mut cool: Option<Instant>,
+) -> Replacement {
+    loop {
+        signal.notified().await;
+        let now = Instant::now();
+        if cool.is_some_and(|until| now < until) {
+            continue;
+        }
+        let Ok(_permit) = app.handshakes.try_acquire() else {
+            continue;
+        };
+        {
+            let mut last = app.last_handoff.lock().unwrap();
+            if last.is_some_and(|t| now - t < PROBE_AFTER) {
+                continue;
+            }
+            *last = Some(now);
+        }
+        cool = Some(now + COOL);
+        let mut opts = app.cfg.opts;
+        opts.rejoin = info.ticket;
+        opts.version = Some(info.version);
+        let first = (route.load(Relaxed) + 1) % app.cfg.hubs.len();
+        let dial = client::dial_with(app, "/tunnel/resume", app.halt.token(), first, opts);
+        let Ok(((up, endpoints), index)) = dial.await else {
+            continue;
+        };
+        if !up.info.rejoining || up.info.ticket != info.ticket {
+            continue;
+        }
+        if let Ok(socket) = up.framed() {
+            route.store(index, Relaxed);
+            return (socket, endpoints);
+        }
+    }
+}
+
 impl State {
     async fn run(
         &mut self,
@@ -235,6 +314,7 @@ impl State {
         route: Option<Arc<AtomicUsize>>,
         replacements: &mut mpsc::Receiver<Replacement>,
     ) -> Result<()> {
+        let mut cool = None;
         let mut replacement = None;
         let mut deadline = None;
         loop {
@@ -253,13 +333,16 @@ impl State {
                 }
                 self.port.recovering.store(false, Relaxed);
                 if deadline.take().is_some() {
+                    cool = Some(Instant::now() + COOL);
                     app.metrics.resumed.fetch_add(1, Relaxed);
                 }
                 let mut stop = self.port.stop.clone();
                 let drive = async {
-                    let active = self.active(app, reader, &mut writer);
-                    if route.is_some() {
-                        Side::Second(active.await)
+                    let signal = tokio::sync::Notify::new();
+                    let active = self.active(app, reader, &mut writer, &signal);
+                    if let Some(ref route) = route {
+                        let next = async { Some(handoff(app, info, route, &signal, cool).await) };
+                        either(next, active).await
                     } else {
                         either(replacements.recv(), active).await
                     }
@@ -296,13 +379,13 @@ impl State {
             let due = *deadline.get_or_insert_with(|| Instant::now() + GRACE);
             self.path.replace(None);
             self.port.outbound.reset_tcp_hints();
-            let (next, endpoints) = if let Some(ref route) = route {
+            let (next, endpoints) = if let Some(new) = incoming {
+                new
+            } else if let Some(ref route) = route {
                 self.port
                     .stop
                     .until(timeout_at(due, Box::pin(redial(app, info, route))))
                     .await???
-            } else if let Some(new) = incoming {
-                new
             } else {
                 timeout_at(due, replacements.recv())
                     .await?
@@ -317,6 +400,7 @@ impl State {
         app: &App,
         reader: ws::Reader,
         writer: &mut ws::Writer,
+        signal: &tokio::sync::Notify,
     ) -> Result<()> {
         let (progress, changed) = watch::channel((self.tx.base, self.rx));
         let (ping, pong) = mpsc::channel(4);
@@ -327,6 +411,7 @@ impl State {
             &mut self.rx,
             progress,
             ping,
+            signal,
         );
         let write = send(
             app,
@@ -335,7 +420,7 @@ impl State {
             &mut self.tx,
             self.limit,
             changed,
-            pong,
+            (pong, signal),
         );
         match either(read, write).await {
             Side::First(r) | Side::Second(r) => r,
@@ -377,6 +462,7 @@ async fn receive(
     rx: &mut u64,
     progress: watch::Sender<(u64, u64)>,
     ping: mpsc::Sender<(Kind, Vec<u8>)>,
+    signal: &tokio::sync::Notify,
 ) -> Result<()> {
     let mut buf = vec![0; CHUNK + HEADER + 125].into_boxed_slice();
     loop {
@@ -399,6 +485,9 @@ async fn receive(
             };
             match part.kind {
                 Kind::Ping => {
+                    if &buf[n..n + part.len] == MOVE {
+                        signal.notify_one();
+                    }
                     ping.try_send((Kind::Pong, buf[n..n + part.len].to_vec()))?;
                     continue;
                 }
@@ -487,6 +576,8 @@ impl WriteBudget {
     }
 }
 
+type Controls<'a> = (mpsc::Receiver<(Kind, Vec<u8>)>, &'a tokio::sync::Notify);
+
 async fn send(
     app: &App,
     writer: &mut ws::Writer,
@@ -494,8 +585,9 @@ async fn send(
     tx: &mut Replay,
     limit: usize,
     mut changed: watch::Receiver<(u64, u64)>,
-    mut pong: mpsc::Receiver<(Kind, Vec<u8>)>,
+    (mut pong, signal): Controls<'_>,
 ) -> Result<()> {
+    let mut pressure = Pressure::default();
     let mut cursor = tx.base;
     let mut budget = WriteBudget::default();
     let mut reported = changed.borrow().1;
@@ -558,6 +650,15 @@ async fn send(
             }
             let elapsed = Duration::from_nanos(ns as u64);
             cursor += (buf.len() - HEADER) as u64;
+            if pressure.slow(Instant::now(), tx.base, cursor - tx.base) {
+                if app.cfg.role == "client" {
+                    signal.notify_one();
+                } else {
+                    writer
+                        .send(Kind::Ping, true, MOVE, &mut scope(app.halt.token(), 5))
+                        .await?;
+                }
+            }
             reported = received;
             if cursor == tx.end() {
                 input.complete()?;
@@ -601,6 +702,22 @@ async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sustained_pressure_requires_progress_and_respects_cooldown() {
+        let t = Instant::now();
+        let mut p = Pressure::default();
+        for i in 0..10 {
+            let now = t + Duration::from_secs(i);
+            assert_eq!(p.slow(now, i << 20, 512 << 10), i == 2);
+        }
+        for rate in [0, 3 << 20] {
+            let mut p = Pressure::default();
+            for i in 0..10 {
+                assert!(!p.slow(t + Duration::from_secs(i), i * rate, 512 << 10));
+            }
+        }
+    }
+
     #[test]
     fn reconnect_invalidates_old_scores_even_on_identical_addresses() {
         let addr = "127.0.0.1:8000".parse().unwrap();
