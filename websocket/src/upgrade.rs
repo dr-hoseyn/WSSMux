@@ -339,11 +339,14 @@ fn carrier(
 ) -> Upgraded {
     let (rx, tx) = (link.rx, link.tx);
     #[cfg(target_os = "linux")]
-    let (rx, tx) = if info.route == Route::Data && info.data_heartbeat_4s && !raw {
+    let (rx, tx) = if info.route == Route::Data && (info.data_heartbeat_4s || (raw && opts.allow_raw)) {
         wssmux_transport::tune_data_carrier(rx, tx)
     } else {
         (rx, tx)
     };
+    if info.route == Route::Data {
+        eprintln!("MODE {raw} {}", info.ticket.is_some());
+    }
     let input = Input::new(rx, tail);
     let limits = if info.route == Route::Control {
         Limits::CONTROL
@@ -497,6 +500,12 @@ pub async fn connect(
     opts: Options,
     ctx: &mut Scope,
 ) -> Result<Upgraded> {
+    if opts.allow_raw && route(path)? == Route::Data {
+        if !link.secure || link.binding.is_none() {
+            return Err(Error::Authentication);
+        }
+        return connect_legacy(link, host, path, token, opts, ctx).await;
+    }
     connect_inner(link, host, path, token, opts, ctx, true).await
 }
 /// Explicit compatibility offer for a data peer without binary framing.

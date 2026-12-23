@@ -938,7 +938,17 @@ async fn send(c: Arc<Core>, mut writer: Writer) -> Result<()> {
                     }
                     &scratch
                 };
-                writer.payload(data, &mut scope).await
+                let start = std::time::Instant::now();
+                let result = writer.payload(data, &mut scope).await;
+                let ns = start.elapsed().as_nanos();
+                if ns >= 10_000_000 {
+                    let end = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_micros();
+                    eprintln!("STALL {end} 0 {ns} {} 0", data.len());
+                }
+                result
             }
         };
         result.map_err(|_| Error::Carrier)?;

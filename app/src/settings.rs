@@ -430,12 +430,12 @@ impl Config {
             floor: Some(floor as u32),
             idle: true,
             admission: true,
-            resume: true,
+            resume: std::env::var_os("LAB_STREAM").is_none(),
             heartbeat_3s: true,
             data_heartbeat_4s: true,
             stream_reset: true,
             stripe: f.stripe.unwrap_or(false),
-            allow_raw: false,
+            allow_raw: std::env::var_os("LAB_DIRECT").is_some(),
             ..Default::default()
         };
         let drain_idle = f.drain_idle_seconds.unwrap_or(300);
