@@ -192,6 +192,8 @@ impl Hub {
 
 // NOP has no stream semantics. Older peers ignore its ID. Never reflect
 // peer_stalled: only a local observation may set this advisory marker.
+pub(super) const TCP_REQUEST: u32 = u32::from_le_bytes(*b"TCP?");
+pub(super) const TCP_SCORE: u32 = u32::from_le_bytes(*b"TCP@");
 const DRAINED: u32 = u32::from_le_bytes(*b"DONE");
 const STALLED: u32 = u32::from_le_bytes(*b"SLOW");
 
@@ -504,6 +506,12 @@ async fn receive(c: Arc<Core>, reader: Reader) -> Result<()> {
                 }
                 if c.hints {
                     c.peer_stalled.store(id == STALLED, Ordering::Relaxed);
+                    if id == TCP_REQUEST {
+                        c.tcp_requested.store(true, Ordering::Relaxed);
+                    }
+                    if (TCP_SCORE..=TCP_SCORE + 16).contains(&id) {
+                        c.tcp_in.store(id - TCP_SCORE + 1, Ordering::Relaxed);
+                    }
                 }
             }
             Command::Syn => incoming(&c, id).await?,
@@ -656,9 +664,9 @@ impl Hub {
                 .skip(1)
                 .find(|(_, id)| {
                     let s = &self.slots[id];
-                    !s.syn
-                        && s.update.is_none()
-                        && s.packet.as_ref().is_some_and(|p| p.len() <= SHORT_MAX)
+                    // Preserve per-stream ordering in take(), including
+                    // SYN and credit before a waiting short payload.
+                    s.packet.as_ref().is_some_and(|p| p.len() <= SHORT_MAX)
                 });
             if let Some((i, _)) = found {
                 self.promoted = true;
@@ -697,7 +705,7 @@ impl Hub {
                 } else if c.hints && c.deprioritized.load(Ordering::Relaxed) {
                     STALLED
                 } else {
-                    0
+                    c.tcp_out.swap(0, Ordering::Relaxed)
                 };
                 return Some(Item::control(c.cfg, id, Command::Nop, None));
             }
@@ -854,6 +862,22 @@ pub struct Outbound {
     give_data: bool,
 }
 impl Outbound {
+    pub fn reset_tcp_hints(&self) {
+        self.core.tcp_in.store(0, Ordering::Relaxed);
+        self.core.tcp_out.store(0, Ordering::Relaxed);
+        self.core.tcp_busy.store(true, Ordering::Relaxed);
+        self.core.peer_stalled.store(false, Ordering::Relaxed);
+    }
+
+    /// Release only spare buffers. No in-flight batch or live slot is touched.
+    pub fn trim_idle_buffers(&self) {
+        let retired = {
+            let mut h = self.core.lock();
+            (std::mem::take(&mut h.pool), std::mem::take(&mut h.rx_pool))
+        };
+        drop(retired);
+    }
+
     pub fn try_batch(&mut self) -> Result<bool> {
         if self.batch.is_empty() {
             select_batch(&self.core, &mut self.batch, &mut self.give_data)?;
@@ -988,6 +1012,10 @@ mod tests {
             write_stall_ms: AtomicU32::new(0),
             deprioritized: AtomicBool::new(false),
             peer_stalled: AtomicBool::new(false),
+            tcp_out: AtomicU32::new(0),
+            tcp_in: AtomicU32::new(0),
+            tcp_busy: AtomicBool::new(false),
+            tcp_requested: AtomicBool::new(false),
             recovering: Arc::default(),
             terminal_close: Arc::default(),
             hints: false,
@@ -1105,6 +1133,22 @@ mod tests {
                     assert!(h.slots[&5].rx.iter().all(|&v| v == 7));
                 }
             });
+    }
+
+    #[test]
+    fn short_open_can_pass_bulk_only_once() {
+        let mut h = super::super::tests::hub(3);
+        let mut cfg = Config::new(Version::V2, true);
+        cfg.policy = Policy::Short;
+        for id in [3, 5, 7] {
+            h.register(id, cfg, id != 3).unwrap();
+            let size = if id == 3 { 32768 } else { 128 };
+            h.slots.get_mut(&id).unwrap().packet = Some(vec![0; size]);
+            h.ready.push_back(id);
+        }
+        assert_eq!(h.choose(cfg), Some(5));
+        assert_eq!(h.choose(cfg), Some(3));
+        assert_eq!(h.choose(cfg), Some(7));
     }
 
     #[test]

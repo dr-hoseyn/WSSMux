@@ -104,7 +104,7 @@ impl ReceiveWindow {
         if stream == 0 || stream > bucket || bucket > i32::MAX as u32 {
             return Err(Error::Limits);
         }
-        let ceiling = stream.min(INITIAL_GRANT.max(bucket / 2));
+        let ceiling = stream.min(INITIAL_GRANT.max(bucket - bucket / 4));
         let adaptive = version == Version::V2 && ceiling >= INITIAL_GRANT;
         Ok(Self {
             version,
@@ -123,7 +123,7 @@ impl ReceiveWindow {
         if !self.adaptive || self.since != 0 || free < i64::from(self.bucket / 2) {
             return None;
         }
-        let window = self.ceiling.min(2 << 20);
+        let window = self.ceiling.min(self.bucket / 2).min(2 << 20);
         if window <= self.grant {
             return None;
         }
@@ -149,11 +149,21 @@ impl ReceiveWindow {
             return Ok(None);
         }
         if self.adaptive && free_before >= i64::from(self.bucket / 2) {
-            self.grant = self.ceiling;
-            self.adaptive = false;
+            // Reserve a quarter for competing streams. Grow beyond half
+            // only after a sustained read with that much headroom.
+            let mut next = self.ceiling.min(self.bucket / 2);
+            if !first && free_before >= i64::from(self.ceiling) {
+                next = self.ceiling;
+            }
+            self.grant = self.grant.max(next);
+            self.adaptive = self.grant < self.ceiling;
         }
         self.since = 0;
-        self.threshold = self.grant / 2;
+        self.threshold = if self.grant >= 1 << 20 {
+            self.grant / 4
+        } else {
+            self.grant / 2
+        };
         Ok(Some(Update {
             consumed: self.consumed,
             window: self.grant,
@@ -241,6 +251,21 @@ mod tests {
         })
         .unwrap();
         assert_eq!(w.available(), Ok(i32::MAX as u32));
+    }
+    #[test]
+    fn bulk_credit_requires_free_space_and_stays_bounded() {
+        let mut w = ReceiveWindow::ordinary(Version::V2, 4 << 20, 4 << 20).unwrap();
+        assert_eq!(w.consume(257, 4 << 20).unwrap().unwrap().window, 2 << 20);
+        assert_eq!(w.consume(1 << 19, 0).unwrap().unwrap().window, 2 << 20);
+        assert_eq!(
+            w.consume(1 << 19, 3 << 20).unwrap().unwrap().window,
+            3 << 20
+        );
+        assert_eq!(w.consume(1 << 19, 4 << 20).unwrap(), None);
+        assert_eq!(
+            w.consume(1 << 18, 4 << 20).unwrap().unwrap().window,
+            3 << 20
+        );
     }
     #[test]
     fn zero_after_wrap_is_an_update() {

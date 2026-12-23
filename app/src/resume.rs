@@ -23,8 +23,10 @@ const SEND_CHUNK: usize = CHUNK - 32;
 const HEADER: usize = 16;
 const RETIRED: u16 = 4430;
 
+type Replacement = (ws::Socket, Endpoints);
+
 #[derive(Default)]
-pub(super) struct Registry(Mutex<HashMap<ws::Ticket, mpsc::Sender<ws::Socket>>>);
+pub(super) struct Registry(Mutex<HashMap<ws::Ticket, mpsc::Sender<Replacement>>>);
 struct Registration(Arc<App>, ws::Ticket);
 impl Drop for Registration {
     fn drop(&mut self) {
@@ -32,7 +34,12 @@ impl Drop for Registration {
     }
 }
 
-pub(super) async fn replace(app: &App, pending: ws::Pending, ctx: &mut Scope) -> Result<()> {
+pub(super) async fn replace(
+    app: &App,
+    pending: ws::Pending,
+    endpoints: Endpoints,
+    ctx: &mut Scope,
+) -> Result<()> {
     let id = pending.info().ticket.ok_or("missing resume ticket")?;
     let slot = app.registry.0.lock().unwrap().get(&id).cloned();
     let Some(slot) = slot else {
@@ -41,7 +48,7 @@ pub(super) async fn replace(app: &App, pending: ws::Pending, ctx: &mut Scope) ->
     };
     let permit = slot.try_reserve().map_err(|_| "replacement busy")?;
     let socket = pending.admit(true, ctx).await?.framed()?;
-    permit.send(socket);
+    permit.send((socket, endpoints));
     Ok(())
 }
 
@@ -52,6 +59,7 @@ pub(super) fn start(
     mut cfg: MuxConfig,
     route: Option<Arc<AtomicUsize>>,
     track: bool,
+    path: Arc<TcpPath>,
 ) -> Result<Session> {
     if cfg.frame == 32752 {
         cfg.frame = (SEND_CHUNK / 2 - 8) as u16;
@@ -84,7 +92,12 @@ pub(super) fn start(
                 port,
                 rx: 0,
                 tx: Replay::default(),
-                limit: (cfg.receive as usize / 4).clamp(CHUNK, 4 << 20),
+                path,
+                limit: if route.is_none() {
+                    upload_limit(cfg.receive)
+                } else {
+                    replay_limit(cfg.receive)
+                },
             };
             let result = app
                 .halt
@@ -102,6 +115,15 @@ pub(super) fn start(
             }
         },
     )?)
+}
+
+// Keep more than one MiB in flight on busy WAN carriers. Limit the
+// boost to leave room for a final batch below the 2 MiB allocation
+// boundary. Preserve larger existing windows and the small-peer floor.
+fn replay_limit(receive: u32) -> usize {
+    let bytes = receive as usize;
+    let base = (bytes / 4).clamp(CHUNK, 4 << 20);
+    base.max((bytes / 2).min(1792 << 10))
 }
 
 #[derive(Default)]
@@ -128,6 +150,12 @@ impl Replay {
         self.base = ack;
         Ok(())
     }
+    fn trim_cold(&mut self) {
+        if self.bytes.len() <= 4096 && self.bytes.capacity() > 16384 {
+            self.bytes.shrink_to(4096);
+        }
+    }
+
     fn packet(&self, buf: &mut Vec<u8>, cursor: u64, ack: u64) {
         buf.clear();
         buf.extend_from_slice(&cursor.to_be_bytes());
@@ -144,14 +172,23 @@ impl Replay {
     }
 }
 
+// Upload senders can fill the old 1.75 MiB replay allowance in under
+// one WAN RTT. Grow on demand only and keep at least 1 MiB of headroom
+// for credit updates on large receive budgets.
+fn upload_limit(receive: u32) -> usize {
+    let extra = (receive as usize).saturating_sub(1 << 20).min(3 << 20);
+    replay_limit(receive).max(extra)
+}
+
 struct State {
+    path: Arc<TcpPath>,
     port: Port,
     rx: u64,
     tx: Replay,
     limit: usize,
 }
 
-async fn redial(app: &App, info: ws::Negotiated, route: &AtomicUsize) -> Result<ws::Socket> {
+async fn redial(app: &App, info: ws::Negotiated, route: &AtomicUsize) -> Result<Replacement> {
     let mut first = (route.load(Relaxed) + 1) % app.cfg.hubs.len();
     let mut opts = app.cfg.opts;
     opts.rejoin = info.ticket;
@@ -169,13 +206,13 @@ async fn redial(app: &App, info: ws::Negotiated, route: &AtomicUsize) -> Result<
             client::dial_with(app, "/tunnel/resume", app.halt.token(), first, opts).await
         };
         match result {
-            Ok((up, index)) => {
+            Ok(((up, endpoints), index)) => {
                 if !up.info.rejoining || up.info.ticket != info.ticket {
                     return Err("lost resume negotiation".into());
                 }
                 *app.resume_retry.lock().unwrap() = client::Retry::default();
                 route.store(index, Relaxed);
-                return Ok(up.framed()?);
+                return Ok((up.framed()?, endpoints));
             }
             Err(e) if matches!(e.downcast_ref::<ws::Error>(), Some(ws::Error::Capacity)) => {
                 return Err(e);
@@ -194,8 +231,9 @@ impl State {
         info: ws::Negotiated,
         mut socket: ws::Socket,
         route: Option<Arc<AtomicUsize>>,
-        replacements: &mut mpsc::Receiver<ws::Socket>,
+        replacements: &mut mpsc::Receiver<Replacement>,
     ) -> Result<()> {
+        let mut replacement = None;
         let mut deadline = None;
         loop {
             let (mut reader, mut writer) = socket.split();
@@ -207,6 +245,9 @@ impl State {
                 self.tx.accept(ack)?;
                 if self.tx.bytes.is_empty() {
                     self.port.outbound.complete()?;
+                }
+                if let Some(pair) = replacement.take() {
+                    self.path.replace(pair);
                 }
                 self.port.recovering.store(false, Relaxed);
                 if deadline.take().is_some() {
@@ -251,7 +292,9 @@ impl State {
             }
             self.port.recovering.store(true, Relaxed);
             let due = *deadline.get_or_insert_with(|| Instant::now() + GRACE);
-            socket = if let Some(ref route) = route {
+            self.path.replace(None);
+            self.port.outbound.reset_tcp_hints();
+            let (next, endpoints) = if let Some(ref route) = route {
                 self.port
                     .stop
                     .until(timeout_at(due, Box::pin(redial(app, info, route))))
@@ -263,6 +306,8 @@ impl State {
                     .await?
                     .ok_or("registry closed")?
             };
+            socket = next;
+            replacement = Some(endpoints);
         }
     }
     async fn active(
@@ -402,6 +447,44 @@ async fn receive(
     }
 }
 
+// Each carrier bounds continuous work independently. This is a soft turn
+// budget: never split a record, sleep, or reduce the replay window.
+#[derive(Default)]
+struct WriteBudget {
+    bytes: usize,
+    records: usize,
+    pressure: u8,
+}
+
+impl WriteBudget {
+    fn charge(&mut self, size: usize, outstanding: u64, limit: usize, elapsed: Duration) -> bool {
+        if elapsed >= Duration::from_millis(1) || outstanding >= (limit / 2) as u64 {
+            self.pressure = 8;
+        } else if outstanding >= (limit / 4) as u64 || elapsed >= Duration::from_micros(250) {
+            self.pressure = self.pressure.max(4);
+        } else {
+            self.pressure = self.pressure.saturating_sub(1);
+        }
+        let shift = match self.pressure {
+            0 => 0,
+            1..=4 => 1,
+            _ => 2,
+        };
+        self.bytes += size;
+        self.records += 1;
+        if self.bytes >= ((2 * SEND_CHUNK) >> shift) || self.records >= (16 >> shift) {
+            self.reset_turn();
+            return true;
+        }
+        false
+    }
+
+    fn reset_turn(&mut self) {
+        self.bytes = 0;
+        self.records = 0;
+    }
+}
+
 async fn send(
     app: &App,
     writer: &mut ws::Writer,
@@ -412,7 +495,10 @@ async fn send(
     mut pong: mpsc::Receiver<(Kind, Vec<u8>)>,
 ) -> Result<()> {
     let mut cursor = tx.base;
+    let mut budget = WriteBudget::default();
     let mut reported = changed.borrow().1;
+    let mut observed = reported;
+    let mut last_bulk = Some(Instant::now());
     let mut buf = Vec::new();
     loop {
         let (ack, received) = *changed.borrow_and_update();
@@ -420,6 +506,12 @@ async fn send(
             return Err("ack beyond write".into());
         }
         tx.accept(ack)?;
+        // Observe traffic in both directions. Use existing wakes, including
+        // heartbeats, so idle carriers need no extra timer or background task.
+        if received.saturating_sub(observed) >= 16384 {
+            last_bulk = Some(Instant::now());
+        }
+        observed = received;
         // Piggyback credits on ready data, even when inbound traffic is continuous.
         if cursor == tx.end() && tx.bytes.len() < limit && input.try_batch()? {
             for data in input.payloads() {
@@ -427,23 +519,36 @@ async fn send(
             }
         }
         if cursor < tx.end() || received - reported >= CREDIT_STEP {
+            if tx.end() - cursor >= 16384 {
+                last_bulk = Some(Instant::now());
+            }
             tx.packet(&mut buf, cursor, received);
+            let started = std::time::Instant::now();
             writer
                 .send(Kind::Binary, true, &buf, &mut scope(app.halt.token(), 13))
                 .await?;
+            let elapsed = started.elapsed();
             cursor += (buf.len() - HEADER) as u64;
             reported = received;
             if cursor == tx.end() {
                 input.complete()?;
             }
-            // Give reads a turn between large batches. When outstanding
-            // bytes build up, also poll for credits within a grouped batch.
-            if buf.len() > CHUNK / 2 && (cursor == tx.end() || cursor - tx.base >= 4 * CHUNK as u64)
-            {
+            if budget.charge(buf.len(), cursor - tx.base, limit, elapsed) {
                 tokio::task::yield_now().await;
             }
             continue;
         }
+        if last_bulk.is_some_and(|t| t.elapsed() >= Duration::from_secs(1))
+            && tx.bytes.len() <= 4096
+        {
+            tx.trim_cold();
+            if buf.capacity() > 16384 {
+                buf = Vec::new();
+            }
+            input.trim_idle_buffers();
+            last_bulk = None;
+        }
+        budget.reset_turn();
         let next = async {
             if tx.bytes.len() >= limit {
                 std::future::pending::<()>().await;
@@ -466,6 +571,67 @@ async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reconnect_invalidates_old_scores_even_on_identical_addresses() {
+        let addr = "127.0.0.1:8000".parse().unwrap();
+        let pair = Some((addr, addr));
+        let path = TcpPath::new(pair);
+        path.penalty.store(4, Relaxed);
+        path.replace(None);
+        assert_eq!(path.penalty.load(Relaxed), 0);
+        assert_eq!(path.socket.lock().unwrap().0, None);
+        path.replace(pair);
+        assert_eq!(*path.socket.lock().unwrap(), (pair, 2));
+        assert_eq!(upload_limit(65536), CHUNK);
+        assert_eq!(upload_limit(4 << 20), 3 << 20);
+        assert_eq!(upload_limit(32 << 20), 4 << 20);
+    }
+
+    #[test]
+    fn adapt_turns_to_stalls_and_replay_pressure() {
+        let mut b = WriteBudget::default();
+        let limit = CHUNK * 8;
+        let fast = Duration::ZERO;
+        assert!(!b.charge(CHUNK, 0, limit, fast));
+        assert!(b.charge(CHUNK, 0, limit, fast));
+        assert!(b.charge(CHUNK / 2, 0, limit, Duration::from_millis(1)));
+        for _ in 0..8 {
+            b.charge(HEADER, 0, limit, fast);
+        }
+        b.reset_turn();
+        assert!(!b.charge(CHUNK, 0, limit, fast));
+        b.reset_turn();
+        assert!(b.charge(CHUNK / 2, (limit / 2) as u64, limit, fast));
+        for _ in 0..3 {
+            assert!(!b.charge(HEADER, (limit / 2) as u64, limit, fast));
+        }
+        assert!(b.charge(HEADER, (limit / 2) as u64, limit, fast));
+    }
+
+    #[test]
+    fn cold_replay_preserves_the_unacknowledged_tail() {
+        let mut tx = Replay::default();
+        tx.append(&vec![7; CHUNK]).unwrap();
+        tx.trim_cold();
+        assert_eq!(tx.bytes.len(), CHUNK);
+        tx.accept((CHUNK - 17) as u64).unwrap();
+        tx.trim_cold();
+        assert!(tx.bytes.capacity() <= 4096);
+        let mut frame = Vec::new();
+        tx.packet(&mut frame, tx.base, 0);
+        assert_eq!(&frame[HEADER..], &[7; 17]);
+        assert_eq!(tx.end(), CHUNK as u64);
+    }
+
+    #[test]
+    fn replay_window_grows_with_budget_and_preserves_large_windows() {
+        assert_eq!(replay_limit(65536), CHUNK);
+        assert_eq!(replay_limit(1 << 20), 512 << 10);
+        assert_eq!(replay_limit(4_129_776), 1792 << 10);
+        assert_eq!(replay_limit(8 << 20), 2 << 20);
+        assert_eq!(replay_limit(32 << 20), 4 << 20);
+    }
+
     #[test]
     fn replay_matches_every_committed_prefix_and_rejects_invalid_offsets() {
         let payload: Vec<_> = (0..CHUNK * 2 + 31).map(|i| i as u8).collect();

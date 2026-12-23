@@ -132,7 +132,32 @@ impl Generation {
     }
 }
 
+type Endpoints = Option<(std::net::SocketAddr, std::net::SocketAddr)>;
+#[derive(Default)]
+struct TcpPath {
+    socket: Mutex<(Endpoints, u64)>,
+    penalty: std::sync::atomic::AtomicUsize,
+}
+
+impl TcpPath {
+    fn new(pair: Endpoints) -> Arc<Self> {
+        Arc::new(Self {
+            socket: Mutex::new((pair, 0)),
+            ..Self::default()
+        })
+    }
+
+    fn replace(&self, pair: Endpoints) {
+        let mut current = self.socket.lock().unwrap();
+        current.0 = pair;
+        current.1 = current.1.wrapping_add(1);
+        self.penalty.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 struct Tracked {
+    #[cfg(target_os = "linux")]
+    path: Arc<TcpPath>,
     route: Option<Arc<std::sync::atomic::AtomicUsize>>,
     session: Weak<Session>,
     generation: Weak<Generation>,
@@ -204,6 +229,7 @@ impl App {
         role: Role,
         generation: &Arc<Generation>,
         route: Option<usize>,
+        path: Arc<TcpPath>,
     ) -> Result<Arc<Session>> {
         let mut cfg = MuxConfig::new(up.info.version, true);
         cfg.max_streams = self.cfg.max.max(self.cfg.per);
@@ -217,13 +243,23 @@ impl App {
         let route = route.map(|i| Arc::new(std::sync::atomic::AtomicUsize::new(i)));
         let track = self.cfg.load_aware || self.cfg.stripe_adaptive || self.cfg.health;
         let s = Arc::new(if up.info.ticket.is_some() {
-            resume::start(self.clone(), up, role, cfg, route.clone(), track)?
+            resume::start(
+                self.clone(),
+                up,
+                role,
+                cfg,
+                route.clone(),
+                track,
+                path.clone(),
+            )?
         } else {
             Session::start_with_load_tracking(up, role, cfg, track)?
         });
         let mut all = self.sessions.lock().unwrap();
         all.retain(|v| v.session.strong_count() > 0);
         all.push(Tracked {
+            #[cfg(target_os = "linux")]
+            path,
             route,
             session: Arc::downgrade(&s),
             generation: Arc::downgrade(generation),
@@ -246,6 +282,19 @@ async fn run_role(app: Arc<App>) -> Result<()> {
     if app.cfg.role == "server" {
         server::serve(app).await
     } else {
+        #[cfg(target_os = "linux")]
+        {
+            match either(
+                client::connect(app.clone()),
+                server::feedback::publish(app.clone()),
+            )
+            .await
+            {
+                Side::First(result) => result,
+                Side::Second(()) => unreachable!(),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         client::connect(app).await
     }
 }
@@ -366,7 +415,7 @@ fn main() -> Result<()> {
             return Ok(());
         }
         if cmd == "probe" {
-            let (up, index) = client::dial(&app, "/probe", app.halt.token(), 0).await?;
+            let ((up, _), index) = client::dial(&app, "/probe", app.halt.token(), 0).await?;
             if let Some(ms) = health::measure(up, app.halt.token(), app.cfg.dial).await? {
                 println!("16384 bytes in {ms:.2} ms");
             }

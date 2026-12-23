@@ -185,7 +185,15 @@ impl Settings {
         // Spread the first wave before long-lived streams concentrate on the
         // initial pool. Extra CPU headroom helps absorb the TLS handshakes.
         let spread = if cpus >= 8 && workers >= 4 { 32 } else { 128 };
-        let growth_target = sessions_auto.then_some((per / 2).clamp(1, spread));
+        // An explicit session count is a ceiling, not a reason to pack
+        // every stream onto the initial warm pool.
+        let growth_target = if sessions_auto {
+            Some((per / 2).clamp(1, spread))
+        } else if sessions > floor && per > 1 {
+            Some((per / 2).min(64))
+        } else {
+            None
+        };
         // Size credit from the configured ceiling, never the number of live
         // sessions. Retiring carriers still share this total at admission.
         const BASE: u64 = 512 << 20;
@@ -346,6 +354,14 @@ mod tests {
         assert_eq!(settings.plan(8, None).unwrap().growth_target, Some(8));
         settings.sessions = Some(4);
         assert_eq!(settings.plan(8, None).unwrap().growth_target, None);
+        settings.sessions = Some(512);
+        settings.per = Some(512);
+        for floor in [128, 256] {
+            settings.pool = Some(floor);
+            assert_eq!(settings.plan(6, None).unwrap().growth_target, Some(64));
+        }
+        settings.per = Some(1);
+        assert_eq!(settings.plan(6, None).unwrap().growth_target, None);
     }
 
     #[test]

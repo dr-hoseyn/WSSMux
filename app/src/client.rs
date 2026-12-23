@@ -8,7 +8,7 @@ pub async fn dial(
     path: &str,
     stop: Stop,
     first: usize,
-) -> Result<(ws::Upgraded, usize)> {
+) -> Result<((ws::Upgraded, Endpoints), usize)> {
     dial_with(app, path, stop, first, app.cfg.opts).await
 }
 #[derive(Default)]
@@ -35,7 +35,7 @@ pub(super) async fn dial_with(
     stop: Stop,
     first: usize,
     opts: ws::Options,
-) -> Result<(ws::Upgraded, usize)> {
+) -> Result<((ws::Upgraded, Endpoints), usize)> {
     let hubs = &app.cfg.hubs;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(app.cfg.dial);
     let mut offset = 0;
@@ -164,10 +164,11 @@ pub(super) async fn dial_peer(
     opts: ws::Options,
     gate: &tokio::sync::Mutex<Option<tokio::time::Instant>>,
     stage: &mut &'static str,
-) -> Result<ws::Upgraded> {
+) -> Result<(ws::Upgraded, Endpoints)> {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let tcp = Tcp::connect(hub, &mut ctx).await?;
+    let endpoints = tcp.local_addr().ok().zip(tcp.peer_addr().ok());
     #[cfg(feature = "diagnostics")]
     let connected = started.elapsed();
     *stage = "tls";
@@ -218,7 +219,7 @@ pub(super) async fn dial_peer(
             started.elapsed().as_nanos()
         );
     }
-    Ok(upgraded)
+    Ok((upgraded, endpoints))
 }
 // All floor and on-demand dials on this control generation share a
 // cooldown. A failed route does not count if a backup succeeds.
@@ -310,7 +311,7 @@ async fn data(
             gate.next_route = None;
         }
     }
-    let (up, route) = attempt?;
+    let ((up, endpoints), route) = attempt?;
     if stop.requested() {
         return Ok(());
     }
@@ -321,7 +322,13 @@ async fn data(
     let init = std::time::Instant::now();
     let striped = up.info.stripe;
     let duplex = up.info.stripe_upload;
-    let sess = app.start(up, Role::Server, &epoch, Some(route))?;
+    let sess = app.start(
+        up,
+        Role::Server,
+        &epoch,
+        Some(route),
+        TcpPath::new(endpoints),
+    )?;
     // A successful upgrade alone is insufficient during rapid flapping.
     // Reopen the gate after two seconds without a new setup failure.
     retry
@@ -471,7 +478,7 @@ async fn generation(
         app.cfg.hubs.len(),
         app.cfg.primary_first,
     );
-    let (up, active) = attempt?;
+    let ((up, _), active) = attempt?;
     let peer = control::Peer::Server {
         heartbeat_3s: up.info.heartbeat_3s,
     };
