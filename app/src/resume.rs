@@ -15,7 +15,9 @@ const GRACE: Duration = Duration::from_secs(30);
 const CHUNK: usize = 65536;
 // Every peer has at least one CHUNK of replay credit. Piggyback
 // smaller advances on reverse traffic, including the periodic mux NOP.
-const CREDIT_STEP: u64 = CHUNK as u64;
+// A complete send is slightly smaller than CHUNK. Return its credit
+// without waiting for a second record on a one-chunk window.
+const CREDIT_STEP: u64 = SEND_CHUNK as u64;
 const PROBE_AFTER: Duration = Duration::from_secs(2);
 // Fit two smux pushes, both offset fields and a masked WebSocket
 // header in four 16 KiB TLS records. Still accept full-size peer records.
