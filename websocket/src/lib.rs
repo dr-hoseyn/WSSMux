@@ -259,6 +259,56 @@ impl Writer {
         // until a validated frame actually needs the larger write buffer.
         self.scratch_limit = PACKED_FRAME;
     }
+    /// Gather a replay header and both ring slices into one TLS write buffer.
+    /// No source bytes are modified, even on cancellation or partial writes.
+    pub async fn send_parts(&mut self, parts: [&[u8]; 3], ctx: &mut Scope) -> Result<()> {
+        if self.busy || self.flags.load(Ordering::Acquire) != 0 {
+            return Err(Error::Closed);
+        }
+        let len = parts.iter().try_fold(0usize, |n, p| n.checked_add(p.len()));
+        let len = len.filter(|&n| n <= 65536).ok_or(Error::Protocol(1009))?;
+        let mask = if self.client {
+            let mut k = [0; 4];
+            self.random.fill(&mut k).map_err(|_| Error::Entropy)?;
+            Some(k)
+        } else {
+            None
+        };
+        let h = Header {
+            kind: Kind::Binary,
+            fin: true,
+            len: len as u64,
+            mask,
+        };
+        let mut header = [0; 14];
+        let size = h.encode(&mut header)?;
+        let mut seq = self.seq;
+        let actual = seq.start(h, self.limits)?;
+        let total = size + len;
+        if total > self.scratch.len() {
+            let cap = total.next_power_of_two().max(STEP);
+            self.scratch = vec![0; cap].into_boxed_slice();
+        }
+        self.scratch[..size].copy_from_slice(&header[..size]);
+        let mut pos = size;
+        for (i, part) in parts.iter().enumerate() {
+            seq.body(actual, part, i == 2)?;
+            let dst = &mut self.scratch[pos..pos + part.len()];
+            if let Some(key) = mask {
+                frame::copy_masked(dst, part, key, (pos - size) as u64);
+            } else {
+                dst.copy_from_slice(part);
+            }
+            pos += part.len();
+        }
+        self.busy = true;
+        frame_all(&mut self.tx, PACKED_FRAME, &self.scratch[..total], ctx).await?;
+        self.tx.flush(ctx).await?;
+        self.seq = seq;
+        self.busy = false;
+        Ok(())
+    }
+
     /// Each send is a frame transaction. If a partially polled send is dropped,
     /// discard the connection. Starting a new frame here could corrupt the wire.
     pub async fn send(
