@@ -162,15 +162,17 @@ impl ReceiveWindow {
         // Refresh large grants before the sender fills its replay queue.
         // Return to the normal cadence under receiver pressure. This only
         // changes when we report consumed bytes, never the advertised cap.
+        extern crate std;
         static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let enabled = *ENABLE.get_or_init(|| cfg!(test) || std::env::var_os("LAB_FAST").is_some());
-        self.threshold = if enabled && self.grant > 2 << 20 && free_before >= i64::from(self.bucket / 2) {
-            (self.grant / 16).clamp(128 << 10, 256 << 10)
-        } else if self.grant >= 1 << 20 {
-            self.grant / 4
-        } else {
-            self.grant / 2
-        };
+        self.threshold =
+            if enabled && self.grant > 2 << 20 && free_before >= i64::from(self.bucket / 2) {
+                (self.grant / 16).clamp(128 << 10, 256 << 10)
+            } else if self.grant >= 1 << 20 {
+                self.grant / 4
+            } else {
+                self.grant / 2
+            };
         Ok(Some(Update {
             consumed: self.consumed,
             window: self.grant,

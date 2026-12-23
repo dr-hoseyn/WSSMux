@@ -282,11 +282,13 @@ impl Tx {
                 let result = ctx.run(w.write(buf)).await;
                 let ns = t.elapsed().as_nanos();
                 if ns >= 10000000 {
-                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default();
                     eprintln!("TLS {} {} {} w", now.as_micros(), self.port, ns);
                 }
                 result
-            },
+            }
         };
         self.checked(match r {
             Ok(0) => Err(io::ErrorKind::WriteZero.into()),
@@ -302,11 +304,13 @@ impl Tx {
                 let result = ctx.run(w.flush()).await;
                 let ns = t.elapsed().as_nanos();
                 if ns >= 10000000 {
-                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default();
                     eprintln!("TLS {} {} {} f", now.as_micros(), self.port, ns);
                 }
                 result
-            },
+            }
         };
         self.checked(r)
     }

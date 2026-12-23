@@ -720,7 +720,8 @@ impl Hub {
             self.pending_opens -= 1;
             // Idle streams need not delay a response. On a shared carrier
             // allow only one speculative grant until first read or teardown.
-            if (solo || enabled) && c.hints
+            if (solo || enabled)
+                && c.hints
                 && c.cfg.secure
                 && st.packet.is_some()
                 && !st.sealed
