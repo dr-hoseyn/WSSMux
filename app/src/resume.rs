@@ -336,7 +336,7 @@ impl State {
             writer,
             &mut self.port.outbound,
             &mut self.tx,
-            self.limit,
+            (self.limit, &self.path),
             changed,
             pong,
         );
@@ -495,7 +495,7 @@ async fn send(
     writer: &mut ws::Writer,
     input: &mut Outbound,
     tx: &mut Replay,
-    limit: usize,
+    (limit, path): (usize, &TcpPath),
     mut changed: watch::Receiver<(u64, u64)>,
     mut pong: mpsc::Receiver<(Kind, Vec<u8>)>,
 ) -> Result<()> {
@@ -558,6 +558,9 @@ async fn send(
                 SAMPLE[8].fetch_max(ns, Relaxed);
             }
             let elapsed = Duration::from_nanos(ns as u64);
+            if size >= 16384 && elapsed >= Duration::from_millis(100) {
+                path.slow_bulk.store(true, Relaxed);
+            }
             cursor += (size - HEADER) as u64;
             reported = received;
             if cursor == tx.end() {
@@ -610,8 +613,10 @@ mod tests {
         let pair = Some((addr, addr));
         let path = TcpPath::new(pair);
         path.penalty.store(4, Relaxed);
+        path.slow_bulk.store(true, Relaxed);
         path.replace(None);
         assert_eq!(path.penalty.load(Relaxed), 0);
+        assert!(!path.slow_bulk.load(Relaxed));
         assert_eq!(path.socket.lock().unwrap().0, None);
         path.replace(pair);
         assert_eq!(*path.socket.lock().unwrap(), (pair, 2));

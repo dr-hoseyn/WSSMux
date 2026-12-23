@@ -200,6 +200,15 @@ mod linux {
                             local = super::smooth(score, s.penalty(old));
                         }
                     }
+                    // A long download flush can finish just before the queue
+                    // snapshot. Keep its signal across a few sampling periods.
+                    let stalled = path.slow_bulk.swap(false, Relaxed);
+                    if !server && let Some(s) = current {
+                        let old = prior
+                            .filter(|(p, _, _)| p.cookie == s.cookie)
+                            .map_or(0, |(_, score, _)| score);
+                        local = super::download_score(old, local, stalled);
+                    }
                     if server {
                         if let Some(value) = session.take_tcp_score() {
                             remote = value;
@@ -258,6 +267,24 @@ fn slow_drain_requires_persistent_unsent_bytes_and_valid_ack_progress() {
     next.cookie = 1;
     next.at = Some(now + Duration::from_secs(3));
     assert_eq!(next.penalty(prev), 0);
+}
+
+// Retain 3/4 of the previous download cost. Round down so an idle
+// carrier always returns to zero. A single stall costs at most two slots.
+fn download_score(old: u8, drain: u8, stalled: bool) -> u8 {
+    drain.max(old * 3 / 4).max(if stalled { 8 } else { 0 })
+}
+
+#[test]
+fn download_history_is_bounded_and_expires() {
+    assert_eq!(download_score(0, 0, true), 8);
+    assert_eq!(download_score(8, 0, false), 6);
+    assert_eq!(download_score(16, 15, true), 15);
+    let mut score = 16;
+    for _ in 0..10 {
+        score = download_score(score, 0, false);
+    }
+    assert_eq!(score, 0);
 }
 
 // EWMA alpha=1/2, in quarter-slot units. A missing peer update decays independently.
