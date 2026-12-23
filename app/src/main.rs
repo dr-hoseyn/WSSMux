@@ -132,7 +132,10 @@ impl Generation {
     }
 }
 
+type Endpoints = Option<(std::net::SocketAddr, std::net::SocketAddr)>;
 struct Tracked {
+    #[cfg(target_os = "linux")]
+    endpoints: Endpoints,
     route: Option<Arc<std::sync::atomic::AtomicUsize>>,
     session: Weak<Session>,
     generation: Weak<Generation>,
@@ -204,6 +207,7 @@ impl App {
         role: Role,
         generation: &Arc<Generation>,
         route: Option<usize>,
+        _endpoints: Endpoints,
     ) -> Result<Arc<Session>> {
         let mut cfg = MuxConfig::new(up.info.version, true);
         cfg.max_streams = self.cfg.max.max(self.cfg.per);
@@ -224,6 +228,8 @@ impl App {
         let mut all = self.sessions.lock().unwrap();
         all.retain(|v| v.session.strong_count() > 0);
         all.push(Tracked {
+            #[cfg(target_os = "linux")]
+            endpoints: _endpoints,
             route,
             session: Arc::downgrade(&s),
             generation: Arc::downgrade(generation),
@@ -246,6 +252,19 @@ async fn run_role(app: Arc<App>) -> Result<()> {
     if app.cfg.role == "server" {
         server::serve(app).await
     } else {
+        #[cfg(target_os = "linux")]
+        {
+            match either(
+                client::connect(app.clone()),
+                server::feedback::publish(app.clone()),
+            )
+            .await
+            {
+                Side::First(result) => result,
+                Side::Second(()) => unreachable!(),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         client::connect(app).await
     }
 }
@@ -366,7 +385,7 @@ fn main() -> Result<()> {
             return Ok(());
         }
         if cmd == "probe" {
-            let (up, index) = client::dial(&app, "/probe", app.halt.token(), 0).await?;
+            let ((up, _), index) = client::dial(&app, "/probe", app.halt.token(), 0).await?;
             if let Some(ms) = health::measure(up, app.halt.token(), app.cfg.dial).await? {
                 println!("16384 bytes in {ms:.2} ms");
             }

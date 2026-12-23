@@ -1,0 +1,266 @@
+//! Advisory only. Never change capacity, move a stream or wait for feedback.
+#[derive(Default, Clone, Copy)]
+struct Sample {
+    cookie: u64,
+    acked: u64,
+    unsent: u32,
+    at: Option<std::time::Instant>,
+}
+
+impl Sample {
+    // Estimate time to drain unsent bytes at the recent TCP ACK rate.
+    // Avoid charging for data merely in flight on a high-BDP link.
+    fn penalty(self, prev: Self) -> u8 {
+        if self.cookie != prev.cookie || self.unsent < 32768 || prev.unsent < 16384 {
+            return 0;
+        }
+        let (Some(now), Some(then)) = (self.at, prev.at) else {
+            return 0;
+        };
+        let ms = now.saturating_duration_since(then).as_millis();
+        if !(100..=2000).contains(&ms) {
+            return 0;
+        }
+        let Some(bytes) = self.acked.checked_sub(prev.acked) else {
+            return 0;
+        };
+        let drain_ms = u128::from(self.unsent) * ms / u128::from(bytes.max(1));
+        match drain_ms {
+            0..=124 => 0,
+            125..=249 => 1,
+            250..=499 => 2,
+            _ => 4,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use linux::publish;
+#[cfg(target_os = "linux")]
+pub(super) use linux::run;
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::Sample;
+    use crate::server::{App, Pool};
+    use socket2::{Domain, Protocol, Socket, Type};
+    use std::{
+        collections::HashMap,
+        io::Read,
+        net::{IpAddr, SocketAddr},
+        sync::{Arc, atomic::Ordering::Relaxed},
+        time::Duration,
+    };
+
+    type Pair = (SocketAddr, SocketAddr);
+    fn addr(ip: IpAddr) -> [u8; 16] {
+        match ip.to_canonical() {
+            IpAddr::V6(v) => v.octets(),
+            IpAddr::V4(v) => {
+                let mut b = [0; 16];
+                b[..4].copy_from_slice(&v.octets());
+                b
+            }
+        }
+    }
+
+    // Linux UAPI inet_diag_req_v2: exact socket lookup, never dump the host table.
+    fn query(mut sock: &Socket, (local, peer): Pair, seq: u32) -> Option<Sample> {
+        let mut q = [0u8; 72];
+        q[..4].copy_from_slice(&72u32.to_ne_bytes());
+        q[4..6].copy_from_slice(&20u16.to_ne_bytes()); // SOCK_DIAG_BY_FAMILY
+        q[6..8].copy_from_slice(&1u16.to_ne_bytes());
+        q[8..12].copy_from_slice(&seq.to_ne_bytes());
+        q[16] = if local.ip().to_canonical().is_ipv4() {
+            2
+        } else {
+            10
+        };
+        q[17] = 6;
+        q[18] = 2; // INET_DIAG_INFO
+        q[20..24].fill(255);
+        q[24..26].copy_from_slice(&local.port().to_be_bytes());
+        q[26..28].copy_from_slice(&peer.port().to_be_bytes());
+        q[28..44].copy_from_slice(&addr(local.ip()));
+        q[44..60].copy_from_slice(&addr(peer.ip()));
+        q[64..].fill(255);
+        sock.send(&q).ok()?;
+        let mut buf = [0; 2048];
+        let n = sock.read(&mut buf).ok()?;
+        let b = &buf[..n];
+        if n < 88
+            || b[4..6] != q[4..6]
+            || b[8..12] != q[8..12]
+            || b[16] != q[16]
+            || b[17] != 1
+            || b[20..56] != q[24..60]
+        {
+            return None;
+        }
+        let len = u32::from_ne_bytes(b[..4].try_into().ok()?) as usize;
+        let mut attrs = b.get(88..len)?;
+        while attrs.len() >= 4 {
+            let size = u16::from_ne_bytes([attrs[0], attrs[1]]) as usize;
+            let data = attrs.get(4..size)?;
+            if u16::from_ne_bytes([attrs[2], attrs[3]]) == 2 {
+                // Fixed offsets in linux/tcp.h struct tcp_info.
+                return Some(Sample {
+                    cookie: u64::from_ne_bytes(b[60..68].try_into().ok()?),
+                    acked: u64::from_ne_bytes(data.get(120..128)?.try_into().ok()?),
+                    unsent: u32::from_ne_bytes(data.get(144..148)?.try_into().ok()?),
+                    at: Some(std::time::Instant::now()),
+                });
+            }
+            attrs = attrs.get(size.next_multiple_of(4)..)?;
+        }
+        None
+    }
+
+    fn open() -> std::io::Result<Socket> {
+        let socket = Socket::new(Domain::from(16), Type::DGRAM, Some(Protocol::from(4)))?; // NETLINK_SOCK_DIAG
+        socket.set_nonblocking(true)?;
+        Ok(socket)
+    }
+
+    // One snapshot per process, no per-session task or retained TCP handle.
+    pub(crate) async fn publish(app: Arc<App>) {
+        sample(app, None).await
+    }
+    pub(in crate::server) async fn run(app: Arc<App>, pool: Arc<Pool>) {
+        sample(app, Some(pool)).await
+    }
+    async fn sample(app: Arc<App>, pool: Option<Arc<Pool>>) {
+        let mut previous: HashMap<Pair, (Sample, u8, u8)> = HashMap::new();
+        loop {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            if pool.is_some() && app.halt.token().requested() {
+                return;
+            }
+            let links: Vec<_> = if let Some(pool) = &pool {
+                pool.state
+                    .lock()
+                    .unwrap()
+                    .entries
+                    .iter()
+                    .filter_map(|e| {
+                        Some((
+                            e.link.endpoints?,
+                            e.link.session.clone(),
+                            Some(e.link.clone()),
+                        ))
+                    })
+                    .collect()
+            } else {
+                app.sessions
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|t| {
+                        let session = t.session.upgrade()?;
+                        if !session.tcp_score_requested() {
+                            return None;
+                        }
+                        Some((t.endpoints?, session, None))
+                    })
+                    .collect()
+            };
+            if links.is_empty() {
+                previous.clear();
+                continue;
+            }
+            let owner = app.clone();
+            previous = tokio::task::spawn_blocking(move || {
+                let sock = open().ok();
+                let mut next = HashMap::new();
+                for (i, (pair, session, link)) in links.into_iter().enumerate() {
+                    let mut local = 0;
+                    let mut remote = 0;
+                    let current = sock.as_ref().and_then(|fd| query(fd, pair, i as u32 + 1));
+                    if let Some(s) = current {
+                        owner.metrics.tcp_samples.fetch_add(1, Relaxed);
+                        if let Some(&(old, score, peer)) = previous.get(&pair)
+                            && old.cookie == s.cookie
+                        {
+                            local = super::smooth(score, s.penalty(old));
+                            remote = peer / 2;
+                        }
+                    }
+                    if let Some(link) = link {
+                        if let Some(value) = session.take_tcp_score() {
+                            remote = value;
+                            owner.metrics.peer_scores.fetch_add(1, Relaxed);
+                        }
+                        let penalty = super::combined(local, remote);
+                        if penalty > 0 {
+                            owner.metrics.tcp_penalized.fetch_add(1, Relaxed);
+                        }
+                        link.penalty.store(penalty, Relaxed);
+                    } else if current.is_some() && local > 0 {
+                        session.report_tcp_score(local);
+                    }
+                    if let Some(s) = current {
+                        next.insert(pair, (s, local, remote));
+                    }
+                }
+                next
+            })
+            .await
+            .unwrap_or_default();
+        }
+    }
+}
+
+#[test]
+fn slow_drain_requires_persistent_unsent_bytes_and_valid_ack_progress() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let prev = Sample {
+        cookie: 1,
+        acked: 100,
+        unsent: 65536,
+        at: Some(now),
+    };
+    let mut next = Sample {
+        at: Some(now + Duration::from_millis(400)),
+        ..prev
+    };
+    assert_eq!(next.penalty(prev), 4);
+    next.acked += 65536;
+    assert_eq!(next.penalty(prev), 2);
+    next.acked += 65536;
+    assert_eq!(next.penalty(prev), 1);
+    next.acked += 65536 * 3;
+    assert_eq!(next.penalty(prev), 0);
+    next.acked = 99;
+    assert_eq!(next.penalty(prev), 0);
+    next.acked = 100;
+    next.unsent = 1024;
+    assert_eq!(next.penalty(prev), 0);
+    next.unsent = 65536;
+    assert_eq!(next.penalty(Sample { unsent: 0, ..prev }), 0);
+    next.cookie = 2;
+    assert_eq!(next.penalty(prev), 0);
+    next.cookie = 1;
+    next.at = Some(now + Duration::from_secs(3));
+    assert_eq!(next.penalty(prev), 0);
+}
+
+// EWMA alpha=1/2, in quarter-slot units. A missing peer update decays independently.
+fn smooth(old: u8, current: u8) -> u8 {
+    old / 2 + current * 2
+}
+// Direction is unknown at admission. Favor the worse sender without adding
+// two full penalties for the same path.
+fn combined(up: u8, down: u8) -> usize {
+    usize::from(up.max(down) + up.min(down) / 2)
+        .div_ceil(4)
+        .min(4)
+}
+#[test]
+fn sender_feedback_decays_and_is_symmetric() {
+    assert_eq!(smooth(0, 4), 8);
+    assert_eq!(smooth(8, 0), 4);
+    assert_eq!(smooth(1, 0), 0);
+    assert_eq!(combined(0, 12), combined(12, 0));
+    assert_eq!(combined(16, 16), 4);
+}

@@ -192,6 +192,8 @@ impl Hub {
 
 // NOP has no stream semantics. Older peers ignore its ID. Never reflect
 // peer_stalled: only a local observation may set this advisory marker.
+pub(super) const TCP_REQUEST: u32 = u32::from_le_bytes(*b"TCP?");
+pub(super) const TCP_SCORE: u32 = u32::from_le_bytes(*b"TCP@");
 const DRAINED: u32 = u32::from_le_bytes(*b"DONE");
 const STALLED: u32 = u32::from_le_bytes(*b"SLOW");
 
@@ -504,6 +506,12 @@ async fn receive(c: Arc<Core>, reader: Reader) -> Result<()> {
                 }
                 if c.hints {
                     c.peer_stalled.store(id == STALLED, Ordering::Relaxed);
+                    if id == TCP_REQUEST {
+                        c.tcp_requested.store(true, Ordering::Relaxed);
+                    }
+                    if (TCP_SCORE..=TCP_SCORE + 16).contains(&id) {
+                        c.tcp_in.store(id - TCP_SCORE + 1, Ordering::Relaxed);
+                    }
                 }
             }
             Command::Syn => incoming(&c, id).await?,
@@ -697,7 +705,7 @@ impl Hub {
                 } else if c.hints && c.deprioritized.load(Ordering::Relaxed) {
                     STALLED
                 } else {
-                    0
+                    c.tcp_out.swap(0, Ordering::Relaxed)
                 };
                 return Some(Item::control(c.cfg, id, Command::Nop, None));
             }
@@ -997,6 +1005,9 @@ mod tests {
             write_stall_ms: AtomicU32::new(0),
             deprioritized: AtomicBool::new(false),
             peer_stalled: AtomicBool::new(false),
+            tcp_out: AtomicU32::new(0),
+            tcp_in: AtomicU32::new(0),
+            tcp_requested: AtomicBool::new(false),
             recovering: Arc::default(),
             terminal_close: Arc::default(),
             hints: false,

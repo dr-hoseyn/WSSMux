@@ -184,7 +184,7 @@ async fn redial(app: &App, info: ws::Negotiated, route: &AtomicUsize) -> Result<
             client::dial_with(app, "/tunnel/resume", app.halt.token(), first, opts).await
         };
         match result {
-            Ok((up, index)) => {
+            Ok(((up, _), index)) => {
                 if !up.info.rejoining || up.info.ticket != info.ticket {
                     return Err("lost resume negotiation".into());
                 }
