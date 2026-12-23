@@ -714,6 +714,7 @@ impl Hub {
         let st = self.slots.get_mut(&id).unwrap();
         st.queued = false;
         let item = if std::mem::take(&mut st.syn) {
+            self.pending_opens -= 1;
             // Idle streams need not delay a response. On a shared carrier
             // allow only one speculative grant until first read or teardown.
             if c.hints
@@ -721,6 +722,7 @@ impl Hub {
                 && st.packet.is_some()
                 && !st.sealed
                 && !st.remote
+                && self.pending_opens == 0
                 && self.early_response.is_none()
                 && self.ready.is_empty()
                 && self.budget.used() == 0

@@ -267,6 +267,7 @@ impl Slot {
     }
 }
 struct Hub {
+    pending_opens: usize,
     early_response: Option<u32>,
     slots: HashMap<u32, Slot>,
     next: u32,
@@ -312,6 +313,7 @@ impl Hub {
         }
         let slot = Slot::new(cfg, local);
         let sig = slot.sig.clone();
+        self.pending_opens += usize::from(local);
         self.slots.insert(id, slot);
         self.empty_since_ping = false;
         #[cfg(feature = "diagnostics")]
@@ -349,6 +351,7 @@ impl Hub {
             && !st.queued
         {
             let s = self.slots.remove(&id).unwrap();
+            self.pending_opens -= usize::from(s.syn);
             if self.early_response == Some(id) {
                 self.early_response = None;
             }
@@ -575,6 +578,7 @@ impl Session {
             ready: VecDeque::new(),
             refusal: None,
             budget: Bucket::new(cfg.receive).unwrap(),
+            pending_opens: 0,
             early_response: None,
             payloads: 0,
             progress: 0,
@@ -1187,6 +1191,7 @@ mod tests {
             ready: VecDeque::new(),
             refusal: None,
             budget: Bucket::new(1 << 20).unwrap(),
+            pending_opens: 0,
             early_response: None,
             payloads: 0,
             progress: 0,
