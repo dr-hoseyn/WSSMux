@@ -442,7 +442,7 @@ impl WriteBudget {
         };
         self.bytes += size;
         self.records += 1;
-        if self.bytes >= (2 * SEND_CHUNK >> shift) || self.records >= (16 >> shift) {
+        if self.bytes >= ((2 * SEND_CHUNK) >> shift) || self.records >= (16 >> shift) {
             self.reset_turn();
             return true;
         }
