@@ -314,6 +314,20 @@ fn packed_buffers_grow_only_for_payloads() {
             (&mut client.writer, &mut server.reader),
             (&mut server.writer, &mut client.reader),
         ] {
+            for n in [0, 125, 126, 16384, 65520] {
+                let mut packet = vec![0x53; 14 + n];
+                src.send_packet(&mut packet, &mut s).await.unwrap();
+                let mut got = Vec::new();
+                let mut buf = [0; 4096];
+                loop {
+                    let part = dst.receive(&mut buf, &mut s).await.unwrap();
+                    got.extend_from_slice(&buf[..part.len]);
+                    if part.message_end {
+                        break;
+                    }
+                }
+                assert_eq!(got, vec![0x53; n]);
+            }
             src.pack_prefix();
             assert_eq!(src.scratch.len(), SMALL_FRAME);
             for (n, capacity) in [

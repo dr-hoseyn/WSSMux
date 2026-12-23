@@ -23,6 +23,7 @@ const PROBE_AFTER: Duration = Duration::from_secs(2);
 // header in four 16 KiB TLS records. Still accept full-size peer records.
 const SEND_CHUNK: usize = CHUNK - 32;
 const HEADER: usize = 16;
+const PREFIX: usize = 14;
 const RETIRED: u16 = 4430;
 
 type Replacement = (ws::Socket, Endpoints);
@@ -160,6 +161,7 @@ impl Replay {
 
     fn packet(&self, buf: &mut Vec<u8>, cursor: u64, ack: u64) {
         buf.clear();
+        buf.resize(PREFIX, 0);
         buf.extend_from_slice(&cursor.to_be_bytes());
         buf.extend_from_slice(&ack.to_be_bytes());
         let pos = (cursor - self.base) as usize;
@@ -535,7 +537,7 @@ async fn send(
             }
             let start = std::time::Instant::now();
             writer
-                .send(Kind::Binary, true, &buf, &mut scope(app.halt.token(), 13))
+                .send_packet(&mut buf, &mut scope(app.halt.token(), 13))
                 .await?;
             let ns = start.elapsed().as_nanos() as usize;
             SAMPLE[2].fetch_add(1, Relaxed);
@@ -557,12 +559,12 @@ async fn send(
                 SAMPLE[8].fetch_max(ns, Relaxed);
             }
             let elapsed = Duration::from_nanos(ns as u64);
-            cursor += (buf.len() - HEADER) as u64;
+            cursor += (buf.len() - PREFIX - HEADER) as u64;
             reported = received;
             if cursor == tx.end() {
                 input.complete()?;
             }
-            if budget.charge(buf.len(), cursor - tx.base, limit, elapsed) {
+            if budget.charge(buf.len() - PREFIX, cursor - tx.base, limit, elapsed) {
                 tokio::task::yield_now().await;
             }
             continue;
@@ -649,7 +651,7 @@ mod tests {
         assert!(tx.bytes.capacity() <= 4096);
         let mut frame = Vec::new();
         tx.packet(&mut frame, tx.base, 0);
-        assert_eq!(&frame[HEADER..], &[7; 17]);
+        assert_eq!(&frame[PREFIX + HEADER..], &[7; 17]);
         assert_eq!(tx.end(), CHUNK as u64);
     }
 
@@ -671,10 +673,10 @@ mod tests {
         for pos in [0, 1, CHUNK - 1, CHUNK, CHUNK + 11, payload.len() - 1] {
             tx.accept(pos as u64).unwrap();
             tx.packet(&mut frame, pos as u64, 42);
-            assert_eq!(&frame[..8], &(pos as u64).to_be_bytes());
-            assert_eq!(&frame[8..HEADER], &42u64.to_be_bytes());
+            assert_eq!(&frame[PREFIX..PREFIX + 8], &(pos as u64).to_be_bytes());
+            assert_eq!(&frame[PREFIX + 8..PREFIX + HEADER], &42u64.to_be_bytes());
             assert_eq!(
-                &frame[HEADER..],
+                &frame[PREFIX + HEADER..],
                 &payload[pos..(pos + SEND_CHUNK).min(payload.len())]
             );
         }
@@ -691,10 +693,10 @@ mod tests {
         tx.append(&[7; 48]).unwrap();
         let mut frame = Vec::new();
         tx.packet(&mut frame, 62, 0);
-        assert_eq!(&frame[HEADER..HEADER + 2], &[5, 5]);
-        assert_eq!(&frame[HEADER + 2..], &[7; 48]);
+        assert_eq!(&frame[PREFIX + HEADER..PREFIX + HEADER + 2], &[5, 5]);
+        assert_eq!(&frame[PREFIX + HEADER + 2..], &[7; 48]);
         tx.accept(112).unwrap();
         tx.packet(&mut frame, 112, 7);
-        assert_eq!(frame.len(), HEADER);
+        assert_eq!(frame.len(), PREFIX + HEADER);
     }
 }
