@@ -262,6 +262,43 @@ impl Writer {
         // until a validated frame actually needs the larger write buffer.
         self.scratch_limit = PACKED_FRAME;
     }
+    /// Only the ingress (WebSocket server) sends unmasked upload frames.
+    pub fn packet_prefix(&self) -> usize {
+        if self.client { 0 } else { 14 }
+    }
+
+    /// The caller reserves packet_prefix() bytes before the disposable payload.
+    /// Client downloads retain the standard masked writer and its buffer policy.
+    pub async fn send_packet(&mut self, packet: &mut [u8], ctx: &mut Scope) -> Result<()> {
+        if self.client {
+            return self.send(Kind::Binary, true, packet, ctx).await;
+        }
+        if self.busy || self.flags.load(Ordering::Acquire) != 0 {
+            return Err(Error::Closed);
+        }
+        let (prefix, data) = packet
+            .split_at_mut_checked(14)
+            .ok_or(Error::Protocol(1002))?;
+        let h = Header {
+            kind: Kind::Binary,
+            fin: true,
+            len: data.len() as u64,
+            mask: None,
+        };
+        let mut header = [0; 14];
+        let size = h.encode(&mut header)?;
+        let mut seq = self.seq;
+        let actual = seq.start(h, self.limits)?;
+        seq.body(actual, data, true)?;
+        let start = 14 - size;
+        prefix[start..].copy_from_slice(&header[..size]);
+        self.busy = true;
+        frame_all(&mut self.tx, PACKED_FRAME, &packet[start..], ctx).await?;
+        self.tx.flush(ctx).await?;
+        self.seq = seq;
+        self.busy = false;
+        Ok(())
+    }
     /// Each send is a frame transaction. If a partially polled send is dropped,
     /// discard the connection. Starting a new frame here could corrupt the wire.
     pub async fn send(
