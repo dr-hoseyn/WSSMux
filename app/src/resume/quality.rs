@@ -212,7 +212,8 @@ fn relative_quality_includes_loss_and_queue_progress() {
 #[test]
 fn ranking_is_monotone_and_stable_across_ack_boundaries() {
     let a = (7, 0, 1000, 0, 0);
-    let live = |bytes, lost, queued| cost(a, (7, bytes, 100_000, lost, queued), 400, false).unwrap();
+    let live =
+        |bytes, lost, queued| cost(a, (7, bytes, 100_000, lost, queued), 400, false).unwrap();
     let candidate = |rtt| cost(a, (7, BYTES, rtt, 0, 0), 400, true).unwrap();
     assert!(candidate(40_000) < candidate(130_000));
     assert!(live(16383, 0, 0).abs_diff(live(16384, 0, 0)) <= 1);
