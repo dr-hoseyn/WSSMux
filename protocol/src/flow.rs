@@ -134,6 +134,11 @@ impl ReceiveWindow {
         })
     }
 
+    /// Only advance the next report. Never expand the advertised credit.
+    pub fn report_within(&mut self, bytes: u32) {
+        self.threshold = self.threshold.min(bytes.max(1));
+    }
+
     /// Supply the free bucket sampled immediately before returning this read.
     pub fn consume(&mut self, n: u32, free_before: i64) -> Result<Option<Update>, Error> {
         if n == 0 || self.version == Version::V1 {

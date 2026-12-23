@@ -96,7 +96,12 @@ pub(super) fn start(
                 tx: Replay::default(),
                 path,
                 limit: if route.is_none() {
-                    upload_limit(cfg.receive)
+                    let base = upload_limit(cfg.receive);
+                    if std::env::var_os("LAB_UP").is_some() {
+                        base.max((cfg.receive as usize).saturating_sub(512 << 10).min(5 << 20))
+                    } else {
+                        base
+                    }
                 } else {
                     replay_limit(cfg.receive)
                 },
