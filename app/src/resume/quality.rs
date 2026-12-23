@@ -70,7 +70,9 @@ pub(super) async fn check(
         let end = sample(endpoints)?;
         let elapsed = at.elapsed();
         if end.1.saturating_sub(start.1) >= BYTES || elapsed >= Duration::from_millis(500) {
-            if !passes(start, end, elapsed) {
+            let ok = passes(start, end, elapsed);
+            eprintln!("MODE quality {start:?} {end:?} {elapsed:?} pass={ok}");
+            if !ok {
                 return Err("candidate TCP quality rejected".into());
             }
             break;

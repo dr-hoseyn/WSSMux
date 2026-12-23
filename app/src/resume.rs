@@ -667,7 +667,13 @@ async fn send(
             }
             let elapsed = Duration::from_nanos(ns as u64);
             cursor += (buf.len() - HEADER) as u64;
-            if pressure.slow(Instant::now(), tx.base, cursor - tx.base) {
+            let forced = cursor >> 20 != (cursor - (buf.len() - HEADER) as u64) >> 20
+                && app.cfg.role == "server"
+                && std::fs::remove_file("force_probe").is_ok();
+            if forced {
+                eprintln!("MODE forced {:?}", std::time::SystemTime::now());
+            }
+            if forced || pressure.slow(Instant::now(), tx.base, cursor - tx.base) {
                 if app.cfg.role == "client" {
                     signal.notify_one();
                 } else {
