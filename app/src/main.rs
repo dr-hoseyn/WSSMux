@@ -243,7 +243,15 @@ impl App {
         let route = route.map(|i| Arc::new(std::sync::atomic::AtomicUsize::new(i)));
         let track = self.cfg.load_aware || self.cfg.stripe_adaptive || self.cfg.health;
         let s = Arc::new(if up.info.ticket.is_some() {
-            resume::start(self.clone(), up, role, cfg, route.clone(), track, path.clone())?
+            resume::start(
+                self.clone(),
+                up,
+                role,
+                cfg,
+                route.clone(),
+                track,
+                path.clone(),
+            )?
         } else {
             Session::start_with_load_tracking(up, role, cfg, track)?
         });

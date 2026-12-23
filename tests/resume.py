@@ -1,5 +1,6 @@
 """Exercise logical carrier replacement through real TLS loopback relays."""
 import asyncio as a
+import json
 import os
 import sys
 
@@ -30,7 +31,7 @@ async def exercise(version):
     async with await a.start_server(backend, lab.HOST, lab.TARGET), \
                await a.start_server(primary.accept, lab.HOST, lab.FIRST), \
                await a.start_server(backup.accept, lab.HOST, lab.SECOND):
-        server = lab.start("server", version=version, sessions=1, per=8)
+        server = lab.start("server", version=version, sessions=1, per=8, load_aware=True)
         try:
             await lab.wait_for(lambda: (lab.ROOT / "server.json").exists())
             client = lab.start("client", version=version, sessions=1, per=8,
@@ -60,6 +61,19 @@ async def exercise(version):
                     await a.wait_for(running, 20)
                     old.open = True
                     assert accepted == len(users)
+                    if sys.platform == "linux" and version == "2":
+                        # Only one data carrier exists. After the old socket
+                        # closes, both directions must sample the new tuple.
+                        def samples():
+                            return tuple(json.loads((lab.ROOT / (role + ".json")).read_text())
+                                         ["tcp_samples"] for role in ("server", "client"))
+
+                        await a.sleep(1.5)
+                        before = samples()
+                        if min(before) > 0:
+                            await exchange(users[0], os.urandom(131072))
+                            await lab.wait_for(lambda: all(x > y for x, y in zip(samples(), before)))
+                            print("TCP feedback resumed", before, samples(), flush=True)
                 # Both data and control disappear after a TCP half-close.
                 for _, w in users:
                     w.write_eof()
