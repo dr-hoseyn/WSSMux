@@ -269,6 +269,7 @@ impl Slot {
     }
 }
 struct Hub {
+    early_response: Option<u32>,
     slots: HashMap<u32, Slot>,
     next: u32,
     accept: VecDeque<u32>,
@@ -350,6 +351,9 @@ impl Hub {
             && !st.queued
         {
             let s = self.slots.remove(&id).unwrap();
+            if self.early_response == Some(id) {
+                self.early_response = None;
+            }
             s.sig.eof.store(true, Ordering::Release);
             s.sig.wake();
             #[cfg(feature = "diagnostics")]
@@ -573,6 +577,7 @@ impl Session {
             ready: VecDeque::new(),
             refusal: None,
             budget: Bucket::new(cfg.receive).unwrap(),
+            early_response: None,
             payloads: 0,
             progress: 0,
             output_bytes: 0,
@@ -929,6 +934,9 @@ impl Stream {
                     if let Some(u) = update {
                         st.update = Some(u)
                     }
+                    if h.early_response == Some(self.id) {
+                        h.early_response = None;
+                    }
                     h.progress = h.progress.wrapping_add(n as u64);
                     if let Some(buf) = cache
                         && h.rx_pool.len() < 16
@@ -1185,6 +1193,7 @@ mod tests {
             ready: VecDeque::new(),
             refusal: None,
             budget: Bucket::new(1 << 20).unwrap(),
+            early_response: None,
             payloads: 0,
             progress: 0,
             output_bytes: 0,

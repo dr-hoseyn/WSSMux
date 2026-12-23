@@ -711,15 +711,24 @@ impl Hub {
             }
         }
         let id = self.choose(c.cfg)?;
-        let solo = self.slots.len() == 1;
         let st = self.slots.get_mut(&id).unwrap();
         st.queued = false;
         let item = if std::mem::take(&mut st.syn) {
-            // Decide at dispatch, after competing opens have had a chance to
-            // register. Never give several new responses a head start on the
-            // same TCP queue, or grant credit for a cancelled reservation.
-            if solo && c.hints && c.cfg.secure && st.packet.is_some() && !st.sealed && !st.remote {
+            // Idle streams need not delay a response. On a shared carrier
+            // allow only one speculative grant until first read or teardown.
+            if c.hints
+                && c.cfg.secure
+                && st.packet.is_some()
+                && !st.sealed
+                && !st.remote
+                && self.early_response.is_none()
+                && self.ready.is_empty()
+                && self.budget.used() == 0
+            {
                 st.update = st.grant.early_credit(self.budget.remaining());
+                if st.update.is_some() {
+                    self.early_response = Some(id);
+                }
             }
             Item::control(c.cfg, id, Command::Syn, None)
         } else if st.update.is_some()
@@ -1134,6 +1143,26 @@ mod tests {
                     assert!(h.slots[&5].rx.iter().all(|&v| v == 7));
                 }
             });
+    }
+
+    #[test]
+    fn idle_streams_allow_one_early_response() {
+        let mut cfg = Config::new(Version::V2, true);
+        cfg.receive = 1 << 20;
+        cfg.stream = cfg.receive;
+        let mut core = test_core(cfg, false);
+        Arc::get_mut(&mut core).unwrap().hints = true;
+        let mut h = core.lock();
+        h.register(3, cfg, false).unwrap();
+        for id in [5, 7] {
+            h.register(id, cfg, true).unwrap();
+            h.slots.get_mut(&id).unwrap().packet = Some(vec![0; 128]);
+            h.enqueue(id, &core);
+            assert!(h.take(&core, false).is_some());
+            assert_eq!(h.slots[&id].update.is_some(), id == 5);
+            assert_eq!(h.early_response, Some(5));
+            h.ready.clear();
+        }
     }
 
     #[test]
