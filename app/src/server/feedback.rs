@@ -4,10 +4,33 @@ struct Sample {
     cookie: u64,
     acked: u64,
     unsent: u32,
+    cwnd: u32,
+    retrans: u32,
     at: Option<std::time::Instant>,
 }
 
 impl Sample {
+    // Only penalize new retransmissions combined with a reduced window.
+    // Avoid idle restarts or historical loss on a healthy carrier.
+    fn congestion(self, prev: Self) -> u8 {
+        if self.cookie != prev.cookie || self.retrans <= prev.retrans || self.cwnd == 0 {
+            return 0;
+        }
+        let (Some(now), Some(then)) = (self.at, prev.at) else {
+            return 0;
+        };
+        if !(100..=2000).contains(&now.saturating_duration_since(then).as_millis()) {
+            return 0;
+        }
+        if self.cwnd <= 16 && prev.cwnd > 32 {
+            4
+        } else if self.cwnd <= prev.cwnd / 2 && self.retrans - prev.retrans >= 3 {
+            2
+        } else {
+            0
+        }
+    }
+
     // Estimate time to drain unsent bytes at the recent TCP ACK rate.
     // Avoid charging for data merely in flight on a high-BDP link.
     fn penalty(self, prev: Self) -> u8 {
@@ -106,6 +129,8 @@ mod linux {
                 // Fixed offsets in linux/tcp.h struct tcp_info.
                 return Some(Sample {
                     cookie: u64::from_ne_bytes(b[60..68].try_into().ok()?),
+                    cwnd: u32::from_ne_bytes(data.get(80..84)?.try_into().ok()?),
+                    retrans: u32::from_ne_bytes(data.get(100..104)?.try_into().ok()?),
                     acked: u64::from_ne_bytes(data.get(120..128)?.try_into().ok()?),
                     unsent: u32::from_ne_bytes(data.get(144..148)?.try_into().ok()?),
                     at: Some(std::time::Instant::now()),
@@ -197,8 +222,21 @@ mod linux {
                         if let Some((old, score, _)) = prior
                             && old.cookie == s.cookie
                         {
-                            local = super::smooth(score, s.penalty(old));
+                            let mut cost = s.penalty(old);
+                            if !server {
+                                cost = cost.max(s.congestion(old));
+                            }
+                            local = super::smooth(score, cost);
                         }
+                    }
+                    // A long download flush can finish just before the queue
+                    // snapshot. Keep its signal across a few sampling periods.
+                    let stalled = path.slow_bulk.swap(false, Relaxed);
+                    if !server && let Some(s) = current {
+                        let old = prior
+                            .filter(|(p, _, _)| p.cookie == s.cookie)
+                            .map_or(0, |(_, score, _)| score);
+                        local = super::download_score(old, local, stalled);
                     }
                     if server {
                         if let Some(value) = session.take_tcp_score() {
@@ -233,6 +271,8 @@ fn slow_drain_requires_persistent_unsent_bytes_and_valid_ack_progress() {
         cookie: 1,
         acked: 100,
         unsent: 65536,
+        cwnd: 128,
+        retrans: 0,
         at: Some(now),
     };
     let mut next = Sample {
@@ -240,6 +280,15 @@ fn slow_drain_requires_persistent_unsent_bytes_and_valid_ack_progress() {
         ..prev
     };
     assert_eq!(next.penalty(prev), 4);
+    let mut bad = next;
+    bad.cwnd = 8;
+    assert_eq!(bad.congestion(prev), 0);
+    bad.retrans = 3;
+    assert_eq!(bad.congestion(prev), 4);
+    bad.cwnd = 64;
+    assert_eq!(bad.congestion(prev), 2);
+    bad.cookie = 2;
+    assert_eq!(bad.congestion(prev), 0);
     next.acked += 65536;
     assert_eq!(next.penalty(prev), 2);
     next.acked += 65536;
@@ -258,6 +307,24 @@ fn slow_drain_requires_persistent_unsent_bytes_and_valid_ack_progress() {
     next.cookie = 1;
     next.at = Some(now + Duration::from_secs(3));
     assert_eq!(next.penalty(prev), 0);
+}
+
+// Retain 3/4 of the previous download cost. Round down so an idle
+// carrier always returns to zero. A single stall costs at most two slots.
+fn download_score(old: u8, drain: u8, stalled: bool) -> u8 {
+    drain.max(old * 3 / 4).max(if stalled { 8 } else { 0 })
+}
+
+#[test]
+fn download_history_is_bounded_and_expires() {
+    assert_eq!(download_score(0, 0, true), 8);
+    assert_eq!(download_score(8, 0, false), 6);
+    assert_eq!(download_score(16, 15, true), 15);
+    let mut score = 16;
+    for _ in 0..10 {
+        score = download_score(score, 0, false);
+    }
+    assert_eq!(score, 0);
 }
 
 // EWMA alpha=1/2, in quarter-slot units. A missing peer update decays independently.
