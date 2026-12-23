@@ -1118,6 +1118,29 @@ mod tests {
     }
 
     #[test]
+    fn compact_receive_buffer_is_reused_and_can_be_trimmed() {
+        let cfg = Config::new(Version::V2, true);
+        let core = test_core(cfg, false);
+        let out = Outbound {
+            core: core.clone(),
+            batch: Vec::new(),
+            give_data: false,
+        };
+        let mut h = core.lock();
+        h.register(3, cfg, false).unwrap();
+        h.rx_pool.push(VecDeque::with_capacity(256));
+        deliver(&core, &mut h, 3, &[7; 128]).unwrap();
+        assert!(h.rx_pool.is_empty());
+        assert_eq!(h.slots[&3].rx.capacity(), 256);
+        h.rx_pool.push(VecDeque::with_capacity(128));
+        drop(h);
+        out.trim_idle_buffers();
+        let h = core.lock();
+        assert!(h.rx_pool.is_empty());
+        assert_eq!(h.slots[&3].rx.len(), 128);
+    }
+
+    #[test]
     fn short_open_can_pass_bulk_only_once() {
         let mut h = super::super::tests::hub(3);
         let mut cfg = Config::new(Version::V2, true);

@@ -128,6 +128,11 @@ impl Replay {
         self.end()
             .checked_add(data.len() as u64)
             .ok_or("offset exhausted")?;
+        // Leave room for setup, short payloads and credit before the
+        // first acknowledgement, even when the first push is tiny.
+        if self.bytes.capacity() < 1024 && !data.is_empty() {
+            self.bytes.reserve(1024.max(data.len()));
+        }
         self.bytes.extend(data);
         Ok(())
     }
@@ -146,11 +151,13 @@ impl Replay {
     }
 
     fn packet(&self, buf: &mut Vec<u8>, cursor: u64, ack: u64) {
-        buf.clear();
-        buf.extend_from_slice(&cursor.to_be_bytes());
-        buf.extend_from_slice(&ack.to_be_bytes());
         let pos = (cursor - self.base) as usize;
         let end = (pos + SEND_CHUNK).min(self.bytes.len());
+        buf.clear();
+        // One reservation also covers records split at the ring boundary.
+        buf.reserve_exact((HEADER + (end - pos)).max(512).next_power_of_two());
+        buf.extend_from_slice(&cursor.to_be_bytes());
+        buf.extend_from_slice(&ack.to_be_bytes());
         let (a, b) = self.bytes.as_slices();
         if pos < a.len() {
             buf.extend_from_slice(&a[pos..end.min(a.len())]);
@@ -520,6 +527,19 @@ async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn short_records_reuse_setup_storage() {
+        let mut tx = Replay::default();
+        let mut packet = Vec::new();
+        tx.append(&[1; 8]).unwrap();
+        tx.packet(&mut packet, 0, 0);
+        let caps = (tx.bytes.capacity(), packet.capacity());
+        tx.append(&[2; 128]).unwrap();
+        tx.packet(&mut packet, 8, 0);
+        assert_eq!(&packet[HEADER..], &[2; 128]);
+        assert_eq!((tx.bytes.capacity(), packet.capacity()), caps);
+    }
+
     #[test]
     fn cold_replay_preserves_the_unacknowledged_tail() {
         let mut tx = Replay::default();
