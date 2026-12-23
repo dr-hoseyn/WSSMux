@@ -133,7 +133,20 @@ pub(super) mod scheduler_profile {
     }
 }
 
-// Small pools benefit from an exact choice. In larger pools rotate two
+// Keep the cost bounded even if every carrier has long-lived downloads.
+fn bulk_cost(count: usize) -> usize {
+    4 * count.min(3)
+}
+
+#[test]
+fn active_downloads_add_bounded_pressure() {
+    assert_eq!(bulk_cost(0), 0);
+    assert_eq!(bulk_cost(1), 4);
+    assert!(bulk_cost(2) > bulk_cost(1));
+    assert_eq!(bulk_cost(usize::MAX), 12);
+}
+
+// Small pools benefit from an exact choice. In larger pools rotate four
 // probes so every entry gets sampled. Fall back before waiting or growing.
 fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> Option<usize> {
     #[cfg(feature = "scheduler-profile")]
@@ -149,7 +162,7 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
                     // Prefer a quiet connection even when its assignment count
                     // is slightly higher. Cap the penalty for long-lived streams.
                     assigned
-                        + 4 * link.downloads.load(Relaxed).min(1)
+                        + bulk_cost(link.downloads.load(Relaxed))
                         + link.path.penalty.load(Relaxed),
                     link.session.backlog_band(),
                 )
@@ -163,7 +176,9 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
         let n = entries.len();
         let a = turn % n;
         let b = (a + 1 + (n / 2 + turn / n) % (n - 1)) % n;
-        if let Some(((false, 0, _, 0), i)) = [a, b]
+        let offset = n / 4;
+        let probes = [a, b, (a + offset) % n, (b + offset) % n];
+        if let Some(((false, 0, _, 0), i)) = probes
             .into_iter()
             .filter_map(|i| rank(i).map(|key| (key, i)))
             .min()
