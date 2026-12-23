@@ -23,6 +23,7 @@ pub struct Metrics {
     pub saturated: tokio::sync::Notify,
     pub agreed: Mutex<Option<ws::Capacity>>,
     pub routes: Mutex<std::collections::BTreeMap<SocketAddr, Attempts>>,
+    pub bulk_shared: AtomicU64,
     pub resumed: AtomicU64,
     pub resume_failed: AtomicU64,
     pub data_fallbacks: AtomicU64,
@@ -167,6 +168,7 @@ impl Metrics {
           "received":self.received.load(Relaxed),"reconnects":self.established.load(Relaxed).saturating_sub(1),
           "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),
           "switches":self.switches.load(Relaxed),"health":*self.health.lock().unwrap()});
+        status["bulk_shared"] = json!(self.bulk_shared.load(Relaxed));
         status["draining_workers"] = json!(draining);
         status["worker_guard"] = app.pool.guard_status();
         status["base_workers"] = json!(app.cfg.workers);

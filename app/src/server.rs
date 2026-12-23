@@ -725,6 +725,9 @@ async fn forward(
                 return Err("route wait expired".into());
             }
         };
+        if assignment.link.downloads.load(Relaxed) != 0 {
+            app.metrics.bulk_shared.fetch_add(1, Relaxed);
+        }
         let compact = assignment.link.session.supports_hints();
         let opened = if compact {
             assignment.link.session.open_for_write()
