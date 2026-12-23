@@ -144,6 +144,8 @@ pub struct Counters {
     pub locks: u64,
     pub lock_ns: u64,
     pub queued_ns: u64,
+    pub slow_queue: u64,
+    pub tx_grows: u64,
     pub output_ns: u64,
     pub busy_ns: u64,
     pub credit_ns: u64,
@@ -963,6 +965,10 @@ impl Stream {
                     let mut buf = existing.unwrap_or_default();
                     buf.clear();
                     let frame = usize::from(cfg.frame);
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        h.stats.tx_grows += u64::from(buf.capacity() < n + 8 * n.div_ceil(frame));
+                    }
                     buf.reserve(n + 8 * n.div_ceil(frame));
                     let st = self.slot(&mut h)?;
                     // Each piece is still a real Go-compatible PSH with its

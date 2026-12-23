@@ -725,6 +725,7 @@ impl Hub {
             if let Some(t) = st.queued_at.take() {
                 let elapsed = t.elapsed().as_nanos() as u64;
                 self.stats.queued_ns += elapsed;
+                self.stats.slow_queue += u64::from(elapsed >= 1_000_000);
                 self.stats.max_queue_ns = self.stats.max_queue_ns.max(elapsed);
             }
             Item::Data(id, buf)

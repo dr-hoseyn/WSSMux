@@ -11,6 +11,8 @@ use tokio::{
 };
 use wssmux_smux::{Inbound, Outbound, Port};
 
+pub(super) static SAMPLE: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
+
 const GRACE: Duration = Duration::from_secs(30);
 const CHUNK: usize = 65536;
 // Every peer has at least one CHUNK of replay credit. Piggyback
@@ -446,17 +448,32 @@ async fn send(
         // Piggyback credits on ready data, even when inbound traffic is continuous.
         if cursor == tx.end() && tx.bytes.len() < limit && input.try_batch()? {
             for data in input.payloads() {
+                let cap = tx.bytes.capacity();
                 tx.append(data)?;
+                if tx.bytes.capacity() > cap {
+                    SAMPLE[0].fetch_add(1, Relaxed);
+                }
             }
         }
         if cursor < tx.end() || received - reported >= CREDIT_STEP {
             if tx.end() - cursor >= 16384 {
                 last_bulk = Some(Instant::now());
             }
+            let cap = buf.capacity();
             tx.packet(&mut buf, cursor, received);
+            if buf.capacity() > cap {
+                SAMPLE[1].fetch_add(1, Relaxed);
+            }
+            let start = std::time::Instant::now();
             writer
                 .send(Kind::Binary, true, &buf, &mut scope(app.halt.token(), 13))
                 .await?;
+            let ns = start.elapsed().as_nanos() as usize;
+            SAMPLE[2].fetch_add(1, Relaxed);
+            SAMPLE[3].fetch_add(ns, Relaxed);
+            if ns >= 1_000_000 {
+                SAMPLE[4].fetch_add(1, Relaxed);
+            }
             cursor += (buf.len() - HEADER) as u64;
             reported = received;
             if cursor == tx.end() {
@@ -473,6 +490,7 @@ async fn send(
         if last_bulk.is_some_and(|t| t.elapsed() >= Duration::from_secs(1))
             && tx.bytes.len() <= 4096
         {
+            SAMPLE[5].fetch_add(1, Relaxed);
             tx.trim_cold();
             if buf.capacity() > 16384 {
                 buf = Vec::new();

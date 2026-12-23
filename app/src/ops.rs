@@ -109,8 +109,18 @@ impl Metrics {
         let mut retiring = 0;
         let mut generations = std::collections::HashSet::new();
         let mut routes = std::collections::BTreeMap::<SocketAddr, (usize, usize)>::new();
+        let mut sample = [0u64; 8];
         for (session, generation, route) in sessions {
             let status = session.status();
+            let c = status.counters;
+            sample[0] += c.packets;
+            sample[1] += c.queued_ns;
+            sample[2] += c.slow_queue;
+            sample[3] += c.tx_grows;
+            sample[4] += c.grows;
+            sample[5] += c.credit_ns;
+            sample[6] += c.busy_ns;
+            sample[7] = sample[7].max(c.max_queue_ns);
             if status.error.is_none() {
                 // A retained session still owns its streams and memory,
                 // but cannot carry traffic until offset exchange completes.
@@ -167,6 +177,8 @@ impl Metrics {
           "received":self.received.load(Relaxed),"reconnects":self.established.load(Relaxed).saturating_sub(1),
           "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),
           "switches":self.switches.load(Relaxed),"health":*self.health.lock().unwrap()});
+        let replay = resume::SAMPLE.each_ref().map(|x| x.load(Relaxed));
+        status["timings"] = json!([sample, replay]);
         status["draining_workers"] = json!(draining);
         status["worker_guard"] = app.pool.guard_status();
         status["base_workers"] = json!(app.cfg.workers);
