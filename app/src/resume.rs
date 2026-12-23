@@ -11,7 +11,7 @@ use tokio::{
 };
 use wssmux_smux::{Inbound, Outbound, Port};
 
-pub(super) static SAMPLE: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
+pub(super) static SAMPLE: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 
 const GRACE: Duration = Duration::from_secs(30);
 const CHUNK: usize = 65536;
@@ -473,6 +473,9 @@ async fn send(
             SAMPLE[3].fetch_add(ns, Relaxed);
             if ns >= 1_000_000 {
                 SAMPLE[4].fetch_add(1, Relaxed);
+                SAMPLE[6].fetch_add(usize::from(ns >= 10_000_000), Relaxed);
+                SAMPLE[7].fetch_add(usize::from(ns >= 50_000_000), Relaxed);
+                SAMPLE[8].fetch_max(ns, Relaxed);
             }
             cursor += (buf.len() - HEADER) as u64;
             reported = received;
