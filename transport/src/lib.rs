@@ -116,8 +116,11 @@ impl Tcp {
 pub const STEP: usize = 16 * 1024;
 type Secure = TlsStream<TcpStream>;
 fn split_secure(stream: Secure) -> (Rx, Tx) {
+    let port = stream.get_ref().0.local_addr().map_or(0, |a| a.port());
     let (r, w) = tokio::io::split(stream);
-    (Rx(Input::Tls(r)), Tx::new(Output::Tls(w)))
+    let mut tx = Tx::new(Output::Tls(w));
+    tx.port = port;
+    (Rx(Input::Tls(r)), tx)
 }
 enum Input {
     Plain(tcp::OwnedReadHalf),
@@ -159,6 +162,7 @@ pub fn tune_data_carrier(rx: Rx, tx: Tx) -> (Rx, Tx) {
             Tx {
                 inner: Output::Tls(w),
                 state: State::Open,
+                ..
             },
         ) if r.is_pair_of(&w) => {
             let tls = r.unsplit(w);
@@ -207,6 +211,7 @@ enum State {
     Failed,
 }
 pub struct Tx {
+    pub port: u16,
     inner: Output,
     state: State,
 }
@@ -233,6 +238,7 @@ impl Tx {
     fn new(inner: Output) -> Self {
         Self {
             inner,
+            port: 0,
             state: State::Open,
         }
     }

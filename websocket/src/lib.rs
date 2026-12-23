@@ -254,6 +254,9 @@ async fn frame_all(tx: &mut Tx, quantum: usize, mut data: &[u8], ctx: &mut Scope
 impl Writer {
     /// Gather a server header into the first plaintext block without a
     /// separate short TLS write. No change to frame boundaries or masking.
+    pub fn lab_port(&self) -> u16 {
+        self.tx.port
+    }
     pub fn pack_prefix(&mut self) {
         // Idle carriers only send small control messages. Defer allocation
         // until a validated frame actually needs the larger write buffer.

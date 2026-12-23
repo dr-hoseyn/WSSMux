@@ -472,6 +472,16 @@ async fn send(
             SAMPLE[2].fetch_add(1, Relaxed);
             SAMPLE[3].fetch_add(ns, Relaxed);
             if ns >= 1_000_000 {
+                if ns >= 10_000_000 {
+                    let end = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_micros();
+                    let port = writer.lab_port();
+                    let size = buf.len();
+                    let pending = cursor - tx.base;
+                    eprintln!("STALL {end} {port} {ns} {size} {pending}");
+                }
                 SAMPLE[4].fetch_add(1, Relaxed);
                 SAMPLE[6].fetch_add(usize::from(ns >= 10_000_000), Relaxed);
                 SAMPLE[7].fetch_add(usize::from(ns >= 50_000_000), Relaxed);
