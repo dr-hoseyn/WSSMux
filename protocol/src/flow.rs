@@ -159,7 +159,12 @@ impl ReceiveWindow {
             self.adaptive = self.grant < self.ceiling;
         }
         self.since = 0;
-        self.threshold = if self.grant >= 1 << 20 {
+        // Refresh large grants before the sender fills its replay queue.
+        // Return to the normal cadence under receiver pressure. This only
+        // changes when we report consumed bytes, never the advertised cap.
+        self.threshold = if self.grant > 2 << 20 && free_before >= i64::from(self.bucket / 2) {
+            (self.grant / 16).clamp(128 << 10, 256 << 10)
+        } else if self.grant >= 1 << 20 {
             self.grant / 4
         } else {
             self.grant / 2
@@ -261,11 +266,14 @@ mod tests {
             w.consume(1 << 19, 3 << 20).unwrap().unwrap().window,
             3 << 20
         );
-        assert_eq!(w.consume(1 << 19, 4 << 20).unwrap(), None);
-        assert_eq!(
-            w.consume(1 << 18, 4 << 20).unwrap().unwrap().window,
-            3 << 20
-        );
+        let tick = (3 << 20) / 16;
+        assert_eq!(w.consume(tick - 1, 0).unwrap(), None);
+        let update = w.consume(1, 0).unwrap().unwrap();
+        assert_eq!(update.window, 3 << 20);
+        assert_eq!(update.consumed, 257 + (1 << 20) + tick);
+        // Pressure restores the original quarter-window threshold.
+        assert_eq!(w.consume(1 << 19, 0).unwrap(), None);
+        assert_eq!(w.consume(1 << 18, 0).unwrap().unwrap().window, 3 << 20);
     }
     #[test]
     fn zero_after_wrap_is_an_update() {
