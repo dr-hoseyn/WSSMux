@@ -170,6 +170,8 @@ pub(super) async fn choose(
             Box::pin(probe(app, opts, hub, current))
         })
         .collect();
+    let at = Instant::now();
+    let mut first_ok = None;
     let mut best: Option<Candidate> = None;
     // The old carrier is still driven by the owner. Drop all unselected
     // sockets without sending an apply record, including timed-out probes.
@@ -182,6 +184,7 @@ pub(super) async fn choose(
                 && improves(c.score, c.baseline)
                 && best.as_ref().is_none_or(|b| c.score < b.score)
             {
+                first_ok.get_or_insert(at.elapsed().as_millis());
                 best = Some(c);
             }
             false
@@ -193,6 +196,10 @@ pub(super) async fn choose(
         }
     });
     let _ = timeout(Duration::from_millis(1800), race).await;
+    let first_ms = first_ok.unwrap_or(9999);
+    let waited = at.elapsed().as_millis();
+    let pending = jobs.len();
+    eprintln!("MODE decision {waited} {first_ms} {pending}");
     drop(jobs);
     let mut winner = best.ok_or("no better candidate")?;
     let mut ctx = scope(app.halt.token(), 1);

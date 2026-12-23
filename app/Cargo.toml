@@ -6,7 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
-default = ["diagnostics"]
+default = ["profile-alloc"]
 scheduler-profile = []
 profile-alloc = ["diagnostics", "dep:stats_alloc"]
 diagnostics = ["wssmux-smux/diagnostics"]

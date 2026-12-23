@@ -279,6 +279,8 @@ impl Metrics {
                 server::scheduler_profile::snapshot(),
             );
             #[cfg(all(feature = "profile-alloc", not(target_env = "musl")))]
+            snapshot.insert("allocated_bytes".into(), stats.bytes_allocated.into());
+            #[cfg(all(feature = "profile-alloc", not(target_env = "musl")))]
             snapshot.insert(
                 "live_heap_bytes".into(),
                 stats
