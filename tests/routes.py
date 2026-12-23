@@ -112,8 +112,9 @@ async def loopback_rotation():
     target = rule.split("=", 1)[1]
     hosts = [f"127.0.0.{i}" for i in range(1, 5)]
     assert client["allow"] == [target]
-    assert target == "|".join(f"{h}:9000" for h in hosts)
-    target = target.replace(":9000", f":{lab.TARGET}")
+    assert target == "loopback4(9000)"
+    target = target.replace("9000", str(lab.TARGET))
+    expanded = "|".join(f"{host}:{lab.TARGET}" for host in hosts)
     hits = Counter()
 
     async def backend(reader, writer):
@@ -125,8 +126,9 @@ async def loopback_rotation():
         for host in hosts:
             listener = await a.start_server(backend, host, lab.TARGET)
             listeners.append(await stack.enter_async_context(listener))
-        for role in ("server", "client"):
-            peer = lab.start(role, sessions=1, target=target)
+        # Match the packaged shorthand with the existing explicit allow list.
+        for role, configured_target in (("server", target), ("client", expanded)):
+            peer = lab.start(role, sessions=1, target=configured_target)
             stack.push_async_callback(lab.stop, peer)
         await lab.wait_for(lambda: (lab.ROOT / "client.json").exists()
                            and lab.status()["current_carriers"] == 1)

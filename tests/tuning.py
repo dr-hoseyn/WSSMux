@@ -61,7 +61,7 @@ async def exercise():
                 assert not server["draining_workers"]
                 assert server["assignment_limit"] == 8
                 assert server["receive_total_auto"] and server["receive_total"] == 512 << 20
-                assert server["queue_limit"] == min(512, server["effective_limit"])
+                assert server["queue_limit"] == min(2048, server["effective_limit"])
                 assert server["agreed_sessions"] == 1 and server["agreed_limit"] == 8
                 await asyncio.gather(*(connect() for _ in range(8)))
                 try:
