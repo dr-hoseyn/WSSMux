@@ -130,7 +130,7 @@ mod linux {
         sample(app, Some(pool)).await
     }
     async fn sample(app: Arc<App>, pool: Option<Arc<Pool>>) {
-        let mut previous: HashMap<Pair, (Sample, u8, u8)> = HashMap::new();
+        let mut previous: HashMap<(Pair, u64), (Sample, u8, u8)> = HashMap::new();
         loop {
             tokio::time::sleep(Duration::from_millis(400)).await;
             if pool.is_some() && app.halt.token().requested() {
@@ -142,13 +142,7 @@ mod linux {
                     .unwrap()
                     .entries
                     .iter()
-                    .filter_map(|e| {
-                        Some((
-                            e.link.endpoints?,
-                            e.link.session.clone(),
-                            Some(e.link.clone()),
-                        ))
-                    })
+                    .map(|e| (e.link.path.clone(), e.link.session.clone()))
                     .collect()
             } else {
                 app.sessions
@@ -160,7 +154,7 @@ mod linux {
                         if !session.tcp_score_requested() {
                             return None;
                         }
-                        Some((t.endpoints?, session, None))
+                        Some((t.path.clone(), session))
                     })
                     .collect()
             };
@@ -168,24 +162,45 @@ mod linux {
                 previous.clear();
                 continue;
             }
+            let server = pool.is_some();
             let owner = app.clone();
             previous = tokio::task::spawn_blocking(move || {
-                let sock = open().ok();
+                let mut sock = None;
                 let mut next = HashMap::new();
-                for (i, (pair, session, link)) in links.into_iter().enumerate() {
+                for (i, (path, session)) in links.into_iter().enumerate() {
+                    let snapshot = *path.socket.lock().unwrap();
+                    let (Some(pair), generation) = snapshot else {
+                        continue;
+                    };
+                    let key = (pair, generation);
+                    let prior = previous.get(&key).copied();
+                    // Idle carriers need no netlink query. Continue sampling
+                    // a blocked sender even when it admits no fresh payload.
+                    let active = session.take_tcp_activity()
+                        || prior.is_some_and(|(s, score, _)| s.unsent > 0 || score > 0);
+                    let current = if active {
+                        sock.get_or_insert_with(|| open().ok())
+                            .as_ref()
+                            .and_then(|fd| query(fd, pair, i as u32 + 1))
+                    } else {
+                        None
+                    };
+                    // Serialize publication with replacement, never the syscall.
+                    let guard = path.socket.lock().unwrap();
+                    if *guard != snapshot {
+                        continue;
+                    }
+                    let mut remote = prior.map_or(0, |(_, _, peer)| peer / 2);
                     let mut local = 0;
-                    let mut remote = 0;
-                    let current = sock.as_ref().and_then(|fd| query(fd, pair, i as u32 + 1));
                     if let Some(s) = current {
                         owner.metrics.tcp_samples.fetch_add(1, Relaxed);
-                        if let Some(&(old, score, peer)) = previous.get(&pair)
+                        if let Some((old, score, _)) = prior
                             && old.cookie == s.cookie
                         {
                             local = super::smooth(score, s.penalty(old));
-                            remote = peer / 2;
                         }
                     }
-                    if let Some(link) = link {
+                    if server {
                         if let Some(value) = session.take_tcp_score() {
                             remote = value;
                             owner.metrics.peer_scores.fetch_add(1, Relaxed);
@@ -194,12 +209,12 @@ mod linux {
                         if penalty > 0 {
                             owner.metrics.tcp_penalized.fetch_add(1, Relaxed);
                         }
-                        link.penalty.store(penalty, Relaxed);
-                    } else if current.is_some() && local > 0 {
+                        path.penalty.store(penalty, Relaxed);
+                    } else if local > 0 {
                         session.report_tcp_score(local);
                     }
-                    if let Some(s) = current {
-                        next.insert(pair, (s, local, remote));
+                    if current.is_some() || remote > 0 {
+                        next.insert(key, (current.unwrap_or_default(), local, remote));
                     }
                 }
                 next

@@ -424,6 +424,7 @@ struct Core {
     peer_stalled: AtomicBool,
     tcp_out: AtomicU32,
     tcp_in: AtomicU32,
+    tcp_busy: AtomicBool,
     tcp_requested: AtomicBool,
     recovering: Arc<AtomicBool>,
     terminal_close: Arc<AtomicBool>,
@@ -604,6 +605,7 @@ impl Session {
             peer_stalled: AtomicBool::new(false),
             tcp_out: AtomicU32::new(0),
             tcp_in: AtomicU32::new(0),
+            tcp_busy: AtomicBool::new(false),
             tcp_requested: AtomicBool::new(false),
             recovering: Arc::default(),
             terminal_close: Arc::default(),
@@ -645,6 +647,9 @@ impl Session {
         if self.tcp_score_requested() {
             self.tcp_hint(wire::TCP_SCORE + u32::from(penalty.min(16)))
         }
+    }
+    pub fn take_tcp_activity(&self) -> bool {
+        self.core.tcp_busy.swap(false, Ordering::Relaxed)
     }
     pub fn take_tcp_score(&self) -> Option<u8> {
         self.core
@@ -1027,6 +1032,9 @@ impl Stream {
                         h.stats.payload_bytes += n as u64;
                     }
                     h.payloads += 1;
+                    if n >= 4096 && !self.core.tcp_busy.load(Ordering::Relaxed) {
+                        self.core.tcp_busy.store(true, Ordering::Relaxed);
+                    }
                     if self.core.track_load {
                         h.progress = h.progress.wrapping_add(n as u64);
                         h.output_bytes += encoded;

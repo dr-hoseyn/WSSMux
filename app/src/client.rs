@@ -322,7 +322,7 @@ async fn data(
     let init = std::time::Instant::now();
     let striped = up.info.stripe;
     let duplex = up.info.stripe_upload;
-    let sess = app.start(up, Role::Server, &epoch, Some(route), endpoints)?;
+    let sess = app.start(up, Role::Server, &epoch, Some(route), TcpPath::new(endpoints))?;
     // A successful upgrade alone is insufficient during rapid flapping.
     // Reopen the gate after two seconds without a new setup failure.
     retry

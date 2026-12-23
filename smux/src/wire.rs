@@ -863,6 +863,13 @@ pub struct Outbound {
     give_data: bool,
 }
 impl Outbound {
+    pub fn reset_tcp_hints(&self) {
+        self.core.tcp_in.store(0, Ordering::Relaxed);
+        self.core.tcp_out.store(0, Ordering::Relaxed);
+        self.core.tcp_busy.store(true, Ordering::Relaxed);
+        self.core.peer_stalled.store(false, Ordering::Relaxed);
+    }
+
     /// Release only spare buffers. No in-flight batch or live slot is touched.
     pub fn trim_idle_buffers(&self) {
         let retired = {
@@ -1008,6 +1015,7 @@ mod tests {
             peer_stalled: AtomicBool::new(false),
             tcp_out: AtomicU32::new(0),
             tcp_in: AtomicU32::new(0),
+            tcp_busy: AtomicBool::new(false),
             tcp_requested: AtomicBool::new(false),
             recovering: Arc::default(),
             terminal_close: Arc::default(),

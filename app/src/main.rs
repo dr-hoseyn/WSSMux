@@ -133,9 +133,31 @@ impl Generation {
 }
 
 type Endpoints = Option<(std::net::SocketAddr, std::net::SocketAddr)>;
+#[derive(Default)]
+struct TcpPath {
+    socket: Mutex<(Endpoints, u64)>,
+    penalty: std::sync::atomic::AtomicUsize,
+}
+
+impl TcpPath {
+    fn new(pair: Endpoints) -> Arc<Self> {
+        Arc::new(Self {
+            socket: Mutex::new((pair, 0)),
+            ..Self::default()
+        })
+    }
+
+    fn replace(&self, pair: Endpoints) {
+        let mut current = self.socket.lock().unwrap();
+        current.0 = pair;
+        current.1 = current.1.wrapping_add(1);
+        self.penalty.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 struct Tracked {
     #[cfg(target_os = "linux")]
-    endpoints: Endpoints,
+    path: Arc<TcpPath>,
     route: Option<Arc<std::sync::atomic::AtomicUsize>>,
     session: Weak<Session>,
     generation: Weak<Generation>,
@@ -207,7 +229,7 @@ impl App {
         role: Role,
         generation: &Arc<Generation>,
         route: Option<usize>,
-        _endpoints: Endpoints,
+        path: Arc<TcpPath>,
     ) -> Result<Arc<Session>> {
         let mut cfg = MuxConfig::new(up.info.version, true);
         cfg.max_streams = self.cfg.max.max(self.cfg.per);
@@ -221,7 +243,7 @@ impl App {
         let route = route.map(|i| Arc::new(std::sync::atomic::AtomicUsize::new(i)));
         let track = self.cfg.load_aware || self.cfg.stripe_adaptive || self.cfg.health;
         let s = Arc::new(if up.info.ticket.is_some() {
-            resume::start(self.clone(), up, role, cfg, route.clone(), track)?
+            resume::start(self.clone(), up, role, cfg, route.clone(), track, path.clone())?
         } else {
             Session::start_with_load_tracking(up, role, cfg, track)?
         });
@@ -229,7 +251,7 @@ impl App {
         all.retain(|v| v.session.strong_count() > 0);
         all.push(Tracked {
             #[cfg(target_os = "linux")]
-            endpoints: _endpoints,
+            path,
             route,
             session: Arc::downgrade(&s),
             generation: Arc::downgrade(generation),

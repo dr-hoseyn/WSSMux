@@ -14,9 +14,7 @@ struct Epoch {
     capacity: Arc<Semaphore>,
 }
 struct Carrier {
-    penalty: AtomicUsize,
-    #[cfg(target_os = "linux")]
-    endpoints: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
+    path: Arc<TcpPath>,
     downloads: AtomicUsize,
     stripe: bool,
     stripe_upload: bool,
@@ -150,7 +148,9 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
                     link.session.queue_delay_band(),
                     // Prefer a quiet connection even when its assignment count
                     // is slightly higher. Cap the penalty for long-lived streams.
-                    assigned + 4 * link.downloads.load(Relaxed).min(1) + link.penalty.load(Relaxed),
+                    assigned
+                        + 4 * link.downloads.load(Relaxed).min(1)
+                        + link.path.penalty.load(Relaxed),
                     link.session.backlog_band(),
                 )
             },
@@ -507,7 +507,6 @@ impl Pool {
 async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp) -> Result<()> {
     let mut ctx = scope(app.halt.token(), 15);
     let peer = tcp.peer_addr().ok();
-    #[cfg(target_os = "linux")]
     let endpoints = tcp.local_addr().ok().zip(peer);
     let started = Instant::now();
     let link = match &app.cfg.security {
@@ -581,7 +580,9 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp) -> Result<()> {
             pool.changed.notify_waiters();
             result
         }
-        Route::Data if pending.info().rejoining => resume::replace(app, pending, &mut ctx).await,
+        Route::Data if pending.info().rejoining => {
+            resume::replace(app, pending, endpoints, &mut ctx).await
+        }
         Route::Data => {
             let epoch = candidate.ok_or("no control")?;
             if !pool.owns(&epoch) {
@@ -610,14 +611,13 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp) -> Result<()> {
                 .filter(|_| ready.info.idle)
                 .map(|n| n as usize);
             let can_expand = ready.info.data_heartbeat_4s && floor.is_some();
+            let path = TcpPath::new(endpoints);
             let carrier = Arc::new(Carrier {
-                penalty: AtomicUsize::new(0),
-                #[cfg(target_os = "linux")]
-                endpoints,
+                path: path.clone(),
                 downloads: AtomicUsize::new(0),
                 stripe: ready.info.stripe,
                 stripe_upload: ready.info.stripe_upload,
-                session: app.start(ready, Role::Client, &epoch.generation, None, None)?,
+                session: app.start(ready, Role::Client, &epoch.generation, None, path)?,
                 epoch: epoch.clone(),
                 assigned: AtomicUsize::new(0),
             });
@@ -1100,9 +1100,7 @@ mod tests {
         let mut cfg = MuxConfig::new(Version::V2, false);
         cfg.keepalive = timed.then_some((Duration::from_millis(40), Duration::from_secs(10)));
         let link = Arc::new(Carrier {
-            penalty: AtomicUsize::new(0),
-            #[cfg(target_os = "linux")]
-            endpoints: None,
+            path: TcpPath::new(None),
             downloads: AtomicUsize::new(0),
             stripe: false,
             stripe_upload: false,
@@ -1146,12 +1144,12 @@ mod tests {
                     let mut state = pool.state.lock().unwrap();
                     state.current = Some(epoch);
                     state.entries.extend([busy, quiet]);
-                    busy_link.penalty.store(3, Relaxed);
+                    busy_link.path.penalty.store(3, Relaxed);
                     assert_eq!(
                         candidate(&state.entries, state.current.as_ref().unwrap(), 4, 0),
                         Some(1)
                     );
-                    busy_link.penalty.store(0, Relaxed);
+                    busy_link.path.penalty.store(0, Relaxed);
                 }
                 let mut users = Vec::new();
                 for _ in 0..800 {
