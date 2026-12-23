@@ -173,7 +173,11 @@ pub fn tune_data_carrier(rx: Rx, tx: Tx) -> (Rx, Tx) {
                 // A denied or unsupported option must not fail the tunnel.
                 let _ = socket.set_tcp_congestion(b"bbr");
             }
-            let tuning = if adaptive { socket.try_clone().ok() } else { None };
+            let tuning = if adaptive {
+                socket.try_clone().ok()
+            } else {
+                None
+            };
             let (rx, mut tx) = split_secure(tls);
             tx.tuning = tuning;
             (rx, tx)
