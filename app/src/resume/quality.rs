@@ -30,7 +30,18 @@ fn passes(start: Stats, end: Stats, elapsed: Duration) -> bool {
 async fn expect(socket: &mut ws::Socket, buf: &mut [u8], ctx: &mut Scope) -> Result<()> {
     let mut n = 0;
     while n < buf.len() {
-        let chunk = socket.next(&mut buf[n..], ctx).await?;
+        // WebSocket reads require room for a control frame even on short tails.
+        let chunk = if buf.len() - n >= 125 {
+            socket.next(&mut buf[n..], ctx).await?
+        } else {
+            let mut tail = [0; 125];
+            let part = socket.next(&mut tail, ctx).await?;
+            if part.len > buf.len() - n {
+                return Err("oversized candidate record".into());
+            }
+            buf[n..n + part.len].copy_from_slice(&tail[..part.len]);
+            part
+        };
         n += chunk.len;
         if chunk.kind != Kind::Binary || chunk.len == 0 || chunk.message_end != (n == buf.len()) {
             return Err("invalid candidate record".into());

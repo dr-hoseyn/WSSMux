@@ -37,9 +37,9 @@ impl Sample {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{publish, snapshot};
-#[cfg(target_os = "linux")]
 pub(super) use linux::run;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{publish, snapshot};
 
 #[cfg(target_os = "linux")]
 mod linux {
