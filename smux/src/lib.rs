@@ -422,6 +422,9 @@ struct Core {
     write_stall_ms: AtomicU32,
     deprioritized: AtomicBool,
     peer_stalled: AtomicBool,
+    tcp_out: AtomicU32,
+    tcp_in: AtomicU32,
+    tcp_requested: AtomicBool,
     recovering: Arc<AtomicBool>,
     terminal_close: Arc<AtomicBool>,
     hints: bool,
@@ -599,6 +602,9 @@ impl Session {
             write_stall_ms: AtomicU32::new(0),
             deprioritized: AtomicBool::new(false),
             peer_stalled: AtomicBool::new(false),
+            tcp_out: AtomicU32::new(0),
+            tcp_in: AtomicU32::new(0),
+            tcp_requested: AtomicBool::new(false),
             recovering: Arc::default(),
             terminal_close: Arc::default(),
             hints,
@@ -620,6 +626,32 @@ impl Session {
     /// Both peers negotiated the four-second data heartbeat.
     pub fn supports_hints(&self) -> bool {
         self.core.hints
+    }
+    /// Send only on sessions with negotiated heartbeat hints.
+    fn tcp_hint(&self, id: u32) {
+        if self.supports_hints() {
+            self.core.tcp_out.store(id, Ordering::Relaxed);
+            self.core.lock().nop = true;
+            self.core.writer.notify_one();
+        }
+    }
+    pub fn request_tcp_score(&self) {
+        self.tcp_hint(wire::TCP_REQUEST)
+    }
+    pub fn tcp_score_requested(&self) -> bool {
+        self.core.tcp_requested.load(Ordering::Relaxed)
+    }
+    pub fn report_tcp_score(&self, penalty: u8) {
+        if self.tcp_score_requested() {
+            self.tcp_hint(wire::TCP_SCORE + u32::from(penalty.min(16)))
+        }
+    }
+    pub fn take_tcp_score(&self) -> Option<u8> {
+        self.core
+            .tcp_in
+            .swap(0, Ordering::Relaxed)
+            .checked_sub(1)
+            .map(|p| p as u8)
     }
     pub fn recovering(&self) -> bool {
         self.core.recovering.load(Ordering::Relaxed)

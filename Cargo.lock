@@ -496,6 +496,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "socket2",
  "stats_alloc",
  "tokio",
  "toml",

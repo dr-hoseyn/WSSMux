@@ -28,3 +28,5 @@ workspace = true
 
 [target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
 mimalloc = { version = "=0.1.52", default-features = false }
+[target.'cfg(target_os = "linux")'.dependencies]
+socket2 = { version = "=0.6.7", features = ["all"] }

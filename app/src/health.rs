@@ -306,7 +306,7 @@ pub async fn monitor(app: &Arc<App>, stop: Stop) {
                 let start = tokio::time::Instant::now();
                 let result = timeout(Duration::from_secs(policy.probe_timeout), async {
                     let mut stage = "tcp";
-                    let up = client::dial_peer(
+                    let (up, _) = client::dial_peer(
                         &app,
                         "/probe",
                         scope(stop.clone(), policy.probe_timeout),
