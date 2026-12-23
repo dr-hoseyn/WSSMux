@@ -152,18 +152,35 @@ fn improves(score: u32, baseline: u32) -> bool {
     score * 10 <= baseline * 9
 }
 
+fn decisive(score: u32, baseline: u32) -> bool {
+    score <= 850 && score * 3 <= baseline * 2
+}
+
+#[test]
+fn early_commit_requires_absolute_and_relative_headroom() {
+    assert!(decisive(600, 900));
+    assert!(!decisive(601, 900));
+    assert!(!decisive(900, 10000));
+    assert!(improves(801, 900));
+}
+
 pub(super) async fn choose(
     app: &App,
     opts: ws::Options,
     first: usize,
     current: Endpoints,
 ) -> Result<(Replacement, usize)> {
-    let mut jobs: Vec<_> = (0..3)
-        .map(|n| {
-            let hub = (first + n) % app.cfg.hubs.len();
-            Box::pin(probe(app, opts, hub, current))
-        })
-        .collect();
+    // Start just one probe, reusing the owner's permit. Hedge only after
+    // a slow or unsuccessful probe, reserving capacity for real reconnects.
+    let make = |n: usize| {
+        let hub = (first + n) % app.cfg.hubs.len();
+        Box::pin(probe(app, opts, hub, current))
+    };
+    let mut jobs = vec![make(0)];
+    let mut permits = Vec::new();
+    let mut launched = 1;
+    let mut hedge = Box::pin(sleep(Duration::from_millis(650)));
+    let mut grace = None;
     let mut best: Option<Candidate> = None;
     // The old carrier is still driven by the owner. Drop all unselected
     // sockets without sending an apply record, including timed-out probes.
@@ -180,6 +197,27 @@ pub(super) async fn choose(
             }
             false
         });
+        if let Some(c) = best.as_ref() {
+            if decisive(c.score, c.baseline) || jobs.is_empty() {
+                return Poll::Ready(());
+            }
+            // Give already-running contenders a bounded chance to finish.
+            let wait = grace.get_or_insert_with(|| Box::pin(sleep(Duration::from_millis(120))));
+            return wait.as_mut().poll(cx);
+        }
+        if launched < 3 && (jobs.is_empty() || hedge.as_mut().poll(cx).is_ready()) {
+            if app.handshakes.available_permits() > 2
+                && let Ok(permit) = app.handshakes.try_acquire()
+            {
+                permits.push(permit);
+                jobs.push(make(launched));
+                launched += 1;
+                hedge = Box::pin(sleep(Duration::from_millis(300)));
+                cx.waker().wake_by_ref();
+            } else {
+                launched = 3;
+            }
+        }
         if jobs.is_empty() {
             Poll::Ready(())
         } else {
