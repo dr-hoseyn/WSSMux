@@ -172,6 +172,7 @@ pub struct Negotiated {
     pub probe_payload: bool,
     pub ticket: Option<Ticket>,
     pub rejoining: bool,
+    pub preflight: bool,
 }
 pub enum Carrier {
     Framed(Socket),
@@ -419,6 +420,7 @@ fn validate_response(
         probe_payload: false,
         ticket: None,
         rejoining: false,
+        preflight: false,
     };
     info.probe_payload = path == Route::Probe
         && secure
@@ -585,7 +587,10 @@ async fn connect_inner(
             && opts.data_heartbeat_4s
         {
             if let Some(ticket) = opts.rejoin {
-                write!(req, "{RESUME}: 1.{}\r\n", STANDARD.encode(ticket.0)).unwrap();
+                // An older server must reject this ticket before replacing a live link.
+                let tag = if path == "/tunnel/check" { "check." } else { "" };
+                let value = STANDARD.encode(ticket.0);
+                write!(req, "{RESUME}: {tag}1.{value}\r\n").unwrap();
             } else {
                 write!(req, "{RESUME}: 1\r\n").unwrap();
             }
@@ -731,6 +736,7 @@ fn response(
         probe_payload: false,
         ticket: None,
         rejoining: false,
+        preflight: false,
     };
     let mut raw = false;
     if path == Route::Probe {
@@ -819,7 +825,9 @@ fn response(
                     Ticket::issue()?
                 } else {
                     info.rejoining = true;
-                    Ticket::parse(offer)?
+                    let value = offer.strip_prefix("check.");
+                    info.preflight = value.is_some();
+                    Ticket::parse(value.unwrap_or(offer))?
                 };
                 info.ticket = Some(ticket);
                 write!(res, "{RESUME}: 1.{}\r\n", STANDARD.encode(ticket.0)).unwrap();

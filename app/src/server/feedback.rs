@@ -3,6 +3,8 @@
 struct Sample {
     cookie: u64,
     acked: u64,
+    rtt: u32,
+    retrans: u32,
     unsent: u32,
     at: Option<std::time::Instant>,
 }
@@ -35,7 +37,7 @@ impl Sample {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::publish;
+pub(crate) use linux::{publish, snapshot};
 #[cfg(target_os = "linux")]
 pub(super) use linux::run;
 
@@ -106,6 +108,8 @@ mod linux {
                 // Fixed offsets in linux/tcp.h struct tcp_info.
                 return Some(Sample {
                     cookie: u64::from_ne_bytes(b[60..68].try_into().ok()?),
+                    rtt: u32::from_ne_bytes(data.get(68..72)?.try_into().ok()?),
+                    retrans: u32::from_ne_bytes(data.get(100..104)?.try_into().ok()?),
                     acked: u64::from_ne_bytes(data.get(120..128)?.try_into().ok()?),
                     unsent: u32::from_ne_bytes(data.get(144..148)?.try_into().ok()?),
                     at: Some(std::time::Instant::now()),
@@ -114,6 +118,11 @@ mod linux {
             attrs = attrs.get(size.next_multiple_of(4)..)?;
         }
         None
+    }
+
+    pub(crate) fn snapshot(pair: Pair) -> Option<(u64, u64, u32, u32, u32)> {
+        let s = query(&open().ok()?, pair, 1)?;
+        Some((s.cookie, s.acked, s.rtt, s.retrans, s.unsent))
     }
 
     fn open() -> std::io::Result<Socket> {
@@ -232,6 +241,8 @@ fn slow_drain_requires_persistent_unsent_bytes_and_valid_ack_progress() {
     let prev = Sample {
         cookie: 1,
         acked: 100,
+        rtt: 1,
+        retrans: 0,
         unsent: 65536,
         at: Some(now),
     };
