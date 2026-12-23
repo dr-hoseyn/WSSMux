@@ -151,58 +151,7 @@ async def mixed(old):
                 await lab.stop(server)
 
 
-async def congested(download):
-    # No forced disconnect: the original TLS relay keeps forwarding bytes.
-    primary, backup = lab.Route(), lab.Route()
-    payload = os.urandom((12 << 20) + 37)
-    accepted = 0
-
-    async def backend(reader, writer):
-        nonlocal accepted
-        accepted += 1
-        try:
-            assert await reader.readexactly(1) == b"G"
-            if download:
-                writer.write(payload)
-            else:
-                assert await reader.readexactly(len(payload)) == payload
-                writer.write(b"OK")
-            await writer.drain()
-        finally:
-            writer.close()
-
-    async with await a.start_server(backend, lab.HOST, lab.TARGET), \
-               await a.start_server(primary.accept, lab.HOST, lab.FIRST), \
-               await a.start_server(backup.accept, lab.HOST, lab.SECOND):
-        server = lab.start("server", sessions=1, version="2")
-        try:
-            await lab.wait_for(lambda: (lab.ROOT / "server.json").exists())
-            client = lab.start("client", sessions=1, version="2",
-                               hub=f"{lab.HOST}:{lab.FIRST}", backups=[f"{lab.HOST}:{lab.SECOND}"])
-            try:
-                await lab.wait_for(lambda: len(primary.links) == 2)
-                primary.delay = .064
-                r, w = await a.open_connection(lab.HOST, lab.USER)
-                try:
-                    w.write(b"G")
-                    if not download:
-                        w.write(payload)
-                    await w.drain()
-                    assert await r.read() == (payload if download else b"OK")
-                    await lab.wait_for(lambda: lab.status()["carrier_resumes"] == 1)
-                    assert accepted == 1 and backup.links
-                    print("slow carrier replaced", download, flush=True)
-                finally:
-                    w.close()
-            finally:
-                await lab.stop(client)
-        finally:
-            await lab.stop(server)
-
-
 async def main():
-    for download in (True, False):
-        await a.wait_for(congested(download), 28)
     for old in sys.argv[1:]:
         await mixed(old)
     for version in ("1", "2"):

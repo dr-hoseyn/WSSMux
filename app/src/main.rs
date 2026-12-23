@@ -187,7 +187,6 @@ fn carrier_limit(sessions: usize) -> usize {
 struct App {
     pool: elastic::Pool,
     registry: resume::Registry,
-    last_handoff: Mutex<Option<tokio::time::Instant>>,
     resume_retry: Mutex<client::Retry>,
     carriers: Semaphore,
     handshakes: Semaphore,
@@ -380,7 +379,6 @@ fn main() -> Result<()> {
     let app = Arc::new(App {
         pool: elastic::Pool::new(cfg.workers, cfg.max_workers),
         registry: resume::Registry::default(),
-        last_handoff: Mutex::default(),
         resume_retry: Mutex::default(),
         carriers: Semaphore::new(carrier_limit(cfg.sessions)),
         handshakes: Semaphore::new(8),
