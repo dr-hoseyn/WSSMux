@@ -334,7 +334,7 @@ impl State {
             writer,
             &mut self.port.outbound,
             &mut self.tx,
-            self.limit,
+            (self.limit, &self.path),
             changed,
             pong,
         );
@@ -493,7 +493,7 @@ async fn send(
     writer: &mut ws::Writer,
     input: &mut Outbound,
     tx: &mut Replay,
-    limit: usize,
+    (ceiling, path): (usize, &TcpPath),
     mut changed: watch::Receiver<(u64, u64)>,
     mut pong: mpsc::Receiver<(Kind, Vec<u8>)>,
 ) -> Result<()> {
@@ -509,6 +509,13 @@ async fn send(
             return Err("ack beyond write".into());
         }
         tx.accept(ack)?;
+        // Shape new admissions only. Never truncate pending Replay bytes.
+        let budget_bytes = path.delivery.load(Relaxed);
+        let limit = if budget_bytes == 0 {
+            ceiling
+        } else {
+            budget_bytes.clamp(ceiling / 2, ceiling)
+        };
         // Observe traffic in both directions. Use existing wakes, including
         // heartbeats, so idle carriers need no extra timer or background task.
         if received.saturating_sub(observed) >= 16384 {
@@ -578,8 +585,10 @@ mod tests {
         let pair = Some((addr, addr));
         let path = TcpPath::new(pair);
         path.penalty.store(4, Relaxed);
+        path.delivery.store(1000000, Relaxed);
         path.replace(None);
         assert_eq!(path.penalty.load(Relaxed), 0);
+        assert_eq!(path.delivery.load(Relaxed), 0);
         assert_eq!(path.socket.lock().unwrap().0, None);
         path.replace(pair);
         assert_eq!(*path.socket.lock().unwrap(), (pair, 2));

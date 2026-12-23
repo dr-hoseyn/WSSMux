@@ -137,6 +137,7 @@ type Endpoints = Option<(std::net::SocketAddr, std::net::SocketAddr)>;
 struct TcpPath {
     socket: Mutex<(Endpoints, u64)>,
     penalty: std::sync::atomic::AtomicUsize,
+    delivery: std::sync::atomic::AtomicUsize,
 }
 
 impl TcpPath {
@@ -152,6 +153,7 @@ impl TcpPath {
         current.0 = pair;
         current.1 = current.1.wrapping_add(1);
         self.penalty.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.delivery.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

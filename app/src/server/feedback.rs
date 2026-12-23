@@ -4,10 +4,22 @@ struct Sample {
     cookie: u64,
     acked: u64,
     unsent: u32,
+    rate: u64,
+    rtt_us: u32,
     at: Option<std::time::Instant>,
 }
 
 impl Sample {
+    // Linux delivery_rate is bytes/s. Leave 25% above one measured
+    // bandwidth-delay product. Zero disables pacing on an idle path.
+    fn budget(self) -> usize {
+        if self.unsent < 65536 || self.rate == 0 || self.rtt_us == 0 {
+            return 0;
+        }
+        let bytes = self.rate.saturating_mul(u64::from(self.rtt_us)) / 800_000;
+        bytes.clamp(524288, 4194304) as usize
+    }
+
     // Estimate time to drain unsent bytes at the recent TCP ACK rate.
     // Avoid charging for data merely in flight on a high-BDP link.
     fn penalty(self, prev: Self) -> u8 {
@@ -106,6 +118,10 @@ mod linux {
                 // Fixed offsets in linux/tcp.h struct tcp_info.
                 return Some(Sample {
                     cookie: u64::from_ne_bytes(b[60..68].try_into().ok()?),
+                    rate: data
+                        .get(160..168)
+                        .map_or(0, |v| u64::from_ne_bytes(v.try_into().unwrap())),
+                    rtt_us: u32::from_ne_bytes(data.get(68..72)?.try_into().ok()?),
                     acked: u64::from_ne_bytes(data.get(120..128)?.try_into().ok()?),
                     unsent: u32::from_ne_bytes(data.get(144..148)?.try_into().ok()?),
                     at: Some(std::time::Instant::now()),
@@ -200,6 +216,10 @@ mod linux {
                             local = super::smooth(score, s.penalty(old));
                         }
                     }
+                    if !server {
+                        path.delivery
+                            .store(current.map_or(0, Sample::budget), Relaxed);
+                    }
                     if server {
                         if let Some(value) = session.take_tcp_score() {
                             remote = value;
@@ -233,6 +253,8 @@ fn slow_drain_requires_persistent_unsent_bytes_and_valid_ack_progress() {
         cookie: 1,
         acked: 100,
         unsent: 65536,
+        rate: 0,
+        rtt_us: 0,
         at: Some(now),
     };
     let mut next = Sample {
@@ -240,6 +262,15 @@ fn slow_drain_requires_persistent_unsent_bytes_and_valid_ack_progress() {
         ..prev
     };
     assert_eq!(next.penalty(prev), 4);
+    assert_eq!(next.budget(), 0);
+    next.rate = 10_000_000;
+    next.rtt_us = 80_000;
+    assert_eq!(next.budget(), 1_000_000);
+    next.rate = u64::MAX;
+    assert_eq!(next.budget(), 4194304);
+    next.unsent = 0;
+    assert_eq!(next.budget(), 0);
+    next.unsent = 65536;
     next.acked += 65536;
     assert_eq!(next.penalty(prev), 2);
     next.acked += 65536;
