@@ -98,7 +98,11 @@ pub(super) fn start(
                 limit: if route.is_none() {
                     let base = upload_limit(cfg.receive);
                     if std::env::var_os("LAB_UP").is_some() {
-                        base.max((cfg.receive as usize).saturating_sub(512 << 10).min(5 << 20))
+                        base.max(
+                            (cfg.receive as usize)
+                                .saturating_sub(512 << 10)
+                                .min(5 << 20),
+                        )
                     } else {
                         base
                     }

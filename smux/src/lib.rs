@@ -942,11 +942,14 @@ impl Stream {
                             if let Some((then, prev)) = st.last_grant.replace((now, u.consumed)) {
                                 let us = now.duration_since(then).as_micros().max(1);
                                 let rtt = self.core.srtt.load(Ordering::Relaxed);
-                                let bdp = u128::from(u.consumed.wrapping_sub(prev)) * u128::from(rtt) / us;
+                                let bdp = u128::from(u.consumed.wrapping_sub(prev))
+                                    * u128::from(rtt)
+                                    / us;
                                 if free >= i64::from(self.core.cfg.receive / 2)
                                     && bdp >= u128::from(u.window / 3)
                                 {
-                                    st.grant.report_within((u.window / 8).clamp(128 << 10, 256 << 10));
+                                    st.grant
+                                        .report_within((u.window / 8).clamp(128 << 10, 256 << 10));
                                 }
                             }
                         }
