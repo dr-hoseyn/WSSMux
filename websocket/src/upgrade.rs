@@ -588,8 +588,8 @@ async fn connect_inner(
         {
             if let Some(ticket) = opts.rejoin {
                 // An older server must reject this ticket before replacing a live link.
-                let tag = if path == "/tunnel/check" {
-                    "check."
+                let tag = if path == "/tunnel/rank" {
+                    "rank1."
                 } else {
                     ""
                 };
@@ -829,7 +829,7 @@ fn response(
                     Ticket::issue()?
                 } else {
                     info.rejoining = true;
-                    let value = offer.strip_prefix("check.");
+                    let value = offer.strip_prefix("rank1.");
                     info.preflight = value.is_some();
                     Ticket::parse(value.unwrap_or(offer))?
                 };

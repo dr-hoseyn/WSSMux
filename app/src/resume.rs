@@ -28,7 +28,8 @@ mod quality;
 type Replacement = (ws::Socket, Endpoints);
 
 #[derive(Default)]
-pub(super) struct Registry(Mutex<HashMap<ws::Ticket, mpsc::Sender<Replacement>>>);
+pub(super) struct Registry(Mutex<HashMap<ws::Ticket, Entry>>);
+type Entry = (mpsc::Sender<Replacement>, Arc<TcpPath>);
 struct Registration(Arc<App>, ws::Ticket);
 impl Drop for Registration {
     fn drop(&mut self) {
@@ -44,14 +45,18 @@ pub(super) async fn replace(
 ) -> Result<()> {
     let id = pending.info().ticket.ok_or("missing resume ticket")?;
     let slot = app.registry.0.lock().unwrap().get(&id).cloned();
-    let Some(slot) = slot else {
+    let Some((slot, path)) = slot else {
         let _ = pending.admit(false, ctx).await;
         return Err("expired carrier".into());
     };
     if pending.info().preflight {
         // Do not reserve the emergency replacement slot during the probe.
         let mut socket = pending.admit(true, ctx).await?.framed()?;
-        quality::check(app, endpoints, &mut socket, false).await?;
+        let current = *path.socket.lock().unwrap();
+        quality::offer(app, current.0, endpoints, &mut socket).await?;
+        if *path.socket.lock().unwrap() != current {
+            return Err("stale candidate".into());
+        }
         slot.try_send((socket, endpoints))
             .map_err(|_| "replacement busy")?;
         return Ok(());
@@ -83,7 +88,7 @@ pub(super) fn start(
         if registry.contains_key(&id) {
             return Err("duplicate ticket".into());
         }
-        registry.insert(id, sender);
+        registry.insert(id, (sender, path.clone()));
         Some(Registration(app.clone(), id))
     } else {
         None
@@ -237,6 +242,7 @@ async fn redial(app: &App, info: ws::Negotiated, route: &AtomicUsize) -> Result<
 // A Ping is advisory: older peers just echo it. Only the dialing peer
 // can replace a physical connection, never the logical mux or its offsets.
 const MOVE: &[u8] = b"wssmux/replay/slow";
+const RETRY: Duration = Duration::from_secs(5);
 const COOL: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
@@ -264,7 +270,7 @@ impl Pressure {
         if !(CHUNK as u64..4 << 20).contains(&advanced) {
             return false;
         }
-        self.cool = Some(now + COOL);
+        self.cool = Some(now + RETRY);
         true
     }
 }
@@ -277,6 +283,7 @@ async fn handoff(
     route: &AtomicUsize,
     signal: &tokio::sync::Notify,
     mut cool: Option<Instant>,
+    current: Endpoints,
 ) -> Replacement {
     loop {
         signal.notified().await;
@@ -284,7 +291,7 @@ async fn handoff(
         if cool.is_some_and(|until| now < until) {
             continue;
         }
-        let Ok(_permit) = app.handshakes.try_acquire() else {
+        let Ok(_permit) = app.handshakes.try_acquire_many(3) else {
             continue;
         };
         {
@@ -294,26 +301,15 @@ async fn handoff(
             }
             *last = Some(now);
         }
-        cool = Some(now + COOL);
+        cool = Some(now + RETRY);
         let mut opts = app.cfg.opts;
         opts.rejoin = info.ticket;
         opts.version = Some(info.version);
         let first = (route.load(Relaxed) + 1) % app.cfg.hubs.len();
-        let dial = client::dial_with(app, "/tunnel/check", app.halt.token(), first, opts);
-        // Keep TLS handshake state out of the idle future on every carrier.
-        let Ok(((up, endpoints), index)) = Box::pin(dial).await else {
-            continue;
-        };
-        if !up.info.rejoining || up.info.ticket != info.ticket {
-            continue;
-        }
-        if let Ok(mut socket) = up.framed() {
-            let check = quality::check(app, endpoints, &mut socket, true);
-            if Box::pin(check).await.is_err() {
-                continue;
-            }
+        let race = quality::choose(app, opts, first, current);
+        if let Ok((replacement, index)) = Box::pin(race).await {
             route.store(index, Relaxed);
-            return (socket, endpoints);
+            return replacement;
         }
     }
 }
@@ -352,9 +348,12 @@ impl State {
                 let mut stop = self.port.stop.clone();
                 let drive = async {
                     let signal = tokio::sync::Notify::new();
+                    let current = self.path.socket.lock().unwrap().0;
                     let active = self.active(app, reader, &mut writer, &signal);
                     if let Some(ref route) = route {
-                        let next = async { Some(handoff(app, info, route, &signal, cool).await) };
+                        let next = async {
+                            Some(handoff(app, info, route, &signal, cool, current).await)
+                        };
                         either(next, active).await
                     } else {
                         either(replacements.recv(), active).await
@@ -693,7 +692,7 @@ mod tests {
         let mut p = Pressure::default();
         for i in 0..10 {
             let now = t + Duration::from_secs(i);
-            assert_eq!(p.slow(now, i << 20, 512 << 10), i == 2);
+            assert_eq!(p.slow(now, i << 20, 512 << 10), matches!(i, 2 | 9));
         }
         for rate in [0, 3 << 20] {
             let mut p = Pressure::default();
