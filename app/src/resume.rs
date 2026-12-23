@@ -291,6 +291,7 @@ async fn handoff(
         opts.rejoin = info.ticket;
         opts.version = Some(info.version);
         let first = (route.load(Relaxed) + 1) % app.cfg.hubs.len();
+        eprintln!("MODE attempt {:?}", std::time::SystemTime::now());
         let dial = client::dial_with(app, "/tunnel/resume", app.halt.token(), first, opts);
         let Ok(((up, endpoints), index)) = dial.await else {
             continue;
@@ -333,6 +334,7 @@ impl State {
                 }
                 self.port.recovering.store(false, Relaxed);
                 if deadline.take().is_some() {
+                    eprintln!("MODE resumed {:?}", std::time::SystemTime::now());
                     cool = Some(Instant::now() + COOL);
                     app.metrics.resumed.fetch_add(1, Relaxed);
                 }
