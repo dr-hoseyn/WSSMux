@@ -16,9 +16,10 @@ fn sample(endpoints: Endpoints) -> Result<Stats> {
     Err("candidate TCP statistics unavailable".into())
 }
 
-// Compare equal observation intervals on each sender. Charge one RTT per
-// retransmission and estimate queue drain from the ACK rate. Discount cold
-// start for a fresh connection, but never excuse an incomplete probe.
+// Estimate time to drain one probe plus queued bytes at the observed
+// ACK rate. Below one block, scale confidence continuously down to zero
+// for idle senders. A queue still counts even if ACKs stop. Normalize
+// retransmissions per probe on busy senders, never discount higher RTT.
 fn cost(a: Stats, b: Stats, ms: u64, fresh: bool) -> Option<u32> {
     let bytes = b.1.checked_sub(a.1)?;
     let lost = if fresh { b.3 } else { b.3.checked_sub(a.3)? };
@@ -27,14 +28,11 @@ fn cost(a: Stats, b: Stats, ms: u64, fresh: bool) -> Option<u32> {
     }
     let rtt = u64::from(b.2).div_ceil(1000);
     let queued = u64::from(b.4);
-    let drain = if fresh {
-        ms.saturating_sub(3 * rtt)
-    } else if bytes < 16384 && queued == 0 {
-        0
-    } else {
-        ms * (BYTES + queued) / bytes.max(1)
-    };
-    Some((rtt * (1 + u64::from(lost)) + drain).min(10000) as u32)
+    let floor = BYTES / 4;
+    let work = BYTES * bytes.min(floor) / floor;
+    let drain = ms * (work + queued) / bytes.max(floor);
+    let loss = (rtt * u64::from(lost)).saturating_mul(BYTES) / bytes.max(BYTES);
+    Some((rtt + loss + drain).min(10000) as u32)
 }
 
 async fn expect(socket: &mut ws::Socket, buf: &mut [u8], ctx: &mut Scope) -> Result<()> {
@@ -207,11 +205,27 @@ fn relative_quality_includes_loss_and_queue_progress() {
     let a = (7, 100, 1000, 0, 0);
     let b = (7, 100 + BYTES, 100_000, 1, 0);
     let score = cost(a, b, 400, true).unwrap();
-    assert_eq!(score, 300);
-    assert!(improves(score, cost(a, b, 400, false).unwrap()));
+    assert_eq!(score, 600);
+    assert!(!improves(score, cost(a, b, 400, false).unwrap()));
+    assert!(improves(score, 800));
     assert!(!improves(score, 310));
     assert!(!improves(score, 100));
     assert!(cost(a, (8, b.1, b.2, 0, 0), 400, true).is_none());
     assert!(cost(a, (7, b.1 - 1, b.2, 0, 0), 400, true).is_none());
     assert!(cost(a, (7, b.1, b.2, 0, 1), 400, true).is_none());
+}
+
+#[test]
+fn ranking_is_monotone_and_stable_across_ack_boundaries() {
+    let a = (7, 0, 1000, 0, 0);
+    let live = |bytes, lost, queued| cost(a, (7, bytes, 100_000, lost, queued), 400, false).unwrap();
+    let candidate = |rtt| cost(a, (7, BYTES, rtt, 0, 0), 400, true).unwrap();
+    assert!(candidate(40_000) < candidate(130_000));
+    assert!(live(16383, 0, 0).abs_diff(live(16384, 0, 0)) <= 1);
+    assert_eq!(live(0, 0, 0), 100);
+    assert!(live(0, 0, BYTES as u32) > live(0, 0, 0));
+    assert_eq!(
+        live(BYTES, 1, 0) - live(BYTES, 0, 0),
+        live(10 * BYTES, 10, 0) - live(10 * BYTES, 0, 0)
+    );
 }
