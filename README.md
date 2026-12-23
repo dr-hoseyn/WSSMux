@@ -16,7 +16,7 @@ Install [the latest published WSSMux release](https://github.com/dr-hoseyn/WSSMu
 bash <(curl -fsSL https://raw.githubusercontent.com/dr-hoseyn/WSSMux/main/install.sh)
 ```
 
-Pass a tag as the first argument to pin a release. Install v0.4.0 on both peers to use the readiness and drain settings below. The installer warns when installing 0.2.0 or earlier.
+Pass a tag as the first argument to pin a release. Install v0.5.0 on both peers to use the automatic smux v2 preference and the updated defaults described below. The installer warns when installing 0.2.0 or earlier.
 
 The command downloads and checks the prebuilt binary before calling the installer with `sudo`. Install the same version on both endpoints.
 
