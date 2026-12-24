@@ -1,5 +1,6 @@
 """Exercise fixed capacity and overlapping striped control generations."""
 import asyncio as a
+import errno
 import os
 from contextlib import AsyncExitStack
 
@@ -12,6 +13,19 @@ async def admission_ready(role, expected):
         lab.BIN, "ready", "--config", lab.ROOT / (role + ".toml"),
         stdout=a.subprocess.DEVNULL)
     assert (await a.wait_for(proc.wait(), 6) == 0) == expected
+
+
+async def expect_rejection():
+    try:
+        await lab.transfer(64)
+    except (ConnectionError, EOFError):
+        return
+    except OSError as exc:
+        # Linux can observe the reset in shutdown(SHUT_WR) before the read.
+        if exc.errno != errno.ENOTCONN:
+            raise
+        return
+    raise AssertionError("excess stream succeeded")
 
 
 async def run():
@@ -38,14 +52,7 @@ async def run():
                     links = tuple(route.links)
                     assert len(links) == 2
 
-                    async def extra():
-                        try:
-                            await lab.transfer(64)
-                        except (ConnectionError, EOFError):
-                            return
-                        raise AssertionError("excess stream succeeded")
-
-                    await a.wait_for(extra(), 5)
+                    await a.wait_for(expect_rejection(), 5)
                     retained = await a.gather(*(echo(pair, b"after") for pair in pairs))
                     print("original users retained", sum(retained), flush=True)
                     assert all(retained)
@@ -121,12 +128,7 @@ async def overlap(limit, idle=False):
                                       for role in ("server", "client")))
         if limit == 2:
             await admission_ready("server", False)
-            try:
-                await a.wait_for(lab.transfer(64), 5)
-            except (ConnectionError, EOFError):
-                pass
-            else:
-                raise AssertionError("full client admitted a new stream")
+            await a.wait_for(expect_rejection(), 5)
             await lab.wait_for(lambda: status("server")["rejected_users"] == 1)
             assert await echo(old, b"retained")
             old[1].close()
