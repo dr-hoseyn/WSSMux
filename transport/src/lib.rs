@@ -144,38 +144,85 @@ fn is_cubic(name: &[u8]) -> bool {
     name.split(|b| *b == 0).next() == Some(b"cubic")
 }
 
-/// Prefer an already available BBR for authenticated Rust data carriers.
-/// Borrow the TCP socket directly for WS or reunite the matching TLS halves for WSS.
-/// This keeps pending handshakes and established links at one fd each.
-#[cfg(target_os = "linux")]
-pub fn tune_data_carrier(rx: Rx, tx: Tx) -> (Rx, Tx) {
-    use socket2::SockRef;
-    if !bbr_available(|path| std::fs::read_to_string(path)) {
-        return (rx, tx);
+/// Local policy for authenticated, framed data connections only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CarrierCongestion {
+    #[default]
+    Auto,
+    System,
+    Bbr,
+    Cubic,
+}
+
+impl CarrierCongestion {
+    fn explicit(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Auto | Self::System => None,
+            Self::Bbr => Some(b"bbr"),
+            Self::Cubic => Some(b"cubic"),
+        }
     }
-    if let Rx(Input::Plain(r)) = &rx {
-        let socket = SockRef::from(r.as_ref());
-        if socket.tcp_congestion().is_ok_and(|name| is_cubic(&name)) {
+
+    /// Check explicit requests during config validation, without touching host defaults.
+    pub fn check(self) -> io::Result<()> {
+        let Some(name) = self.explicit() else {
+            return Ok(());
+        };
+        #[cfg(target_os = "linux")]
+        {
+            use socket2::{Domain, Socket, Type};
+            Socket::new(Domain::IPV4, Type::STREAM, None)?.set_tcp_congestion(name)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = name;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "explicit TCP congestion control requires Linux",
+            ))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn apply(self, socket: &socket2::Socket) -> io::Result<()> {
+        if let Some(name) = self.explicit() {
+            return socket.set_tcp_congestion(name);
+        }
+        if self == Self::Auto && socket.tcp_congestion().is_ok_and(|name| is_cubic(&name)) {
+            // Keep the historical best-effort behavior for automatic selection.
             let _ = socket.set_tcp_congestion(b"bbr");
         }
+        Ok(())
     }
-    match (rx, tx) {
-        (
-            Rx(Input::Tls(r)),
-            Tx {
-                inner: Output::Tls(w),
-                state: State::Open,
-            },
-        ) if r.is_pair_of(&w) => {
-            let tls = r.unsplit(w);
-            let socket = SockRef::from(tls.get_ref().0);
-            if socket.tcp_congestion().is_ok_and(|name| is_cubic(&name)) {
-                // A denied or unsupported option must not fail the tunnel.
-                let _ = socket.set_tcp_congestion(b"bbr");
-            }
-            split_secure(tls)
+
+    /// Reunite matching TLS halves to borrow the original TCP socket, never a duplicate.
+    #[cfg(target_os = "linux")]
+    pub fn tune(self, rx: Rx, tx: Tx) -> io::Result<(Rx, Tx)> {
+        use socket2::SockRef;
+        if self == Self::System
+            || (self == Self::Auto && !bbr_available(|path| std::fs::read_to_string(path)))
+        {
+            return Ok((rx, tx));
         }
-        pair => pair,
+        match (rx, tx) {
+            (Rx(Input::Plain(r)), tx) => {
+                self.apply(&SockRef::from(r.as_ref()))?;
+                Ok((Rx(Input::Plain(r)), tx))
+            }
+            (
+                Rx(Input::Tls(r)),
+                Tx {
+                    inner: Output::Tls(w),
+                    state: State::Open,
+                },
+            ) if r.is_pair_of(&w) => {
+                let tls = r.unsplit(w);
+                self.apply(&SockRef::from(tls.get_ref().0))?;
+                Ok(split_secure(tls))
+            }
+            pair if self == Self::Auto => Ok(pair),
+            _ => Err(io::ErrorKind::InvalidInput.into()),
+        }
     }
 }
 
@@ -330,6 +377,28 @@ mod congestion_tests {
         assert!(!bbr_available(|_| Err(
             io::ErrorKind::PermissionDenied.into()
         )));
+    }
+
+    #[test]
+    fn explicit_congestion_is_per_socket() {
+        use socket2::{Domain, Socket, Type};
+        let tcp = || Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        let other = tcp();
+        let inherited = other.tcp_congestion().unwrap();
+        let target = tcp();
+        for policy in [CarrierCongestion::Cubic, CarrierCongestion::Bbr] {
+            let result = policy.apply(&target);
+            if policy.check().is_err() {
+                assert!(result.is_err());
+                continue;
+            }
+            result.unwrap();
+            let current = target.tcp_congestion().unwrap();
+            assert_eq!(current.split(|b| *b == 0).next(), policy.explicit());
+            CarrierCongestion::System.apply(&target).unwrap();
+            assert_eq!(target.tcp_congestion().unwrap(), current);
+            assert_eq!(other.tcp_congestion().unwrap(), inherited);
+        }
     }
 
     #[test]

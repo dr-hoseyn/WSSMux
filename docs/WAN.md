@@ -1,5 +1,19 @@
 # Long RTT and lossy links
 
+## Carrier congestion control
+
+Set this top-level TOML option on the sending peer. Set it on both peers to select BBR for both directions.
+
+```toml
+carrier_congestion = "bbr"
+```
+
+- `auto` (default) keeps the existing behavior. On Linux, framed data connections with the negotiated four-second heartbeat prefer BBR when the socket uses CUBIC and the kernel lists BBR as available and allowed. Otherwise the socket keeps its existing policy.
+- `system` leaves each socket's inherited algorithm untouched.
+- `bbr` and `cubic` require Linux and an algorithm permitted for the service user. Configuration checking and startup test the choice on a temporary socket. An explicit setting that fails on a new data socket fails that upgrade.
+
+The setting is local to the Rust implementation and applies to new and rejoined WSSMux and WSMux data carriers. It leaves control connections, probes, application sockets and system defaults alone. No wire negotiation is required. Run `wssmux check --config <file>` as the service user and restart each changed peer. On Linux use `ss -tin` to inspect the active data sockets.
+
 ## Coordinated preset for 0.3.0
 
 Enable `lossy_wan = true` on both peers and restart together. The preset selects version 2 (including when set to auto), enables striped download negotiation, and requests four warm client carriers subject to explicit session limits and peer capacity. The server enables load-aware scheduling and adaptive pairing. Explicit pool, load_aware, stripe and stripe_adaptive settings take priority. Version 1 conflicts with the preset. Set stripe to false on both peers to keep one lane per download. Adaptive pairing needs a spare after the pair, so allow at least three carriers for trials.
