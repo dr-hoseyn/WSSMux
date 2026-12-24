@@ -280,6 +280,24 @@
              builder.event_interval(16);
          }
          builder
+@@ -163,6 +165,17 @@
+         ) if r.is_pair_of(&w) => {
+             let tls = r.unsplit(w);
+             let socket = SockRef::from(tls.get_ref().0);
++            // Lab only. Limit memory held by each download sender after TLS
++            // authentication. Keep autotuning on the opposite endpoint.
++            if std::env::var_os("LAB_RATE").is_some()
++                && let Ok(value) = std::env::var("LAB_SNDBUF_KIB")
++            {
++                let kib = value.parse::<usize>().expect("invalid lab send buffer");
++                assert!((128..=2048).contains(&kib));
++                socket.set_send_buffer_size(kib * 1024).expect("SO_SNDBUF");
++                let actual = socket.send_buffer_size().expect("read SO_SNDBUF");
++                eprintln!("LAB_SNDBUF {actual}");
++            }
+             if socket.tcp_congestion().is_ok_and(|name| is_cubic(&name)) {
+                 // A denied or unsupported option must not fail the tunnel.
+                 let _ = socket.set_tcp_congestion(b"bbr");
 --- a/transport/src/tls.rs
 +++ b/transport/src/tls.rs
 @@ -161,10 +161,16 @@

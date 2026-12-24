@@ -1,5 +1,6 @@
 import csv
 import json
+from statistics import mean
 from pathlib import Path
 
 from stats import parse, pct
@@ -73,6 +74,32 @@ for f in sorted(D.glob("*.jsonl"), key=lambda path: path.name):
     assert r["large"] == 0, f
     r["netpackets"] = b[0][3] - a[0][3]
     r["drops"] = b[0][4] - a[0][4]
+    r["wire_Mbps"] = (b[0][2] - a[0][2]) * 8 / 1e6 / r["seconds"]
+    r["send_queue_MiB"] = mean(x["feedback"][3] for x in data) / 2**20
+    r["guard_pct"] = 100 * mean(x["feedback"][-1] == "guard" for x in data)
+    r["slowest_Mbps"] = min(raw[-1]["blocks"]) * 0.524288 / r["seconds"]
+    r["sndbuf"] = max(meta.get("sendbuf", []), default=0)
+    r["window"] = meta.get("window", 0)
+    r["cwnd_route"] = meta.get("cwnd", 0)
+    r["cwnd_max"] = max(
+        p[3] for x in data for p in x.get("ports", {}).values() if p[1] > 1_000_000
+    )
+    r["snd_wnd_max"] = max(
+        (
+            p[6]
+            for x in data
+            for p in x.get("ports", {}).values()
+            if p[0] == "bbr" and len(p) > 6 and p[1] > 1_000_000
+        ),
+        default=0,
+    )
+    if r["window"]:
+        # A route metric and the peer's scaled advertised window are distinct.
+        assert r["snd_wnd_max"] > 0, f
+    if "-W" in mode:
+        assert r["window"] == 1024 * int(mode.split("-W")[1].split("-")[0])
+    if mode.endswith("-R"):
+        assert all(x["feedback"][-1] in ("guard", "open") for x in data)
     r["cs"] = r["vol"] + r["forced"]
     r["cs_GiB"] = r["cs"] * r["seconds"] / r["GiB"]
     r["retrans"] = data[-1]["stats"]["RetransSegs"]
@@ -106,11 +133,15 @@ for f in sorted(D.glob("*.jsonl"), key=lambda path: path.name):
         (r, [z[2] for x in data for z in x["rtt"]])
     )
 if runs:
+    has_followup = any(r["mode"] == "22pifeC-W1024-R" for r in runs)
     for rep in {x["rep"] for x in runs}:
         modes = [x["mode"] for x in runs if x["rep"] == rep]
-        assert len(modes) == len(set(modes)) == 3 and {"22Nc", "22Ic"} <= set(modes), (
-            rep
-        )
+        if has_followup:
+            assert modes.count("22pifeC-W1024-R") == 1, rep
+            modes.remove("22pifeC-W1024-R")
+        assert len(modes) == len(set(modes)) == 3 and {"22Nc", "22pifeaB"} <= set(
+            modes
+        ), rep
 table("windows", windows)
 table("screen", screen)
 for r in runs:
@@ -154,6 +185,10 @@ for (duration, off, loss, mode), items in sorted(groups.items()):
         "syscw",
         "vol",
         "forced",
+        "wire_Mbps",
+        "send_queue_MiB",
+        "guard_pct",
+        "slowest_Mbps",
     ):
         row[k] = sum(x[k] * x["seconds"] for x in a) / total("seconds")
     for k in ("cores", "cs"):
@@ -164,6 +199,7 @@ for (duration, off, loss, mode), items in sorted(groups.items()):
         "large",
         "netpackets",
         "drops",
+        "retrans",
         "budget",
         "speed",
         "latency",

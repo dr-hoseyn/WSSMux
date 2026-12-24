@@ -11,6 +11,22 @@ B = 65536
 
 def trial(n, loss, mode, rep, duration):
     method = mode
+    os.environ.pop("LAB_SNDBUF_KIB", None)
+    window = 0
+    cwnd = 0
+    for spec in method.split("-")[1:]:
+        if spec == "R":
+            continue
+        value = int(spec[1:])
+        assert 128 <= value <= 2048
+        if spec.startswith("T"):
+            os.environ["LAB_SNDBUF_KIB"] = str(value)
+        elif spec.startswith("W"):
+            window = value * 1024
+        elif spec.startswith("K"):
+            cwnd = value
+        else:
+            raise ValueError(spec)
     for key, ch in [("LAB_SPLIT", "S"), ("LAB_SMALL", "M"), ("LAB_BIG", "B")]:
         os.environ.pop(key, None)
         if ch in mode:
@@ -65,7 +81,7 @@ def trial(n, loss, mode, rep, duration):
     if stock and os.getenv("ISOLATE"):
         os.environ["PIN"] = "0-1/2-3"
     plain = method == "22Nc"
-    cc = L.transport("native" if method == "22c" else "bbr7")
+    cc = L.transport("native" if method == "22c" else "bbr7", window, cwnd)
     kernelq = L.qsetup()
     mode = "native" if stock else "seven"
     exe = Path("target/release/wssmux")
@@ -211,6 +227,15 @@ def trial(n, loss, mode, rep, duration):
                 131072 if "B" in method else 65536
             }, limits
         routes = []
+        sendbuf = [
+            int(line.split()[1])
+            for line in Path("client.log").read_text().splitlines()
+            if line.startswith("LAB_SNDBUF ")
+        ]
+        if "LAB_SNDBUF_KIB" in os.environ:
+            assert len(sendbuf) >= 8 and set(sendbuf) == {
+                2048 * int(os.environ["LAB_SNDBUF_KIB"])
+            }, sendbuf
         for line in Path("server.log").read_bytes()[offset:].decode().splitlines():
             if line.startswith("LABMAP "):
                 _, kind, pri, sec = line.split()
@@ -239,7 +264,7 @@ def trial(n, loss, mode, rep, duration):
                 if n == 4:
                     assert echo_ports[2] == routes[2][2]
         pid = L.procs[1].pid
-        ctrl = Hybrid()
+        ctrl = Hybrid(window_guard="-R" in method)
         L.shape(loss, seed)
         L.drops()
         wire = L.counters()
@@ -333,6 +358,9 @@ def trial(n, loss, mode, rep, duration):
                     json.dumps(
                         dict(
                             meta=method,
+                            sendbuf=sendbuf,
+                            window=window,
+                            cwnd=cwnd,
                             q=kernelq,
                             limits=limits,
                             ticks=os.sysconf("SC_CLK_TCK"),

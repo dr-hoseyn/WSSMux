@@ -266,7 +266,8 @@ class Weighted:
 class Hybrid:
     """One aggregate controller. Zero target means synchronous unrestricted writes."""
 
-    def __init__(self):
+    def __init__(self, window_guard=False):
+        self.window_guard = window_guard
         self.boost = 0
         self.recent = []
         self.target = 0
@@ -277,6 +278,16 @@ class Hybrid:
     def step(self, lat, q, instant, oldest):
         p = pct(lat, 0.90) if lat else oldest
         peak = max(p, oldest)
+        if self.window_guard:
+            # With a bounded advertised window, local queued bytes include a
+            # large unsent backlog. Only pace when echo delay confirms pressure.
+            if peak > 110 or (peak > 75 and q > 16_000_000):
+                self.cool = 3
+            elif self.cool and peak < 65:
+                self.cool -= 1
+            target = 1120 if self.cool else 0
+            publish(2000 + target / 4 if target else 0)
+            return [target, instant, p, q, 0, oldest, "guard" if target else "open"]
         import os
 
         self.recent = (self.recent + [instant])[-10:]

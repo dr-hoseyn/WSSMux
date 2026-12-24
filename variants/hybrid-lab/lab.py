@@ -256,7 +256,7 @@ def drops():
     ]
 
 
-def transport(method):
+def transport(method, window=0, cwnd=0):
     assert os.readlink("/proc/self/ns/net") != os.readlink("/proc/1/ns/net")
     cc = "cubic" if method in ("native", "seven") else "bbr"
     if os.getenv("LIGHT"):
@@ -268,7 +268,15 @@ def transport(method):
     hidden = cc == "cubic"
     for pre, d, i in [("", "va", 0), (ns(), "vb", 1)]:
         opt = " rto_min 60ms" if method == "quick" else ""
+        if i == 0 and window:
+            opt += f" window {window}"
+        if i == 1 and cwnd:
+            opt += f" cwnd lock {cwnd}"
         sh(pre + f"ip route replace default via 10.77.{i}.254" + opt)
+    if window:
+        assert f"window {window}" in sh("ip route show default")
+    if cwnd:
+        assert f"cwnd lock {cwnd}" in sh(ns() + "ip route show default")
     return cc
 
 
@@ -334,7 +342,17 @@ def snapshot():
 
     return {
         p: [x.split()[0]]
-        + [val(x, k) for k in ("bytes_sent", "bytes_retrans", "cwnd", "rtt", "notsent")]
+        + [
+            val(x, k)
+            for k in (
+                "bytes_sent",
+                "bytes_retrans",
+                "cwnd",
+                "rtt",
+                "notsent",
+                "snd_wnd",
+            )
+        ]
         for p, x in pairs
     }
 

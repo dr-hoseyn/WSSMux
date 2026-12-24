@@ -9,7 +9,7 @@ git -C "$here/../.." archive "$base" | tar -xf - -C "$lab"
 cd "$lab"
 test ! -e .git
 git apply --check "$here/prototype.patch"
-cp "$here"/*.py "$here"/{launch,cubic,confirm,screen,cap,flow,lowat}.sh .
+cp "$here"/*.py "$here"/{launch,cubic,confirm,screen,cap,flow,lowat,queues,flight,guard,recovery,window-pairs,followup}.sh .
 touch LAB_ONLY
 if [[ ${1:-} != --check ]]; then
     cargo build --release --locked --features profile-alloc
