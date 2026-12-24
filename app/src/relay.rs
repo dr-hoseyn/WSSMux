@@ -600,6 +600,45 @@ impl Drop for BulkDownload<'_> {
     }
 }
 
+// Poll one write throughout. Each successful partial write starts a fresh interval.
+async fn write_progress(
+    write: impl Future<Output = std::io::Result<usize>>,
+    interval: Duration,
+    pressured: impl Fn() -> bool,
+) -> Result<usize> {
+    let mut write = pin!(write);
+    for _ in 0..6 {
+        if let Ok(result) = timeout(interval, &mut write).await {
+            return Ok(result?);
+        }
+        if pressured() {
+            return Err("stalled TCP writer under carrier pressure".into());
+        }
+    }
+    Err("stalled TCP writer".into())
+}
+
+#[test]
+fn stalled_write_checks_its_own_receive_pressure() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            for (blocked, expected) in [(true, 1), (false, 6)] {
+                let polls = std::cell::Cell::new(0);
+                let result =
+                    write_progress(std::future::pending(), Duration::from_millis(1), || {
+                        polls.set(polls.get() + 1);
+                        blocked
+                    })
+                    .await;
+                assert!(result.is_err());
+                assert_eq!(polls.get(), expected);
+            }
+        });
+}
+
 /// Poll both directions independently. EOF seals only that half.
 /// Drop on error cancels the opposite future and the owner resets this stream.
 pub(super) async fn bridge(
@@ -716,28 +755,12 @@ pub(super) async fn bridge(
             let mut off = 0;
             while off < n {
                 check()?;
-                // Bound each no-progress interval, including on half-open streams.
-                // Only inspect the shared budget when the TCP write stalls.
-                let write = writer.write(&b.as_ref()[off..n]);
-                let mut write = pin!(write);
-                let sent = match timeout(Duration::from_secs(5), &mut write).await {
-                    Ok(result) => result?,
-                    Err(_) => {
-                        let mut written = None;
-                        for _ in 0..5 {
-                            if stream.receive_blocked()
-                                || extra_rx.is_some_and(Stream::receive_blocked)
-                            {
-                                return Err("stalled TCP writer under carrier pressure".into());
-                            }
-                            if let Ok(result) = timeout(Duration::from_secs(5), &mut write).await {
-                                written = Some(result?);
-                                break;
-                            }
-                        }
-                        written.ok_or("stalled TCP writer")?
-                    }
-                };
+                let sent = write_progress(
+                    writer.write(&b.as_ref()[off..n]),
+                    Duration::from_secs(5),
+                    || stream.receive_blocked() || extra_rx.is_some_and(Stream::receive_blocked),
+                )
+                .await?;
                 if sent == 0 {
                     return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
                 }

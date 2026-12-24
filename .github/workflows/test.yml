@@ -37,6 +37,7 @@ jobs:
       - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/resume.py previous/target/debug/wssmux
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/routes.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/readiness.py
+      - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/admission_reload.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/recovery.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/reliability.py
       - run: WSSMUX_STRIPE=1 WSSMUX_BIN=target/debug/wssmux python3 -u tests/reliability.py

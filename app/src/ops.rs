@@ -471,7 +471,10 @@ async fn signal(_app: &App, _path: &str, _file: &settings::File) -> Result<()> {
                 }
                 Side::Second(Side::Second(None)) => break,
                 Side::Second(Side::Second(Some(_))) => {
-                    let accepted = match _file.reload(_path) {
+                    let file = _file.clone();
+                    let path = _path.to_owned();
+                    let next = tokio::task::spawn_blocking(move || file.reload(&path)).await?;
+                    let accepted = match next {
                         Ok((policy, credentials)) => {
                             *_app.cfg.credentials.write().unwrap() = credentials;
                             _app.cfg.policy.send_if_modified(|old| {

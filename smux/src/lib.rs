@@ -826,7 +826,8 @@ pub struct Stream {
 impl Stream {
     /// The shared receive budget is blocking the carrier reader.
     pub fn receive_blocked(&self) -> bool {
-        self.core.lock().pressured
+        let hub = self.core.lock();
+        hub.pressured && hub.slots.get(&self.id).is_some_and(|s| !s.rx.is_empty())
     }
 
     /// Effective sender frame length after transport alignment.
