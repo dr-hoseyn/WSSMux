@@ -57,7 +57,8 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
           version="auto", sessions=16, pool=1, limit=16384, binary=None, per=1024, stripe_adaptive=False,
           load_aware=False, stripe_upload=False, probe_payload=None, stripe_first=False,
           spread_routes=None, control_silence=None, dial=3, probe_timeout=1, drain_seconds=None,
-          drain_idle_seconds=None, queue_per_map=None, target=None, protocol="wssmux", backend_rate=None):
+          drain_idle_seconds=None, queue_per_map=None, target=None, protocol="wssmux",
+          users_per_ip=None, users_per_map=None, backend_rate=None):
     binary = binary or BIN
     target = target or TARGET_ADDR
     cfg = ROOT / (role + ".toml")
@@ -74,6 +75,10 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
         opts["drain_seconds"] = drain_seconds
     if drain_idle_seconds is not None:
         opts["drain_idle_seconds"] = drain_idle_seconds
+    if users_per_ip is not None:
+        opts["users_per_ip"] = users_per_ip
+    if users_per_map is not None:
+        opts["users_per_map"] = users_per_map
     if queue_per_map is not None:
         opts["queue_per_map"] = queue_per_map
     if spread_routes is not None:
@@ -152,6 +157,7 @@ class Route:
         self.delay = 0
         self.links = []
         self.silent = False
+        self.upload_rate = 0
 
     async def accept(self, r, w):
         if not self.open:
@@ -161,7 +167,9 @@ class Route:
         try:
             rr, ww = await a.open_connection(HOST, HUB)
             async def pipe(src, dst):
-                while data := await src.read(65536):
+                while data := await src.read(4096 if self.upload_rate and src is r else 65536):
+                    if self.upload_rate and src is r:
+                        await a.sleep(len(data) / self.upload_rate)
                     if self.silent:
                         continue
                     if self.delay:

@@ -558,6 +558,17 @@ pub(super) struct Endpoint {
 }
 impl Endpoint {
     pub(super) fn new(tcp: Tcp, managed: bool) -> Self {
+        #[cfg(target_os = "linux")]
+        let mut tcp = tcp;
+        #[cfg(target_os = "linux")]
+        {
+            let options = socket2::TcpKeepalive::new()
+                .with_time(Duration::from_secs(60))
+                .with_interval(Duration::from_secs(10))
+                .with_retries(3);
+            let (_, write) = tcp.relay_halves();
+            let _ = socket2::SockRef::from(write.as_ref()).set_tcp_keepalive(&options);
+        }
         Self {
             tcp,
             incomplete: managed,
@@ -595,6 +606,45 @@ impl Drop for BulkDownload<'_> {
             lane.fetch_sub(1, Relaxed);
         }
     }
+}
+
+// Poll one write throughout. Each successful partial write starts a fresh interval.
+async fn write_progress(
+    write: impl Future<Output = std::io::Result<usize>>,
+    interval: Duration,
+    pressured: impl Fn() -> bool,
+) -> Result<usize> {
+    let mut write = pin!(write);
+    for _ in 0..6 {
+        if let Ok(result) = timeout(interval, &mut write).await {
+            return Ok(result?);
+        }
+        if pressured() {
+            return Err("stalled TCP writer under carrier pressure".into());
+        }
+    }
+    Err("stalled TCP writer".into())
+}
+
+#[test]
+fn stalled_write_checks_its_own_receive_pressure() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            for (blocked, expected) in [(true, 1), (false, 6)] {
+                let polls = std::cell::Cell::new(0);
+                let result =
+                    write_progress(std::future::pending(), Duration::from_millis(1), || {
+                        polls.set(polls.get() + 1);
+                        blocked
+                    })
+                    .await;
+                assert!(result.is_err());
+                assert_eq!(polls.get(), expected);
+            }
+        });
 }
 
 /// Poll both directions independently. EOF seals only that half.
@@ -727,7 +777,12 @@ pub(super) async fn bridge(
             let mut off = 0;
             while off < n {
                 check()?;
-                let sent = writer.write(&b.as_ref()[off..n]).await?;
+                let sent = write_progress(
+                    writer.write(&b.as_ref()[off..n]),
+                    Duration::from_secs(5),
+                    || stream.receive_blocked() || extra_rx.is_some_and(Stream::receive_blocked),
+                )
+                .await?;
                 if sent == 0 {
                     return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
                 }

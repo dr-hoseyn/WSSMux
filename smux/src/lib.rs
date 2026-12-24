@@ -835,6 +835,12 @@ pub struct Stream {
     core: Arc<Core>,
 }
 impl Stream {
+    /// The shared receive budget is blocking the carrier reader.
+    pub fn receive_blocked(&self) -> bool {
+        let hub = self.core.lock();
+        hub.pressured && hub.slots.get(&self.id).is_some_and(|s| !s.rx.is_empty())
+    }
+
     /// A paired relay made progress on one of its two streams.
     pub fn note_pair_activity(&self) {
         self.core.paired_activity.fetch_add(1, Ordering::Relaxed);

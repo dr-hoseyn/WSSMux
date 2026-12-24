@@ -418,6 +418,11 @@ async fn receive(
                 Kind::Binary => {}
                 _ => return Err("carrier closed".into()),
             }
+            // A record can span many TLS reads on a low-bandwidth link.
+            // Empty fragments and interleaved controls are not data progress.
+            if part.len != 0 && !part.message_end {
+                ctx = scope(app.halt.token(), 5);
+            }
             n += part.len;
             if n > CHUNK + HEADER {
                 return Err("oversize record".into());

@@ -65,7 +65,7 @@ smallest replay window. Heartbeats also carry smaller advances.
 
 After two seconds without a record the reader requests a WebSocket ping.
 A pong confirms liveness. The read deadline is five seconds, including the
-probe wait. Time blocked on the local mux queue is excluded. A slow or
+probe wait. Each nonempty binary fragment renews this deadline. Time blocked on the local mux queue is excluded. A slow or
 congested link can therefore trigger a replacement earlier. Data writes
 retain their 13-second deadline. The client
 tries the next configured address first, then rotates through the same

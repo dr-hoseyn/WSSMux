@@ -171,11 +171,13 @@ impl Metrics {
           "received":self.received.load(Relaxed),"reconnects":self.established.load(Relaxed).saturating_sub(1),
           "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),
           "switches":self.switches.load(Relaxed),"health":*self.health.lock().unwrap()});
-        status["protocol"] = json!(if matches!(app.cfg.security, Security::WsMux) {
-            "wsmux"
-        } else {
-            "wssmux"
-        });
+        status["protocol"] = json!(
+            if matches!(app.cfg.credentials().security, Security::WsMux) {
+                "wsmux"
+            } else {
+                "wssmux"
+            }
+        );
         status["draining_workers"] = json!(draining);
         status["worker_guard"] = app.pool.guard_status();
         status["base_workers"] = json!(app.cfg.workers);
@@ -218,7 +220,10 @@ impl Metrics {
                 "drain_idle_seconds".into(),
                 app.cfg.drain_idle.as_secs().into(),
             );
-            snapshot.insert("restart_id".into(), app.cfg.restart_id.clone().into());
+            snapshot.insert(
+                "restart_id".into(),
+                app.cfg.credentials().restart_id.clone().into(),
+            );
             snapshot.insert("current_streams".into(), current_streams.into());
             snapshot.insert("maintenance".into(), maintenance.into());
             snapshot.insert(
@@ -438,7 +443,10 @@ pub fn reload_service(cfg: &Config) -> Result<()> {
         if v["reload_rejected"] != before["reload_rejected"] {
             return Err("live reload rejected, check for changes requiring restart".into());
         }
-        if v["reload_ok"] != before["reload_ok"] && v["policy"] == expected {
+        if v["reload_ok"] != before["reload_ok"]
+            && v["policy"] == expected
+            && v["restart_id"] == cfg.credentials().restart_id
+        {
             return Ok(());
         }
     }
@@ -474,8 +482,12 @@ async fn signal(_app: &App, _path: &str, _file: &settings::File) -> Result<()> {
                 }
                 Side::Second(Side::Second(None)) => break,
                 Side::Second(Side::Second(Some(_))) => {
-                    let accepted = match _file.reload(_path) {
-                        Ok(policy) => {
+                    let file = _file.clone();
+                    let path = _path.to_owned();
+                    let next = tokio::task::spawn_blocking(move || file.reload(&path)).await?;
+                    let accepted = match next {
+                        Ok((policy, credentials)) => {
+                            *_app.cfg.credentials.write().unwrap() = credentials;
                             _app.cfg.policy.send_if_modified(|old| {
                                 let changed = *old != policy;
                                 *old = policy;

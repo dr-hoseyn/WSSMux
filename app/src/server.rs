@@ -69,6 +69,7 @@ struct State {
 }
 #[derive(Default)]
 struct Pool {
+    control: tokio::sync::Mutex<()>,
     load_aware: bool,
     state: Mutex<State>,
     changed: Arc<Notify>,
@@ -535,18 +536,30 @@ impl Pool {
         }
     }
 }
-async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp) -> Result<()> {
-    let mut ctx = scope(app.halt.token(), 15);
+async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -> Result<()> {
+    let mut ctx = scope(app.halt.token(), 5);
     let peer = tcp.peer_addr().ok();
     let endpoints = tcp.local_addr().ok().zip(peer);
     let started = Instant::now();
-    let link = match &app.cfg.security {
+    let credentials = app.cfg.credentials();
+    let link = match &credentials.security {
         Security::WsMux => ws::Link::wsmux(tcp),
         Security::Listen(tls) => ws::Link::secure(tls.accept(tcp, &mut ctx).await?, true)?,
         _ => unreachable!(),
     };
     let mut candidate = None;
-    let pending = ws::accept_if(link, &app.cfg.token, app.cfg.opts, &mut ctx, |info| {
+    let mut control = None;
+    let pending = ws::accept_if(link, &credentials.token, app.cfg.opts, &mut ctx, |info| {
+        // The callback runs after authentication and before the upgrade reply.
+        if info.route == Route::Control {
+            control = pool.control.try_lock().ok();
+            if control.is_none() {
+                if app.cfg.log {
+                    eprintln!("{}", serde_json::json!({"event":"control_rejected","reason":"control_already_active","peer":peer}));
+                }
+                return false;
+            }
+        }
         if info.route != Route::Data || info.rejoining {
             return true;
         }
@@ -554,6 +567,9 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp) -> Result<()> {
         candidate.is_some()
     })
     .await?;
+    drop(handshake);
+    drop(credentials);
+    let mut ctx = scope(app.halt.token(), 15);
     match pending.info().route {
         Route::Probe if pending.info().probe_payload => {
             let up = pending.admit(true, &mut ctx).await?;
@@ -561,6 +577,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp) -> Result<()> {
         }
         Route::Probe => Ok(()),
         Route::Control => {
+            let _control = control.ok_or("missing control reservation")?;
             let heartbeat_3s = pending.info().heartbeat_3s;
             let agreed = pending.info().capacity;
             let sessions = agreed.map_or(app.cfg.sessions, |c| c.sessions);
@@ -810,7 +827,7 @@ async fn forward(
                 && side
                     .as_ref()
                     .is_some_and(|(other, _)| other.link.stripe_upload);
-            let (early, body) = tokio::time::timeout(Duration::from_secs(3), async {
+            let (early, body) = tokio::time::timeout(app.cfg.prelude_timeout, async {
                 if let Some((_, lane)) = &side {
                     stripe::prefix(&st, lane, duplex).await?;
                     if duplex {
@@ -877,6 +894,72 @@ async fn forward(
     }
     Ok(())
 }
+type Ip = std::net::IpAddr;
+pub(super) type IpCounts = Arc<Mutex<std::collections::HashMap<Ip, usize>>>;
+
+struct IpLease(IpCounts, Ip);
+impl Drop for IpLease {
+    fn drop(&mut self) {
+        let mut counts = self.0.lock().unwrap();
+        let count = counts.get_mut(&self.1).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            counts.remove(&self.1);
+        }
+    }
+}
+
+struct Admission {
+    _slot: tokio::sync::OwnedSemaphorePermit,
+    _ip: Option<IpLease>,
+}
+fn admit(
+    slots: &Arc<Semaphore>,
+    counts: &IpCounts,
+    peer: Ip,
+    limit: Option<usize>,
+) -> Option<Admission> {
+    let slot = slots.clone().try_acquire_owned().ok()?;
+    let ip = peer.to_canonical();
+    let lease = if let Some(max) = limit {
+        let mut table = counts.lock().unwrap();
+        let count = table.entry(ip).or_default();
+        if *count >= max {
+            return None;
+        }
+        *count += 1;
+        Some(IpLease(counts.clone(), ip))
+    } else {
+        None
+    };
+    Some(Admission {
+        _slot: slot,
+        _ip: lease,
+    })
+}
+
+#[test]
+fn admission_releases_rejected_and_completed_slots() {
+    let slots = Arc::new(Semaphore::new(2));
+    let counts = IpCounts::default();
+    let ip = "127.0.0.1".parse().unwrap();
+    let first = admit(&slots, &counts, ip, Some(1)).unwrap();
+    assert!(
+        admit(
+            &slots,
+            &counts,
+            "::ffff:127.0.0.1".parse().unwrap(),
+            Some(1)
+        )
+        .is_none()
+    );
+    let second = admit(&slots, &counts, "127.0.0.2".parse().unwrap(), Some(1)).unwrap();
+    assert!(admit(&slots, &counts, ip, None).is_none());
+    drop((first, second));
+    assert!(counts.lock().unwrap().is_empty());
+    assert_eq!(slots.available_permits(), 2);
+}
+
 struct Mapping {
     target: String,
     waiting: AtomicUsize,
@@ -886,7 +969,21 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
     let mut tasks = JoinSet::new();
     let mut histories = stripe::Histories::default();
     let mut uploads = stripe::Histories::default();
+    // Keep the aggregate FD guard, reserving room for carriers and control.
     let pending = Arc::new(Semaphore::new(app.budget.pending));
+    let size = app
+        .budget
+        .pending
+        .saturating_sub(carrier_limit(app.cfg.sessions) + 1)
+        .max(1);
+    let handshakes = Arc::new(Semaphore::new(size));
+    let peers = IpCounts::default();
+    let mapping = Arc::new(Semaphore::new(
+        app.cfg
+            .users_per_map
+            .unwrap_or(app.budget.users)
+            .min(app.budget.users),
+    ));
     let halt = app.halt.token();
     let mut pressure = app.pressure.subscribe();
     loop {
@@ -942,9 +1039,10 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
         };
         enum Connection {
             User(relay::Endpoint, Arc<Mapping>),
-            Carrier(Tcp),
+            Carrier(Tcp, Admission),
         }
-        let (resource, connection) = match target.clone() {
+        let Ok(peer) = tcp.peer_addr() else { continue };
+        let (resource, connection, user) = match target.clone() {
             Some(addr) => {
                 let mut endpoint = relay::Endpoint::new(tcp, true);
                 if app.cfg.stripe_adaptive
@@ -955,9 +1053,28 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
                         endpoint.upload_history = Some(uploads.get(peer.ip()));
                     }
                 }
-                (app.users.clone(), Connection::User(endpoint, addr))
+                let Some(user) = admit(&mapping, &app.user_ips, peer.ip(), app.cfg.users_per_ip)
+                else {
+                    app.metrics.rejected_users.fetch_add(1, Relaxed);
+                    continue;
+                };
+                (
+                    app.users.clone(),
+                    Connection::User(endpoint, addr),
+                    Some(user),
+                )
             }
-            None => (pending.clone(), Connection::Carrier(tcp)),
+            None => {
+                let Some(lease) = admit(
+                    &handshakes,
+                    &peers,
+                    peer.ip(),
+                    Some((size / 2).clamp(1, 16)),
+                ) else {
+                    continue;
+                };
+                (pending.clone(), Connection::Carrier(tcp, lease), None)
+            }
         };
         let Ok(permit) = resource.try_acquire_owned() else {
             if target.is_some() {
@@ -979,7 +1096,7 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
         }
         let (cfg, pool) = (app.clone(), pool.clone());
         app.pool.spawn(&mut tasks, target.is_some(), async move {
-            let _lease = permit;
+            let _lease = (permit, user);
             let target_is_user = matches!(&connection, Connection::User(..));
             let response = match connection {
                 Connection::User(endpoint, addr) => cfg
@@ -988,9 +1105,9 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
                     .until(forward(&cfg, &pool, endpoint, &addr.target, &addr.waiting))
                     .await
                     .unwrap_or(Ok(())),
-                Connection::Carrier(tcp) => {
+                Connection::Carrier(tcp, lease) => {
                     // Do not embed the entire handshake state in every forwarded user.
-                    Box::pin(incoming(&cfg, &pool, tcp)).await
+                    Box::pin(incoming(&cfg, &pool, tcp, lease)).await
                 }
             };
             if let Err(_e) = response {

@@ -7,7 +7,15 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    uses: ./.github/workflows/test.yml
   package:
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -50,6 +58,10 @@ jobs:
           test -f /etc/systemd/system/wssmux@.service
           sudo test -f /etc/wssmux/client.toml
           sudo test -f /etc/wssmux/server.toml
+          test "$GITHUB_REF_NAME" = "v$version"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
       - uses: actions/upload-artifact@v7
         with:
           name: wssmux-linux-${{ matrix.arch }}

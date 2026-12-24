@@ -171,14 +171,15 @@ pub(super) async fn dial_peer(
     let endpoints = tcp.local_addr().ok().zip(tcp.peer_addr().ok());
     #[cfg(feature = "diagnostics")]
     let connected = started.elapsed();
-    let link = match &app.cfg.security {
+    let credentials = app.cfg.credentials();
+    let link = match &credentials.security {
         Security::WsMux => ws::Link::wsmux(tcp),
         Security::Dial(tls) => {
             *stage = "tls";
             let name = app.cfg.name.clone().try_into()?;
             let tls = tls.connect(tcp, name, &mut ctx).await?;
             // Optional pin is additive to full chain and identity validation.
-            if let Some(pin) = app.cfg.pin {
+            if let Some(pin) = credentials.pin {
                 *stage = "pin";
                 let leaf = tls
                     .state()
@@ -199,7 +200,14 @@ pub(super) async fn dial_peer(
     *stage = "upgrade_queue";
     let mut guard = gate.lock().await;
     *stage = "websocket";
-    let upgrade = ws::connect(link, &app.cfg.name, path, &app.cfg.token, opts, &mut ctx);
+    let upgrade = ws::connect(
+        link,
+        &app.cfg.name,
+        path,
+        &credentials.token,
+        opts,
+        &mut ctx,
+    );
     // A peer can finish TLS yet stall on the HTTP response. Reserve the
     // last third of the remaining upgrade time for its waiting sibling.
     let upgraded = if let Some(end) = guard.take() {
