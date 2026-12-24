@@ -413,6 +413,7 @@ struct Drain {
 }
 
 struct Core {
+    paired_activity: AtomicU64,
     drain: Option<Drain>,
     track_load: bool,
     backlog: AtomicU64,
@@ -592,6 +593,7 @@ impl Session {
             stats: Counters::default(),
         };
         let core = Arc::new(Core {
+            paired_activity: AtomicU64::new(0),
             drain: managed.then(|| Drain {
                 closes_first: role == Role::Server,
                 ..Default::default()
@@ -704,6 +706,15 @@ impl Session {
     pub fn progress(&self) -> u64 {
         self.core.lock().progress
     }
+    /// Idle retirement also considers relay activity on a paired lane.
+    /// Keep these events separate from the carrier's payload byte count.
+    pub fn drain_progress(&self) -> (u64, u64) {
+        (
+            self.progress(),
+            self.core.paired_activity.load(Ordering::Relaxed),
+        )
+    }
+
     pub fn status(&self) -> Status {
         let h = self.core.lock();
         Status {
@@ -828,6 +839,11 @@ impl Stream {
     pub fn receive_blocked(&self) -> bool {
         let hub = self.core.lock();
         hub.pressured && hub.slots.get(&self.id).is_some_and(|s| !s.rx.is_empty())
+    }
+
+    /// A paired relay made progress on one of its two streams.
+    pub fn note_pair_activity(&self) {
+        self.core.paired_activity.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Effective sender frame length after transport alignment.

@@ -192,7 +192,13 @@ async fn connect_target(app: &App, target: &str, stop: &Stop, budget: Deadline) 
 // Share the remaining time, so an early timeout cannot consume the
 // entire dial budget. Fast failures leave more time for later choices.
 fn attempt(remaining: Duration, count: usize) -> Duration {
-    (remaining / count as u32).min(Duration::from_secs(3))
+    if count == 1 {
+        // No subsequent candidate needs a reservation. The TCP handshake
+        // still has its own cap after pacing.
+        remaining
+    } else {
+        (remaining / count as u32).min(Duration::from_secs(3))
+    }
 }
 
 // Spread a burst of first-attempt timeouts across eight slots. No sleep
@@ -243,8 +249,7 @@ async fn dial_backend(entry: &str, stop: &Stop, budget: Deadline, app: &App) -> 
         .map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
         .or_else(|_| entry.parse::<SocketAddr>());
     if let Ok(dst) = literal {
-        let limit = budget.capped(Duration::from_secs(3));
-        return connect_address(dst, stop, limit, app).await;
+        return connect_address(dst, stop, budget, app).await;
     }
     // Keep resolver and dual-stack state off numeric connections.
     Box::pin(dial_hostname(entry, stop, budget, app)).await
@@ -256,6 +261,9 @@ async fn connect_address(dst: SocketAddr, stop: &Stop, limit: Deadline, app: &Ap
         app.metrics.backend_timeouts.fetch_add(1, Relaxed);
         return Err("backend start exceeds dial deadline".into());
     }
+    // Pacing can use the whole address budget. Cap only the TCP handshake,
+    // preserving any shorter deadline reserved for fallback addresses.
+    let limit = limit.capped(Duration::from_secs(3));
     Ok(Tcp::connect(dst, &mut Scope::new(stop.clone(), limit))
         .await
         .inspect_err(|e| match e.kind() {
@@ -666,6 +674,18 @@ pub(super) async fn bridge(
             last.store(start.elapsed().as_millis() as u64, Relaxed)
         }
     };
+    // A small transfer can stay on one lane for the entire idle interval.
+    // Mark only these two carriers, and only on actual payload progress.
+    let partner = extra_tx
+        .or(extra_rx)
+        .filter(|_| app.cfg.drain.is_zero() && !app.cfg.drain_idle.is_zero());
+    let payload_progress = || {
+        if let Some(other) = partner {
+            stream.note_pair_activity();
+            other.note_pair_activity();
+        }
+        progress();
+    };
     let mut up = pin!(async {
         let mut tx = stripe::Cursor::new(stream, extra_tx);
         // PROXY and coalesced user bytes after the target belong to the first run.
@@ -703,7 +723,9 @@ pub(super) async fn bridge(
                 upload_start.get_or_insert_with(Instant::now);
                 uploaded = uploaded.saturating_add(n as u64);
             }
-            tx.current().write_buffer_with_progress(b, progress).await?;
+            tx.current()
+                .write_buffer_with_progress(b, payload_progress)
+                .await?;
             tx.advance(n);
             app.metrics.sent.fetch_add(n as u64, Relaxed);
             progress()
@@ -766,7 +788,7 @@ pub(super) async fn bridge(
                 }
                 app.metrics.received.fetch_add(sent as u64, Relaxed);
                 off += sent;
-                progress()
+                payload_progress()
             }
         }
     });
@@ -950,6 +972,7 @@ mod tests {
             Duration::from_millis(500)
         );
         assert_eq!(attempt(Duration::ZERO, 1), Duration::ZERO);
+        assert_eq!(attempt(Duration::from_secs(10), 1), Duration::from_secs(10));
         runtime(RuntimeConfig::new(1, 2).unwrap())
             .unwrap()
             .block_on(async {

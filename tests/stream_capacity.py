@@ -86,12 +86,14 @@ async def run():
             await lab.stop(server)
 
 
-async def overlap(limit):
+async def overlap(limit, idle=False):
     route = Route()
     async with AsyncExitStack() as stack:
         await stack.enter_async_context(await a.start_server(route.accept, lab.HOST, lab.V4))
         await stack.enter_async_context(await a.start_server(lab.echo, lab.HOST, lab.TARGET))
         opts = {"sessions": 2, "pool": 2, "limit": limit, "per": 3, "version": "2"}
+        if idle:
+            opts.update(drain_seconds=0, drain_idle_seconds=2)
         server = lab.start("server", **opts)
         stack.push_async_callback(lab.stop, server)
         await lab.wait_for(lambda: (lab.ROOT / "server.json").exists()
@@ -104,9 +106,37 @@ async def overlap(limit):
         assert await echo(old, b"before")
         await lab.wait_for(lambda: status("client")["connections"] == 2)
         route.cut_control()
+        if idle:
+            # Stay within the first 64 KiB run across two idle intervals.
+            for _ in range(24):
+                await a.sleep(.2)
+                assert await echo(old, b"still active")
+            assert status("server")["retiring_carriers"] == 2
+            await a.wait_for(lab.wait_for(lambda: all(
+                status(role)["connections"] == 0 for role in ("server", "client"))), 8)
+            print("paired relay survived activity and expired after silence")
+            return
         await lab.wait_for(lambda: all(status(role)["current_carriers"] == 2
                                       and status(role)["retiring_carriers"] == 2
                                       for role in ("server", "client")))
+        if limit == 2:
+            await admission_ready("server", False)
+            try:
+                await a.wait_for(lab.transfer(64), 5)
+            except (ConnectionError, EOFError):
+                pass
+            else:
+                raise AssertionError("full client admitted a new stream")
+            await lab.wait_for(lambda: status("server")["rejected_users"] == 1)
+            assert await echo(old, b"retained")
+            old[1].close()
+            await lab.wait_for(lambda: status("server")["live_lanes"] == 0
+                               and status("client")["connections"] == 0)
+            assert status("client")["rejected_users"] == 0
+            await admission_ready("server", True)
+            await lab.transfer(64)
+            print("full draining pair rejected at ingress and released")
+            return
         new = await a.open_connection(lab.HOST, lab.USER)
         stack.callback(new[1].close)
         assert await echo(new, b"new")
@@ -121,5 +151,6 @@ async def overlap(limit):
 if __name__ == "__main__":
     a.run(a.wait_for(run(), 50))
     os.environ["WSSMUX_STRIPE"] = "1"
-    for capacity in (3, 4):
+    a.run(a.wait_for(overlap(4, idle=True), 35))
+    for capacity in (2, 3, 4):
         a.run(a.wait_for(overlap(capacity), 35))

@@ -76,7 +76,7 @@ struct Pool {
     waiting: AtomicUsize,
     paired: AtomicUsize,
     // Client permits remain occupied while older control generations drain.
-    live_lanes: AtomicUsize,
+    live_lanes: Arc<AtomicUsize>,
 }
 struct Assignment<'a> {
     pool: &'a Pool,
@@ -389,7 +389,12 @@ impl Pool {
                 } = &mut *state;
                 if let Some(epoch) = current {
                     let active = epoch.assigned.load(Relaxed);
-                    if epoch.agreed.is_some_and(|c| active >= c.users) {
+                    // Retired lanes still hold client permits. Growth and placement
+                    // below continue to use only this generation's load.
+                    if epoch
+                        .agreed
+                        .is_some_and(|c| self.live_lanes.load(Relaxed) >= c.users)
+                    {
                         return Err(Refusal::Capacity);
                     }
                     let can_spread = entries.len() < 8;
@@ -1136,6 +1141,7 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
         ))
     }
     let pool = Arc::new(Pool {
+        live_lanes: app.metrics.live_lanes.clone(),
         load_aware: app.cfg.load_aware,
         changed: app.carrier_changed.clone(),
         ..Pool::default()

@@ -26,7 +26,7 @@ Set `version = "2"` on **both** WSSMux endpoints to try early response credit.
 Replace existing keys. Leave TLS verification, tokens, routes and timeouts in place.
 Check each file with `wssmux check --config FILE` and coordinate the rollout.
 A v1-only peer cannot negotiate a pinned v2 session. Restore the previous version
-settings on both ends to roll back. Automatic negotiation prefers v1.
+settings on both ends to roll back. For new resumable data links between upgraded WSSMux peers, automatic negotiation prefers v2. Earlier automatic peers retain v1. A rejoin keeps its original version.
 
 For concurrent users try `pool = 4` on the client and `sessions = 4` on both
 ends. The extra TCP/TLS connections cost sockets, memory and heartbeats.
