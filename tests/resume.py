@@ -1,4 +1,4 @@
-"""Exercise logical carrier replacement through real TLS loopback relays."""
+"""Exercise logical carrier replacement through real WSSMux and WSMux loopback relays."""
 import asyncio as a
 import json
 import os
@@ -7,7 +7,7 @@ import sys
 import lab
 
 
-async def exercise(version):
+async def exercise(version, protocol="wssmux"):
     primary, backup = lab.Route(), lab.Route()
     primary.delay = backup.delay = .004
     accepted = 0
@@ -31,10 +31,10 @@ async def exercise(version):
     async with await a.start_server(backend, lab.HOST, lab.TARGET), \
                await a.start_server(primary.accept, lab.HOST, lab.FIRST), \
                await a.start_server(backup.accept, lab.HOST, lab.SECOND):
-        server = lab.start("server", version=version, sessions=1, per=8, load_aware=True)
+        server = lab.start("server", protocol=protocol, version=version, sessions=1, per=8, load_aware=True)
         try:
             await lab.wait_for(lambda: (lab.ROOT / "server.json").exists())
-            client = lab.start("client", version=version, sessions=1, per=8,
+            client = lab.start("client", protocol=protocol, version=version, sessions=1, per=8,
                                hub=f"{lab.HOST}:{lab.FIRST}", backups=[f"{lab.HOST}:{lab.SECOND}"])
             users = []
             try:
@@ -85,7 +85,7 @@ async def exercise(version):
                     assert await a.wait_for(r.read(), 12) == b"trailer"
                 assert accepted == len(users)
                 await lab.wait_for(lambda: lab.status()["carrier_resumes"] >= 3)
-                print("resume", version, "unchanged backend connections", accepted, flush=True)
+                print("resume", protocol, version, "unchanged backend connections", accepted, flush=True)
             finally:
                 final.set()
                 for _, w in users:
@@ -156,6 +156,7 @@ async def main():
         await mixed(old)
     for version in ("1", "2"):
         await a.wait_for(exercise(version), 75)
+        await a.wait_for(exercise(version, "wsmux"), 75)
     await a.wait_for(silence(), 55)
 
 

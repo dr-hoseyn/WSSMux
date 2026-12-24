@@ -57,7 +57,7 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
           version="auto", sessions=16, pool=1, limit=16384, binary=None, per=1024, stripe_adaptive=False,
           load_aware=False, stripe_upload=False, probe_payload=None, stripe_first=False,
           spread_routes=None, control_silence=None, dial=3, probe_timeout=1, drain_seconds=None,
-          drain_idle_seconds=None, queue_per_map=None, target=None):
+          drain_idle_seconds=None, queue_per_map=None, target=None, protocol="wssmux"):
     binary = binary or BIN
     target = target or TARGET_ADDR
     cfg = ROOT / (role + ".toml")
@@ -99,6 +99,10 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
         opts.update(pool=pool, ca=env["W7_CA"], allow=[target], backups=backups,
                     name="test.local", interval=interval, probe_timeout=probe_timeout,
                     leaf_sha256=hashlib.sha256((ROOT/"valid.der").read_bytes()).hexdigest())
+    if protocol == "wsmux":
+        for key in ("ca", "leaf_sha256", "cert", "key"):
+            opts.pop(key, None)
+        opts["protocol"] = protocol
     if role == "client" and health is not None:
         opts["health"] = health
     if legacy:

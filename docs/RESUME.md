@@ -7,7 +7,7 @@ transfer recovers independently. An outage still pauses traffic.
 
 ## Negotiation and ownership
 
-No configuration changes are needed. On authenticated, TLS-bound binary
+No configuration changes are needed. On authenticated binary
 data upgrades with admission and data heartbeat support the client offers
 `X-WSSMux-Resume: 1`. The server replies with version 1 and a random
 192-bit ticket encoded as `1.<base64>`. If either peer lacks support, the
@@ -17,7 +17,11 @@ data but cannot preserve a broken carrier.
 To reconnect the client repeats the authenticated upgrade with its ticket.
 The server accepts only an existing in-memory registration. The client
 requires the same ticket back. Never log or expose the header. The ticket
-does not replace the token, certificate verification or TLS binding.
+does not replace authentication. WSSMux requires certificate verification
+and TLS exporter binding. In WSMux both the resume offer and the server
+ticket are covered by the challenge proofs. The ticket is visible on the
+wire and cannot authenticate a new connection by itself. Use a protected
+path because subsequent control and data frames remain unprotected.
 One session task owns both offsets. It drops the old reader and writer
 before attaching another socket. Only one replacement can queue per carrier.
 The registry entry disappears with its session. A replacement uses the

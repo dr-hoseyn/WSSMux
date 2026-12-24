@@ -474,7 +474,7 @@ impl Config {
             floor: Some(floor as u32),
             idle: true,
             admission: true,
-            resume: !plain,
+            resume: true,
             heartbeat_3s: true,
             data_heartbeat_4s: true,
             stream_reset: true,

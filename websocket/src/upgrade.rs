@@ -42,9 +42,8 @@ impl Link {
         self.secure || self.wsmux
     }
 
-    // Only a TLS exporter may bind a recovery ticket. Plain WS uses a
-    // fresh challenge solely to avoid putting the shared token on the wire.
-    fn auth_key(&self, key: &str, path: &str) -> Result<Option<[u8; 32]>> {
+    // Bind the exact resume offer to this challenge, including on rejoin.
+    fn auth_key(&self, key: &str, path: &str, offer: Option<&str>) -> Result<Option<[u8; 32]>> {
         if !self.wsmux {
             return Ok(self.binding);
         }
@@ -54,6 +53,10 @@ impl Link {
         hash.update(&nonce);
         hash.update(key.as_bytes());
         hash.update(path.as_bytes());
+        if let Some(value) = offer {
+            hash.update(b"\0resume\0");
+            hash.update(value.as_bytes());
+        }
         Ok(Some(
             hash.finish().as_ref().try_into().expect("SHA256 length"),
         ))
@@ -449,12 +452,33 @@ fn carrier(
     };
     Upgraded { carrier, info }
 }
+enum ServerProof<'a> {
+    Expected(&'a str),
+    WsMux(&'a str, &'a [u8; 32]),
+}
+
+// Authenticate the server's ticket (or absence of one) as well as the offer.
+fn ws_server_proof(token: &str, key: &[u8; 32], resume: Option<&str>) -> String {
+    let Some(value) = resume else {
+        return proof(token, key, true);
+    };
+    let mut hash = digest::Context::new(&digest::SHA256);
+    hash.update(key);
+    hash.update(b"\0reply\0");
+    hash.update(value.as_bytes());
+    proof(
+        token,
+        hash.finish().as_ref().try_into().expect("SHA256 length"),
+        true,
+    )
+}
+
 fn validate_response(
     data: &[u8],
     key: &str,
     path: Route,
     opts: Options,
-    bound: Option<&str>,
+    bound: Option<ServerProof<'_>>,
     extensions: bool,
 ) -> Result<(Negotiated, bool)> {
     let mut buf = [httparse::EMPTY_HEADER; 128];
@@ -481,7 +505,15 @@ fn validate_response(
     {
         return Err(BAD);
     }
-    if let Some(expected) = bound {
+    if let Some(ref expected) = bound {
+        let computed;
+        let expected = match expected {
+            ServerProof::Expected(value) => *value,
+            ServerProof::WsMux(token, key) => {
+                computed = ws_server_proof(token, key, field(h, RESUME)?);
+                &computed
+            }
+        };
         authenticate(
             expected,
             field(h, "X-Backpack-Proof")?.ok_or(Error::Authentication)?,
@@ -632,7 +664,7 @@ async fn connect_inner(
     }
     let purpose = route(path)?;
     if link.wsmux {
-        if !binary || opts.rejoin.is_some() {
+        if !binary {
             return Err(BAD);
         }
         ws_challenge(&mut link, Some(host), ctx).await?;
@@ -642,7 +674,22 @@ async fn connect_inner(
         .fill(&mut nonce)
         .map_err(|_| Error::Entropy)?;
     let key = STANDARD.encode(nonce);
-    let auth_key = link.auth_key(&key, path)?;
+    let offer = (purpose == Route::Data
+        && opts.resume
+        && (link.binding.is_some() || link.wsmux)
+        && binary
+        && opts.admission
+        && opts.data_heartbeat_4s)
+        .then(|| {
+            opts.rejoin.map_or_else(
+                || "1".to_owned(),
+                |ticket| format!("1.{}", STANDARD.encode(ticket.0)),
+            )
+        });
+    if link.wsmux && opts.rejoin.is_some() && offer.is_none() {
+        return Err(BAD);
+    }
+    let auth_key = link.auth_key(&key, path, offer.as_deref())?;
     let auth = auth_key.as_ref().map(|k| proof(token, k, false));
     let mut req = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: wssmux-rust\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\nAuthorization: Bearer {}\r\n",
@@ -661,9 +708,13 @@ async fn connect_inner(
         req.push_str("X-Backpack-Control-Heartbeat: 3\r\n");
     }
     if purpose == Route::Data {
-        let offer = match opts.version {
+        let versions = match opts.version {
             // Older servers ignore ordering and retain their original selection.
-            None if opts.resume && link.binding.is_some() && binary && opts.rejoin.is_none() => {
+            None if opts.resume
+                && (link.binding.is_some() || link.wsmux)
+                && binary
+                && opts.rejoin.is_none() =>
+            {
                 "2,1"
             }
             None => "1,2",
@@ -673,21 +724,12 @@ async fn connect_inner(
         if binary {
             req.push_str("Sec-WebSocket-Protocol: binary\r\n")
         }
-        write!(req, "{MUX}Versions: {offer}\r\n").unwrap();
+        write!(req, "{MUX}Versions: {versions}\r\n").unwrap();
         if let Some(n) = opts.floor {
             write!(req, "{MUX}Pool: {n}\r\n").unwrap()
         }
-        if opts.resume
-            && link.binding.is_some()
-            && binary
-            && opts.admission
-            && opts.data_heartbeat_4s
-        {
-            if let Some(ticket) = opts.rejoin {
-                write!(req, "{RESUME}: 1.{}\r\n", STANDARD.encode(ticket.0)).unwrap();
-            } else {
-                write!(req, "{RESUME}: 1\r\n").unwrap();
-            }
+        if let Some(value) = offer {
+            write!(req, "{RESUME}: {value}\r\n").unwrap();
         }
         if link.extensions() && binary && opts.stripe && opts.stream_reset {
             write!(req, "{MUX}Stripe: 1\r\n").unwrap();
@@ -711,10 +753,9 @@ async fn connect_inner(
     req.push_str("\r\n");
     send_head(&mut link.tx, &req, ctx).await?;
     let (data, end) = head(&mut link.rx, ctx).await?;
-    let proof = auth_key.as_ref().map(|k| proof(token, k, true));
+    let proof = link.binding.as_ref().map(|k| proof(token, k, true));
     let mut response_opts = opts;
     if link.wsmux {
-        response_opts.resume = false;
         response_opts.allow_raw = false;
     }
     let (info, raw) = validate_response(
@@ -722,7 +763,14 @@ async fn connect_inner(
         &key,
         purpose,
         response_opts,
-        proof.as_deref(),
+        if link.wsmux {
+            Some(ServerProof::WsMux(
+                token,
+                auth_key.as_ref().ok_or(Error::Authentication)?,
+            ))
+        } else {
+            proof.as_deref().map(ServerProof::Expected)
+        },
         link.extensions(),
     )?;
     let mut ws = carrier(link, &data[end..], false, raw, opts, info);
@@ -808,7 +856,11 @@ fn response(
         .filter(|k| valid_key(k))
         .ok_or(BAD)?;
     let auth = field(h, "Authorization")?.ok_or(Error::Authentication)?;
-    let auth_key = link.auth_key(key, req.path.ok_or(BAD)?)?;
+    let auth_key = link.auth_key(
+        key,
+        req.path.ok_or(BAD)?,
+        if link.wsmux { field(h, RESUME)? } else { None },
+    )?;
     let expected = auth_key.as_ref().map(|k| proof(token, k, false));
     authenticate(
         expected.as_deref().unwrap_or(token),
@@ -818,7 +870,7 @@ fn response(
         "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {}\r\n",
         accept_key(key)
     );
-    if let Some(k) = auth_key.as_ref() {
+    if let Some(k) = link.binding.as_ref() {
         write!(res, "X-Backpack-Proof: {}\r\n", proof(token, k, true)).unwrap()
     }
     let mut info = Negotiated {
@@ -880,7 +932,7 @@ fn response(
             && opts.admission
             && opts.data_heartbeat_4s
             && binary
-            && link.binding.is_some()
+            && (link.binding.is_some() || link.wsmux)
             && versions == Some("2,1")
             && field(h, RESUME)? == Some("1");
         let pin = opts.version.or(prefer_credit.then_some(Version::V2));
@@ -916,7 +968,7 @@ fn response(
                 && opts.stripe_upload
                 && field(h, "X-Backpack-Mux-Stripe-Upload")? == Some("1");
             if opts.resume
-                && link.binding.is_some()
+                && (link.binding.is_some() || link.wsmux)
                 && info.admission
                 && info.data_heartbeat_4s
                 && let Some(offer) = field(h, RESUME)?
@@ -949,6 +1001,17 @@ fn response(
                 write!(res, "{MUX}Admission: 1\r\n").unwrap()
             }
         }
+    }
+    if link.wsmux {
+        let reply = info
+            .ticket
+            .map(|ticket| format!("1.{}", STANDARD.encode(ticket.0)));
+        let signed = ws_server_proof(
+            token,
+            auth_key.as_ref().ok_or(Error::Authentication)?,
+            reply.as_deref(),
+        );
+        write!(res, "X-Backpack-Proof: {signed}\r\n").unwrap();
     }
     res.push_str("\r\n");
     Ok((res, info, raw))

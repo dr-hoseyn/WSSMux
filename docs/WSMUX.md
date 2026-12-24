@@ -40,6 +40,10 @@ fresh server nonce, the WebSocket key and the request path. The shared
 token stays off the wire. This custom handshake requires two compatible
 builds and provides no integrity protection for subsequent frames.
 
-In WSMux, `version = "auto"` selects smux v2. Carrier resume requires TLS
-exporter binding and is disabled here. A new connection can replace a lost
-carrier, but applications may need to reconnect affected streams.
+In WSMux, `version = "auto"` selects smux v2. [Automatic recovery](RESUME.md)
+is negotiated for both smux versions. The request proof includes the
+resume offer and the reply proof covers the issued ticket. Tickets are
+visible on the wire. The client must authenticate each new connection.
+After detecting a broken data carrier, it has up to 30 seconds to reconnect
+to the same running server. Streams pause during recovery. Restarting a
+peer or exhausting the recovery window can still end those streams.

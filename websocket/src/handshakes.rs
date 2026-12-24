@@ -85,7 +85,14 @@ fn client_response_selection_and_proofs() {
         accept_key(key)
     );
     let decode = |s: &str, path: Route, opts: Options, proof: Option<&str>| {
-        validate_response(s.as_bytes(), key, path, opts, proof, true)
+        validate_response(
+            s.as_bytes(),
+            key,
+            path,
+            opts,
+            proof.map(ServerProof::Expected),
+            true,
+        )
     };
     let opts = Options::default();
     let framed = format!("{ok}Sec-WebSocket-Protocol: binary\r\n\r\n");
@@ -310,7 +317,7 @@ fn credit_preference_preserves_legacy_offers_and_pins() {
 }
 
 #[test]
-fn wsmux_authenticates_and_negotiates_without_replay() {
+fn wsmux_negotiates_resume_only_on_data() {
     run(async {
         let g = Supervisor::new(cfg());
         for path in ["/channel", "/tunnel/example", "/probe"] {
@@ -342,7 +349,7 @@ fn wsmux_authenticates_and_negotiates_without_replay() {
                 .unwrap();
             let b = server.await.unwrap();
             for info in [c.info, b.info] {
-                assert!(info.ticket.is_none());
+                assert_eq!(info.ticket.is_some(), info.route == Route::Data);
                 match info.route {
                     Route::Data => assert!(
                         info.stripe
@@ -405,6 +412,13 @@ fn wsmux_does_not_send_token_or_accept_an_unsigned_upgrade() {
             let (data, _) = head(&mut link.rx, &mut t).await.unwrap();
             assert!(!data.windows(secret.len()).any(|w| w == secret.as_bytes()));
             let (res, _, _) = response(&link, &data, secret, Options::default()).unwrap();
+            let modified = String::from_utf8(data.to_vec())
+                .unwrap()
+                .replace("\r\n\r\n", "\r\nX-WSSMux-Resume: 1\r\n\r\n");
+            assert!(matches!(
+                response(&link, modified.as_bytes(), secret, Options::default()),
+                Err(Error::Authentication)
+            ));
             link.challenge = Some([0; 32]);
             assert!(matches!(
                 response(&link, &data, secret, Options::default()),

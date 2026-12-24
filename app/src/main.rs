@@ -346,7 +346,7 @@ fn main() -> Result<()> {
     let mut cfg = Config::parse(f.clone())?;
     if matches!(cfg.security, Security::WsMux) {
         eprintln!(
-            "WARNING: wsmux is plaintext. Use only on a trusted or separately encrypted path. Carrier replay is disabled."
+            "WARNING: wsmux is plaintext. Use only on a trusted or separately encrypted path."
         );
     }
     #[cfg(unix)]
