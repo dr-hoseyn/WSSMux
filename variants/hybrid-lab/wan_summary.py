@@ -1,6 +1,7 @@
 """Summarize paired WAN driver JSONL. Pass file stems in trial order."""
 
 import csv
+import itertools
 import json
 import math
 import sys
@@ -26,6 +27,9 @@ def summarize(stem):
         control = [c for c in b["control"][:-1] if isinstance(c, dict) and c["active"]]
         caps = [limit for c in control for limit in c.get("limits", {}).values()]
         users = [count * 8e-6 / len(bins) for count in a["users"]]
+        phases = [
+            c["mode"] for c in b["control"][:-1] if isinstance(c, dict) and "mode" in c
+        ]
         cpu = a["cpu"] + b["cpu"]
         rows.append(
             {
@@ -34,6 +38,12 @@ def summarize(stem):
                 "rep": rep,
                 "mode": a["mode"],
                 "seconds": len(bins),
+                "six_samples": phases.count("six"),
+                "return_count": sum(
+                    left == "release" and right == "seven"
+                    for left, right in itertools.pairwise(phases)
+                ),
+                "alternate_echoes": len(a.get("alternate", [])),
                 "mbps": a["mbps"],
                 "min_1s": round(min(bins), 2),
                 "min_5s": round(

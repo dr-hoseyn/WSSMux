@@ -15,12 +15,14 @@ from time import time as now
 if len(sys.argv) < 5 or sys.argv[1] not in ("server", "client"):
     raise SystemExit("usage: wan.py server|client START_EPOCH SECONDS CASE ...")
 srv = sys.argv[1] == "server"
+all_echo = os.getenv("WAN_ALL_ECHO") == "1"
 peer = ipaddress.IPv4Address(os.environ["LAB_SERVER"])
 table = "wan_lab_" + str(os.getpid())
 if not srv:
     import adaptive
     import controller as ct
     import lane
+    import switching
 
     os.environ["BOOST"] = "1"
 
@@ -36,44 +38,74 @@ def spawn(fn, *args):
 
 
 def exact(s, n):
-    b = s.recv(n, socket.MSG_WAITALL)
-    if len(b) != n:
-        raise EOFError
+    b = s.recv(n)
+    while len(b) < n:
+        more = s.recv(n - len(b))
+        if not more:
+            raise EOFError
+        b += more
     return b
 
 
 block = os.urandom(65536)
+validate = os.getenv("WAN_CHECK") == "1"
+if validate:
+    # Validate a sequence header and reproducible payload per 64 KiB frame.
+    import random
+
+    block = random.Random(731).randbytes(65528)
 
 
 def stream(s, d, i, end):
     try:
         with s:
+            sequence = 0
             while now() < end:
                 if d:
-                    s.sendall(block)
+                    s.sendall(
+                        sequence.to_bytes(8, "big") + block if validate else block
+                    )
+                    sequence += 1
                 else:
-                    n = len(s.recv(131072))
+                    if validate:
+                        data = exact(s, 65536)
+                        if data != sequence.to_bytes(8, "big") + block:
+                            errors.append("sequence or content mismatch")
+                            return
+                        sequence += 1
+                        n = len(data)
+                    else:
+                        n = len(s.recv(131072))
                     if not n:
                         raise EOFError
                     if now() >= start:
                         counts[i] += n
     except (OSError, EOFError, ValueError) as e:
         if now() < end - 0.2:
-            errors.append(str(e))
+            errors.append(repr(e))
 
 
 def back(s):
+    global spare, mask
     try:
         s.settimeout(4)
         with s:
             typ, i = exact(s, 2)
             if typ == 2:
+                if j == 4:
+                    s.settimeout(180)
                 while True:
                     b = exact(s, 64)
                     if i == 0:
-                        lat, good = map(float, b.split())
+                        fields = b.split()
+                        lat, good = map(float, fields[:2])
+                        if j == 4:
+                            spare, mask = map(int, fields[2:])
+                            b = b[:-1] + bytes([int(split)])
                         feedback.append(lat)
                         rates.append(good)
+                    elif j == 4 and all_echo:
+                        feedback.append(float(b.split()[0]))
                     s.sendall(b)
             else:
                 stream(s, typ == 0, i, start + 25 if i and case.endswith("v") else end)
@@ -87,12 +119,12 @@ def serve():
             spawn(back, l.accept()[0])
 
 
-def connect(typ, i):
+def connect(typ, i, alternate=False):
     s = socket.create_connection(
         ("127.0.0.1", 38111 + j),
         3,
         source_address=(
-            ("127.0.0.3" if j == 3 and i % 2 else "127.0.0.2")
+            ("127.0.0.3" if alternate or (j == 3 and i % 2) else "127.0.0.2")
             if typ == 2
             else "127.0.0.1",
             0,
@@ -104,20 +136,38 @@ def connect(typ, i):
 
 
 def echo(i):
+    global split
+    alt = None
     try:
         with connect(2, i) as s:
+            if j == 4 and i % 2:
+                alt = connect(2, i, True)
             lat = 0
             while now() < end:
                 t = now()
                 b = f"{lat:.3f} {measured:.3f}".encode().ljust(64)
-                s.sendall(b)
-                if exact(s, 64) != b:
+                if j == 4 and i == 0:
+                    ack = int(selected[1]) + 2 * int(selected[3])
+                    b = f"{lat:.3f} {measured:.3f} {spare} {ack}".encode().ljust(64)
+                selected[i] = bool(alt and split)
+                channel = alt if selected[i] else s
+                channel.sendall(b)
+                response = exact(channel, 64)
+                if j == 4 and i == 0:
+                    split = bool(response[-1])
+                    response = response[:-1] + b" "
+                if response != b:
                     raise ValueError()
                 lat = (now() - t) * 1000
                 if start <= t < end:
                     latencies.append(round(lat, 2))
+                    if selected[i]:
+                        alternate_samples.append(round(lat, 2))
     except (OSError, EOFError, ValueError) as e:
         errors.append("echo" + repr(e))
+    finally:
+        if alt:
+            alt.close()
 
 
 def loss(p):
@@ -129,13 +179,13 @@ def loss(p):
 
 if not srv:
     spawn(serve)
-names = ["stock", "hybrid", "adaptive", "lanes"]
+names = ["stock", "hybrid", "adaptive", "lanes", "auto"]
 at = int(sys.argv[2])
 dur = int(sys.argv[3])
 for case in sys.argv[4:]:
     if case not in {"2040v", "3040v"} and (
         len(case) != 4
-        or case[0] not in "0123"
+        or case[0] not in "01234"
         or case[1] != "0"
         or case[2] not in "1234"
         or case[3] not in "015x"
@@ -145,6 +195,17 @@ for case in sys.argv[4:]:
         raise ValueError("use at least 30 seconds for the join/leave trial")
     j, typ, n = map(int, case[:3])
     p = 10 if case[3] == "x" else int(case[3])
+    if j == 4:
+        if n != 4:
+            raise ValueError("the automatic experiment requires four ordered downloads")
+        at += 6
+        # LAB_WEIGHTED indexes ordered pairs from a fresh process.
+        wait(at - (6 if srv else 5))
+        sp.run(["systemctl", "restart", "wanc73fauto.service"], check=True)
+    split = False
+    selected = [False] * 4
+    alternate_samples = []
+    spare = mask = 0
     k = names[j]
     cg = Path("/sys/fs/cgroup/system.slice/wanc73f" + k + ".service")
 
@@ -165,6 +226,13 @@ for case in sys.argv[4:]:
     pacer = None
     wait(at)
     if not srv:
+        if j == 4:
+            budget = None
+            if os.getenv("WAN_AUTO_CAPS") == "1":
+                budget = lane.LaneBudget(balanced=True)
+                pacer = lane.Pacer(cg, peer, 35447)
+            ctrl = switching.Switch(budget, all_echo=all_echo)
+            switching.publish({"mode": "seven", "rate": 0})
         if j == 2:
             ctrl = adaptive.Adaptive(guard=os.getenv("WAN_GUARD") == "1")
             adaptive.publish("adaptive.rate", 0)
@@ -180,6 +248,8 @@ for case in sys.argv[4:]:
     try:
         if srv:
             wait(at + 0.4)
+            if j == 4:
+                offset = Path("auto.log").stat().st_size
             if j == 3:
                 # Reserve both echo lanes before the bulk scheduler can borrow one.
                 for i in range(4):
@@ -192,6 +262,19 @@ for case in sys.argv[4:]:
                 except (OSError, EOFError, ValueError) as e:
                     errors.append(repr(e))
                 time.sleep(0.14)
+            if j == 4 and n >= 3:
+                time.sleep(0.25)
+                lines = [
+                    line.split()
+                    for line in Path("auto.log")
+                    .read_bytes()[offset:]
+                    .decode()
+                    .splitlines()
+                    if line.startswith("LABMAP bulk")
+                ]
+                from verify_switch import bulk_ports
+
+                spare = bulk_ports(lines)[5]
             for i in range(0 if j == 3 else 4):
                 spawn(echo, i)
                 time.sleep(0.025)
@@ -232,6 +315,16 @@ for case in sys.argv[4:]:
                 control.append(state)
                 feedback = []
                 rates = []
+            if not srv and j == 4:
+                u, lanes = adaptive.snapshot(35447, 39111)
+                state = ctrl.step(time.monotonic(), u, lanes, feedback, spare, mask)
+                if pacer:
+                    pacer.apply(state["limits"])
+                switching.publish(state)
+                split = state["mode"] == "six"
+                control.append(state)
+                feedback = []
+                rates = []
             if not srv and j == 1:
                 q = ct.queue_bytes(os.getpid(), 35444)[0]
                 control.append(ctrl.step(feedback, q, rates[-1] if rates else 0, 0))
@@ -247,6 +340,8 @@ for case in sys.argv[4:]:
                 - children.children_system
             )
             / dur,
+            "check": validate,
+            "all_echo": all_echo,
             "id": case,
             "at": at,
             "mode": k,
@@ -261,6 +356,7 @@ for case in sys.argv[4:]:
         wait(end + 0.45)
         if srv:
             info.update(
+                alternate=alternate_samples,
                 lat=latencies,
                 p99=sorted(latencies)[math.ceil(0.99 * len(latencies)) - 1]
                 if latencies
@@ -276,5 +372,5 @@ for case in sys.argv[4:]:
             sp.run(["nft", "delete", "table", "inet", table], check=True)
         if pacer:
             pacer.apply({})
-            adaptive.publish("lanes.rate", 0)
+            adaptive.publish("lanes.rate" if j == 3 else "auto.rate", 0)
     at = end + 2

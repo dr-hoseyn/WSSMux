@@ -15,7 +15,7 @@ root = Path.cwd()
 side = sys.argv[1]
 srv = side == "server"
 peer = str(client if srv else server)
-for j, k in enumerate(["stock", "hybrid", "adaptive", "lanes"]):
+for j, k in enumerate(["stock", "hybrid", "adaptive", "lanes", "auto"]):
     unit = "wanc73f" + k
     if len(sys.argv) > 2:
         sp.run(["systemctl", "stop", unit], check=True)
@@ -49,11 +49,14 @@ status_file="{root}/{k}.json"
             LAB_CHUNK="aligned",
             LAB_BIG="1",
         )
+        if j == 4:
+            env["LAB_WEIGHTED"] = "1"
         if not srv:
             rate_file = {
                 "hybrid": "rate",
                 "adaptive": "adaptive.rate",
                 "lanes": "lanes.rate",
+                "auto": "auto.rate",
             }[k]
             env["LAB_RATE"] = str(root / rate_file)
     cmd = [str(root / ("tuned" if j else "stock")), side, "--config", cfg]

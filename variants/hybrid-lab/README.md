@@ -4,6 +4,8 @@ This lab applies a patch to a temporary archive of [v0.5.0](https://github.com/d
 
 ## Two-host WAN experiments
 
+The [automatic 7+1 and 6+2 experiment](SWITCHING.md) moves interactive requests after draining the third companion. [Run-level results](results/auto.csv) include transition counts and the strict one-second gate.
+
 The [6+2 follow-up](LANES.md) tests independent carrier limits alone and together with active-user pacing. [Full trial data](results/lanes.csv) includes one-second minima, per-user delivery and CPU including the load driver.
 
 See [WAN.md](WAN.md) for active download counting, per-carrier congestion signals, paired WAN trials and [results](results/wan.csv). The WAN tests use a separate uncapped path and a one-second stability gate. The original single-VM netem experiments below keep their five-second gate.
