@@ -4,6 +4,8 @@ This lab applies a patch to a temporary archive of [v0.5.0](https://github.com/d
 
 ## Two-host WAN experiments
 
+The [path diagnostic](PATH.md) compares raw BBR and CUBIC with mixed direct and tunneled workloads. A separate [WS versus WSS measurement](WS-COST.md) evaluates transport and replay costs in temporary builds. Only the reports and measurements are included.
+
 The [bandwidth redistribution experiment](REDISTRIBUTION.md) keeps both echo carriers isolated and adjusts group pacing ceilings on six pinned bulk carriers. [Trial results](results/share.csv) compare both variants with stock and the previous 6+2 controller.
 
 The [pinned carrier follow-up](PINNING.md) reserves distinct paths and sends the pair role explicitly. [Trial results](results/pin.csv) include a reordered admission test with flow-tagged data.
