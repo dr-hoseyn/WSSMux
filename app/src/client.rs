@@ -535,7 +535,15 @@ async fn generation(
             }
         }
     };
-    let work = control::channel(&app, socket, &epoch.end, peer, mpsc::channel(1).1, demand);
+    let work = control::channel(
+        &app,
+        socket,
+        &epoch.end,
+        peer,
+        mpsc::channel(1).1,
+        demand,
+        || {},
+    );
     // Dropping the monitor cancels its pending probes with this epoch.
     let result = match either(work, either(pool, health::monitor(&app, epoch.end.token()))).await {
         Side::First(r) => r,
