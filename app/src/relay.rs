@@ -609,13 +609,15 @@ impl Drop for BulkDownload<'_> {
 }
 
 // Poll one write throughout. Each successful partial write starts a fresh interval.
+// A paused reader is legitimate while the carrier still has room for others.
+// Keepalive releases dead peers. Shed a live one only for holding up the carrier.
 async fn write_progress(
     write: impl Future<Output = std::io::Result<usize>>,
     interval: Duration,
     pressured: impl Fn() -> bool,
 ) -> Result<usize> {
     let mut write = pin!(write);
-    for _ in 0..6 {
+    loop {
         if let Ok(result) = timeout(interval, &mut write).await {
             return Ok(result?);
         }
@@ -623,7 +625,6 @@ async fn write_progress(
             return Err("stalled TCP writer under carrier pressure".into());
         }
     }
-    Err("stalled TCP writer".into())
 }
 
 #[test]
@@ -633,16 +634,16 @@ fn stalled_write_checks_its_own_receive_pressure() {
         .build()
         .unwrap()
         .block_on(async {
-            for (blocked, expected) in [(true, 1), (false, 6)] {
+            for pressured_at in [1, 20] {
                 let polls = std::cell::Cell::new(0);
                 let result =
                     write_progress(std::future::pending(), Duration::from_millis(1), || {
                         polls.set(polls.get() + 1);
-                        blocked
+                        polls.get() == pressured_at
                     })
                     .await;
                 assert!(result.is_err());
-                assert_eq!(polls.get(), expected);
+                assert_eq!(polls.get(), pressured_at);
             }
         });
 }

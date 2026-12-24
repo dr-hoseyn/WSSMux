@@ -16,7 +16,9 @@ keeps 16 for auxiliary work, and reserves the configured carrier ceiling.
   The reserve is at least min(2 * sessions, 8) + 3 to accommodate overlap,
   control and two pending handshakes. The pre-authentication limit subtracts
   the carrier ceiling including overlap and one control from the hub budget.
-  One IP gets half the remaining slots rounded down, capped at 16.
+  Half of this budget rounded down, capped at eight, is reserved for returning
+  addresses. Each IPv4 address or IPv6 /64 gets half the public slots rounded
+  down, with a minimum of one and a maximum of 16.
 - The client reserves up to eight extra overlapping carriers, control and a simultaneous probe per route and budgets
   up to two backend sockets per admitted user during dual-stack dialing.
 - The effective admission limit is the smaller of the remaining user capacity

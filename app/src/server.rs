@@ -67,9 +67,111 @@ struct State {
     warm_retry: Option<Instant>,
     turn: usize,
 }
+// Keep the incumbent until the new upgrade succeeds. A cancelled upgrade
+// only releases the pending reservation, even if the old peer wakes up.
+#[derive(Default)]
+struct Control {
+    owner: Mutex<Option<Owner>>,
+    pending: tokio::sync::Mutex<()>,
+}
+struct Owner {
+    id: Arc<()>,
+    heard: Instant,
+    quiet: Duration,
+}
+struct ControlLease<'a>(&'a Control, Arc<()>);
+impl Control {
+    fn reserve(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        let guard = self.pending.try_lock().ok()?;
+        if self
+            .owner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(Owner::active)
+        {
+            return None;
+        }
+        Some(guard)
+    }
+    fn activate<'a>(
+        &'a self,
+        _guard: tokio::sync::MutexGuard<'a, ()>,
+        fast: bool,
+    ) -> Option<ControlLease<'a>> {
+        // Recheck after the asynchronous upgrade before replacing a live peer.
+        let mut current = self.owner.lock().unwrap();
+        if current.as_ref().is_some_and(Owner::active) {
+            return None;
+        }
+        let id = Arc::new(());
+        *current = Some(Owner {
+            id: id.clone(),
+            heard: Instant::now(),
+            quiet: Duration::from_millis(if fast { 4500 } else { 15000 }),
+        });
+        Some(ControlLease(self, id))
+    }
+}
+impl Owner {
+    fn active(&self) -> bool {
+        self.heard.elapsed() < self.quiet
+    }
+}
+impl ControlLease<'_> {
+    fn heard(&self) {
+        if let Some(owner) = self.0.owner.lock().unwrap().as_mut()
+            && Arc::ptr_eq(&owner.id, &self.1)
+        {
+            owner.heard = Instant::now();
+        }
+    }
+}
+impl Drop for ControlLease<'_> {
+    fn drop(&mut self) {
+        let mut current = self.0.owner.lock().unwrap();
+        if current
+            .as_ref()
+            .is_some_and(|o| Arc::ptr_eq(&o.id, &self.1))
+        {
+            *current = None;
+        }
+    }
+}
+
+// Sources that proved the token recently. A crowd of unverified dialers must
+// not lock them out of the handshake slots.
+#[derive(Default)]
+struct Verified(Mutex<VecDeque<Ip>>);
+impl Verified {
+    fn contains(&self, ip: Ip) -> bool {
+        self.0.lock().unwrap().contains(&ip.to_canonical())
+    }
+    fn remember(&self, ip: Ip) {
+        let ip = ip.to_canonical();
+        let mut list = self.0.lock().unwrap();
+        if list.back() == Some(&ip) {
+            return;
+        }
+        list.retain(|known| *known != ip);
+        if list.len() == 64 {
+            list.pop_front();
+        }
+        list.push_back(ip);
+    }
+}
+// One IPv6 host usually controls a whole /64.
+fn source(ip: Ip) -> Ip {
+    match ip.to_canonical() {
+        Ip::V6(v6) => std::net::Ipv6Addr::from(u128::from(v6) >> 64 << 64).into(),
+        v4 => v4,
+    }
+}
+
 #[derive(Default)]
 struct Pool {
-    control: tokio::sync::Mutex<()>,
+    control: Control,
+    verified: Verified,
     load_aware: bool,
     state: Mutex<State>,
     changed: Arc<Notify>,
@@ -552,7 +654,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
     let pending = ws::accept_if(link, &credentials.token, app.cfg.opts, &mut ctx, |info| {
         // The callback runs after authentication and before the upgrade reply.
         if info.route == Route::Control {
-            control = pool.control.try_lock().ok();
+            control = pool.control.reserve();
             if control.is_none() {
                 if app.cfg.log {
                     eprintln!("{}", serde_json::json!({"event":"control_rejected","reason":"control_already_active","peer":peer}));
@@ -567,6 +669,9 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
         candidate.is_some()
     })
     .await?;
+    if let Some(peer) = peer {
+        pool.verified.remember(peer.ip());
+    }
     drop(handshake);
     drop(credentials);
     let mut ctx = scope(app.halt.token(), 15);
@@ -577,7 +682,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
         }
         Route::Probe => Ok(()),
         Route::Control => {
-            let _control = control.ok_or("missing control reservation")?;
+            let reservation = control.ok_or("missing control reservation")?;
             let heartbeat_3s = pending.info().heartbeat_3s;
             let agreed = pending.info().capacity;
             let sessions = agreed.map_or(app.cfg.sessions, |c| c.sessions);
@@ -591,8 +696,13 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                 growth_target: app.cfg.growth_target,
                 assigned: AtomicUsize::new(0),
             });
+            let control;
             let previous = {
                 let mut state = pool.state.lock().unwrap();
+                control = pool
+                    .control
+                    .activate(reservation, heartbeat_3s)
+                    .ok_or("control owner recovered")?;
                 state.demand.0.clear();
                 state.warm_retry = None;
                 // Serialize reports with replacement so a retiring control
@@ -613,6 +723,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                 control::Peer::Client { heartbeat_3s },
                 rx,
                 mpsc::channel(1).0,
+                || control.heard(),
             )
             .await;
             let mut state = pool.state.lock().unwrap();
@@ -939,6 +1050,45 @@ fn admit(
 }
 
 #[test]
+fn only_a_quiet_control_owner_can_be_replaced() {
+    let slot = Control::default();
+    let first = slot.activate(slot.reserve().unwrap(), true).unwrap();
+    assert!(slot.reserve().is_none());
+    let ago = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+    slot.owner.lock().unwrap().as_mut().unwrap().heard = ago;
+    let pending = slot.reserve().unwrap();
+    assert!(slot.reserve().is_none());
+    drop(pending);
+    let pending = slot.reserve().unwrap();
+    first.heard();
+    assert!(slot.activate(pending, true).is_none());
+    assert!(slot.reserve().is_none());
+    slot.owner.lock().unwrap().as_mut().unwrap().heard = ago;
+    let second = slot.activate(slot.reserve().unwrap(), true).unwrap();
+    drop(first);
+    assert!(slot.reserve().is_none());
+    drop(second);
+    assert!(slot.reserve().is_some());
+}
+
+#[test]
+fn verified_sources_are_grouped_and_bounded() {
+    let list = Verified::default();
+    list.remember("2001:db8::1".parse().unwrap());
+    assert_eq!(
+        source("2001:db8::1".parse().unwrap()),
+        source("2001:db8::2".parse().unwrap())
+    );
+    assert!(!list.contains("2001:db8::2".parse().unwrap()));
+    assert!(!list.contains("2001:db8:0:1::1".parse().unwrap()));
+    for n in 0..64u8 {
+        list.remember(Ip::from([192, 0, 2, n]));
+    }
+    assert!(!list.contains("2001:db8::1".parse().unwrap()));
+    assert!(list.contains("::ffff:192.0.2.9".parse().unwrap()));
+}
+
+#[test]
 fn admission_releases_rejected_and_completed_slots() {
     let slots = Arc::new(Semaphore::new(2));
     let counts = IpCounts::default();
@@ -976,7 +1126,11 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
         .pending
         .saturating_sub(carrier_limit(app.cfg.sessions) + 1)
         .max(1);
-    let handshakes = Arc::new(Semaphore::new(size));
+    // Carve out the reserve within the FD budget even at full carrier load.
+    let reserve = (size / 2).min(8);
+    let public = size - reserve;
+    let handshakes = Arc::new(Semaphore::new(public));
+    let returning = Arc::new(Semaphore::new(reserve));
     let peers = IpCounts::default();
     let mapping = Arc::new(Semaphore::new(
         app.cfg
@@ -1065,12 +1219,15 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
                 )
             }
             None => {
-                let Some(lease) = admit(
-                    &handshakes,
-                    &peers,
-                    peer.ip(),
-                    Some((size / 2).clamp(1, 16)),
-                ) else {
+                let source = source(peer.ip());
+                let lease = admit(&handshakes, &peers, source, Some((public / 2).clamp(1, 16)))
+                    .or_else(|| {
+                        pool.verified
+                            .contains(peer.ip())
+                            .then(|| admit(&returning, &peers, source, None))
+                            .flatten()
+                    });
+                let Some(lease) = lease else {
                     continue;
                 };
                 (pending.clone(), Connection::Carrier(tcp, lease), None)

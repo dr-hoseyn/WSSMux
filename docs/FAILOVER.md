@@ -78,3 +78,7 @@ When the primary silently stopped forwarding, median time to observe a control r
 Reproduce the native comparisons on an isolated Linux runner with `sh fixtures/generate.sh`, `cargo build --release --locked -p wssmux` and `python3 -B -u tests/route_bench.py`.
 
 A separate unrestricted loopback comparison tested keeping application sockets in external processes. Direct WSSMux reached 2478.42 Mbps at 30.08 MiB RSS and 0.13 CPU seconds. The additional processes with one lane reached 1043.44 Mbps at 115.36 MiB and 0.52 CPU seconds. Two lanes using two independent tunnel pairs reached 925.60 Mbps at 142.91 MiB and 0.64 CPU seconds. This prototype preserved connections across tunnel restarts but added deployment and resource costs. It was removed. The [historical comparison script](https://github.com/dr-hoseyn/WSSMux/blob/6d7e36f888e70f238891945ffc1898d0472b3841/tests/compare_owners.py) records that experiment.
+
+The server accepts one control owner. A successor may take over after 1.5 heartbeat intervals without a control message (4.5 seconds between current peers). The server checks again after upgrade. A failed upgrade leaves the old owner in place. The normal control timeout still applies when no successor connects.
+
+Up to eight pending slots are reserved for the last 64 authenticated IP addresses. The cache starts empty after a server restart. A changed address needs a public slot. Shared addresses can still compete for reserved slots.

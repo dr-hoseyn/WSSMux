@@ -31,6 +31,7 @@ pub async fn channel(
     peer: Peer,
     mut requests: mpsc::Receiver<()>,
     demand: mpsc::Sender<()>,
+    heard: impl Fn(),
 ) -> Result<()> {
     let server = matches!(peer, Peer::Client { .. });
     let (interval, bound) = peer.timing(true, app.cfg.control_silence);
@@ -68,6 +69,7 @@ pub async fn channel(
                 }
             }
             last = tokio::time::Instant::now();
+            heard();
             if size != 1 || !binary {
                 continue;
             }
