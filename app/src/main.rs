@@ -391,14 +391,14 @@ fn main() -> Result<()> {
     }
     // A short-lived health probe has its own bounded pacing. Never inherit
     // a low user-traffic rate that would consume the whole readiness budget.
-    if cmd == "ready" {
+    let probing = matches!(cmd.as_str(), "ready" | "probe");
+    if probing {
         cfg.backend_rate = 2048;
         cfg.workers = 1;
     }
     let rt = runtime(RuntimeConfig::new(cfg.workers, cfg.max)?)?;
-    // Client readiness already checked the service's admission snapshot.
-    // The probe dials one group at a time and never starts tunnel sessions.
-    let budget = if snapshot.is_some() {
+    // Neither one-shot command runs a carrier pool or admits users.
+    let budget = if probing {
         descriptors::Budget {
             soft: descriptors::current_limit(),
             users: 1,
@@ -407,13 +407,14 @@ fn main() -> Result<()> {
     } else {
         descriptors::Budget::detect(&cfg)?
     };
-    if cfg.role == "client" || cfg.negotiate || cfg.opts.stripe {
+    // Fixed ceilings also need agreement when the peer has a larger floor.
+    if !probing {
         cfg.opts.capacity = Some(ws::Capacity {
             sessions: cfg.sessions,
             users: budget.users,
         });
     }
-    if snapshot.is_none() && budget.users < cfg.max {
+    if !probing && budget.users < cfg.max {
         eprintln!(
             "{}",
             serde_json::json!({"event":"fd_limit_clamped","configured":cfg.max,
@@ -436,8 +437,14 @@ fn main() -> Result<()> {
             return Ok(());
         }
         if cmd == "probe" {
-            let ((up, _), index) = client::dial(&app, "/probe", app.halt.token(), 0).await?;
-            if let Some(ms) = health::measure(up, app.halt.token(), app.cfg.dial).await? {
+            let (index, sample) = timeout(Duration::from_secs(app.cfg.dial), async {
+                let ((up, _), index) = client::dial(&app, "/probe", app.halt.token(), 0).await?;
+                let sample = health::measure(up, app.halt.token(), app.cfg.dial).await?;
+                Result::Ok((index, sample))
+            })
+            .await
+            .map_err(|_| "probe deadline exceeded")??;
+            if let Some(ms) = sample {
                 println!("16384 bytes in {ms:.2} ms");
             }
             println!("verified {}", app.cfg.hubs[index]);

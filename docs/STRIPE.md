@@ -36,7 +36,10 @@ counter `striped` counts paired setups after both prefixes have been sent.
 A paired user consumes two client admission permits and two stream slots,
 but still has a single backend TCP connection. Account for the extra
 carrier sockets, per-stream credit, TLS work and idle heartbeats when
-setting capacity. At the client limit a missing permit can abort setup.
+setting capacity. The server counts lanes still draining after a control
+reconnect when deciding whether to pair. With only one negotiated slot left,
+it uses a single lane. A missing client permit can still abort setup if
+local resources change after negotiation.
 
 ## Adaptive admission
 

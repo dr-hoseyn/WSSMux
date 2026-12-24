@@ -10,6 +10,30 @@ import signal
 import lab
 
 
+async def manual_probe():
+    # WSMux has two handshake round trips and a separate payload round trip.
+    route = lab.Route()
+    async with await a.start_server(route.accept, lab.HOST, lab.V4):
+        server = lab.start("server", protocol="wsmux")
+        try:
+            await lab.wait_for(lambda: (lab.ROOT / "server.json").exists()
+                               and json.loads((lab.ROOT / "server.json").read_text())["state"] == "running")
+            cfg = lab.ROOT / "manual-probe.toml"
+            cfg.write_text(f'role="client"\nprotocol="wsmux"\ndial=1\nhub="{lab.HOST}:{lab.V4}"\n'
+                           f'token_file="{lab.KEY.as_posix()}"\nallow=["{lab.TARGET_ADDR}"]\n')
+            for delay in (0, .19):
+                route.delay = delay
+                proc = await a.create_subprocess_exec(lab.BIN, "probe", "--config", cfg,
+                                                      stdout=a.subprocess.PIPE, stderr=a.subprocess.PIPE)
+                out, err = await a.wait_for(proc.communicate(), 5)
+                if delay:
+                    assert proc.returncode and b"probe deadline exceeded" in err, (out, err)
+                else:
+                    assert not proc.returncode and b"16384 bytes" in out, (out, err)
+        finally:
+            await lab.stop(server)
+
+
 async def maintenance(role, process):
     path = lab.ROOT / f"{role}.json"
 
@@ -149,6 +173,7 @@ async def loopback_rotation():
 
 
 if __name__ == "__main__":
+    a.run(manual_probe())
     a.run(a.wait_for(loopback_rotation(), 30))
     a.run(routes())
     a.run(probe())
