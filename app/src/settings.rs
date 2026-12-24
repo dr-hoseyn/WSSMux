@@ -179,6 +179,26 @@ fn certs(path: &str) -> Result<Vec<CertificateDer<'static>>> {
         Ok(vec![CertificateDer::from(b)])
     }
 }
+fn normalize_target(target: &str) -> Result<String> {
+    let target = match target
+        .strip_prefix("loopback4(")
+        .and_then(|port| port.strip_suffix(')'))
+    {
+        Some(port) => {
+            let port = port.parse::<u16>()?;
+            (1..=4)
+                .map(|host| format!("127.0.0.{host}:{port}"))
+                .collect::<Vec<_>>()
+                .join("|")
+        }
+        None => target.to_owned(),
+    };
+    if !valid_target(&target) {
+        return Err("invalid backend target".into());
+    }
+    Ok(target)
+}
+
 fn valid_target(t: &str) -> bool {
     !t.is_empty()
         && t.len() <= 65535
@@ -412,23 +432,25 @@ impl Config {
             for rule in f.map {
                 let (addr, target) = rule.split_once('=').ok_or("map must be listener=target")?;
                 let addr: SocketAddr = addr.parse()?;
-                if !valid_target(target)
-                    || addr.port() == 0
-                    || addr == hub
-                    || maps.iter().any(|(a, _)| *a == addr)
-                {
-                    return Err("invalid target or duplicate listener".into());
+                let target = normalize_target(target)?;
+                if addr.port() == 0 || addr == hub || maps.iter().any(|(a, _)| *a == addr) {
+                    return Err("invalid or duplicate listener".into());
                 }
-                maps.push((addr, target.to_owned()))
+                maps.push((addr, target));
             }
         }
         let allowed = if server {
             None
         } else {
-            if f.allow.is_empty() || !f.allow.iter().all(|t| valid_target(t)) {
+            if f.allow.is_empty() {
                 return Err("require valid allow list".into());
             }
-            Some(f.allow)
+            Some(
+                f.allow
+                    .iter()
+                    .map(|target| normalize_target(target))
+                    .collect::<Result<Vec<_>>>()?,
+            )
         };
         if !server && f.load_aware.is_some() {
             return Err("load_aware is a server option".into());
@@ -473,7 +495,7 @@ impl Config {
         {
             return Err("queue_limit, queue_per_map and route_timeout require server role".into());
         }
-        let queue_limit = f.queue_limit.unwrap_or(512);
+        let queue_limit = f.queue_limit.unwrap_or(2048);
         let queue_per_map = f.queue_per_map.unwrap_or(queue_limit);
         if !(1..=queue_limit).contains(&queue_per_map) {
             return Err("queue_per_map must be positive and at most queue_limit".into());
