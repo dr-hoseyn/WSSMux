@@ -222,6 +222,7 @@ async fn one(tcp: Tcp, is_server: bool, case: String) {
         _ => "/tunnel/0123456789abcdef01234567",
     };
     let opts = Options {
+        carrier_congestion: Default::default(),
         version: Some(Version::V2),
         floor: Some(4),
         capacity: None,
