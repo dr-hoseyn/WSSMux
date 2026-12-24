@@ -1,5 +1,7 @@
 # Phase 1 - extraction audit
 
+This historical audit predates the optional [WSMux transport](WSMUX.md).
+
 [BackPack 76fa9611](https://github.com/dr-hoseyn/BackPack/tree/76fa9611fe4fedd8b5ce4f5575cb9008f9440ba9/experimental/wssmux), AGPLv3. See [blob inventory](inventory.tsv) and [history](history.txt). Source review, not a proof of correctness. A preliminary standalone snapshot preceded the expanded specification. No changes to upstream.
 
 ## Dependency and capability map

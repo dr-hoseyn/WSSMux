@@ -2,7 +2,7 @@
 
 [Persian setup guide](docs/FA.md)
 
-Standalone reverse TCP over authenticated WebSocket, TLS and smux. A single Rust executable runs either endpoint. One client owns each server control generation. There is no Go process, management daemon or runtime dependency on BackPack.
+Standalone reverse TCP over authenticated WebSocket and smux with TLS by default. [Optional WSMux without TLS](docs/WSMUX.md) requires a trusted or separately encrypted path. A single Rust executable runs either endpoint. One client owns each server control generation. There is no Go process, management daemon or runtime dependency on BackPack.
 
 **Validation build.** See the [recovery fixes and checks](docs/RECOVERY.md). Read [current performance and limitations](docs/PERFORMANCE.md) and [initial test evidence](docs/VALIDATION.md) before considering migration. This project is derived from [BackPack](https://github.com/dr-hoseyn/BackPack/tree/76fa9611fe4fedd8b5ce4f5575cb9008f9440ba9/experimental/wssmux) under [AGPLv3](LICENSE). See [audit](docs/AUDIT.md), [compatibility](docs/COMPATIBILITY.md), [failover](docs/FAILOVER.md) and [security](docs/SECURITY.md).
 
@@ -88,7 +88,8 @@ done
 |Key|Default and meaning|
 |---|---|
 |role, hub, token_file|Required role, literal IP:port and shared secret file|
-|cert, key, map|Required server chain, key and 1 to 256 reverse TCP rules|
+|protocol|Default `"wssmux"` (TLS). Explicit `"wsmux"` on both peers selects plaintext. No automatic fallback.|
+|cert, key, map|Server chain and key for WSSMux, 1 to 256 reverse TCP rules for both protocols|
 |ca, name, allow|Client trust roots, TLS name (defaults to primary IP) and required exact targets|
 |leaf_sha256|Optional client leaf DER SHA-256, 64 hex digits, in addition to CA and name|
 |tls, version|Strings both / 12 / 13 and auto / 1 / 2|
@@ -120,7 +121,7 @@ For example, with `sessions = 512` and at least 6 GiB of detected memory, 2 GiB 
 
 The effective receive window is the smaller of receive and receive_total divided by sessions + min(2 * sessions, 8). Allow at least 65,536 bytes per carrier in receive_total. The stream window is limited to the resulting receive window. Check receive_per_carrier, stream_window, buffered_bytes and sampled_peak_bytes in status. Credit excludes allocation overhead, a possible last-frame overshoot, TLS and socket buffers.
 
-**Automatic connection recovery.** Two upgraded WSSMux peers keep smux v1 or v2 streams alive across a broken data socket. The client has up to 30 seconds after detection to reconnect to the same running server. Existing TCP endpoints stay open and only missing mux bytes are retransmitted. Older peers continue to use the original transport. See [recovery limits, memory and counters](docs/RESUME.md).
+**Automatic connection recovery.** With TLS enabled, two upgraded WSSMux peers keep smux v1 or v2 streams alive across a broken data socket. The client has up to 30 seconds after detection to reconnect to the same running server. Existing TCP endpoints stay open and only missing mux bytes are retransmitted. Older peers continue to use the original transport. See [recovery limits, memory and counters](docs/RESUME.md).
 
 After control loss, new users wait for a current carrier. With both peers upgraded, established streams can finish on healthy carriers across repeated control losses. With a positive setting each generation gets up to `drain_seconds` (default 60 seconds) from its own control loss. Reconnecting does not reset that timer. Set `drain_seconds = 0` on both peers to let active streams finish without this timer. The retiring carrier samples aggregate payload progress every `drain_idle_seconds` (default 300). An entire sample interval without progress ends that carrier unless recovering. Activity on one stream keeps its siblings alive. Setting both values to zero allows indefinite retention. Restarting either process still interrupts streams. Idle carriers leave early. Shutdown or an unrecoverable data failure can end streams sooner.
 

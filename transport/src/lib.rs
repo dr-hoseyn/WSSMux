@@ -145,13 +145,19 @@ fn is_cubic(name: &[u8]) -> bool {
 }
 
 /// Prefer an already available BBR for authenticated Rust data carriers.
-/// Reunite the matching TLS halves briefly to borrow the original socket.
+/// Borrow the TCP socket directly for WS or reunite the matching TLS halves for WSS.
 /// This keeps pending handshakes and established links at one fd each.
 #[cfg(target_os = "linux")]
 pub fn tune_data_carrier(rx: Rx, tx: Tx) -> (Rx, Tx) {
     use socket2::SockRef;
     if !bbr_available(|path| std::fs::read_to_string(path)) {
         return (rx, tx);
+    }
+    if let Rx(Input::Plain(r)) = &rx {
+        let socket = SockRef::from(r.as_ref());
+        if socket.tcp_congestion().is_ok_and(|name| is_cubic(&name)) {
+            let _ = socket.set_tcp_congestion(b"bbr");
+        }
     }
     match (rx, tx) {
         (

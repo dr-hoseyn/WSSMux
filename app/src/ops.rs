@@ -170,6 +170,11 @@ impl Metrics {
           "received":self.received.load(Relaxed),"reconnects":self.established.load(Relaxed).saturating_sub(1),
           "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),
           "switches":self.switches.load(Relaxed),"health":*self.health.lock().unwrap()});
+        status["protocol"] = json!(if matches!(app.cfg.security, Security::WsMux) {
+            "wsmux"
+        } else {
+            "wssmux"
+        });
         status["draining_workers"] = json!(draining);
         status["worker_guard"] = app.pool.guard_status();
         status["base_workers"] = json!(app.cfg.workers);

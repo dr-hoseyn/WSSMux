@@ -15,6 +15,8 @@ pub struct Link {
     rx: Rx,
     tx: Tx,
     secure: bool,
+    wsmux: bool,
+    challenge: Option<[u8; 32]>,
     binding: Option<[u8; 32]>,
 }
 impl Link {
@@ -24,8 +26,37 @@ impl Link {
             rx,
             tx,
             secure: false,
+            wsmux: false,
+            challenge: None,
             binding: None,
         }
+    }
+    /// Explicit unencrypted WSMux. Never selected by TLS negotiation or fallback.
+    pub fn wsmux(socket: Tcp) -> Self {
+        Self {
+            wsmux: true,
+            ..Self::plain(socket)
+        }
+    }
+    fn extensions(&self) -> bool {
+        self.secure || self.wsmux
+    }
+
+    // Only a TLS exporter may bind a recovery ticket. Plain WS uses a
+    // fresh challenge solely to avoid putting the shared token on the wire.
+    fn auth_key(&self, key: &str, path: &str) -> Result<Option<[u8; 32]>> {
+        if !self.wsmux {
+            return Ok(self.binding);
+        }
+        let nonce = self.challenge.ok_or(Error::Authentication)?;
+        let mut hash = digest::Context::new(&digest::SHA256);
+        hash.update(b"WSMux challenge v1\0");
+        hash.update(&nonce);
+        hash.update(key.as_bytes());
+        hash.update(path.as_bytes());
+        Ok(Some(
+            hash.finish().as_ref().try_into().expect("SHA256 length"),
+        ))
     }
     /// Set bound for the mutual exporter proof profile. Unbound verified TLS uses bearer authentication.
     pub fn secure(socket: Tls, bound: bool) -> Result<Self> {
@@ -39,6 +70,8 @@ impl Link {
             rx,
             tx,
             secure: true,
+            wsmux: false,
+            challenge: None,
             binding,
         })
     }
@@ -329,6 +362,65 @@ async fn send_head(tx: &mut Tx, data: &str, ctx: &mut Scope) -> Result<()> {
     tx.flush(ctx).await?;
     Ok(())
 }
+// WSMux runs a single HTTP challenge on the same connection before the
+// upgrade. A new connection gets a new nonce. Do not retry with a bearer.
+async fn ws_challenge(link: &mut Link, host: Option<&str>, ctx: &mut Scope) -> Result<()> {
+    let mut nonce = [0u8; 32];
+    let mut fields = [httparse::EMPTY_HEADER; 16];
+    if let Some(host) = host {
+        send_head(
+            &mut link.tx,
+            &format!("OPTIONS * HTTP/1.1\r\nHost: {host}\r\nX-WSMux-Challenge: 1\r\n\r\n"),
+            ctx,
+        )
+        .await?;
+        let (bytes, end) = head(&mut link.rx, ctx).await?;
+        let mut res = httparse::Response::new(&mut fields);
+        if end != bytes.len()
+            || !res.parse(&bytes).map_err(|_| BAD)?.is_complete()
+            || res.version != Some(1)
+            || res.code != Some(204)
+            || field(res.headers, "Transfer-Encoding")?.is_some()
+            || field(res.headers, "Content-Length")?.is_some()
+        {
+            return Err(BAD);
+        }
+        let value = field(res.headers, "X-WSMux-Nonce")?.ok_or(BAD)?;
+        if STANDARD.decode_slice(value, &mut nonce) != Ok(32) {
+            return Err(BAD);
+        }
+    } else {
+        let (bytes, end) = head(&mut link.rx, ctx).await?;
+        let mut req = httparse::Request::new(&mut fields);
+        if end != bytes.len()
+            || !req.parse(&bytes).map_err(|_| BAD)?.is_complete()
+            || req.version != Some(1)
+            || req.method != Some("OPTIONS")
+            || req.path != Some("*")
+            || !host_ok(field(req.headers, "Host")?.ok_or(BAD)?)
+            || field(req.headers, "X-WSMux-Challenge")? != Some("1")
+            || field(req.headers, "Transfer-Encoding")?.is_some()
+            || field(req.headers, "Content-Length")?.is_some()
+        {
+            return Err(BAD);
+        }
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| Error::Entropy)?;
+        send_head(
+            &mut link.tx,
+            &format!(
+                "HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nX-WSMux-Nonce: {}\r\n\r\n",
+                STANDARD.encode(nonce)
+            ),
+            ctx,
+        )
+        .await?;
+    }
+    link.challenge = Some(nonce);
+    Ok(())
+}
+
 fn carrier(
     link: Link,
     tail: &[u8],
@@ -363,7 +455,7 @@ fn validate_response(
     path: Route,
     opts: Options,
     bound: Option<&str>,
-    secure: bool,
+    extensions: bool,
 ) -> Result<(Negotiated, bool)> {
     let mut buf = [httparse::EMPTY_HEADER; 128];
     let mut resp = httparse::Response::new(&mut buf);
@@ -421,17 +513,17 @@ fn validate_response(
         rejoining: false,
     };
     info.probe_payload = path == Route::Probe
-        && secure
+        && extensions
         && opts.probe_payload
         && field(h, "X-WSSMux-Probe-Bytes")? == Some("16384");
     if path == Route::Control
-        && secure
+        && extensions
         && let Some(local) = opts.capacity
         && let Some(value) = field(h, CAPACITY_HEADER)?
     {
         info.capacity = Some(local.agree(value)?);
     }
-    if path == Route::Control && secure && opts.heartbeat_3s {
+    if path == Route::Control && extensions && opts.heartbeat_3s {
         info.heartbeat_3s = field(h, "X-Backpack-Control-Heartbeat")? == Some("3");
     }
     if path == Route::Data {
@@ -445,11 +537,11 @@ fn validate_response(
                 return Err(BAD);
             }
             info.version = v;
-            info.data_heartbeat_4s = secure
+            info.data_heartbeat_4s = extensions
                 && !raw
                 && opts.data_heartbeat_4s
                 && field(h, "X-Backpack-Mux-Heartbeat")? == Some("4");
-            info.stream_reset = secure
+            info.stream_reset = extensions
                 && !raw
                 && opts.stream_reset
                 && field(h, "X-Backpack-Mux-Reset")? == Some("1");
@@ -462,13 +554,13 @@ fn validate_response(
                 && field(h, "X-Backpack-Mux-Stripe-Upload")? == Some("1");
             let floor = field(h, "X-Backpack-Mux-Pool")?;
             info.floor = opts.floor.filter(|n| Some(n.to_string().as_str()) == floor);
-            info.idle = secure
+            info.idle = extensions
                 && opts.idle
                 && info.floor.is_some()
                 && field(h, "X-Backpack-Mux-Idle")? == Some("1");
         }
         info.admission =
-            secure && opts.admission && field(h, "X-Backpack-Mux-Admission")? == Some("1");
+            extensions && opts.admission && field(h, "X-Backpack-Mux-Admission")? == Some("1");
         if let Some(value) = field(h, RESUME)? {
             if !(opts.resume && bound.is_some() && info.admission && info.data_heartbeat_4s) {
                 return Err(BAD);
@@ -539,26 +631,33 @@ async fn connect_inner(
         return Err(BAD);
     }
     let purpose = route(path)?;
+    if link.wsmux {
+        if !binary || opts.rejoin.is_some() {
+            return Err(BAD);
+        }
+        ws_challenge(&mut link, Some(host), ctx).await?;
+    }
     let mut nonce = [0u8; 16];
     SystemRandom::new()
         .fill(&mut nonce)
         .map_err(|_| Error::Entropy)?;
     let key = STANDARD.encode(nonce);
-    let auth = link.binding.as_ref().map(|k| proof(token, k, false));
+    let auth_key = link.auth_key(&key, path)?;
+    let auth = auth_key.as_ref().map(|k| proof(token, k, false));
     let mut req = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: wssmux-rust\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\nAuthorization: Bearer {}\r\n",
         auth.as_deref().unwrap_or(token)
     );
     if purpose == Route::Control
-        && link.secure
+        && link.extensions()
         && let Some(cap) = opts.capacity
     {
         cap.append(&mut req);
     }
-    if purpose == Route::Probe && link.secure && opts.probe_payload {
+    if purpose == Route::Probe && link.extensions() && opts.probe_payload {
         req.push_str("X-WSSMux-Probe-Bytes: 16384\r\n");
     }
-    if purpose == Route::Control && link.secure && opts.heartbeat_3s {
+    if purpose == Route::Control && link.extensions() && opts.heartbeat_3s {
         req.push_str("X-Backpack-Control-Heartbeat: 3\r\n");
     }
     if purpose == Route::Data {
@@ -590,36 +689,41 @@ async fn connect_inner(
                 write!(req, "{RESUME}: 1\r\n").unwrap();
             }
         }
-        if link.secure && binary && opts.stripe && opts.stream_reset {
+        if link.extensions() && binary && opts.stripe && opts.stream_reset {
             write!(req, "{MUX}Stripe: 1\r\n").unwrap();
             if opts.stripe_upload {
                 write!(req, "{MUX}Stripe-Upload: 1\r\n").unwrap();
             }
         }
-        if link.secure && binary && opts.stream_reset {
+        if link.extensions() && binary && opts.stream_reset {
             write!(req, "{MUX}Reset: 1\r\n").unwrap()
         }
-        if link.secure && binary && opts.data_heartbeat_4s {
+        if link.extensions() && binary && opts.data_heartbeat_4s {
             write!(req, "{MUX}Heartbeat: 4\r\n").unwrap()
         }
-        if link.secure && opts.idle {
+        if link.extensions() && opts.idle {
             write!(req, "{MUX}Idle: 1\r\n").unwrap()
         }
-        if link.secure && opts.admission {
+        if link.extensions() && opts.admission {
             write!(req, "{MUX}Admission: 1\r\n").unwrap()
         }
     }
     req.push_str("\r\n");
     send_head(&mut link.tx, &req, ctx).await?;
     let (data, end) = head(&mut link.rx, ctx).await?;
-    let proof = link.binding.as_ref().map(|k| proof(token, k, true));
+    let proof = auth_key.as_ref().map(|k| proof(token, k, true));
+    let mut response_opts = opts;
+    if link.wsmux {
+        response_opts.resume = false;
+        response_opts.allow_raw = false;
+    }
     let (info, raw) = validate_response(
         &data[..end],
         &key,
         purpose,
-        opts,
+        response_opts,
         proof.as_deref(),
-        link.secure,
+        link.extensions(),
     )?;
     let mut ws = carrier(link, &data[end..], false, raw, opts, info);
     if info.admission {
@@ -704,7 +808,8 @@ fn response(
         .filter(|k| valid_key(k))
         .ok_or(BAD)?;
     let auth = field(h, "Authorization")?.ok_or(Error::Authentication)?;
-    let expected = link.binding.as_ref().map(|k| proof(token, k, false));
+    let auth_key = link.auth_key(key, req.path.ok_or(BAD)?)?;
+    let expected = auth_key.as_ref().map(|k| proof(token, k, false));
     authenticate(
         expected.as_deref().unwrap_or(token),
         auth.strip_prefix("Bearer ").unwrap_or(auth),
@@ -713,7 +818,7 @@ fn response(
         "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {}\r\n",
         accept_key(key)
     );
-    if let Some(k) = link.binding.as_ref() {
+    if let Some(k) = auth_key.as_ref() {
         write!(res, "X-Backpack-Proof: {}\r\n", proof(token, k, true)).unwrap()
     }
     let mut info = Negotiated {
@@ -735,14 +840,15 @@ fn response(
     let mut raw = false;
     if path == Route::Probe {
         res.push_str("X-Backpack-Probe: 1\r\n");
-        info.probe_payload =
-            link.secure && opts.probe_payload && field(h, "X-WSSMux-Probe-Bytes")? == Some("16384");
+        info.probe_payload = link.extensions()
+            && opts.probe_payload
+            && field(h, "X-WSSMux-Probe-Bytes")? == Some("16384");
         if info.probe_payload {
             res.push_str("X-WSSMux-Probe-Bytes: 16384\r\n");
         }
     }
     if path == Route::Control
-        && link.secure
+        && link.extensions()
         && let Some(local) = opts.capacity
         && let Some(value) = field(h, CAPACITY_HEADER)?
     {
@@ -751,7 +857,7 @@ fn response(
         info.capacity = Some(agreed);
     }
     if path == Route::Control
-        && link.secure
+        && link.extensions()
         && opts.heartbeat_3s
         && field(h, "X-Backpack-Control-Heartbeat")? == Some("3")
     {
@@ -762,7 +868,7 @@ fn response(
         let binary = list(h, "Sec-WebSocket-Protocol", "binary", true)?;
         if binary {
             res.push_str("Sec-WebSocket-Protocol: binary\r\n")
-        } else if opts.allow_raw {
+        } else if opts.allow_raw && !link.wsmux {
             raw = true
         } else {
             return Err(BAD);
@@ -786,19 +892,19 @@ fn response(
             if let Some(n) = choice.floor {
                 write!(res, "{MUX}Pool: {n}\r\n").unwrap()
             }
-            info.idle = link.secure
+            info.idle = link.extensions()
                 && opts.idle
                 && choice.floor.is_some()
                 && field(h, "X-Backpack-Mux-Idle")? == Some("1");
-            info.admission = link.secure
+            info.admission = link.extensions()
                 && opts.admission
                 && binary
                 && field(h, "X-Backpack-Mux-Admission")? == Some("1");
-            info.data_heartbeat_4s = link.secure
+            info.data_heartbeat_4s = link.extensions()
                 && binary
                 && opts.data_heartbeat_4s
                 && field(h, "X-Backpack-Mux-Heartbeat")? == Some("4");
-            info.stream_reset = link.secure
+            info.stream_reset = link.extensions()
                 && binary
                 && opts.stream_reset
                 && field(h, "X-Backpack-Mux-Reset")? == Some("1");
@@ -867,6 +973,9 @@ pub async fn accept_if(
     ctx: &mut Scope,
     mut permitted: impl FnMut(Negotiated) -> bool,
 ) -> Result<Pending> {
+    if link.wsmux {
+        ws_challenge(&mut link, None, ctx).await?;
+    }
     let (data, end) = head(&mut link.rx, ctx).await?;
     let decision = if end != data.len() {
         Err(BAD)

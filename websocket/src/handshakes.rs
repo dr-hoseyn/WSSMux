@@ -308,3 +308,123 @@ fn credit_preference_preserves_legacy_offers_and_pins() {
         }
     })
 }
+
+#[test]
+fn wsmux_authenticates_and_negotiates_without_replay() {
+    run(async {
+        let g = Supervisor::new(cfg());
+        for path in ["/channel", "/tunnel/example", "/probe"] {
+            let mut s = scope(&g, 5000);
+            let mut t = scope(&g, 5000);
+            let (a, b) = pair(&mut s).await;
+            let opts = Options {
+                version: Some(Version::V2),
+                stripe: true,
+                stripe_upload: true,
+                stream_reset: true,
+                admission: true,
+                data_heartbeat_4s: true,
+                heartbeat_3s: true,
+                probe_payload: true,
+                resume: true,
+                ..Default::default()
+            };
+            let server = tokio::spawn(async move {
+                accept(Link::wsmux(b), "shared", opts, &mut t)
+                    .await
+                    .unwrap()
+                    .admit(true, &mut t)
+                    .await
+                    .unwrap()
+            });
+            let c = connect(Link::wsmux(a), "ws.test", path, "shared", opts, &mut s)
+                .await
+                .unwrap();
+            let b = server.await.unwrap();
+            for info in [c.info, b.info] {
+                assert!(info.ticket.is_none());
+                match info.route {
+                    Route::Data => assert!(
+                        info.stripe
+                            && info.stripe_upload
+                            && info.stream_reset
+                            && info.admission
+                            && info.data_heartbeat_4s
+                    ),
+                    Route::Control => assert!(info.heartbeat_3s),
+                    Route::Probe => assert!(info.probe_payload),
+                }
+            }
+        }
+    })
+}
+
+#[test]
+fn wsmux_rejects_bad_token_before_admission() {
+    run(async {
+        let g = Supervisor::new(cfg());
+        let mut s = scope(&g, 5000);
+        let mut t = scope(&g, 5000);
+        let (a, b) = pair(&mut s).await;
+        let server = tokio::spawn(async move {
+            accept_if(
+                Link::wsmux(b),
+                "expected",
+                Options::default(),
+                &mut t,
+                |_| panic!("unexpected admission"),
+            )
+            .await
+        });
+        assert!(
+            connect(
+                Link::wsmux(a),
+                "ws.test",
+                "/channel",
+                "wrong",
+                Options::default(),
+                &mut s
+            )
+            .await
+            .is_err()
+        );
+        assert!(matches!(server.await.unwrap(), Err(Error::Authentication)));
+    })
+}
+#[test]
+fn wsmux_does_not_send_token_or_accept_an_unsigned_upgrade() {
+    run(async {
+        let g = Supervisor::new(cfg());
+        let mut s = scope(&g, 5000);
+        let mut t = scope(&g, 5000);
+        let (a, b) = pair(&mut s).await;
+        let secret = "dont-send-this-token";
+        let server = tokio::spawn(async move {
+            let mut link = Link::wsmux(b);
+            ws_challenge(&mut link, None, &mut t).await.unwrap();
+            let (data, _) = head(&mut link.rx, &mut t).await.unwrap();
+            assert!(!data.windows(secret.len()).any(|w| w == secret.as_bytes()));
+            let (res, _, _) = response(&link, &data, secret, Options::default()).unwrap();
+            link.challenge = Some([0; 32]);
+            assert!(matches!(
+                response(&link, &data, secret, Options::default()),
+                Err(Error::Authentication)
+            ));
+            let unsigned = res.split("X-Backpack-Proof:").next().unwrap().to_owned() + "\r\n";
+            send_head(&mut link.tx, &unsigned, &mut t).await.unwrap();
+        });
+        assert!(matches!(
+            connect(
+                Link::wsmux(a),
+                "ws.test",
+                "/channel",
+                secret,
+                Options::default(),
+                &mut s
+            )
+            .await,
+            Err(Error::Authentication)
+        ));
+        server.await.unwrap();
+    })
+}

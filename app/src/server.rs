@@ -525,6 +525,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp) -> Result<()> {
     let endpoints = tcp.local_addr().ok().zip(peer);
     let started = Instant::now();
     let link = match &app.cfg.security {
+        Security::WsMux => ws::Link::wsmux(tcp),
         Security::Listen(tls) => ws::Link::secure(tls.accept(tcp, &mut ctx).await?, true)?,
         _ => unreachable!(),
     };

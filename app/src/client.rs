@@ -171,9 +171,10 @@ pub(super) async fn dial_peer(
     let endpoints = tcp.local_addr().ok().zip(tcp.peer_addr().ok());
     #[cfg(feature = "diagnostics")]
     let connected = started.elapsed();
-    *stage = "tls";
     let link = match &app.cfg.security {
+        Security::WsMux => ws::Link::wsmux(tcp),
         Security::Dial(tls) => {
+            *stage = "tls";
             let name = app.cfg.name.clone().try_into()?;
             let tls = tls.connect(tcp, name, &mut ctx).await?;
             // Optional pin is additive to full chain and identity validation.

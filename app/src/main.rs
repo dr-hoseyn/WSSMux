@@ -344,6 +344,11 @@ fn main() -> Result<()> {
         snapshot = Some(v["pid"].clone());
     }
     let mut cfg = Config::parse(f.clone())?;
+    if matches!(cfg.security, Security::WsMux) {
+        eprintln!(
+            "WARNING: wsmux is plaintext. Use only on a trusted or separately encrypted path. Carrier replay is disabled."
+        );
+    }
     #[cfg(unix)]
     if cmd == "systemd-reload" {
         return ops::reload_service(&cfg);
