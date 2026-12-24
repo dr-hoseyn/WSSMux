@@ -149,6 +149,8 @@ impl Ticket {
 
 #[derive(Clone, Copy)]
 pub struct Options {
+    /// Local only. Never advertised to the peer.
+    pub carrier_congestion: wssmux_transport::CarrierCongestion,
     pub version: Option<Version>,
     pub floor: Option<u32>,
     pub capacity: Option<Capacity>,
@@ -171,6 +173,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            carrier_congestion: Default::default(),
             version: None,
             floor: None,
             capacity: None,
@@ -431,11 +434,15 @@ fn carrier(
     raw: bool,
     opts: Options,
     info: Negotiated,
-) -> Upgraded {
+) -> Result<Upgraded> {
     let (rx, tx) = (link.rx, link.tx);
     #[cfg(target_os = "linux")]
-    let (rx, tx) = if info.route == Route::Data && info.data_heartbeat_4s && !raw {
-        wssmux_transport::tune_data_carrier(rx, tx)
+    let (rx, tx) = if info.route == Route::Data
+        && !raw
+        && (info.data_heartbeat_4s
+            || opts.carrier_congestion != wssmux_transport::CarrierCongestion::Auto)
+    {
+        opts.carrier_congestion.tune(rx, tx)?
     } else {
         (rx, tx)
     };
@@ -450,7 +457,7 @@ fn carrier(
     } else {
         Carrier::Framed(Socket::open(input, tx, server, limits))
     };
-    Upgraded { carrier, info }
+    Ok(Upgraded { carrier, info })
 }
 enum ServerProof<'a> {
     Expected(&'a str),
@@ -773,7 +780,7 @@ async fn connect_inner(
         },
         link.extensions(),
     )?;
-    let mut ws = carrier(link, &data[end..], false, raw, opts, info);
+    let mut ws = carrier(link, &data[end..], false, raw, opts, info)?;
     if info.admission {
         let Carrier::Framed(socket) = &mut ws.carrier else {
             return Err(Error::Admission);
@@ -1067,7 +1074,7 @@ pub async fn accept_if(
         return Err(Error::Admission);
     }
     send_head(&mut link.tx, &res, ctx).await?;
-    Ok(Pending(carrier(link, &[], true, raw, opts, info)))
+    Ok(Pending(carrier(link, &[], true, raw, opts, info)?))
 }
 impl Pending {
     pub async fn admit(self, accepted: bool, ctx: &mut Scope) -> Result<Upgraded> {

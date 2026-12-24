@@ -28,6 +28,8 @@ pub struct File {
     version: Option<String>,
     sessions: Option<usize>,
     pool: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    carrier_congestion: Option<String>,
     lossy_wan: Option<bool>,
     stripe: Option<bool>,
     stripe_upload: Option<bool>,
@@ -78,6 +80,22 @@ pub struct Policy {
     pub improvement: u32,
     pub streak: usize,
 }
+fn carrier_congestion(value: Option<&str>) -> Result<wssmux_transport::CarrierCongestion> {
+    use wssmux_transport::CarrierCongestion::*;
+    let name = value.unwrap_or("auto");
+    let policy = match name {
+        "auto" => Auto,
+        "system" => System,
+        "bbr" => Bbr,
+        "cubic" => Cubic,
+        _ => return Err("carrier_congestion must be auto, system, bbr or cubic".into()),
+    };
+    policy
+        .check()
+        .map_err(|e| format!("carrier_congestion={name}: {e}"))?;
+    Ok(policy)
+}
+
 impl File {
     // Policy is compared independently because it can change without a restart.
     // Hash parsed settings, never secret file contents or the original TOML.
@@ -466,6 +484,7 @@ impl Config {
             return Err("stripe_first requires adaptive striping on a v2 server".into());
         }
         let opts = ws::Options {
+            carrier_congestion: carrier_congestion(f.carrier_congestion.as_deref())?,
             stripe_upload: f.stripe_upload.unwrap_or(false),
             probe_payload: f.probe_payload.unwrap_or(true),
             version,
@@ -597,6 +616,18 @@ fn addresses(primary: SocketAddr, backups: &str) -> Result<Vec<SocketAddr>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn carrier_congestion_policy() {
+        use wssmux_transport::CarrierCongestion::*;
+        assert_eq!(carrier_congestion(None).unwrap(), Auto);
+        assert_eq!(carrier_congestion(Some("auto")).unwrap(), Auto);
+        assert_eq!(carrier_congestion(Some("system")).unwrap(), System);
+        assert!(carrier_congestion(Some("bbr2")).is_err());
+        #[cfg(not(target_os = "linux"))]
+        for name in ["bbr", "cubic"] {
+            assert!(carrier_congestion(Some(name)).is_err());
+        }
+    }
     #[test]
     fn wan_profile_respects_explicit_limits() {
         let parse = |role: &str, opts: &str| -> Result<File> {

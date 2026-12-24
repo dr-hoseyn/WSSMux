@@ -102,6 +102,7 @@ done
 |stripe_upload|Off by default. Enable on both peers with stripe and v2 for bidirectional pairing.|
 |stripe_first|Off by default. On an adaptive v2 server, try pairing the first transfer per source IP and mapping when capacity allows.|
 |probe_payload|Enabled on both peers by default. Health monitoring samples 16 KiB on the first round and every 12 rounds thereafter. See [probe costs](docs/FAILOVER.md).|
+|carrier_congestion|Local data sockets on either peer. Default `auto` retains conditional Linux BBR. Use `system` to inherit the OS policy or explicitly request `bbr` or `cubic` on Linux. See [carrier congestion control](docs/WAN.md#carrier-congestion-control).|
 |lossy_wan|Experimental, off by default. Enable on both upgraded peers. See [WAN tradeoffs](docs/WAN.md).|
 |dial, half|10 s total dial budget, 300 s inactivity after either half closes. Explicit half=0 disables expiry|
 |backend_parallel, backend_rate|Client defaults to 64 concurrent backend setups and 2,048 TCP attempts/s including address retries and dual-stack fallback with an initial burst of 32. Set backend_rate=0 to disable pacing|

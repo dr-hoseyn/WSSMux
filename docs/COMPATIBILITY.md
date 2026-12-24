@@ -6,7 +6,7 @@ Baseline is dr-hoseyn/BackPack at 76fa9611fe4fedd8b5ce4f5575cb9008f9440ba9. At i
 
 * TCP reverse forwarding, optional PROXY v2, concurrent logical streams, backend alternatives, dynamic buffers, compact first payload, FIN/half-close, negotiated reset, admission and idle pool retirement.
 * HTTP/1.1 WebSocket paths /channel, /tunnel/<nonce> and /probe. TLS 1.2 and 1.3, the original exporter-bound token exchange, masking, negotiated smux v1/v2 and existing BackPack headers.
-* Managed heartbeat, reset, stream setup and capacity hints are offered. Absent peer negotiation uses the existing older behaviors, including FIN instead of reset. Keepalive expiry can terminate streams. Linux BBR stays conditional per data socket.
+* Managed heartbeat, reset, stream setup and capacity hints are offered. Absent peer negotiation uses the existing older behaviors, including FIN instead of reset. Keepalive expiry can terminate streams. Linux BBR stays conditional per data socket by default. [Explicit local selection](WAN.md#carrier-congestion-control) requires an updated binary only on the configured peer.
 * Stock standalone Rust in each role is exercised against the new opposite role using a shared CA and token. See [measurements](VALIDATION.md). The retained Go reference TSV tests verify frames without a Go build.
 
 ## Intentional boundaries

@@ -71,7 +71,7 @@ struct State {
 struct Pool {
     load_aware: bool,
     state: Mutex<State>,
-    changed: Notify,
+    changed: Arc<Notify>,
     waiting: AtomicUsize,
     paired: AtomicUsize,
     // Client permits remain occupied while older control generations drain.
@@ -354,8 +354,14 @@ impl Pool {
         per: usize,
         queue_limit: usize,
     ) -> std::result::Result<Assignment<'_>, Refusal> {
-        self.acquire_for(per, queue_limit, &AtomicUsize::new(0), queue_limit)
-            .await
+        self.acquire_for(
+            per,
+            queue_limit,
+            &AtomicUsize::new(0),
+            queue_limit,
+            Instant::now() + Duration::from_secs(12),
+        )
+        .await
     }
 
     async fn acquire_for(
@@ -364,6 +370,7 @@ impl Pool {
         queue_limit: usize,
         local: &AtomicUsize,
         local_limit: usize,
+        route_deadline: Instant,
     ) -> std::result::Result<Assignment<'_>, Refusal> {
         let mut waiting = None;
         let mut spare_deadline = None;
@@ -466,9 +473,10 @@ impl Pool {
                             if spare_deadline.is_none() && epoch.capacity.available_permits() > 0 {
                                 demand.request(now, 1, per, epoch);
                                 if !demand.0.is_empty() {
-                                    // Allow one lost SYN and leave half of the
-                                    // forwarding deadline for opening the stream.
-                                    spare_deadline = Some(now + Duration::from_millis(1500));
+                                    // Reserve half the remaining routing budget for fallback.
+                                    let remaining = route_deadline.saturating_duration_since(now);
+                                    let wait = Duration::from_millis(1500).min(remaining / 2);
+                                    spare_deadline = Some(now + wait);
                                 }
                             }
                             if let Some(deadline) = spare_deadline.filter(|d| *d > now) {
@@ -712,6 +720,7 @@ async fn forward(
             app.budget.users.min(app.cfg.queue_limit),
             local,
             app.cfg.queue_per_map,
+            deadline,
         );
         // Keep the original waiter and its queue position. SO_ERROR detects
         // a reset without consuming early data or mistaking a FIN for cancellation.
@@ -1017,6 +1026,7 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
     let pool = Arc::new(Pool {
         live_lanes: app.metrics.live_lanes.clone(),
         load_aware: app.cfg.load_aware,
+        changed: app.carrier_changed.clone(),
         ..Pool::default()
     });
     let mut tasks = JoinSet::new();
@@ -1051,20 +1061,21 @@ mod tests {
             .unwrap()
             .block_on(async {
                 let pool = Pool::default();
+                let deadline = Instant::now() + Duration::from_secs(1);
                 let a = AtomicUsize::new(0);
                 let b = AtomicUsize::new(0);
                 {
-                    let mut first = pin!(pool.acquire_for(1, 2, &a, 1));
+                    let mut first = pin!(pool.acquire_for(1, 2, &a, 1, deadline));
                     assert!(
                         timeout(Duration::from_millis(10), &mut first)
                             .await
                             .is_err()
                     );
                     assert!(matches!(
-                        pool.acquire_for(1, 2, &a, 1).await,
+                        pool.acquire_for(1, 2, &a, 1, deadline).await,
                         Err(Refusal::Queue("mapping_queue_full"))
                     ));
-                    let mut other = pin!(pool.acquire_for(1, 2, &b, 1));
+                    let mut other = pin!(pool.acquire_for(1, 2, &b, 1, deadline));
                     assert!(
                         timeout(Duration::from_millis(10), &mut other)
                             .await
@@ -1435,7 +1446,14 @@ mod tests {
 
                     // Both slots are taken and the next spare never arrives.
                     pool.state.lock().unwrap().demand.0.clear();
-                    let c = pool.acquire(2, 128).await.unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(1);
+                    let c = tokio::time::timeout_at(
+                        deadline,
+                        pool.acquire_for(2, 128, &AtomicUsize::new(0), 128, deadline),
+                    )
+                    .await
+                    .expect("fallback must fit the remaining route budget")
+                    .unwrap();
                     assert!(requests.try_recv().is_ok());
                     assert!(Arc::ptr_eq(&c.link, &slow_link));
                 })

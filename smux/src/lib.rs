@@ -537,6 +537,7 @@ impl Session {
         )
     }
     /// The session owns the driver task and cancels it on shutdown.
+    /// The driver clears Port::recovering after initial synchronization.
     pub fn start_managed<F: std::future::Future<Output = ()> + Send + 'static>(
         role: Role,
         cfg: Config,
@@ -607,7 +608,7 @@ impl Session {
             tcp_in: AtomicU32::new(0),
             tcp_busy: AtomicBool::new(false),
             tcp_requested: AtomicBool::new(false),
-            recovering: Arc::default(),
+            recovering: Arc::new(AtomicBool::new(managed)),
             terminal_close: Arc::default(),
             hints,
             stream_reset,
@@ -1045,8 +1046,9 @@ impl Stream {
                     if n >= 4096 && !self.core.tcp_busy.load(Ordering::Relaxed) {
                         self.core.tcp_busy.store(true, Ordering::Relaxed);
                     }
+                    // Drain expiry needs payload progress even without load sampling.
+                    h.progress = h.progress.wrapping_add(n as u64);
                     if self.core.track_load {
-                        h.progress = h.progress.wrapping_add(n as u64);
                         h.output_bytes += encoded;
                         h.publish_backlog(&self.core);
                     }
