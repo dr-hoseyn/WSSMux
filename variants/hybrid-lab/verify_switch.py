@@ -5,6 +5,26 @@ import sys
 from pathlib import Path
 
 
+def pinned_ports(lines, auto, n=4):
+    rows = sorted(
+        tuple(map(int, line.split()[1:]))
+        for line in lines
+        if line.startswith("LABPIN ")
+    )
+    if [row[0] for row in rows] != list(range(n)):
+        raise ValueError("invalid pinned flow IDs")
+    ports = []
+    for i, main, side in rows:
+        if main <= 0 or (side != 0) != (i < (3 if auto else 2)):
+            raise ValueError("wrong pinned pair")
+        ports.append(main)
+        if side:
+            ports.append(side)
+    if len(ports) != len(set(ports)):
+        raise ValueError("duplicate pinned port")
+    return ports
+
+
 def bulk_ports(lines):
     if len(lines) != 4 or [a[3] == "0" for a in lines] != [False, False, False, True]:
         raise ValueError("expected three pairs and one single")
@@ -70,14 +90,29 @@ def verify(lines, stems, *, report_invalid=False):
                 print("Excluded failed trial", stem, client["id"], file=sys.stderr)
                 continue
             try:
-                bulk = bulk_ports(group[:4])
+                if "pins" in server:
+                    bulk = server["pins"]
+                    pairs = [
+                        (int(x), int(y)) for _, kind, x, y in group if kind == "bulk"
+                    ]
+                    if (
+                        len(bulk) != 7
+                        or len(set(bulk)) != 7
+                        or sorted(pairs)
+                        != sorted(
+                            [(bulk[i], bulk[i + 1]) for i in (0, 2, 4)] + [(bulk[6], 0)]
+                        )
+                    ):
+                        raise ValueError("pinned roles differ from assignment log")
+                else:
+                    bulk = bulk_ports(group[:4])
             except ValueError as exc:
                 if not report_invalid:
                     raise
                 print("Excluded", stem, client["id"], exc, file=sys.stderr)
                 continue
             echo = [int(x) for _, kind, x, _ in group if kind == "echo"]
-            port = int(group[2][3])
+            port = bulk[5]
             if (
                 len(echo) != 6
                 or echo.count(port) != 2

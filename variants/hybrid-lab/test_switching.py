@@ -3,10 +3,21 @@ import unittest
 from adaptive import Socket
 from lane import LaneBudget
 from switching import Switch
-from verify_switch import bulk_ports
+from verify_switch import bulk_ports, pinned_ports
 
 
 class SwitchingTests(unittest.TestCase):
+    def test_pins_ignore_order(self):
+        rows = ["LABPIN 2 5 6", "LABPIN 3 7 0", "LABPIN 1 3 4", "LABPIN 0 1 2"]
+        self.assertEqual(pinned_ports(rows, True), list(range(1, 8)))
+        with self.assertRaises(ValueError):
+            pinned_ports(rows, False)
+        rows[0] = "LABPIN 2 5 0"
+        self.assertEqual(pinned_ports(rows, False), [1, 2, 3, 4, 5, 7])
+        for bad in ["LABPIN 3 1 0", "LABPIN 2 7 0", "LABPIN 3 7 8"]:
+            with self.assertRaises(ValueError):
+                pinned_ports([rows[0], bad, *rows[2:]], False)
+
     def test_bulk_admission(self):
         lines = [
             ["LABMAP", "bulk", str(x), str(y)]

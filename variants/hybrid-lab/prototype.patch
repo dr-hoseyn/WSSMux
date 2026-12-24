@@ -1,21 +1,42 @@
 --- a/app/src/relay.rs
 +++ b/app/src/relay.rs
-@@ -602,6 +602,14 @@
+@@ -602,6 +602,35 @@
  ) -> Result<()> {
      let half = app.cfg.half;
      use tokio::io::AsyncWriteExt;
-+    // Fresh lab processes admit all striped downloads serially, before echoes.
++    // Legacy profiles use serialized admission. Pinned WAN uses a role byte
++    // on the reverse companion, outside the two cursor byte counts.
++    let pinned=std::env::var_os("LAB_PIN").is_some();
++    let owner=std::env::var_os("LAB_RATE").is_some();
 +    static ORDER: AtomicUsize=AtomicUsize::new(0);
-+    let slot=if std::env::var_os("LAB_DYNAMIC").is_some() && extra_tx.is_some() {
++    let slot=if pinned && extra_tx.is_some() {
++        let side=extra_tx.unwrap();
++        if owner {
++            let mut role=[0u8];
++            if extra_rx.ok_or("missing lab rx")?.read(&mut role).await?!=1 || !(1..=3).contains(&role[0]) {
++                return Err("invalid companion role".into());
++            }
++            role[0] as usize
++        } else {
++            let role=match endpoint.tcp.peer_addr()?.ip().to_string().as_str() {
++                "127.0.0.11"=>1, "127.0.0.12"=>2, "127.0.0.13"=>3,
++                _=>return Err("unknown lab role".into()),
++            };
++            let mut tag=app.grants.take(false);
++            tag.len=1;
++            tag.as_mut()[0]=role;
++            side.write_buffer(tag).await?;
++            role as usize
++        }
++    } else if std::env::var_os("LAB_DYNAMIC").is_some() && extra_tx.is_some() {
 +        ORDER.fetch_add(1,Relaxed)+1
 +    } else {0};
-+    let owner=std::env::var_os("LAB_RATE").is_some();
 +    let weighted=std::env::var_os("LAB_WEIGHTED").is_some();
 +    let flexible=slot>=3 && (weighted || std::env::var_os("LAB_SEVEN").is_none());
      let (r, mut writer) = endpoint.tcp.relay_halves();
      let check = || -> Result<()> {
          if stop.requested() {
-@@ -618,6 +626,24 @@
+@@ -618,6 +647,24 @@
      };
      let mut up = pin!(async {
          let mut tx = stripe::Cursor::new(stream, extra_tx);
@@ -40,7 +61,7 @@
          // PROXY and coalesced user bytes after the target belong to the first run.
          tx.advance(endpoint.upload_prefix);
          let mut uploaded = endpoint.early_bytes as u64;
-@@ -634,6 +660,10 @@
+@@ -634,6 +681,10 @@
              };
              if n == 0 {
                  drop(b);
@@ -51,7 +72,7 @@
                  stream.close_write().await?;
                  if let Some(side) = extra_tx {
                      side.close_write().await?;
-@@ -653,8 +683,48 @@
+@@ -653,8 +704,48 @@
                  upload_start.get_or_insert_with(Instant::now);
                  uploaded = uploaded.saturating_add(n as u64);
              }
@@ -101,7 +122,7 @@
              app.metrics.sent.fetch_add(n as u64, Relaxed);
              progress()
          }
-@@ -687,6 +757,7 @@
+@@ -687,6 +778,7 @@
                  }
                  return Result::Ok(());
              };
@@ -109,7 +130,7 @@
              rx.advance(n);
              if download_lanes[0].is_some() || endpoint.history.is_some() {
                  const THRESHOLD: u64 = 256 * 1024;
-@@ -712,6 +783,11 @@
+@@ -712,6 +804,11 @@
                  app.metrics.received.fetch_add(sent as u64, Relaxed);
                  off += sent;
                  progress()
@@ -132,13 +153,13 @@
      path: Arc<TcpPath>,
      downloads: AtomicUsize,
      stripe: bool,
-@@ -355,6 +357,42 @@
+@@ -355,6 +357,57 @@
              .await
      }
 
 +    // Only the fixed, fully established lab generation is eligible.
 +    #[cfg(not(test))]
-+    fn reserved(&self, interactive: bool, spare: bool, per: usize) -> std::result::Result<Assignment<'_>,Refusal> {
++    fn reserved(&self, interactive: bool, spare: bool, per: usize, pin: Option<usize>) -> std::result::Result<Assignment<'_>,Refusal> {
 +        let mut state=self.state.lock().unwrap();
 +        let epoch=state.current.clone().ok_or(Refusal::Capacity)?;
 +        if state.entries.len()!=8 || epoch.agreed.is_some_and(|c|epoch.assigned.load(Relaxed)>=c.users) {
@@ -151,6 +172,12 @@
 +        let part=if interactive && seven {
 +            if spare {&mut small[..1]} else {&mut small[1..]}
 +        } else if interactive {small} else {bulk};
++        if let Some(i)=pin {
++            let e=part.get_mut(i).ok_or(Refusal::Capacity)?;
++            if !Arc::ptr_eq(&e.link.epoch,&epoch) || e.link.session.recovering() ||
++                e.link.assigned.load(Relaxed)!=0 {return Err(Refusal::Capacity);}
++            return Ok(self.assign(e));
++        }
 +        let chosen=part.iter_mut()
 +            .filter(|e| Arc::ptr_eq(&e.link.epoch,&epoch) && !e.link.session.recovering() && e.link.assigned.load(Relaxed)<per)
 +            .min_by_key(|e|(e.link.session.deprioritized(),e.link.assigned.load(Relaxed),e.link.downloads.load(Relaxed)))
@@ -162,6 +189,15 @@
 +        let mut state=self.state.lock().unwrap();
 +        if state.entries.len()!=8 || !first.stripe || first.assigned.load(Relaxed)!=1 ||
 +           first.epoch.agreed.is_some_and(|c|first.epoch.assigned.load(Relaxed)>=c.users) {return None;}
++        if std::env::var_os("LAB_PIN").is_some() {
++            let pos=state.entries[..4].iter().position(|e|std::ptr::eq(e.link.as_ref(),first))?;
++            let pairs=if std::env::var_os("LAB_SIX").is_some(){2}else{3};
++            if pos>=pairs {return None;}
++            let e=&mut state.entries[4+pos];
++            if !e.link.stripe || !Arc::ptr_eq(&e.link.epoch,&first.epoch) ||
++                e.link.session.recovering() || e.link.assigned.load(Relaxed)!=0 {return None;}
++            return Some(self.assign(e));
++        }
 +        let dynamic=std::env::var_os("LAB_DYNAMIC").is_some();
 +        let bulk=if std::env::var_os("LAB_SEVEN").is_some() {&mut state.entries[4..7]}
 +            else if dynamic {&mut state.entries[4..]} else {&mut state.entries[..6]};
@@ -175,7 +211,7 @@
      async fn acquire_for(
          &self,
          per: usize,
-@@ -628,6 +666,8 @@
+@@ -628,6 +681,8 @@
              let can_expand = ready.info.data_heartbeat_4s && floor.is_some();
              let path = TcpPath::new(endpoints);
              let carrier = Arc::new(Carrier {
@@ -184,7 +220,7 @@
                  path: path.clone(),
                  downloads: AtomicUsize::new(0),
                  stripe: ready.info.stripe,
-@@ -698,12 +738,24 @@
+@@ -698,12 +753,31 @@
  ) -> Result<()> {
      let deadline = Instant::now() + app.cfg.route_timeout;
      let (assignment, stream, side, duplex) = loop {
@@ -196,7 +232,14 @@
 +        #[cfg(not(test))]
 +        let interactive=spare || endpoint.tcp.peer_addr()?.ip().to_string()=="127.0.0.2";
 +        #[cfg(not(test))]
-+        let reserved=if isolated {Some(pool.reserved(interactive,spare,app.cfg.per))} else {None};
++        let pin=if !interactive && std::env::var_os("LAB_PIN").is_some() {
++            Some(match endpoint.tcp.peer_addr()?.ip().to_string().as_str() {
++                "127.0.0.11"=>0,"127.0.0.12"=>1,"127.0.0.13"=>2,"127.0.0.14"=>3,
++                _=>return Err("unassigned bulk source".into()),
++            })
++        } else {None};
++        #[cfg(not(test))]
++        let reserved=if isolated {Some(pool.reserved(interactive,spare,app.cfg.per,pin))} else {None};
 +        let ordinary = pool.acquire_for(
              app.cfg.per,
              app.budget.users.min(app.cfg.queue_limit),
@@ -210,7 +253,7 @@
          // Keep the original waiter and its queue position. SO_ERROR detects
          // a reset without consuming early data or mistaking a FIN for cancellation.
          let abandoned = async {
-@@ -782,12 +834,19 @@
+@@ -782,12 +856,25 @@
                                  .as_ref()
                                  .is_some_and(|up| up.expects_bulk()))
                  })
@@ -225,6 +268,12 @@
                      let lane = other.link.session.open_for_write().ok()?;
                      Some((other, lane))
                  });
++            #[cfg(not(test))]
++            if let Some(i)=pin {
++                let expected=i<if std::env::var_os("LAB_SIX").is_some(){2}else{3};
++                if expected!=side.is_some() {return Err("missing pinned companion".into());}
++                eprintln!("LABPIN {} {} {}",i,assignment.link.lab_port,side.as_ref().map_or(0,|(a,_)|a.link.lab_port));
++            }
 +            #[cfg(not(test))]
 +            eprintln!("LABMAP {} {} {}", if interactive {"echo"} else {"bulk"}, assignment.link.lab_port,
 +                side.as_ref().map_or(0,|(a,_)|a.link.lab_port));

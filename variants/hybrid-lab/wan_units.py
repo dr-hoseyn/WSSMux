@@ -49,6 +49,10 @@ status_file="{root}/{k}.json"
             LAB_CHUNK="aligned",
             LAB_BIG="1",
         )
+        if j in (3, 4) and os.getenv("WAN_PIN") == "1":
+            env["LAB_PIN"] = "1"
+            if j == 3:
+                env["LAB_SIX"] = "1"
         if j == 4:
             env["LAB_WEIGHTED"] = "1"
         if not srv:

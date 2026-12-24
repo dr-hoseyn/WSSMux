@@ -15,6 +15,7 @@ from time import time as now
 if len(sys.argv) < 5 or sys.argv[1] not in ("server", "client"):
     raise SystemExit("usage: wan.py server|client START_EPOCH SECONDS CASE ...")
 srv = sys.argv[1] == "server"
+pinned = os.getenv("WAN_PIN") == "1"
 all_echo = os.getenv("WAN_ALL_ECHO") == "1"
 peer = ipaddress.IPv4Address(os.environ["LAB_SERVER"])
 table = "wan_lab_" + str(os.getpid())
@@ -59,18 +60,21 @@ if validate:
 def stream(s, d, i, end):
     try:
         with s:
+            payload = bytes([i]) + block[1:] if pinned else block
             sequence = 0
             while now() < end:
                 if d:
                     s.sendall(
-                        sequence.to_bytes(8, "big") + block if validate else block
+                        sequence.to_bytes(8, "big") + payload if validate else block
                     )
                     sequence += 1
                 else:
                     if validate:
                         data = exact(s, 65536)
-                        if data != sequence.to_bytes(8, "big") + block:
-                            errors.append("sequence or content mismatch")
+                        if data != sequence.to_bytes(8, "big") + payload:
+                            errors.append(
+                                f"flow {i} expected {sequence}, got {int.from_bytes(data[:8], 'big')} tag {data[8]}"
+                            )
                             return
                         sequence += 1
                         n = len(data)
@@ -126,6 +130,8 @@ def connect(typ, i, alternate=False):
         source_address=(
             ("127.0.0.3" if alternate or (j == 3 and i % 2) else "127.0.0.2")
             if typ == 2
+            else f"127.0.0.{11 + i}"
+            if pinned and j in (3, 4)
             else "127.0.0.1",
             0,
         ),
@@ -194,12 +200,14 @@ for case in sys.argv[4:]:
     if case.endswith("v") and dur < 30:
         raise ValueError("use at least 30 seconds for the join/leave trial")
     j, typ, n = map(int, case[:3])
+    if pinned and j in (3, 4) and (n != 4 or case.endswith("v") or not validate):
+        raise ValueError("pinned cases require WAN_CHECK and four constant users")
     p = 10 if case[3] == "x" else int(case[3])
     if j == 4:
         if n != 4:
             raise ValueError("the automatic experiment requires four ordered downloads")
         at += 6
-        # LAB_WEIGHTED indexes ordered pairs from a fresh process.
+        # Preserve the same warm-up as the legacy ordered profile.
         wait(at - (6 if srv else 5))
         sp.run(["systemctl", "restart", "wanc73fauto.service"], check=True)
     split = False
@@ -248,6 +256,9 @@ for case in sys.argv[4:]:
     try:
         if srv:
             wait(at + 0.4)
+            if pinned and j in (3, 4):
+                pinlog = Path(k + ".log")
+                pin_offset = pinlog.stat().st_size
             if j == 4:
                 offset = Path("auto.log").stat().st_size
             if j == 3:
@@ -256,13 +267,26 @@ for case in sys.argv[4:]:
                     spawn(echo, i)
                     time.sleep(0.025)
                 time.sleep(0.25)
-            for i in range(1 if case.endswith("v") else n):
+            order = list(range(1 if case.endswith("v") else n))
+            if pinned and os.getenv("WAN_REORDER") == "1":
+                if n != 4 or case.endswith("v"):
+                    raise ValueError("reorder requires four constant users")
+                order = [2, 3, 1, 0]
+            for i in order:
                 try:
                     spawn(stream, connect(typ, i), typ == 1, i, end)
                 except (OSError, EOFError, ValueError) as e:
                     errors.append(repr(e))
                 time.sleep(0.14)
-            if j == 4 and n >= 3:
+            if pinned and j in (3, 4):
+                from verify_switch import pinned_ports
+
+                time.sleep(0.25)
+                lines = pinlog.read_bytes()[pin_offset:].decode().splitlines()
+                ports = pinned_ports(lines, j == 4, n)
+                if j == 4:
+                    spare = ports[5]
+            elif j == 4 and n >= 3:
                 time.sleep(0.25)
                 lines = [
                     line.split()
@@ -355,6 +379,10 @@ for case in sys.argv[4:]:
         }
         wait(end + 0.45)
         if srv:
+            if pinned:
+                info["order"] = order
+            if pinned and j in (3, 4):
+                info["pins"] = ports
             info.update(
                 alternate=alternate_samples,
                 lat=latencies,
