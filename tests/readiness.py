@@ -6,6 +6,7 @@ import os
 import socket
 import struct
 import subprocess
+import sys
 
 import lab
 from generations import Route, echo, status
@@ -46,6 +47,13 @@ async def run():
                     w.close()
                     await lab.wait_for(lambda: status("client")["current_carriers"] == 1)
                     await check("ready", True)
+                    if sys.platform == "linux":
+                        # Only the probe gets the lower limit. It needs one backend
+                        # connection, not the running client's carrier reserves.
+                        probe = await a.create_subprocess_exec(
+                            "prlimit", "--nofile=20:20", "--", lab.BIN, "ready",
+                            "--config", lab.ROOT / "client.toml", stdout=a.subprocess.DEVNULL)
+                        assert await a.wait_for(probe.wait(), 7) == 0
                     print("PASS queued half-close and live backend")
                     pair = await a.open_connection(lab.HOST, lab.USER)
                     assert await echo(pair, b"before")

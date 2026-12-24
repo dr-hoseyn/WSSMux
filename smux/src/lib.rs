@@ -1109,9 +1109,20 @@ impl Stream {
     /// Release the caller's scratch space immediately after copying the
     /// last byte. The original ACK remains the completion boundary.
     pub async fn write_buffer(&self, buffer: impl AsRef<[u8]>) -> Result<()> {
+        self.write_buffer_with_progress(buffer, || {}).await
+    }
+
+    /// Report each successful admission, including partial writes under flow
+    /// control. Admission is local progress, not confirmation of delivery.
+    pub async fn write_buffer_with_progress(
+        &self,
+        buffer: impl AsRef<[u8]>,
+        mut progress: impl FnMut(),
+    ) -> Result<()> {
         let mut src = buffer.as_ref();
         while !src.is_empty() {
             let (n, serial) = self.admit_tagged(src).await?;
+            progress();
             src = &src[n..];
             if src.is_empty() {
                 drop(buffer);
