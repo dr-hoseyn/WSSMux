@@ -2,6 +2,8 @@
 
 This experiment changes only the external lab controller. The previously built v0.5.0 stock and patched binaries ran unchanged on both hosts. Each endpoint used two Tokio workers. Seven bulk carriers provide three pairs and one single path. Four echo users share the eighth carrier. The client paces downloads only. Upload behavior is unchanged.
 
+See [independent socket pacing and 6+2 isolation](LANES.md) for a separate follow-up using the fourth unit.
+
 ## Observations
 
 In the 60-second four-download trial with no injected loss the active controller cleared all three gates. Its 1163.74 Mbps mean was 31.2% above stock and 7.5% above prior Hybrid. The two 15-second trials on that same profile had p99 increases of 65.81% and -2.98% relative to their own stock references. A single longer pass is insufficient evidence of repeatability.
@@ -30,7 +32,7 @@ For each busy carrier the pressure score is the greater of unsent bytes divided 
 
 Use two synchronized Linux hosts with Python 3.10+, cgroup v2, systemd with IP filtering, ss and nftables. The client needs permission to apply temporary rules to the test ports. The service names, backend port and scratch file names are dedicated to this experiment. Keep them free and run one driver per host. Use private 0700 working directories without spaces. Build stock and tuned from the same v0.5.0 archive as described in the main lab README, with the lab patch applied only to tuned. Copy these binaries and the Python lab files into each working directory.
 
-Provide a shared random token in secret with mode 0600, a short-lived lab.pem with DNS SAN lab.test and CA false on both hosts, and the matching lab.key on the server only with mode 0600. Export LAB_SERVER and LAB_CLIENT on both hosts as the respective test IPv4 addresses. Run `python3 wan_units.py server` on A and `python3 wan_units.py client` on B. Verify nine established connections on each of TCP ports 35443 through 35445 before starting. The server exposes test user ports 38111 through 38113 only on loopback. The client's local backend uses 39111.
+Provide a shared random token in secret with mode 0600, a short-lived lab.pem with DNS SAN lab.test and CA false on both hosts, and the matching lab.key on the server only with mode 0600. Export LAB_SERVER and LAB_CLIENT on both hosts as the respective test IPv4 addresses. Run `python3 wan_units.py server` on A and `python3 wan_units.py client` on B. Verify nine established connections on each of TCP ports 35443 through 35446 before starting. The server exposes test user ports 38111 through 38113 only on loopback. The client's local backend uses 39111.
 
 Set ROLE to server on A and client on B. Set SIDE to 0 on A and 1 on B. For each command choose a new common future Unix timestamp T on both machines. Wait for the preceding pair to exit. Keep the units running between trials.
 
@@ -41,7 +43,7 @@ python3 wan.py "$ROLE" "$T" 60 0040 2040 1040 > "steady$SIDE.jsonl"
 WAN_GUARD=1 python3 wan.py "$ROLE" "$T" 15 0040 2040 0041 2041 2045 0045 204x 004x 0010 2010 > "guard$SIDE.jsonl"
 ```
 
-Case digits give the mode (0 stock, 1 prior Hybrid, 2 adaptive), direction (0 download), number of bulk users, and added loss in thousandths (x means ten). The v suffix schedules one user, three additional users after ten measured seconds and their departure at second 25. Each run also has four closed-loop 64-byte echo connections. A two-second gap separates cases. The temporary client nftables table matches both directions of only the peer and active hub port. After interruption verify no wan_lab_ table for the driver PID remains. Stop the transient services with `python3 wan_units.py "$ROLE" stop` on each host. Combine both sets of logs and run `python3 wan_summary.py active shift steady guard > wan.csv`.
+Case digits give the mode (0 stock, 1 prior Hybrid, 2 adaptive), direction (0 download), number of bulk users, and added loss in thousandths (x means ten). Mode 3 uses the additional lanes experiment. The v suffix schedules one user, three additional users after ten measured seconds and their departure at second 25. Each run also has four closed-loop 64-byte echo connections. A two-second gap separates cases. The temporary client nftables table matches both directions of only the peer and active hub port. After interruption verify no wan_lab_ table for the driver PID remains. Stop the transient services with `python3 wan_units.py "$ROLE" stop` on each host. Combine both sets of logs and run `python3 wan_summary.py active shift steady guard > wan.csv`.
 
 ## Measurement limits
 

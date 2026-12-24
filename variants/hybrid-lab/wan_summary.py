@@ -24,6 +24,8 @@ def summarize(stem):
         p99 = lat[math.ceil(0.99 * len(lat)) - 1]
         # The final observation is after the last bin and cannot affect this run.
         control = [c for c in b["control"][:-1] if isinstance(c, dict) and c["active"]]
+        caps = [limit for c in control for limit in c.get("limits", {}).values()]
+        users = [count * 8e-6 / len(bins) for count in a["users"]]
         cpu = a["cpu"] + b["cpu"]
         rows.append(
             {
@@ -45,6 +47,11 @@ def summarize(stem):
                 "errors": len(a["errors"]) + len(b["errors"]),
                 "min_rate": min((c["rate"] for c in control), default=""),
                 "max_rate": max((c["rate"] for c in control), default=""),
+                "min_lane_cap": min(caps, default=""),
+                "max_lane_cap": max(caps, default=""),
+                "slowest_user": round(min(users), 2),
+                "fastest_user": round(max(users), 2),
+                "peak_cgroup_mib": round(a["mib"] + b["mib"], 2),
                 "pressure_samples": sum(
                     max(c["pressure"].values(), default=0) >= 1 for c in control
                 ),

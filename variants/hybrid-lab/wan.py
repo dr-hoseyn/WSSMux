@@ -20,6 +20,7 @@ table = "wan_lab_" + str(os.getpid())
 if not srv:
     import adaptive
     import controller as ct
+    import lane
 
     os.environ["BOOST"] = "1"
 
@@ -90,7 +91,12 @@ def connect(typ, i):
     s = socket.create_connection(
         ("127.0.0.1", 38111 + j),
         3,
-        source_address=("127.0.0.2" if typ == 2 else "127.0.0.1", 0),
+        source_address=(
+            ("127.0.0.3" if j == 3 and i % 2 else "127.0.0.2")
+            if typ == 2
+            else "127.0.0.1",
+            0,
+        ),
     )
     s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     s.sendall(bytes([typ, i]))
@@ -123,13 +129,13 @@ def loss(p):
 
 if not srv:
     spawn(serve)
-names = ["stock", "hybrid", "adaptive"]
+names = ["stock", "hybrid", "adaptive", "lanes"]
 at = int(sys.argv[2])
 dur = int(sys.argv[3])
 for case in sys.argv[4:]:
-    if case not in {"2040v"} and (
+    if case not in {"2040v", "3040v"} and (
         len(case) != 4
-        or case[0] not in "012"
+        or case[0] not in "0123"
         or case[1] != "0"
         or case[2] not in "1234"
         or case[3] not in "015x"
@@ -156,11 +162,16 @@ for case in sys.argv[4:]:
     trace = []
     control = []
     mem = []
+    pacer = None
     wait(at)
     if not srv:
         if j == 2:
             ctrl = adaptive.Adaptive(guard=os.getenv("WAN_GUARD") == "1")
             adaptive.publish("adaptive.rate", 0)
+        if j == 3:
+            ctrl = lane.LaneBudget(balanced=os.getenv("WAN_BALANCED") == "1")
+            adaptive.publish("lanes.rate", 0)
+            pacer = lane.Pacer(cg, peer, 35446)
         if p:
             loss(p)
         if j == 1:
@@ -169,13 +180,19 @@ for case in sys.argv[4:]:
     try:
         if srv:
             wait(at + 0.4)
+            if j == 3:
+                # Reserve both echo lanes before the bulk scheduler can borrow one.
+                for i in range(4):
+                    spawn(echo, i)
+                    time.sleep(0.025)
+                time.sleep(0.25)
             for i in range(1 if case.endswith("v") else n):
                 try:
                     spawn(stream, connect(typ, i), typ == 1, i, end)
                 except (OSError, EOFError, ValueError) as e:
                     errors.append(repr(e))
                 time.sleep(0.14)
-            for i in range(4):
+            for i in range(0 if j == 3 else 4):
                 spawn(echo, i)
                 time.sleep(0.025)
         if srv and case.endswith("v"):
@@ -203,10 +220,15 @@ for case in sys.argv[4:]:
             trace.append(rate)
             measured = rate
             mem.append(int((cg / "memory.current").read_text()))
-            if not srv and j == 2:
-                u, lanes = adaptive.snapshot(35445, 39111)
+            if not srv and j in (2, 3):
+                u, lanes = adaptive.snapshot(35443 + j, 39111)
                 state = ctrl.step(time.monotonic(), u, lanes, feedback)
-                adaptive.publish("adaptive.rate", state["rate"])
+                if pacer:
+                    pacer.apply(state["limits"])
+                    if ctrl.balanced:
+                        adaptive.publish("lanes.rate", state["rate"])
+                else:
+                    adaptive.publish("adaptive.rate", state["rate"])
                 control.append(state)
                 feedback = []
                 rates = []
@@ -252,4 +274,7 @@ for case in sys.argv[4:]:
     finally:
         if not srv and p:
             sp.run(["nft", "delete", "table", "inet", table], check=True)
+        if pacer:
+            pacer.apply({})
+            adaptive.publish("lanes.rate", 0)
     at = end + 2
