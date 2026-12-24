@@ -38,9 +38,9 @@ jobs:
         run: |
           mkdir package dist
           install -m 0755 "target/$ARCH-unknown-linux-musl/release/wssmux" package/wssmux
-          cp --parents LICENSE scripts/install.sh scripts/wssmux@.service configs/{client,server}.toml package/
+          cp --parents LICENSE scripts/install.sh scripts/wssmux@.service configs/{client,server,wsmux-client,wsmux-server}.toml docs/{WSMUX,RESUME}.md package/
           archive="wssmux-linux-$ARCH.tar.gz"
-          tar -czf "dist/$archive" -C package wssmux LICENSE scripts configs
+          tar -czf "dist/$archive" -C package wssmux LICENSE scripts configs docs
           (cd dist && sha256sum "$archive" > "$archive.sha256" && sha256sum -c "$archive.sha256")
           unpacked=$(mktemp -d)
           tar -xzf "dist/$archive" -C "$unpacked"
