@@ -10,7 +10,7 @@ def verify(lines, runs):
     assignments = iter(line.split() for line in lines if line.startswith("LABMAP "))
     count = 0
     for run in runs:
-        if run["mode"] != "lanes":
+        if run["mode"] not in ("lanes", "redistribute", "reserve"):
             continue
         n = int(run["id"][2])
         group = [next(assignments, None) for _ in range(n + 4)]
@@ -31,6 +31,31 @@ def verify(lines, runs):
         limited = {port for c in run["control"] for port in c["limits"]}
         if limited != set(bulk):
             raise ValueError("pacing and bulk sockets differ")
+        if run["mode"] in ("redistribute", "reserve"):
+            expected = sorted((a, b) for _, kind, a, b in group if kind == "bulk")
+            initial = run["control"][0]["ports"]
+            for sample in run["control"]:
+                caps = sample["limits"]
+                ports = [str(p) for p in sample["ports"]]
+                if (
+                    len(ports) != 6
+                    or sample["ports"] != initial
+                    or sorted(
+                        [
+                            (ports[0], ports[1]),
+                            (ports[2], ports[3]),
+                            (ports[4], "0"),
+                            (ports[5], "0"),
+                        ]
+                    )
+                    != expected
+                    or min(caps.values(), default=0) <= 0
+                    or set(caps) != set(bulk)
+                    or set(ports) != set(bulk)
+                    or sum(caps.values()) > sample["budget"]
+                    or any(caps[ports[i]] != caps[ports[i + 1]] for i in (0, 2))
+                ):
+                    raise ValueError("invalid redistributed caps")
         count += 1
     if next(assignments, None) is not None or not count:
         raise ValueError("unmatched assignments or missing trials")

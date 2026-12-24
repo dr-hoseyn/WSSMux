@@ -90,7 +90,7 @@ def stream(s, d, i, end):
 
 
 def back(s):
-    global spare, mask
+    global spare, mask, ports
     try:
         s.settimeout(4)
         with s:
@@ -106,6 +106,8 @@ def back(s):
                         if j == 4:
                             spare, mask = map(int, fields[2:])
                             b = b[:-1] + bytes([int(split)])
+                        if moving and len(fields) > 2:
+                            ports = tuple(map(int, fields[2:]))
                         feedback.append(lat)
                         rates.append(good)
                     elif j == 4 and all_echo:
@@ -155,6 +157,11 @@ def echo(i):
                 if j == 4 and i == 0:
                     ack = int(selected[1]) + 2 * int(selected[3])
                     b = f"{lat:.3f} {measured:.3f} {spare} {ack}".encode().ljust(64)
+                if moving and i == 0 and ports:
+                    b = b.rstrip() + b" " + b" ".join(str(p).encode() for p in ports)
+                    if len(b) > 64:
+                        raise ValueError("feedback overflow")
+                    b = b.ljust(64)
                 selected[i] = bool(alt and split)
                 channel = alt if selected[i] else s
                 channel.sendall(b)
@@ -191,7 +198,7 @@ dur = int(sys.argv[3])
 for case in sys.argv[4:]:
     if case not in {"2040v", "3040v"} and (
         len(case) != 4
-        or case[0] not in "01234"
+        or case[0] not in "0123456"
         or case[1] != "0"
         or case[2] not in "1234"
         or case[3] not in "015x"
@@ -200,6 +207,13 @@ for case in sys.argv[4:]:
     if case.endswith("v") and dur < 30:
         raise ValueError("use at least 30 seconds for the join/leave trial")
     j, typ, n = map(int, case[:3])
+    moving = j in (5, 6)
+    reserve = j == 6
+    ports = ()
+    if moving:
+        if not pinned:
+            raise ValueError("redistribution requires pinned mode")
+        j = 3
     if pinned and j in (3, 4) and (n != 4 or case.endswith("v") or not validate):
         raise ValueError("pinned cases require WAN_CHECK and four constant users")
     p = 10 if case[3] == "x" else int(case[3])
@@ -245,7 +259,12 @@ for case in sys.argv[4:]:
             ctrl = adaptive.Adaptive(guard=os.getenv("WAN_GUARD") == "1")
             adaptive.publish("adaptive.rate", 0)
         if j == 3:
-            ctrl = lane.LaneBudget(balanced=os.getenv("WAN_BALANCED") == "1")
+            if moving:
+                from redistribute import Redistribute
+
+                ctrl = Redistribute(reserve=reserve)
+            else:
+                ctrl = lane.LaneBudget(balanced=os.getenv("WAN_BALANCED") == "1")
             adaptive.publish("lanes.rate", 0)
             pacer = lane.Pacer(cg, peer, 35446)
         if p:
@@ -329,7 +348,10 @@ for case in sys.argv[4:]:
             mem.append(int((cg / "memory.current").read_text()))
             if not srv and j in (2, 3):
                 u, lanes = adaptive.snapshot(35443 + j, 39111)
-                state = ctrl.step(time.monotonic(), u, lanes, feedback)
+                if moving:
+                    state = ctrl.step(time.monotonic(), u, lanes, feedback, ports)
+                else:
+                    state = ctrl.step(time.monotonic(), u, lanes, feedback)
                 if pacer:
                     pacer.apply(state["limits"])
                     if ctrl.balanced:
@@ -368,7 +390,7 @@ for case in sys.argv[4:]:
             "all_echo": all_echo,
             "id": case,
             "at": at,
-            "mode": k,
+            "mode": "reserve" if reserve else "redistribute" if moving else k,
             "cpu": round((cpu() - before) / dur, 4),
             "mib": round(max(mem) / 1048576, 2),
             "trace": trace,
