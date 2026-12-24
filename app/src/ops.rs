@@ -220,7 +220,10 @@ impl Metrics {
                 "drain_idle_seconds".into(),
                 app.cfg.drain_idle.as_secs().into(),
             );
-            snapshot.insert("restart_id".into(), app.cfg.restart_id.clone().into());
+            snapshot.insert(
+                "restart_id".into(),
+                app.cfg.credentials().restart_id.clone().into(),
+            );
             snapshot.insert("current_streams".into(), current_streams.into());
             snapshot.insert("maintenance".into(), maintenance.into());
             snapshot.insert(
@@ -440,7 +443,10 @@ pub fn reload_service(cfg: &Config) -> Result<()> {
         if v["reload_rejected"] != before["reload_rejected"] {
             return Err("live reload rejected, check for changes requiring restart".into());
         }
-        if v["reload_ok"] != before["reload_ok"] && v["policy"] == expected {
+        if v["reload_ok"] != before["reload_ok"]
+            && v["policy"] == expected
+            && v["restart_id"] == cfg.credentials().restart_id
+        {
             return Ok(());
         }
     }

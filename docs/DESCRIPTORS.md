@@ -13,7 +13,10 @@ keeps 16 for auxiliary work, and reserves the configured carrier ceiling.
 - The server also reserves a listener and a transient accepted socket per
   bind, including the hub. One quarter of the remaining budget, bounded
   between 4 and 64 descriptors, is reserved for control and pending handshakes.
-  The reserve is at least min(2 * sessions, 8) + 2 to accommodate replacement.
+  The reserve is at least min(2 * sessions, 8) + 3 to accommodate overlap,
+  control and two pending handshakes. The pre-authentication limit subtracts
+  the carrier ceiling including overlap and one control from the hub budget.
+  One IP gets half the remaining slots rounded down, capped at 16.
 - The client reserves up to eight extra overlapping carriers, control and a simultaneous probe per route and budgets
   up to two backend sockets per admitted user during dual-stack dialing.
 - The effective admission limit is the smaller of the remaining user capacity

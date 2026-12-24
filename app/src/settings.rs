@@ -151,8 +151,13 @@ impl File {
     }
     #[cfg(unix)]
     pub fn reload(&self, path: &str) -> Result<(Policy, Arc<Credentials>)> {
-        let mut next = read(path)?;
+        let candidate = read(path)?;
+        let mut next = candidate.clone();
         let policy = next.policy()?;
+        // Permit rotation of an existing pin without ever dropping pinning.
+        if self.leaf_sha256.is_some() && next.leaf_sha256.is_some() {
+            next.leaf_sha256.clone_from(&self.leaf_sha256);
+        }
         next.interval = self.interval;
         next.probe_timeout = self.probe_timeout;
         next.improvement = self.improvement;
@@ -160,7 +165,7 @@ impl File {
         if &next != self {
             return Err("restart required for other settings".into());
         }
-        Ok((policy, Config::parse(next)?.credentials()))
+        Ok((policy, Config::parse(candidate)?.credentials()))
     }
 }
 pub fn read(path: &str) -> Result<File> {
@@ -249,11 +254,12 @@ pub enum Security {
     Dial(Client),
 }
 pub struct Credentials {
+    pub restart_id: String,
+    pub pin: Option<[u8; 32]>,
     pub token: String,
     pub security: Security,
 }
 pub struct Config {
-    pub restart_id: String,
     pub hub: SocketAddr,
     pub role: String,
     pub health: bool,
@@ -262,7 +268,6 @@ pub struct Config {
     pub log: bool,
     pub name: String,
     pub credentials: std::sync::RwLock<Arc<Credentials>>,
-    pub pin: Option<[u8; 32]>,
     pub hubs: Vec<SocketAddr>,
     pub primary_first: bool,
     pub spread_routes: bool,
@@ -555,7 +560,6 @@ impl Config {
             ops::check_status_path(path, &role)?;
         }
         Ok(Self {
-            restart_id,
             role,
             hub,
             name,
@@ -563,8 +567,12 @@ impl Config {
             policy,
             status_file: f.status_file,
             log: f.log.unwrap_or(true),
-            credentials: std::sync::RwLock::new(Arc::new(Credentials { token, security })),
-            pin,
+            credentials: std::sync::RwLock::new(Arc::new(Credentials {
+                token,
+                security,
+                pin,
+                restart_id,
+            })),
             hubs,
             primary_first: f.primary_first.unwrap_or(false),
             spread_routes: f.spread_routes.unwrap_or(false),

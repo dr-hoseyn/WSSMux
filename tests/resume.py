@@ -151,7 +151,29 @@ async def mixed(old):
                 await lab.stop(server)
 
 
+async def slow_progress():
+    # A full binary record takes over seven seconds. TLS reads keep progressing.
+    route = lab.Route()
+    route.upload_rate = 9000
+    async with await a.start_server(lab.echo, lab.HOST, lab.TARGET), \
+               await a.start_server(route.accept, lab.HOST, lab.V4):
+        server = lab.start("server", sessions=1)
+        try:
+            await lab.wait_for(lambda: (lab.ROOT / "server.json").exists())
+            client = lab.start("client", sessions=1, health=False, hub=f"{lab.HOST}:{lab.V4}")
+            try:
+                await lab.wait_for(lambda: len(route.links) == 2 and lab.status()["current_carriers"] == 1)
+                original = route.links.copy()
+                await a.wait_for(lab.transfer(196608), 40)
+                assert route.links == original
+            finally:
+                await lab.stop(client)
+        finally:
+            await lab.stop(server)
+
+
 async def main():
+    await slow_progress()
     for old in sys.argv[1:]:
         await mixed(old)
     for version in ("1", "2"):

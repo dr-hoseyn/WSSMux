@@ -179,7 +179,7 @@ pub(super) async fn dial_peer(
             let name = app.cfg.name.clone().try_into()?;
             let tls = tls.connect(tcp, name, &mut ctx).await?;
             // Optional pin is additive to full chain and identity validation.
-            if let Some(pin) = app.cfg.pin {
+            if let Some(pin) = credentials.pin {
                 *stage = "pin";
                 let leaf = tls
                     .state()

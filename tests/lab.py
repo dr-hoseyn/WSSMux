@@ -157,6 +157,7 @@ class Route:
         self.delay = 0
         self.links = []
         self.silent = False
+        self.upload_rate = 0
 
     async def accept(self, r, w):
         if not self.open:
@@ -166,7 +167,9 @@ class Route:
         try:
             rr, ww = await a.open_connection(HOST, HUB)
             async def pipe(src, dst):
-                while data := await src.read(65536):
+                while data := await src.read(4096 if self.upload_rate and src is r else 65536):
+                    if self.upload_rate and src is r:
+                        await a.sleep(len(data) / self.upload_rate)
                     if self.silent:
                         continue
                     if self.delay:

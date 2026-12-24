@@ -52,8 +52,12 @@ async def rotate(server, client, reader, writer):
         lab.KEY.write_text(lab.TOKEN)
         await verify(probe, False)
         lab.KEY.write_text(new)
+        before = lab.status()["restart_id"]
+        cfg.write_text(probe.read_text())
         client.send_signal(signal.SIGHUP)
         await lab.wait_for(lambda: lab.status()["reload_ok"] == 1)
+        assert lab.status()["restart_id"] != before
+        await verify(cfg, True)
         await exchange(reader, writer)
     finally:
         cert.write_bytes(original[0])
