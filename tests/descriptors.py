@@ -58,11 +58,15 @@ async def exercise(limited, server):
                         w.close()
             except ConnectionError:
                 pass
-        full = await snapshot(limited, lambda s: s["rejected_users"] >= 8)
+        # Fixed peers now negotiate the smaller ceiling. Excess users are
+        # rejected at ingress even when the client has the lower FD limit.
+        ingress = await snapshot("server", lambda s: s["rejected_users"] >= 8)
+        assert ingress["agreed_limit"] == cap
+        full = await snapshot(limited, lambda s: s["connections"] == cap)
         assert full["connections"] == cap and full["fd_accept_errors"] == 0
         assert full["fd_open"] is None or full["fd_open"] < SOFT
-        print("saturated", limited, full["carriers"], cap, full["fd_open"], full["rejected_users"])
-        await a.to_thread(subprocess.run, [lab.BIN, "probe", "--config",
+        print("saturated", limited, full["carriers"], cap, full["fd_open"], ingress["rejected_users"])
+        await a.to_thread(subprocess.run, ["prlimit", "--nofile=20:20", "--", lab.BIN, "probe", "--config",
                           lab.ROOT / "client.toml"], check=True, timeout=10)
         for r, w in held:
             w.write(b"b")

@@ -74,6 +74,8 @@ struct Pool {
     changed: Notify,
     waiting: AtomicUsize,
     paired: AtomicUsize,
+    // Client permits remain occupied while older control generations drain.
+    live_lanes: AtomicUsize,
 }
 struct Assignment<'a> {
     pool: &'a Pool,
@@ -85,6 +87,7 @@ impl Drop for Assignment<'_> {
         if self.budgeted_pair {
             self.pool.paired.fetch_sub(1, Relaxed);
         }
+        self.pool.live_lanes.fetch_sub(1, Relaxed);
         self.link.epoch.assigned.fetch_sub(1, Relaxed);
         self.link.assigned.fetch_sub(1, Relaxed);
         self.pool.changed.notify_waiters()
@@ -221,11 +224,10 @@ impl Pool {
         // Each lane consumes a client permit. Serialize this check with acquire
         // and fall back to one lane when only the primary fits.
         let epoch = state.current.as_ref()?;
+        let occupied = self.live_lanes.load(Relaxed);
         if !Arc::ptr_eq(epoch, &first.epoch)
             || first.assigned.load(Relaxed) != 1
-            || epoch
-                .agreed
-                .is_some_and(|c| epoch.assigned.load(Relaxed) >= c.users)
+            || epoch.agreed.is_some_and(|c| occupied >= c.users)
         {
             return None;
         }
@@ -243,7 +245,7 @@ impl Pool {
             || first.session.queue_delay_band() != 0
             || epoch
                 .agreed
-                .is_some_and(|c| c.users.saturating_sub(epoch.assigned.load(Relaxed)) < 2)
+                .is_some_and(|c| c.users.saturating_sub(occupied) < 2)
         {
             return None;
         }
@@ -336,6 +338,7 @@ impl Pool {
 
     fn assign(&self, entry: &mut Entry) -> Assignment<'_> {
         entry.idle_since = None;
+        self.live_lanes.fetch_add(1, Relaxed);
         entry.link.epoch.assigned.fetch_add(1, Relaxed);
         entry.link.assigned.fetch_add(1, Relaxed);
         Assignment {

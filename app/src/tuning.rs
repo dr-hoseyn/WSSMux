@@ -56,7 +56,6 @@ pub struct Plan {
     pub floor: usize,
     pub per: usize,
     pub max: usize,
-    pub negotiate: bool,
     pub growth_target: Option<usize>,
 }
 
@@ -208,7 +207,6 @@ impl Settings {
             floor,
             per,
             max,
-            negotiate: sessions_auto || limit.is_none() || self.per.is_none(),
             growth_target,
         })
     }

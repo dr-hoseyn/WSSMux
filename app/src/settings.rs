@@ -268,7 +268,6 @@ pub struct Config {
     pub workers: usize,
     pub max_workers: usize,
     pub growth_target: Option<usize>,
-    pub negotiate: bool,
 }
 impl Config {
     pub fn parse(mut f: File) -> Result<Self> {
@@ -389,7 +388,6 @@ impl Config {
             per,
             max,
             growth_target,
-            negotiate,
         } = tuning::Settings {
             server,
             max_workers: f.max_workers,
@@ -556,7 +554,6 @@ impl Config {
             max_workers,
             workers,
             growth_target,
-            negotiate,
         })
     }
 }

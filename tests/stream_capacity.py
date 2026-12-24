@@ -1,8 +1,10 @@
-"""Exercise a two-slot receiver with real peers and a single data carrier."""
+"""Exercise fixed capacity and overlapping striped control generations."""
 import asyncio as a
+import os
+from contextlib import AsyncExitStack
 
 import lab
-from generations import echo, status
+from generations import Route, echo, status
 
 
 async def admission_ready(role, expected):
@@ -18,9 +20,12 @@ async def run():
                await a.start_server(lab.echo, lab.HOST, lab.TARGET):
         server = lab.start("server", sessions=1)
         try:
-            client = lab.start("client", hub=f"{lab.HOST}:{lab.V4}", sessions=1, limit=2, per=2)
+            client = lab.start("client", hub=f"{lab.HOST}:{lab.V4}", sessions=2, pool=2, limit=2, per=2)
             try:
                 await lab.ready("one carrier")
+                await lab.wait_for(lambda: (lab.ROOT / "client.json").exists()
+                                   and status("client")["agreed_sessions"] == 1
+                                   and status("server")["agreed_limit"] == 2)
                 pairs = []
                 try:
                     for _ in range(2):
@@ -74,5 +79,40 @@ async def run():
             await lab.stop(server)
 
 
+async def overlap(limit):
+    route = Route()
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(await a.start_server(route.accept, lab.HOST, lab.V4))
+        await stack.enter_async_context(await a.start_server(lab.echo, lab.HOST, lab.TARGET))
+        opts = {"sessions": 2, "pool": 2, "limit": limit, "per": 3, "version": "2"}
+        server = lab.start("server", **opts)
+        stack.push_async_callback(lab.stop, server)
+        await lab.wait_for(lambda: (lab.ROOT / "server.json").exists()
+                           and status("server")["state"] == "running")
+        client = lab.start("client", hub=f"{lab.HOST}:{lab.V4}", **opts)
+        stack.push_async_callback(lab.stop, client)
+        await lab.wait_for(lambda: status("server")["current_carriers"] == 2)
+        old = await a.open_connection(lab.HOST, lab.USER)
+        stack.callback(old[1].close)
+        assert await echo(old, b"before")
+        await lab.wait_for(lambda: status("client")["connections"] == 2)
+        route.cut_control()
+        await lab.wait_for(lambda: all(status(role)["current_carriers"] == 2
+                                      and status(role)["retiring_carriers"] == 2
+                                      for role in ("server", "client")))
+        new = await a.open_connection(lab.HOST, lab.USER)
+        stack.callback(new[1].close)
+        assert await echo(new, b"new")
+        assert await echo(old, b"after")
+        await lab.wait_for(lambda: status("client")["connections"] == limit
+                           and status("server")["connections"] == 2)
+        assert status("client")["rejected_users"] == 0
+        assert status("server")["striped"] == limit - 2
+        print("overlapping stripe permits", limit)
+
+
 if __name__ == "__main__":
     a.run(a.wait_for(run(), 50))
+    os.environ["WSSMUX_STRIPE"] = "1"
+    for capacity in (3, 4):
+        a.run(a.wait_for(overlap(capacity), 35))
