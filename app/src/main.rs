@@ -110,10 +110,10 @@ impl Generation {
                     if interval.is_zero() {
                         return std::future::pending::<()>().await;
                     }
-                    let mut progress = session.progress();
+                    let mut progress = session.drain_progress();
                     loop {
                         sleep(interval).await;
-                        let next = session.progress();
+                        let next = session.drain_progress();
                         if progress == next && !session.recovering() {
                             return;
                         }
