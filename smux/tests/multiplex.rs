@@ -982,7 +982,12 @@ fn relay_producer_acknowledges_full_prefix_before_fin() {
             .collect::<Vec<_>>();
         let send = async {
             assert_eq!(x.write_relay(&[]).await, Ok(()));
-            x.write_relay(&data).await.unwrap();
+            let mut admissions = 0;
+            x.write_buffer_with_progress(&data, || admissions += 1)
+                .await
+                .unwrap();
+            // The payload exceeds the maximum size of a single admission.
+            assert!(admissions > 1);
             x.close_write().await.unwrap();
             assert!(x.write_relay(&[3]).await.is_err());
             assert_eq!(x.read(&mut [0]).await.unwrap(), 0);

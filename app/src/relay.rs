@@ -653,7 +653,7 @@ pub(super) async fn bridge(
                 upload_start.get_or_insert_with(Instant::now);
                 uploaded = uploaded.saturating_add(n as u64);
             }
-            tx.current().write_buffer(b).await?;
+            tx.current().write_buffer_with_progress(b, progress).await?;
             tx.advance(n);
             app.metrics.sent.fetch_add(n as u64, Relaxed);
             progress()

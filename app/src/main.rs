@@ -367,14 +367,24 @@ fn main() -> Result<()> {
         cfg.workers = 1;
     }
     let rt = runtime(RuntimeConfig::new(cfg.workers, cfg.max)?)?;
-    let budget = descriptors::Budget::detect(&cfg)?;
+    // Client readiness already checked the service's admission snapshot.
+    // The probe dials one group at a time and never starts tunnel sessions.
+    let budget = if snapshot.is_some() {
+        descriptors::Budget {
+            soft: descriptors::current_limit(),
+            users: 1,
+            pending: 0,
+        }
+    } else {
+        descriptors::Budget::detect(&cfg)?
+    };
     if cfg.role == "client" || cfg.negotiate || cfg.opts.stripe {
         cfg.opts.capacity = Some(ws::Capacity {
             sessions: cfg.sessions,
             users: budget.users,
         });
     }
-    if budget.users < cfg.max {
+    if snapshot.is_none() && budget.users < cfg.max {
         eprintln!(
             "{}",
             serde_json::json!({"event":"fd_limit_clamped","configured":cfg.max,
