@@ -122,6 +122,23 @@ mod linux {
         Ok(socket)
     }
 
+    fn feedback_socket(log: bool) -> Option<Socket> {
+        static WARN: std::sync::Once = std::sync::Once::new();
+        open()
+            .inspect_err(|err| {
+                if log {
+                    WARN.call_once(|| {
+                        let event = serde_json::json!({
+                            "event": "tcp_feedback_unavailable",
+                            "error": err.to_string()
+                        });
+                        eprintln!("{event}");
+                    });
+                }
+            })
+            .ok()
+    }
+
     // One snapshot per process, no per-session task or retained TCP handle.
     pub(crate) async fn publish(app: Arc<App>) {
         sample(app, None).await
@@ -179,7 +196,7 @@ mod linux {
                     let active = session.take_tcp_activity()
                         || prior.is_some_and(|(s, score, _)| s.unsent > 0 || score > 0);
                     let current = if active {
-                        sock.get_or_insert_with(|| open().ok())
+                        sock.get_or_insert_with(|| feedback_socket(owner.cfg.log))
                             .as_ref()
                             .and_then(|fd| query(fd, pair, i as u32 + 1))
                     } else {

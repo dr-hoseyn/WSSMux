@@ -196,6 +196,7 @@ struct App {
     resources: descriptors::Resources,
     pressure: tokio::sync::watch::Sender<bool>,
     cfg: Config,
+    carrier_changed: Arc<tokio::sync::Notify>,
     metrics: ops::Metrics,
     halt: Supervisor,
     maintenance: std::sync::atomic::AtomicBool,
@@ -208,6 +209,34 @@ struct App {
     sessions: Mutex<Vec<Tracked>>,
 }
 impl App {
+    fn new(cfg: Config, budget: descriptors::Budget) -> Arc<Self> {
+        Arc::new(Self {
+            pool: elastic::Pool::new(cfg.workers, cfg.max_workers),
+            registry: resume::Registry::default(),
+            resume_retry: Mutex::default(),
+            carriers: Semaphore::new(carrier_limit(cfg.sessions)),
+            handshakes: Semaphore::new(8),
+            // Keep one of the eight handshake permits available for recovery.
+            fresh_handshakes: Semaphore::new(7),
+            backend_dials: Semaphore::new(cfg.backend_parallel),
+            backend_pacer: relay::Pacer::default(),
+            resources: Default::default(),
+            pressure: tokio::sync::watch::Sender::new(false),
+            carrier_changed: Arc::default(),
+            metrics: ops::Metrics::default(),
+            grants: relay::Grants::new(),
+            backends: relay::Backends::default(),
+            #[cfg(feature = "diagnostics")]
+            trace: std::env::var("WSSMUX_TRACE").as_deref() == Ok("1"),
+            users: Arc::new(Semaphore::new(budget.users)),
+            maintenance: Default::default(),
+            budget,
+            cfg,
+            halt: owner(),
+            sessions: Mutex::new(Vec::new()),
+        })
+    }
+
     fn in_maintenance(&self) -> bool {
         self.maintenance.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -391,30 +420,7 @@ fn main() -> Result<()> {
                 "effective":budget.users,"soft":budget.soft})
         );
     }
-    let app = Arc::new(App {
-        pool: elastic::Pool::new(cfg.workers, cfg.max_workers),
-        registry: resume::Registry::default(),
-        resume_retry: Mutex::default(),
-        carriers: Semaphore::new(carrier_limit(cfg.sessions)),
-        handshakes: Semaphore::new(8),
-        // Keep one of the eight handshake permits available for recovery.
-        fresh_handshakes: Semaphore::new(7),
-        backend_dials: Semaphore::new(cfg.backend_parallel),
-        backend_pacer: relay::Pacer::default(),
-        resources: Default::default(),
-        pressure: tokio::sync::watch::Sender::new(false),
-        metrics: ops::Metrics::default(),
-        grants: relay::Grants::new(),
-        backends: relay::Backends::default(),
-        #[cfg(feature = "diagnostics")]
-        trace: std::env::var("WSSMUX_TRACE").as_deref() == Ok("1"),
-        users: Arc::new(Semaphore::new(budget.users)),
-        maintenance: Default::default(),
-        budget,
-        cfg,
-        halt: owner(),
-        sessions: Mutex::new(Vec::new()),
-    });
+    let app = App::new(cfg, budget);
     rt.block_on(async {
         if let Some(pid) = snapshot {
             relay::check_backends(&app).await?;

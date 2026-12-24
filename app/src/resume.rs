@@ -253,6 +253,9 @@ impl State {
                     self.path.replace(pair);
                 }
                 self.port.recovering.store(false, Relaxed);
+                if route.is_none() {
+                    app.carrier_changed.notify_waiters();
+                }
                 if deadline.take().is_some() {
                     app.metrics.resumed.fetch_add(1, Relaxed);
                 }
@@ -572,6 +575,104 @@ async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn negotiated_sync_releases_carrier_and_wakes_server_waiters() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let token =
+                    std::env::temp_dir().join(format!("wssmux-sync-{}", std::process::id()));
+                let mut file = std::fs::OpenOptions::new();
+                file.write(true).create_new(true);
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
+                std::io::Write::write_all(&mut file.open(&token).unwrap(), b"fixture").unwrap();
+                let config = format!(
+                    r#"role='server'
+protocol='wsmux'
+hub='127.0.0.1:8443'
+map=['127.0.0.1:8080=9000']
+token_file={}"#,
+                    serde_json::to_string(&token).unwrap()
+                );
+                let cfg = Config::parse(toml::from_str(&config).unwrap());
+                std::fs::remove_file(token).unwrap();
+                let cfg = cfg.unwrap();
+                let opts = cfg.opts;
+                let app = App::new(
+                    cfg,
+                    descriptors::Budget {
+                        soft: None,
+                        users: 8,
+                        pending: 1,
+                    },
+                );
+                let listener = Listener::bind("127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap();
+                let mut ctx = scope(app.halt.token(), 5);
+                let tcp = Tcp::connect(listener.local_addr().unwrap(), &mut ctx)
+                    .await
+                    .unwrap();
+                let other = listener.accept(&mut ctx).await.unwrap();
+                let mut peer_ctx = scope(app.halt.token(), 5);
+                let peer = tokio::spawn(async move {
+                    ws::connect(
+                        ws::Link::wsmux(tcp),
+                        "test.local",
+                        "/tunnel/sync",
+                        "fixture",
+                        opts,
+                        &mut peer_ctx,
+                    )
+                    .await
+                    .unwrap()
+                });
+                let up = ws::accept(ws::Link::wsmux(other), "fixture", opts, &mut ctx)
+                    .await
+                    .unwrap()
+                    .admit(true, &mut ctx)
+                    .await
+                    .unwrap();
+                assert!(up.info.ticket.is_some());
+                let session = app
+                    .start(
+                        up,
+                        Role::Client,
+                        &Generation::new(),
+                        None,
+                        TcpPath::new(None),
+                    )
+                    .unwrap();
+                let (mut reader, mut writer) = peer.await.unwrap().framed().unwrap().split();
+                // The real driver has sent its offset but cannot finish until the peer replies.
+                let mut buf = [0; 125];
+                let mut read = 0;
+                loop {
+                    let part = reader.receive(&mut buf, &mut ctx).await.unwrap();
+                    assert_eq!(&buf[..part.len], &[0; 125][..part.len]);
+                    read += part.len;
+                    if part.message_end {
+                        break;
+                    }
+                }
+                assert_eq!(read, 8);
+                assert!(session.recovering());
+                // Observe the notification directly so the scheduler's 250 ms retry
+                // cannot make this test pass if the driver forgets to wake waiters.
+                let changed = app.carrier_changed.notified();
+                writer
+                    .send(Kind::Binary, true, &[0; 8], &mut ctx)
+                    .await
+                    .unwrap();
+                timeout(Duration::from_secs(2), changed)
+                    .await
+                    .expect("missing carrier wakeup");
+                assert!(!session.recovering());
+                session.shutdown().await.unwrap();
+            })
+    }
+
     #[test]
     fn reconnect_invalidates_old_scores_even_on_identical_addresses() {
         let addr = "127.0.0.1:8000".parse().unwrap();
