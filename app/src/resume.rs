@@ -253,6 +253,9 @@ impl State {
                     self.path.replace(pair);
                 }
                 self.port.recovering.store(false, Relaxed);
+                if route.is_none() {
+                    app.carrier_changed.notify_waiters();
+                }
                 if deadline.take().is_some() {
                     app.metrics.resumed.fetch_add(1, Relaxed);
                 }

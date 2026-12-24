@@ -135,6 +135,44 @@ async fn clean(a: &Session, b: &Session) {
     }
 }
 #[test]
+fn outbound_progress_without_load_tracking() {
+    run(async {
+        let (a, b) = pair(config()).await;
+        let tx = a.open().await.unwrap();
+        let rx = b.accept().await.unwrap();
+        tx.write_relay(b"upload").await.unwrap();
+        assert_eq!(a.progress(), 6);
+        let mut data = [0; 6];
+        assert_eq!(rx.read(&mut data).await.unwrap(), 6);
+        assert_eq!(&data, b"upload");
+        assert_eq!(b.progress(), 6);
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
+    })
+}
+
+#[test]
+fn managed_session_waits_for_driver_sync() {
+    run(async {
+        let (send, recv) = tokio::sync::oneshot::channel();
+        let session = Session::start_managed(Role::Client, config(), true, false, |port| {
+            send.send(port.recovering.clone()).unwrap();
+            async move {
+                let _port = port;
+                std::future::pending::<()>().await
+            }
+        })
+        .unwrap();
+        let pending = recv.await.unwrap();
+        assert!(session.recovering());
+        assert!(session.deprioritized());
+        pending.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(!session.recovering());
+        session.shutdown().await.unwrap();
+    })
+}
+
+#[test]
 fn frame_alignment_and_limits() {
     for (n, result) in [
         (16384, 16368),
