@@ -2,6 +2,10 @@
 
 This lab applies a patch to a temporary archive of [v0.5.0](https://github.com/dr-hoseyn/WSSMux/commit/4e5e4b0515e4b5a9abe8d3a630eb551524f6e32a). Production builds and defaults are unchanged. Both endpoints must use the same test mode. Never deploy the lab binary with ordinary peers.
 
+## Two-host WAN experiments
+
+See [WAN.md](WAN.md) for active download counting, per-carrier congestion signals, paired WAN trials and [results](results/wan.csv). The WAN tests use a separate uncapped path and a one-second stability gate. The original single-VM netem experiments below keep their five-second gate.
+
 ## Comparing queue controls
 
 All runs use the release Replay and WebSocket framing paths. The endpoint builds differ only in the isolated lab. See the [earlier measurements](https://github.com/dr-hoseyn/WSSMux/tree/0f639ee670ad35c01213dac08570043b4ae524a7/variants/hybrid-lab) for the comparison with built-in striping.

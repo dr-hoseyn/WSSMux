@@ -14,12 +14,12 @@ def pct(a, q):
     return sorted(a)[max(0, math.ceil(q * len(a)) - 1)]
 
 
-def queue_bytes(pid):
+def queue_bytes(pid, port=18443):
     # Linux TCP send queue includes sent bytes awaiting TCP ACK.
     queues = []
     for line in Path(f"/proc/{pid}/net/tcp").read_text().splitlines()[1:]:
         f = line.split()
-        if f[3] == "01" and int(f[2].split(":")[1], 16) == 18443:
+        if f[3] == "01" and int(f[2].split(":")[1], 16) == port:
             queues.append(int(f[4].split(":")[0], 16))
     return sum(queues), len(queues)
 
