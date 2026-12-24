@@ -1005,6 +1005,7 @@ mod tests {
 
     fn test_core(cfg: Config, reset: bool) -> Arc<Core> {
         Arc::new(Core {
+            paired_activity: AtomicU64::new(0),
             drain: None,
             track_load: false,
             backlog: AtomicU64::new(0),

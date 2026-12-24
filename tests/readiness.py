@@ -117,6 +117,23 @@ async def capacity_and_pacing():
         print("PASS four targets at rate one, capacity and release")
 
 
+async def paced_burst():
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(await a.start_server(lab.echo, lab.HOST, lab.TARGET))
+        server = lab.start("server", sessions=1)
+        stack.push_async_callback(lab.stop, server)
+        client = lab.start("client", sessions=1, backend_rate=1, dial=10)
+        stack.push_async_callback(lab.stop, client)
+        await lab.wait_for(lambda: (lab.ROOT / "client.json").exists()
+                           and status("client")["current_carriers"] == 1)
+        start = lab.NOW()
+        await a.wait_for(a.gather(*(lab.transfer(32) for _ in range(6))), 11)
+        assert lab.NOW() - start >= 4.8
+        assert status("client")["backend_pacing_timeouts"] == 0
+        print("PASS six paced starts within dial budget")
+
+
 if __name__ == "__main__":
+    a.run(a.wait_for(paced_burst(), 35))
     a.run(a.wait_for(run(), 45))
     a.run(a.wait_for(capacity_and_pacing(), 35))

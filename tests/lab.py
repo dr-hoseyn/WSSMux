@@ -57,7 +57,7 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
           version="auto", sessions=16, pool=1, limit=16384, binary=None, per=1024, stripe_adaptive=False,
           load_aware=False, stripe_upload=False, probe_payload=None, stripe_first=False,
           spread_routes=None, control_silence=None, dial=3, probe_timeout=1, drain_seconds=None,
-          drain_idle_seconds=None, queue_per_map=None, target=None, protocol="wssmux"):
+          drain_idle_seconds=None, queue_per_map=None, target=None, protocol="wssmux", backend_rate=None):
     binary = binary or BIN
     target = target or TARGET_ADDR
     cfg = ROOT / (role + ".toml")
@@ -68,6 +68,8 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
     env["W7_WORKERS"]=str(workers)
     opts = dict(role=role, version=version, workers=workers, hub=hub, token_file=str(KEY), limit=limit,
                 per=per, sessions=sessions, dial=dial, status_file=str(status))
+    if backend_rate is not None:
+        opts["backend_rate"] = backend_rate
     if drain_seconds is not None:
         opts["drain_seconds"] = drain_seconds
     if drain_idle_seconds is not None:

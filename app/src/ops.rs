@@ -20,6 +20,7 @@ pub struct Attempts {
 }
 #[derive(Default)]
 pub struct Metrics {
+    pub live_lanes: Arc<AtomicUsize>,
     pub saturated: tokio::sync::Notify,
     pub agreed: Mutex<Option<ws::Capacity>>,
     pub routes: Mutex<std::collections::BTreeMap<SocketAddr, Attempts>>,
@@ -236,6 +237,7 @@ impl Metrics {
                     "queue_per_map".into(),
                     app.cfg.queue_per_map.min(app.budget.users).into(),
                 );
+                snapshot.insert("live_lanes".into(), self.live_lanes.load(Relaxed).into());
                 let slots = agreed.map_or(app.cfg.sessions, |a| a.sessions);
                 let users = agreed.map_or(app.budget.users, |a| a.users);
                 snapshot.insert(
@@ -365,7 +367,10 @@ pub fn admitting(v: &Value, file: &settings::File) -> Result<()> {
     let streams = v["current_streams"]
         .as_u64()
         .ok_or("missing stream count")?;
-    if users >= limit.min(agreed) || streams >= slots || v["resource_remaining"] == 0 {
+    let full_peer = v["agreed_limit"]
+        .as_u64()
+        .is_some_and(|cap| v["live_lanes"].as_u64().is_some_and(|used| used >= cap));
+    if full_peer || users >= limit.min(agreed) || streams >= slots || v["resource_remaining"] == 0 {
         return Err("admission capacity exhausted".into());
     }
     Ok(())
