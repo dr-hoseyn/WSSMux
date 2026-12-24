@@ -1,6 +1,6 @@
 # Protocol compatibility
 
-Baseline is dr-hoseyn/BackPack at 76fa9611fe4fedd8b5ce4f5575cb9008f9440ba9. At initial extraction all 22 library source files matched after newline normalization. The relay optimization changes smux/src/lib.rs to acquire and return scratch buffers on demand, and transport/src/lib.rs to configure backlog and worker scheduling. The protocol, engine and websocket sources, smux wire driver and TLS implementation remain unchanged. Application changes leave their encoders, parsers, scheduling, allocator policies in default builds and frame formats in place.
+Baseline is dr-hoseyn/BackPack at 76fa9611fe4fedd8b5ce4f5575cb9008f9440ba9. At initial extraction all 22 library source files matched after newline normalization. The relay optimization changes smux/src/lib.rs to acquire and return scratch buffers on demand, and transport/src/lib.rs to configure backlog and worker scheduling. The protocol and engine sources, smux wire driver and TLS implementation remain unchanged. Application changes leave their encoders, parsers, scheduling, allocator policies in default builds and frame formats in place.
 
 ## Preserved
 
@@ -11,7 +11,7 @@ Baseline is dr-hoseyn/BackPack at 76fa9611fe4fedd8b5ce4f5575cb9008f9440ba9. At i
 
 ## Intentional boundaries
 
-The service accepts framed authenticated WSS only. It does not start plain WS, simple TLS, legacy raw, other engines, UDP, load balancing, a fallback transport chain, fleet or management APIs. The original CLI, TOML schema, W7 variables, supervisor secret pipe, admin commands and automatic Go engine selection are not accepted. The upstream Rust UDP helper depended on supervised target selection and has no corresponding standalone server ingress.
+The default remains framed authenticated WSS. [WSMux](WSMUX.md) requires explicit configuration and two supporting peers. The service does not start simple TLS, legacy raw, other engines, UDP, load balancing, a fallback transport chain, fleet or management APIs. The original CLI, TOML schema, W7 variables, supervisor secret pipe, admin commands and automatic Go engine selection are not accepted. The upstream Rust UDP helper depended on supervised target selection and has no corresponding standalone server ingress.
 
 Hub addresses are IP literals with optional individual ports. A single shared name, trust store, optional leaf pin and token define the logical server. Per-route SNI, DNS hubs, interface binding, upstream proxies, transparent TCP, MPTCP and custom network marks are outside this build. Backend hostnames still resolve. Explicit CA provisioning replaces the Go authenticated enrollment and system store augmentation. A BackPack-generated ephemeral certificate without a usable trust chain must be replaced or securely provisioned before pairing. Do not copy the worker's pin constructor into an unauthenticated first-contact workflow.
 

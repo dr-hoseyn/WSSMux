@@ -1,0 +1,11 @@
+# Plaintext. Use only on a trusted or separately encrypted path.
+role = "client"
+protocol = "wsmux"
+hub = "127.0.0.1:8443"
+token_file = "/etc/wssmux/ws-token"
+version = "2"
+sessions = 4
+stripe = true
+stripe_upload = true
+pool = 4
+allow = ["127.0.0.1:9000"]

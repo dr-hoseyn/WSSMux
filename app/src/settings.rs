@@ -17,6 +17,8 @@ pub struct File {
     spread_routes: Option<bool>,
     control_silence: Option<u64>,
     name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    protocol: Option<String>,
     token_file: String,
     cert: Option<String>,
     key: Option<String>,
@@ -218,6 +220,7 @@ fn valid_target(t: &str) -> bool {
         })
 }
 pub enum Security {
+    WsMux,
     Listen(Server),
     Dial(Client),
 }
@@ -314,6 +317,22 @@ impl Config {
         {
             return Err("server-only option on client".into());
         }
+        let plain = match f.protocol.as_deref().unwrap_or("wssmux") {
+            "wssmux" => false,
+            "wsmux" => true,
+            _ => return Err("protocol must be wssmux or wsmux".into()),
+        };
+        if plain
+            && (f.cert.is_some()
+                || f.key.is_some()
+                || f.ca.is_some()
+                || f.tls.is_some()
+                || f.leaf_sha256.is_some())
+        {
+            return Err(
+                "wsmux is plaintext and cannot use cert, key, ca, tls or leaf_sha256".into(),
+            );
+        }
         let name = f.name.unwrap_or_else(|| hub.ip().to_string());
         rustls::pki_types::ServerName::try_from(name.clone())?;
         let pin = f.leaf_sha256.as_deref().map(parse_pin).transpose()?;
@@ -329,6 +348,7 @@ impl Config {
         let version = match f.version.as_deref().unwrap_or("auto") {
             "1" => Some(Version::V1),
             "2" => Some(Version::V2),
+            "auto" if plain => Some(Version::V2),
             "auto" => None,
             _ => return Err("bad mux version".into()),
         };
@@ -338,7 +358,9 @@ impl Config {
             "both" => Versions::Both,
             _ => return Err("bad TLS version".into()),
         };
-        let security = if server {
+        let security = if plain {
+            Security::WsMux
+        } else if server {
             let b = secret(&f.key.ok_or("missing key")?)?;
             let key = if b.starts_with(b"-----") {
                 PrivateKeyDer::from_pem_slice(&b)?

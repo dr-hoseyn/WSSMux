@@ -1,0 +1,142 @@
+"""Two-process WSMux loopback checks. Set WSSMUX_BIN to a built binary."""
+
+import concurrent.futures
+import json
+import os
+import secrets
+import socket
+import socketserver
+import subprocess
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+BIN = str(Path(os.getenv("WSSMUX_BIN", "target/debug/wssmux")).resolve())
+
+
+class Echo(socketserver.BaseRequestHandler):
+    def handle(self):
+        while data := self.request.recv(65536):
+            self.request.sendall(data)
+
+
+def transfer(port):
+    data = os.urandom(2 * 1024 * 1024 + 17)
+    with (
+        socket.create_connection(("127.0.0.1", port), timeout=12) as s,
+        concurrent.futures.ThreadPoolExecutor(1) as pool,
+    ):
+        send = pool.submit(s.sendall, data)
+        buf = bytearray()
+        while len(buf) < len(data):
+            part = s.recv(65536)
+            assert part, "early EOF"
+            buf.extend(part)
+        send.result()
+        s.shutdown(socket.SHUT_WR)
+        assert not s.recv(1)
+        assert buf == data
+
+
+def main():
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        socketserver.ThreadingTCPServer(("127.0.0.1", 0), Echo) as echo,
+    ):
+        threading.Thread(target=echo.serve_forever, daemon=True).start()
+        backend = "127.0.0.1:" + str(echo.server_address[1])
+        with socket.socket() as a, socket.socket() as b:
+            a.bind(("127.0.0.1", 0))
+            b.bind(("127.0.0.1", 0))
+            hub, port = a.getsockname()[1], b.getsockname()[1]
+        root = Path(tmp)
+        for token in ("token", "bad"):
+            (root / token).write_text(secrets.token_hex(32))
+            (root / token).chmod(0o600)
+        common = f"""protocol = "wsmux"
+hub = "127.0.0.1:{hub}"
+token_file = "token"
+version = "2"
+stripe = true
+stripe_upload = true
+sessions = 4
+workers = 2
+dial = 3
+"""
+        client = common + f'role = "client"\npool = 4\nallow = ["{backend}"]\n'
+        server = (
+            common
+            + f'role = "server"\nmap = ["127.0.0.1:{port}={backend}"]\nstatus_file = "server.json"\n'
+        )
+
+        def run(cmd, config, valid=True):
+            result = subprocess.run(
+                [BIN, cmd, "--config", config],
+                cwd=tmp,
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+            assert (result.returncode == 0) == valid, (cmd, config, result.stderr)
+
+        for role, config in (("client", client), ("server", server)):
+            (root / role).write_text(config)
+            run("check", role)
+            for value in (
+                config.replace('protocol = "wsmux"', ""),
+                config.replace("wsmux", "typo"),
+                config + 'tls = "both"\n',
+                config
+                + ('ca = "missing"\n' if role == "client" else 'cert = "missing"\n'),
+            ):
+                (root / "invalid").write_text(value)
+                run("check", "invalid", False)
+        (root / "wrong").write_text(client.replace('"token"', '"bad"'))
+        peers = []
+        try:
+            for role in ("server", "client"):
+                peers.append(subprocess.Popen([BIN, role, "--config", role], cwd=tmp))
+            until = time.monotonic() + 15
+            while time.monotonic() < until:
+                assert all(p.poll() is None for p in peers)
+                if (root / "server.json").exists() and json.loads(
+                    (root / "server.json").read_text()
+                )["carriers"] >= 4:
+                    break
+                time.sleep(0.15)
+            else:
+                raise RuntimeError("no carrier pool")
+            assert json.loads((root / "server.json").read_text())["protocol"] == "wsmux"
+            run("probe", "client")
+            run("probe", "wrong", False)
+            # A valid default TLS client must never retry the plaintext transport.
+            ca = Path(__file__).resolve().parents[1] / "fixtures/pki/root.der"
+            (root / "secure").write_text(
+                client.replace('protocol = "wsmux"', f'ca = "{ca.as_posix()}"')
+            )
+            run("check", "secure")
+            run("probe", "secure", False)
+            with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                list(pool.map(transfer, [port, port]))
+            until = time.monotonic() + 6
+            while time.monotonic() < until:
+                stats = json.loads((root / "server.json").read_text())
+                if stats["striped"] and stats["duplex"]:
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("no duplex stripe observed")
+            print(
+                "WSMux loopback, token validation, concurrent byte checks and half-close passed"
+            )
+        finally:
+            for p in peers:
+                if p.poll() is None:
+                    p.terminate()
+                p.wait(timeout=10)
+            echo.shutdown()
+
+
+if __name__ == "__main__":
+    main()

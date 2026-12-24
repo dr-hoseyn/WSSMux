@@ -1,0 +1,371 @@
+--- a/app/src/relay.rs
++++ b/app/src/relay.rs
+@@ -602,6 +602,35 @@
+ ) -> Result<()> {
+     let half = app.cfg.half;
+     use tokio::io::AsyncWriteExt;
++    // Legacy profiles use serialized admission. Pinned WAN uses a role byte
++    // on the reverse companion, outside the two cursor byte counts.
++    let pinned=std::env::var_os("LAB_PIN").is_some();
++    let owner=std::env::var_os("LAB_RATE").is_some();
++    static ORDER: AtomicUsize=AtomicUsize::new(0);
++    let slot=if pinned && extra_tx.is_some() {
++        let side=extra_tx.unwrap();
++        if owner {
++            let mut role=[0u8];
++            if extra_rx.ok_or("missing lab rx")?.read(&mut role).await?!=1 || !(1..=3).contains(&role[0]) {
++                return Err("invalid companion role".into());
++            }
++            role[0] as usize
++        } else {
++            let role=match endpoint.tcp.peer_addr()?.ip().to_string().as_str() {
++                "127.0.0.11"=>1, "127.0.0.12"=>2, "127.0.0.13"=>3,
++                _=>return Err("unknown lab role".into()),
++            };
++            let mut tag=app.grants.take(false);
++            tag.len=1;
++            tag.as_mut()[0]=role;
++            side.write_buffer(tag).await?;
++            role as usize
++        }
++    } else if std::env::var_os("LAB_DYNAMIC").is_some() && extra_tx.is_some() {
++        ORDER.fetch_add(1,Relaxed)+1
++    } else {0};
++    let weighted=std::env::var_os("LAB_WEIGHTED").is_some();
++    let flexible=slot>=3 && (weighted || std::env::var_os("LAB_SEVEN").is_none());
+     let (r, mut writer) = endpoint.tcp.relay_halves();
+     let check = || -> Result<()> {
+         if stop.requested() {
+@@ -618,6 +647,24 @@
+     };
+     let mut up = pin!(async {
+         let mut tx = stripe::Cursor::new(stream, extra_tx);
++        // Kbit/s per bulk stream, refreshed asynchronously. Only the download
++        // sender inherits LAB_RATE. A stale signal reverts to synchronous writes.
++        static RATE: std::sync::OnceLock<std::sync::Arc<AtomicU64>> = std::sync::OnceLock::new();
++        let lab = std::env::var_os("LAB_RATE").map(|path| RATE.get_or_init(|| {
++            let rate=std::sync::Arc::new(AtomicU64::new(0));
++            let out=rate.clone();
++            std::thread::spawn(move || loop {
++                let fresh = std::fs::metadata(&path).ok().and_then(|m|m.modified().ok())
++                    .and_then(|t|t.elapsed().ok()).is_some_and(|age|age<Duration::from_secs(1));
++                let k=if fresh { std::fs::read_to_string(&path).ok()
++                    .and_then(|s|s.trim().parse::<u64>().ok()).unwrap_or(0) } else { 0 };
++                out.store(k,Relaxed);
++                std::thread::sleep(Duration::from_millis(25));
++            });
++            rate
++        }));
++        let mut due=Instant::now();
++        let mut bytes=0u64; let mut credit=0u64;
+         // PROXY and coalesced user bytes after the target belong to the first run.
+         tx.advance(endpoint.upload_prefix);
+         let mut uploaded = endpoint.early_bytes as u64;
+@@ -634,6 +681,10 @@
+             };
+             if n == 0 {
+                 drop(b);
++                if lab.is_some() && bytes>131072 {
++                    stream.flush().await?;
++                    if let Some(side)=extra_tx {side.flush().await?;}
++                }
+                 stream.close_write().await?;
+                 if let Some(side) = extra_tx {
+                     side.close_write().await?;
+@@ -653,8 +704,48 @@
+                 upload_start.get_or_insert_with(Instant::now);
+                 uploaded = uploaded.saturating_add(n as u64);
+             }
+-            tx.current().write_buffer(b).await?;
++            bytes+=n as u64;
++            let config=lab.map_or(0,|x|x.load(Relaxed));
++            // Private lab control word: +2M selects paced direct writes.
++            let code=config%10_000_000;
++            let direct=code>=2_000_000;
++            let rate=code%2_000_000;
++            if rate>0 && bytes>131072 {
++                if direct {
++                    tx.current().write_buffer(b).await?;
++                } else {
++                    let mut off=0;
++                    while off<n {
++                        off+=tx.current().admit(&b.as_ref()[off..n]).await?;
++                    }
++                    drop(b);
++                }
++                let tick=Instant::now();
++                due=due.max(tick-Duration::from_millis(if direct {4} else {1}))+Duration::from_nanos(n as u64*8_000_000/rate.max(1000));
++                if due>tick+Duration::from_micros(if direct {950} else {450}) {
++                    tokio::time::sleep_until(due).await;
++                }
++            } else {
++                tx.current().write_buffer(b).await?;
++            }
++            let primary=std::ptr::eq(tx.current(),stream);
+             tx.advance(n);
++            if flexible && owner && primary && !std::ptr::eq(tx.current(),stream) {
++                // Commit the next lane on the ordered primary. No replay or stream migration.
++                let level=config/10_000_000;
++                let skip=if weighted {
++                    // Deficit accumulator: accept 4,3,2,1 or 0 side runs per four primary runs.
++                    credit+=4-level.min(4);
++                    let omit=credit<4;
++                    if !omit {credit-=4;}
++                    omit
++                } else {level >= (slot-2) as u64};
++                let mut flag=app.grants.take(false);
++                flag.len=1;
++                flag.as_mut()[0]=skip as u8;
++                stream.write_buffer(flag).await?;
++                if skip {tx.advance(stripe::Cursor::run_size());}
++            }
+             app.metrics.sent.fetch_add(n as u64, Relaxed);
+             progress()
+         }
+@@ -687,6 +778,7 @@
+                 }
+                 return Result::Ok(());
+             };
++            let primary=std::ptr::eq(rx.current(),stream);
+             rx.advance(n);
+             if download_lanes[0].is_some() || endpoint.history.is_some() {
+                 const THRESHOLD: u64 = 256 * 1024;
+@@ -712,6 +804,11 @@
+                 app.metrics.received.fetch_add(sent as u64, Relaxed);
+                 off += sent;
+                 progress()
++            }
++            if flexible && !owner && primary && !std::ptr::eq(rx.current(),stream) {
++                let mut flag=[0u8];
++                if stream.read(&mut flag).await?!=1 || flag[0]>1 {return Err("invalid schedule".into());}
++                if flag[0]==1 {rx.advance(stripe::Cursor::run_size());}
+             }
+         }
+     });
+--- a/app/src/server.rs
++++ b/app/src/server.rs
+@@ -14,6 +14,8 @@
+     capacity: Arc<Semaphore>,
+ }
+ struct Carrier {
++    #[cfg(not(test))]
++    lab_port: u16,
+     path: Arc<TcpPath>,
+     downloads: AtomicUsize,
+     stripe: bool,
+@@ -355,6 +357,57 @@
+             .await
+     }
+
++    // Only the fixed, fully established lab generation is eligible.
++    #[cfg(not(test))]
++    fn reserved(&self, interactive: bool, spare: bool, per: usize, pin: Option<usize>) -> std::result::Result<Assignment<'_>,Refusal> {
++        let mut state=self.state.lock().unwrap();
++        let epoch=state.current.clone().ok_or(Refusal::Capacity)?;
++        if state.entries.len()!=8 || epoch.agreed.is_some_and(|c|epoch.assigned.load(Relaxed)>=c.users) {
++            return Err(Refusal::Capacity);
++        }
++        let dynamic=std::env::var_os("LAB_DYNAMIC").is_some();
++        let (bulk,small)=state.entries.split_at_mut(if dynamic {4} else {6});
++        let small=if dynamic {&mut small[2..]} else {small};
++        let seven=std::env::var_os("LAB_SEVEN").is_some();
++        let part=if interactive && seven {
++            if spare {&mut small[..1]} else {&mut small[1..]}
++        } else if interactive {small} else {bulk};
++        if let Some(i)=pin {
++            let e=part.get_mut(i).ok_or(Refusal::Capacity)?;
++            if !Arc::ptr_eq(&e.link.epoch,&epoch) || e.link.session.recovering() ||
++                e.link.assigned.load(Relaxed)!=0 {return Err(Refusal::Capacity);}
++            return Ok(self.assign(e));
++        }
++        let chosen=part.iter_mut()
++            .filter(|e| Arc::ptr_eq(&e.link.epoch,&epoch) && !e.link.session.recovering() && e.link.assigned.load(Relaxed)<per)
++            .min_by_key(|e|(e.link.session.deprioritized(),e.link.assigned.load(Relaxed),e.link.downloads.load(Relaxed)))
++            .ok_or(Refusal::Capacity)?;
++        Ok(self.assign(chosen))
++    }
++    #[cfg(not(test))]
++    fn lab_side(&self,first:&Carrier) -> Option<Assignment<'_>> {
++        let mut state=self.state.lock().unwrap();
++        if state.entries.len()!=8 || !first.stripe || first.assigned.load(Relaxed)!=1 ||
++           first.epoch.agreed.is_some_and(|c|first.epoch.assigned.load(Relaxed)>=c.users) {return None;}
++        if std::env::var_os("LAB_PIN").is_some() {
++            let pos=state.entries[..4].iter().position(|e|std::ptr::eq(e.link.as_ref(),first))?;
++            let pairs=if std::env::var_os("LAB_SIX").is_some(){2}else{3};
++            if pos>=pairs {return None;}
++            let e=&mut state.entries[4+pos];
++            if !e.link.stripe || !Arc::ptr_eq(&e.link.epoch,&first.epoch) ||
++                e.link.session.recovering() || e.link.assigned.load(Relaxed)!=0 {return None;}
++            return Some(self.assign(e));
++        }
++        let dynamic=std::env::var_os("LAB_DYNAMIC").is_some();
++        let bulk=if std::env::var_os("LAB_SEVEN").is_some() {&mut state.entries[4..7]}
++            else if dynamic {&mut state.entries[4..]} else {&mut state.entries[..6]};
++        // Keep two bulk slots free when opening the third download.
++        let idle=bulk.iter().filter(|e| e.link.assigned.load(Relaxed)==0).count();
++        if !dynamic && idle<=1 {return None;}
++        let side=bulk.iter_mut().find(|e|e.link.stripe && Arc::ptr_eq(&e.link.epoch,&first.epoch)
++            && !e.link.session.recovering() && !e.link.session.deprioritized() && e.link.assigned.load(Relaxed)==0)?;
++        Some(self.assign(side))
++    }
+     async fn acquire_for(
+         &self,
+         per: usize,
+@@ -628,6 +681,8 @@
+             let can_expand = ready.info.data_heartbeat_4s && floor.is_some();
+             let path = TcpPath::new(endpoints);
+             let carrier = Arc::new(Carrier {
++                #[cfg(not(test))]
++                lab_port: peer.ok_or("missing lab peer")?.port(),
+                 path: path.clone(),
+                 downloads: AtomicUsize::new(0),
+                 stripe: ready.info.stripe,
+@@ -698,12 +753,31 @@
+ ) -> Result<()> {
+     let deadline = Instant::now() + app.cfg.route_timeout;
+     let (assignment, stream, side, duplex) = loop {
+-        let acquire = pool.acquire_for(
++        #[cfg(not(test))]
++        let isolated=std::env::var_os("LAB_RESERVE").is_some();
++        #[cfg(not(test))]
++        let spare=endpoint.tcp.peer_addr()?.ip().to_string()=="127.0.0.3";
++        #[cfg(not(test))]
++        let interactive=spare || endpoint.tcp.peer_addr()?.ip().to_string()=="127.0.0.2";
++        #[cfg(not(test))]
++        let pin=if !interactive && std::env::var_os("LAB_PIN").is_some() {
++            Some(match endpoint.tcp.peer_addr()?.ip().to_string().as_str() {
++                "127.0.0.11"=>0,"127.0.0.12"=>1,"127.0.0.13"=>2,"127.0.0.14"=>3,
++                _=>return Err("unassigned bulk source".into()),
++            })
++        } else {None};
++        #[cfg(not(test))]
++        let reserved=if isolated {Some(pool.reserved(interactive,spare,app.cfg.per,pin))} else {None};
++        let ordinary = pool.acquire_for(
+             app.cfg.per,
+             app.budget.users.min(app.cfg.queue_limit),
+             local,
+             app.cfg.queue_per_map,
+         );
++        #[cfg(not(test))]
++        let acquire=async {match reserved {Some(a)=>a,None=>ordinary.await}};
++        #[cfg(test)]
++        let acquire=ordinary;
+         // Keep the original waiter and its queue position. SO_ERROR detects
+         // a reset without consuming early data or mistaking a FIN for cancellation.
+         let abandoned = async {
+@@ -782,12 +856,25 @@
+                                 .as_ref()
+                                 .is_some_and(|up| up.expects_bulk()))
+                 })
+-                .then(|| pool.companion(&assignment.link, adaptive))
++                .then(|| {
++                    #[cfg(not(test))]
++                    if isolated {return if interactive {None} else {pool.lab_side(&assignment.link)};}
++                    pool.companion(&assignment.link, adaptive)
++                })
+                 .flatten()
+                 .and_then(|other| {
+                     let lane = other.link.session.open_for_write().ok()?;
+                     Some((other, lane))
+                 });
++            #[cfg(not(test))]
++            if let Some(i)=pin {
++                let expected=i<if std::env::var_os("LAB_SIX").is_some(){2}else{3};
++                if expected!=side.is_some() {return Err("missing pinned companion".into());}
++                eprintln!("LABPIN {} {} {}",i,assignment.link.lab_port,side.as_ref().map_or(0,|(a,_)|a.link.lab_port));
++            }
++            #[cfg(not(test))]
++            eprintln!("LABMAP {} {} {}", if interactive {"echo"} else {"bulk"}, assignment.link.lab_port,
++                side.as_ref().map_or(0,|(a,_)|a.link.lab_port));
+             let duplex = assignment.link.stripe_upload
+                 && side
+                     .as_ref()
+--- a/app/src/stripe.rs
++++ b/app/src/stripe.rs
+@@ -191,13 +191,22 @@
+ }
+
+ impl<'a> Cursor<'a> {
+-    const RUN: usize = 64 * 1024;
++    pub(super) fn run_size() -> usize {
++        static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++        *SIZE.get_or_init(|| match std::env::var("LAB_CHUNK").as_deref() {
++            Ok("compact")=>65488,
++            Ok("128")=>128*1024,
++            Ok("256")=>256*1024,
++            Ok("aligned")=>4*32744,
++            _=>64*1024,
++        })
++    }
+
+     pub fn new(first: &'a Stream, second: Option<&'a Stream>) -> Self {
+         Self {
+             lanes: [first, second.unwrap_or(first)],
+             left: if second.is_some() {
+-                Self::RUN
++                Self::run_size()
+             } else {
+                 usize::MAX
+             },
+@@ -217,7 +226,7 @@
+             self.left -= n;
+             if self.left == 0 {
+                 self.lanes.swap(0, 1);
+-                self.left = Self::RUN;
++                self.left = Self::run_size();
+             }
+         }
+     }
+--- a/transport/src/lib.rs
++++ b/transport/src/lib.rs
+@@ -24,7 +24,9 @@
+         builder.worker_threads(cfg.workers());
+         // Check for new socket readiness between shorter runs of already
+         // runnable relay tasks when multiple carriers are busy.
+-        if cfg.workers() >= 4 {
++        if let Ok(v) = std::env::var("LAB_INTERVAL") {
++            builder.event_interval(v.parse().unwrap());
++        } else if cfg.workers() >= 4 {
+             builder.event_interval(16);
+         }
+         builder
+@@ -163,6 +165,17 @@
+         ) if r.is_pair_of(&w) => {
+             let tls = r.unsplit(w);
+             let socket = SockRef::from(tls.get_ref().0);
++            // Lab only. Limit memory held by each download sender after TLS
++            // authentication. Keep autotuning on the opposite endpoint.
++            if std::env::var_os("LAB_RATE").is_some()
++                && let Ok(value) = std::env::var("LAB_SNDBUF_KIB")
++            {
++                let kib = value.parse::<usize>().expect("invalid lab send buffer");
++                assert!((128..=2048).contains(&kib));
++                socket.set_send_buffer_size(kib * 1024).expect("SO_SNDBUF");
++                let actual = socket.send_buffer_size().expect("read SO_SNDBUF");
++                eprintln!("LAB_SNDBUF {actual}");
++            }
+             if socket.tcp_congestion().is_ok_and(|name| is_cubic(&name)) {
+                 // A denied or unsupported option must not fail the tunnel.
+                 let _ = socket.set_tcp_congestion(b"bbr");
+--- a/transport/src/tls.rs
++++ b/transport/src/tls.rs
+@@ -161,10 +161,16 @@
+     pub fn split(mut self) -> (Rx, Tx) {
+         // Keep handshake buffering at OUTPUT_LIMIT. After the handshake,
+         // allow several records per application write, with a fixed cap.
+-        const DATA_LIMIT: usize = 64 * 1024;
++        let data_limit=if std::env::var_os("LAB_BIG").is_some(){128*1024}else{64*1024};
++        eprintln!("LABDATA {}",data_limit);
++        let suite=match &self.0 {
++            TlsStream::Server(s)=>s.get_ref().1.negotiated_cipher_suite(),
++            TlsStream::Client(c)=>c.get_ref().1.negotiated_cipher_suite()
++        };
++        eprintln!("LABSUITE {:?}",suite.map(|s|s.suite()));
+         match &mut self.0 {
+-            TlsStream::Server(s) => s.get_mut().1.set_buffer_limit(Some(DATA_LIMIT)),
+-            TlsStream::Client(c) => c.get_mut().1.set_buffer_limit(Some(DATA_LIMIT)),
++            TlsStream::Server(s) => s.get_mut().1.set_buffer_limit(Some(data_limit)),
++            TlsStream::Client(c) => c.get_mut().1.set_buffer_limit(Some(data_limit)),
+         }
+         split_secure(self.0)
+     }
