@@ -53,15 +53,22 @@ async def run():
                     _, released = pairs.pop()
                     released.close()
                     await lab.wait_for(lambda: status("client")["connections"] == 1
-                                       and status("client")["streams"] == 1)
+                                       and status("client")["streams"] == 1
+                                       and status("server")["connections"] == 1)
 
                     async def contend():
-                        pair = await a.open_connection(lab.HOST, lab.USER)
+                        # An ingress rejection can reach Linux before connect returns.
+                        try:
+                            pair = await a.open_connection(lab.HOST, lab.USER)
+                        except ConnectionResetError:
+                            return False
                         pairs.append(pair)
                         return await echo(pair, b"contender")
 
                     admitted = await a.gather(*(contend() for _ in range(4)))
                     assert sum(admitted) == 1, admitted
+                    # One excess connection above and three losing contenders.
+                    await lab.wait_for(lambda: status("server")["rejected_users"] == 4)
                     assert await echo(pairs[0], b"retained")
                     print("one free slot admitted one of four concurrent requests", flush=True)
                 finally:
