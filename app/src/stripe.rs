@@ -133,7 +133,7 @@ pub(super) async fn serve(
     enabled: bool,
     allow_upload: bool,
 ) -> Result<()> {
-    let limit = Instant::now() + Duration::from_secs(15);
+    let limit = Instant::now() + app.cfg.prelude_timeout;
     let mut len = [0; 2];
     timeout_at(limit, relay::exact(&stream, &mut len)).await??;
     if len != [0; 2] {

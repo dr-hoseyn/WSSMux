@@ -824,6 +824,11 @@ pub struct Stream {
     core: Arc<Core>,
 }
 impl Stream {
+    /// The shared receive budget is blocking the carrier reader.
+    pub fn receive_blocked(&self) -> bool {
+        self.core.lock().pressured
+    }
+
     /// Effective sender frame length after transport alignment.
     pub fn frame_size(&self) -> u16 {
         self.core.cfg.frame

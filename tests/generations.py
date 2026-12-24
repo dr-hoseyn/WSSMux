@@ -265,7 +265,7 @@ async def churn(profile=False):
 
 
 async def open_drain():
-    async with peers("open drain", drain_seconds=0) as route:
+    async with peers("open drain") as route:
         async with users(1) as pairs:
             await settled(1, 1)
             route.cut_control()
@@ -276,7 +276,7 @@ async def open_drain():
 
 
 async def expiry():
-    async with peers("D expiry and shutdown") as route:
+    async with peers("D expiry and shutdown", drain_seconds=60) as route:
         baseline = sample(route.base)
         async with users(1) as pairs:
             await settled(1, 1)

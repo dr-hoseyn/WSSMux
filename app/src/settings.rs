@@ -56,6 +56,12 @@ pub struct File {
     drain_seconds: Option<u64>,
     drain_idle_seconds: Option<u64>,
     queue_limit: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    users_per_ip: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    users_per_map: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prelude_timeout: Option<u64>,
     queue_per_map: Option<usize>,
     route_timeout: Option<u64>,
     half: Option<u64>,
@@ -144,7 +150,7 @@ impl File {
         })
     }
     #[cfg(unix)]
-    pub fn reload(&self, path: &str) -> Result<Policy> {
+    pub fn reload(&self, path: &str) -> Result<(Policy, Arc<Credentials>)> {
         let mut next = read(path)?;
         let policy = next.policy()?;
         next.interval = self.interval;
@@ -154,7 +160,7 @@ impl File {
         if &next != self {
             return Err("restart required for other settings".into());
         }
-        Ok(policy)
+        Ok((policy, Config::parse(next)?.credentials()))
     }
 }
 pub fn read(path: &str) -> Result<File> {
@@ -242,6 +248,10 @@ pub enum Security {
     Listen(Server),
     Dial(Client),
 }
+pub struct Credentials {
+    pub token: String,
+    pub security: Security,
+}
 pub struct Config {
     pub restart_id: String,
     pub hub: SocketAddr,
@@ -251,8 +261,7 @@ pub struct Config {
     pub status_file: Option<String>,
     pub log: bool,
     pub name: String,
-    pub token: String,
-    pub security: Security,
+    pub credentials: std::sync::RwLock<Arc<Credentials>>,
     pub pin: Option<[u8; 32]>,
     pub hubs: Vec<SocketAddr>,
     pub primary_first: bool,
@@ -279,6 +288,9 @@ pub struct Config {
     pub drain: Duration,
     pub drain_idle: Duration,
     pub queue_limit: usize,
+    pub users_per_ip: Option<usize>,
+    pub users_per_map: Option<usize>,
+    pub prelude_timeout: Duration,
     pub queue_per_map: usize,
     pub route_timeout: Duration,
     pub half: Duration,
@@ -288,6 +300,9 @@ pub struct Config {
     pub growth_target: Option<usize>,
 }
 impl Config {
+    pub fn credentials(&self) -> Arc<Credentials> {
+        self.credentials.read().unwrap().clone()
+    }
     pub fn parse(mut f: File) -> Result<Self> {
         let restart_id = f.restart_id()?;
         f.apply_wan()?;
@@ -503,7 +518,7 @@ impl Config {
         if drain_idle > 86400 {
             return Err("drain_idle_seconds must be 0..86400".into());
         }
-        let drain = f.drain_seconds.unwrap_or(60);
+        let drain = f.drain_seconds.unwrap_or(0);
         if drain > 86400 {
             return Err("drain_seconds must be 0..86400".into());
         }
@@ -513,6 +528,16 @@ impl Config {
             return Err("queue_limit, queue_per_map and route_timeout require server role".into());
         }
         let queue_limit = f.queue_limit.unwrap_or(2048);
+        let prelude_timeout = f.prelude_timeout.unwrap_or(30);
+        if !server && (f.users_per_ip.is_some() || f.users_per_map.is_some()) {
+            return Err("users_per_ip and users_per_map require server role".into());
+        }
+        if f.users_per_ip == Some(0)
+            || f.users_per_map == Some(0)
+            || !(1..=300).contains(&prelude_timeout)
+        {
+            return Err("user limits must be positive and prelude_timeout 1..300".into());
+        }
         let queue_per_map = f.queue_per_map.unwrap_or(queue_limit);
         if !(1..=queue_limit).contains(&queue_per_map) {
             return Err("queue_per_map must be positive and at most queue_limit".into());
@@ -538,8 +563,7 @@ impl Config {
             policy,
             status_file: f.status_file,
             log: f.log.unwrap_or(true),
-            token,
-            security,
+            credentials: std::sync::RwLock::new(Arc::new(Credentials { token, security })),
             pin,
             hubs,
             primary_first: f.primary_first.unwrap_or(false),
@@ -566,6 +590,9 @@ impl Config {
             drain: Duration::from_secs(drain),
             drain_idle: Duration::from_secs(drain_idle),
             queue_limit,
+            prelude_timeout: Duration::from_secs(prelude_timeout),
+            users_per_ip: f.users_per_ip,
+            users_per_map: f.users_per_map,
             queue_per_map,
             route_timeout: Duration::from_secs(route_timeout),
             half: Duration::from_secs(half),

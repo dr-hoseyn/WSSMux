@@ -550,6 +550,17 @@ pub(super) struct Endpoint {
 }
 impl Endpoint {
     pub(super) fn new(tcp: Tcp, managed: bool) -> Self {
+        #[cfg(target_os = "linux")]
+        let mut tcp = tcp;
+        #[cfg(target_os = "linux")]
+        {
+            let options = socket2::TcpKeepalive::new()
+                .with_time(Duration::from_secs(60))
+                .with_interval(Duration::from_secs(10))
+                .with_retries(3);
+            let (_, write) = tcp.relay_halves();
+            let _ = socket2::SockRef::from(write.as_ref()).set_tcp_keepalive(&options);
+        }
         Self {
             tcp,
             incomplete: managed,
@@ -705,7 +716,28 @@ pub(super) async fn bridge(
             let mut off = 0;
             while off < n {
                 check()?;
-                let sent = writer.write(&b.as_ref()[off..n]).await?;
+                // Bound each no-progress interval, including on half-open streams.
+                // Only inspect the shared budget when the TCP write stalls.
+                let write = writer.write(&b.as_ref()[off..n]);
+                let mut write = pin!(write);
+                let sent = match timeout(Duration::from_secs(5), &mut write).await {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        let mut written = None;
+                        for _ in 0..5 {
+                            if stream.receive_blocked()
+                                || extra_rx.is_some_and(Stream::receive_blocked)
+                            {
+                                return Err("stalled TCP writer under carrier pressure".into());
+                            }
+                            if let Ok(result) = timeout(Duration::from_secs(5), &mut write).await {
+                                written = Some(result?);
+                                break;
+                            }
+                        }
+                        written.ok_or("stalled TCP writer")?
+                    }
+                };
                 if sent == 0 {
                     return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
                 }

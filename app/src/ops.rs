@@ -170,11 +170,13 @@ impl Metrics {
           "received":self.received.load(Relaxed),"reconnects":self.established.load(Relaxed).saturating_sub(1),
           "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),
           "switches":self.switches.load(Relaxed),"health":*self.health.lock().unwrap()});
-        status["protocol"] = json!(if matches!(app.cfg.security, Security::WsMux) {
-            "wsmux"
-        } else {
-            "wssmux"
-        });
+        status["protocol"] = json!(
+            if matches!(app.cfg.credentials().security, Security::WsMux) {
+                "wsmux"
+            } else {
+                "wssmux"
+            }
+        );
         status["draining_workers"] = json!(draining);
         status["worker_guard"] = app.pool.guard_status();
         status["base_workers"] = json!(app.cfg.workers);
@@ -470,7 +472,8 @@ async fn signal(_app: &App, _path: &str, _file: &settings::File) -> Result<()> {
                 Side::Second(Side::Second(None)) => break,
                 Side::Second(Side::Second(Some(_))) => {
                     let accepted = match _file.reload(_path) {
-                        Ok(policy) => {
+                        Ok((policy, credentials)) => {
+                            *_app.cfg.credentials.write().unwrap() = credentials;
                             _app.cfg.policy.send_if_modified(|old| {
                                 let changed = *old != policy;
                                 *old = policy;

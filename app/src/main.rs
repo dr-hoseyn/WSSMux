@@ -200,6 +200,7 @@ struct App {
     metrics: ops::Metrics,
     halt: Supervisor,
     maintenance: std::sync::atomic::AtomicBool,
+    user_ips: server::IpCounts,
     users: Arc<Semaphore>,
     budget: descriptors::Budget,
     grants: relay::Grants,
@@ -212,6 +213,7 @@ impl App {
     fn new(cfg: Config, budget: descriptors::Budget) -> Arc<Self> {
         Arc::new(Self {
             pool: elastic::Pool::new(cfg.workers, cfg.max_workers),
+            user_ips: Default::default(),
             registry: resume::Registry::default(),
             resume_retry: Mutex::default(),
             carriers: Semaphore::new(carrier_limit(cfg.sessions)),
@@ -373,7 +375,7 @@ fn main() -> Result<()> {
         snapshot = Some(v["pid"].clone());
     }
     let mut cfg = Config::parse(f.clone())?;
-    if matches!(cfg.security, Security::WsMux) {
+    if matches!(cfg.credentials().security, Security::WsMux) {
         eprintln!(
             "WARNING: wsmux is plaintext. Use only on a trusted or separately encrypted path."
         );

@@ -5,6 +5,7 @@ sh -n install.sh
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 sed "s|/usr/local/bin/wssmux|$PWD/target/debug/wssmux|g" scripts/wssmux@.service > "$tmp/wssmux@.service"
+grep -qx 'StartLimitIntervalSec=0' "$tmp/wssmux@.service"
 grep -qx 'LimitNOFILE=262144' "$tmp/wssmux@.service"
 grep -qx 'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK' "$tmp/wssmux@.service"
 systemd-analyze verify "$tmp/wssmux@.service"
