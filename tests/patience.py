@@ -87,8 +87,7 @@ async def dead_client():
                 # The host disappears without FIN or RST.
                 route.silent = True
                 first.send_signal(signal.SIGSTOP)
-                (lab.ROOT / "client.json.lock").unlink(missing_ok=True)
-                second = lab.start("client", sessions=2)
+                second = lab.start("client", sessions=2, instance="successor")
                 try:
                     print("successor took over in", round(await usable(12), 1), "seconds")
                 finally:

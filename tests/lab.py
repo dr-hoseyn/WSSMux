@@ -58,11 +58,11 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
           load_aware=False, stripe_upload=False, probe_payload=None, stripe_first=False,
           spread_routes=None, control_silence=None, dial=3, probe_timeout=1, drain_seconds=None,
           drain_idle_seconds=None, queue_per_map=None, target=None, protocol="wssmux",
-          users_per_ip=None, users_per_map=None, backend_rate=None):
+          users_per_ip=None, users_per_map=None, backend_rate=None, instance=None):
     binary = binary or BIN
     target = target or TARGET_ADDR
-    cfg = ROOT / (role + ".toml")
-    status = ROOT / (role + ".json")
+    cfg = ROOT / ((instance or role) + ".toml")
+    status = ROOT / ((instance or role) + ".json")
     status.unlink(missing_ok=True)
     env = dict(W7_HUB=hub, W7_TOKEN=TOKEN, W7_NAME="test.local", W7_LIMIT="16384",
                W7_PER="1024", W7_SESSIONS="16", W7_DIAL="3")
