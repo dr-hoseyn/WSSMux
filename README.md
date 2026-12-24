@@ -70,7 +70,7 @@ cannot be detected by the rotation logic.
 The installer preserves existing configuration files. To migrate a pair,
 copy the target list from [server.toml](configs/server.toml) and
 [client.toml](configs/client.toml), keeping your ingress listener and backend
-port. The complete target string must match in both files, including order.
+port. Use `loopback4(PORT)` in both files and replace only the backend port. The shorthand expands to `127.0.0.1:PORT` through `127.0.0.4:PORT` in order. The resulting target list must match in both files, and an equivalent explicit list also works. A single explicit address still selects only that address.
 Validate both files with `wssmux check --config FILE` and coordinate a restart.
 Restore both original files and restart both peers to roll back.
 
@@ -96,7 +96,7 @@ done
 |workers, frame, receive, stream|Automatic sizing when omitted, packaged settings below, 32768 configured frame, 32 MiB receive, 16 MiB stream windows in bytes|
 |drain_seconds|0–86400. Default 60 seconds. Zero on both peers disables timed retirement.|
 |drain_idle_seconds|0–86400. With drain_seconds=0, retire a carrier after an inactive sampling interval (default 300 seconds). Zero disables idle expiry.|
-|queue_limit, queue_per_map|Server only. Shared waiting limit 1–65536 (default 512). Optional cap per listener from 1 to queue_limit, default queue_limit.|
+|queue_limit, queue_per_map|Server only. Shared waiting limit 1–65536 (default 2048). Optional cap per listener from 1 to queue_limit, default queue_limit.|
 |route_timeout|Server only. Route setup budget in seconds, 1–300, default 12.|
 |stripe_upload|Off by default. Enable on both peers with stripe and v2 for bidirectional pairing.|
 |stripe_first|Off by default. On an adaptive v2 server, try pairing the first transfer per source IP and mapping when capacity allows.|
@@ -130,7 +130,7 @@ Upgrade both peers before relying on preservation. In either mixed direction wit
 
 Client handshakes for data are limited to eight at once, with at most seven fresh setups to preserve room for resume. Retries use jitter, and rapid disconnects retain backoff. Half-closed occupancy and expiry appear in half_closed and half_expired.
 
-Mapped connections hold an effective user slot until the relay finishes, including while half-closed. By default up to 512 admitted connections across all mappings can wait for a carrier, within the effective user limit. For example, `queue_limit = 512` and `queue_per_map = 256` prevent one mapping from filling the shared wait queue. The user budget still applies across all mappings. Route setup has a configurable 12-second default deadline, followed by up to 3 seconds for the forwarding prelude. The status snapshot reports capacity refusals in `capacity_rejected` (also `rejected_users`), excess waiters in `queue_full`, and expired waits in `control_timeout` or `data_timeout`. While waiting for assignment, a TCP reset releases both queue reservations on the next check (every 200 ms) and increments `queue_abandoned`. A write half-close keeps its place. A prelude that may have delivered bytes is never replayed.
+Mapped connections hold an effective user slot until the relay finishes, including while half-closed. By default up to 2048 admitted connections across all mappings can wait for a carrier, within the effective user limit. For example, `queue_limit = 512` and `queue_per_map = 256` prevent one mapping from filling the shared wait queue. The user budget still applies across all mappings. Route setup has a configurable 12-second default deadline, followed by up to 3 seconds for the forwarding prelude. The status snapshot reports capacity refusals in `capacity_rejected` (also `rejected_users`), excess waiters in `queue_full`, and expired waits in `control_timeout` or `data_timeout`. While waiting for assignment, a TCP reset releases both queue reservations on the next check (every 200 ms) and increments `queue_abandoned`. A write half-close keeps its place. A prelude that may have delivered bytes is never replayed.
 
 For high RTT or packet loss, see the [WAN settings and reproducible comparison](docs/WAN.md). See also [download rates with automatic carrier growth](docs/SPEED.md). The early response window requires smux v2. For new authenticated, resumable data links between updated peers, auto mode prefers v2 so each stream has independent flow control. Earlier WSSMux auto peers retain v1. Explicit version settings still win and reconnects keep the negotiated version. Upgrade both ends for the new automatic preference.
 
