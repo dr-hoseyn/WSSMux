@@ -79,6 +79,8 @@ pub struct File {
     #[serde(skip_serializing)]
     streak: Option<usize>,
     pub status_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metrics_bind: Option<SocketAddr>,
     log: Option<bool>,
 }
 
@@ -276,6 +278,7 @@ pub struct Config {
     pub health: bool,
     pub policy: tokio::sync::watch::Sender<Policy>,
     pub status_file: Option<String>,
+    pub metrics_bind: Option<SocketAddr>,
     pub log: bool,
     pub name: String,
     pub credentials: std::sync::RwLock<Arc<Credentials>>,
@@ -593,6 +596,19 @@ impl Config {
         if let Some(ref path) = f.status_file {
             ops::check_status_path(path, &role)?;
         }
+        if let Some(addr) = f.metrics_bind
+            && (!addr.ip().is_loopback()
+                || addr.port() == 0
+                || (server
+                    && (listeners_overlap(addr, hub)
+                        || maps
+                            .iter()
+                            .any(|(listener, _)| listeners_overlap(addr, *listener)))))
+        {
+            return Err(
+                "metrics_bind requires a separate loopback address and nonzero port".into(),
+            );
+        }
         Ok(Self {
             role,
             hub,
@@ -600,6 +616,7 @@ impl Config {
             health,
             policy,
             status_file: f.status_file,
+            metrics_bind: f.metrics_bind,
             log: f.log.unwrap_or(true),
             credentials: std::sync::RwLock::new(Arc::new(Credentials {
                 token,

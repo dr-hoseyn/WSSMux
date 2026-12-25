@@ -90,6 +90,7 @@ done
 |Key|Default and meaning|
 |---|---|
 |role, hub, token_file|Required role, literal IP:port and shared secret file|
+|metrics_bind|Optional loopback address and port for Prometheus. Disabled by default.|
 |protocol|Default `"wssmux"` (TLS). Explicit `"wsmux"` on both peers selects plaintext. No automatic fallback.|
 |cert, key, map|Server chain and key for WSSMux, 1 to 256 reverse TCP rules for both protocols|
 |ca, name, allow|Client trust roots, TLS name (defaults to primary IP) and required exact targets|
@@ -230,6 +231,24 @@ Use this procedure with an updated running process and a configured status file.
 3. Restart the intended service only after draining. To cancel or reopen a paused service that was left running, send `sudo systemctl kill -s USR2 wssmux@server`. Wait for readiness and verify a real backend response. New processes start with admissions enabled.
 
 Normal termination still allows five seconds. This procedure lets active connections finish before shutdown. A crash, forced restart or transport failure can still interrupt TCP.
+
+## Prometheus
+
+Set `metrics_bind = "127.0.0.1:9108"` in either role's TOML file and restart that service. Use distinct ports for services on the same host. The endpoint accepts `GET /metrics` over plain HTTP on loopback only. It works without `status_file` and uses the same periodic snapshot when both are enabled.
+
+```sh
+curl -fsS http://127.0.0.1:9108/metrics
+```
+
+For a Prometheus process on the same host, add this job under `scrape_configs`.
+
+```yaml
+- job_name: wssmux
+  static_configs:
+    - targets: ["127.0.0.1:9108"]
+```
+
+Each sample has a `role` label. Use `wssmux_connections` and `wssmux_current_carriers` for current load, `rate(wssmux_sent_bytes_total[5m])` for bytes per second and `time() - wssmux_snapshot_timestamp_seconds` for sample age. Counters reset on process restart. Unavailable platform measurements are omitted. The endpoint exports numeric values only and limits concurrent requests to eight, with a two-second deadline and a 4 KiB header limit.
 
 ## Development
 
