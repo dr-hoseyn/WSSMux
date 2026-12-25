@@ -105,6 +105,14 @@ fn carrier_congestion(value: Option<&str>) -> Result<wssmux_transport::CarrierCo
     Ok(policy)
 }
 
+fn backend_limits(rate: Option<u32>, parallel: Option<usize>, workers: usize) -> (u32, usize) {
+    let scale = workers.clamp(1, 4);
+    (
+        rate.unwrap_or(2048 * scale as u32),
+        parallel.unwrap_or(64 * scale),
+    )
+}
+
 impl File {
     // Policy is compared independently because it can change without a restart.
     // Hash parsed settings, never secret file contents or the original TOML.
@@ -444,7 +452,8 @@ impl Config {
         let resume_record_bytes = f
             .resume_record_bytes
             .unwrap_or(if f.lossy_wan == Some(true) {
-                16384
+                // Include smux framing for ordinary 16/32/64 KiB reads.
+                16400
             } else {
                 65504
             });
@@ -474,11 +483,11 @@ impl Config {
         }
         let receive = share.min(u64::from(receive)) as u32;
         let stream = stream.min(receive);
-        let backend_rate = f.backend_rate.unwrap_or(2048);
+        let (backend_rate, backend_parallel) =
+            backend_limits(f.backend_rate, f.backend_parallel, workers);
         if backend_rate > 1_000_000 {
             return Err("backend_rate must be in 0..=1000000".into());
         }
-        let backend_parallel = f.backend_parallel.unwrap_or(64);
         if !(1..=65536).contains(&backend_parallel) {
             return Err("backend_parallel must be in 1..=65536".into());
         }
@@ -676,6 +685,25 @@ fn addresses(primary: SocketAddr, backups: &str) -> Result<Vec<SocketAddr>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn backend_defaults_scale_and_respect_overrides() {
+        let mut f: File =
+            toml::from_str("role='client'\nhub='127.0.0.1:8080'\ntoken_file='token'").unwrap();
+        assert_eq!(
+            backend_limits(f.backend_rate, f.backend_parallel, 1),
+            (2048, 64)
+        );
+        assert_eq!(
+            backend_limits(f.backend_rate, f.backend_parallel, 8),
+            (8192, 256)
+        );
+        f.backend_rate = Some(0);
+        f.backend_parallel = Some(10);
+        assert_eq!(
+            backend_limits(f.backend_rate, f.backend_parallel, 8),
+            (0, 10)
+        );
+    }
     #[test]
     fn carrier_congestion_policy() {
         use wssmux_transport::CarrierCongestion::*;

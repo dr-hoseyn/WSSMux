@@ -280,6 +280,21 @@ fn active_downloads_add_bounded_pressure() {
     assert_eq!(bulk_cost(usize::MAX), 12);
 }
 
+// Equal-sized runs cannot outrun the faster lane alone at a 2:1
+// imbalance. Treat idle and sub-sample rates as unknown.
+fn compatible_rates(a: u32, b: u32) -> bool {
+    a.min(b) < 65536 || u64::from(a.max(b)) < 2 * u64::from(a.min(b))
+}
+
+#[test]
+fn stripe_rejects_lopsided_samples_in_either_order() {
+    assert!(compatible_rates(0, 900000));
+    assert!(compatible_rates(70000, 139999));
+    assert!(!compatible_rates(70000, 140000));
+    assert!(!compatible_rates(300000, 70000));
+    assert!(compatible_rates(u32::MAX, u32::MAX));
+}
+
 // Small pools benefit from an exact choice. In larger pools rotate four
 // probes so every entry gets sampled. Fall back before waiting or growing.
 fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> Option<usize> {
@@ -362,6 +377,10 @@ impl Pool {
         {
             return None;
         }
+        let primary_rate = first.session.recent_receive_rate();
+        if first.session.deprioritized() || first.session.queue_delay_band() != 0 {
+            return None;
+        }
         if !adaptive {
             let other = state.entries.iter_mut().find(|e| {
                 e.link.stripe
@@ -369,19 +388,18 @@ impl Pool {
                     && e.link.assigned.load(Relaxed) == 0
                     && e.slow_samples < 3
                     && !e.link.session.deprioritized()
+                    && e.link.session.queue_delay_band() == 0
+                    && compatible_rates(primary_rate, e.link.session.recent_receive_rate())
             })?;
             return Some(self.assign(other));
         }
         if self.waiting.load(Relaxed) != 0
-            || first.session.deprioritized()
-            || first.session.queue_delay_band() != 0
             || epoch
                 .agreed
                 .is_some_and(|c| c.users.saturating_sub(occupied) < 2)
         {
             return None;
         }
-        let primary_rate = first.session.recent_receive_rate();
         let mut idle = 0;
         let mut live = 0usize;
         let mut best = None;
@@ -407,10 +425,7 @@ impl Pool {
             }
             let rate = link.session.recent_receive_rate();
             // Idle throughput is unknown. Only compare two substantive samples.
-            if rate >= 65536
-                && primary_rate >= 65536
-                && rate.max(primary_rate) / rate.min(primary_rate) >= 4
-            {
+            if !compatible_rates(rate, primary_rate) {
                 continue;
             }
             let key = (delay, std::cmp::Reverse(rate), i);

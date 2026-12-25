@@ -608,38 +608,49 @@ impl Drop for BulkDownload<'_> {
     }
 }
 
-// Sample low-rate writers only. A healthy writer clears the sample
-// without locking the mux. Require pressure at both ends of a slow interval.
+// Accumulate only time spent writing, across buffer boundaries.
+// A small successful write must not erase a long pressure interval.
 #[derive(Default)]
 struct SlowWriter {
-    since: Option<Instant>,
-    bytes: usize,
+    waiting: Duration,
+    bytes: u64,
 }
 
 impl SlowWriter {
-    fn stalled(&mut self, n: usize, blocked: impl FnOnce() -> bool) -> bool {
-        self.bytes += n;
-        if self.bytes >= 4096 {
-            *self = Self::default();
+    fn stalled(&mut self, n: usize, elapsed: Duration, blocked: impl FnOnce() -> bool) -> bool {
+        if elapsed < Duration::from_millis(1) && self.waiting.is_zero() {
             return false;
         }
         if !blocked() {
             *self = Self::default();
             return false;
         }
-        self.since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(15)
+        self.waiting += elapsed;
+        self.bytes += n as u64;
+        if self.waiting < Duration::from_secs(15) {
+            return false;
+        }
+        let stalled = u128::from(self.bytes) * 1000 < self.waiting.as_millis() * 1024;
+        *self = Self::default();
+        stalled
     }
 }
 
 #[test]
 fn trickle_requires_persistent_pressure() {
     let mut slow = SlowWriter::default();
-    assert!(!slow.stalled(1, || true));
-    slow.since = Some(Instant::now() - Duration::from_secs(16));
-    assert!(slow.stalled(1, || true));
-    assert!(!slow.stalled(1, || false));
-    assert!(!slow.stalled(1, || true));
-    assert!(!slow.stalled(4096, || true));
+    let tick = Duration::from_secs(4);
+    for _ in 0..3 {
+        assert!(!slow.stalled(1024, tick, || true));
+    }
+    assert!(slow.stalled(1024, tick, || true));
+    for _ in 0..8 {
+        assert!(!slow.stalled(4096, tick, || true));
+    }
+    for _ in 0..8 {
+        assert!(!slow.stalled(1, tick, || true));
+        assert!(!slow.stalled(1, tick, || false));
+    }
 }
 
 // Poll one write throughout. Each successful partial write starts a fresh interval.
@@ -768,18 +779,28 @@ pub(super) async fn bridge(
     });
     let mut down = pin!(async {
         let mut download_bytes = 0u64;
-        let mut _bulk_guard = None;
+        let mut bulk_guard = None;
+        let mut slow = SlowWriter::default();
         let mut first_byte = None;
         let mut rx = stripe::Cursor::new(stream, extra_rx);
         loop {
-            let next = rx
-                .current()
-                .read_sized(|available| {
-                    let mut b = app.grants.for_read(rx.cap(available));
-                    b.len = rx.cap(b.len);
-                    b
-                })
-                .await?;
+            let read = rx.current().read_sized(|available| {
+                let mut b = app.grants.for_read(rx.cap(available));
+                b.len = rx.cap(b.len);
+                b
+            });
+            let next = if bulk_guard.is_some() {
+                let mut read = pin!(read);
+                match timeout(Duration::from_secs(4), &mut read).await {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        bulk_guard = None;
+                        read.await?
+                    }
+                }
+            } else {
+                read.await?
+            };
             let Some((b, n)) = next else {
                 rx.finish().await?;
                 check()?;
@@ -803,18 +824,17 @@ pub(super) async fn bridge(
                     first_byte = Some(Instant::now());
                 }
                 if download_lanes[0].is_some()
-                    && previous < THRESHOLD
+                    && bulk_guard.is_none()
                     && download_bytes >= THRESHOLD
                 {
-                    _bulk_guard = Some(BulkDownload::mark(download_lanes));
+                    bulk_guard = Some(BulkDownload::mark(download_lanes));
                 }
             }
-            // Measure only partial writes within this pending buffer. Idle
-            // time waiting for the next mux read is not writer backpressure.
-            let mut slow = SlowWriter::default();
+            // Do not charge the preceding wait for inbound data.
             let mut off = 0;
             while off < n {
                 check()?;
+                let started = Instant::now();
                 let sent = write_progress(
                     writer.write(&b.as_ref()[off..n]),
                     Duration::from_secs(5),
@@ -826,11 +846,9 @@ pub(super) async fn bridge(
                 }
                 app.metrics.received.fetch_add(sent as u64, Relaxed);
                 off += sent;
-                if off < n
-                    && slow.stalled(sent, || {
-                        stream.receive_blocked() || extra_rx.is_some_and(Stream::receive_blocked)
-                    })
-                {
+                if slow.stalled(sent, started.elapsed(), || {
+                    stream.receive_blocked() || extra_rx.is_some_and(Stream::receive_blocked)
+                }) {
                     return Err("slow TCP writer under sustained carrier pressure".into());
                 }
                 payload_progress()

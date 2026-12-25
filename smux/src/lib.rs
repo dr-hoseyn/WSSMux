@@ -237,12 +237,15 @@ impl Slot {
             queued_at: None,
         }
     }
-    fn credit(&mut self, cfg: Config, n: u32, free: i64) -> Option<Update> {
+    fn credit(&mut self, cfg: Config, streams: usize, n: u32, free: i64) -> Option<Update> {
         if self.remote || cfg.version == Version::V1 {
             return None;
         }
         if cfg.secure {
-            return self.grant.consume(n, free).expect("bounded charge");
+            return self
+                .grant
+                .consume_shared(n, free, streams)
+                .expect("bounded charge");
         }
         let first = self.plain_consumed == 0;
         self.plain_consumed = self.plain_consumed.wrapping_add(n);
@@ -939,6 +942,7 @@ impl Stream {
                     return Ok(None);
                 }
                 let free = h.budget.remaining();
+                let streams = h.slots.len();
                 let st = self.slot(&mut h)?;
                 if !st.rx.is_empty() {
                     let mut buf = buffer(st.rx.len());
@@ -970,7 +974,7 @@ impl Stream {
                     // Reading can only create a new writer turn via credit.
                     // Only the last read after remote FIN can finish a live slot.
                     let drained = st.remote && st.rx.is_empty();
-                    let update = st.credit(self.core.cfg, n as u32, free);
+                    let update = st.credit(self.core.cfg, streams, n as u32, free);
                     if let Some(u) = update {
                         st.update = Some(u)
                     }
@@ -1282,27 +1286,27 @@ mod tests {
         cfg.receive = 1 << 20;
         cfg.stream = cfg.receive;
         let mut s = Slot::new(cfg, false);
-        assert_eq!(s.credit(cfg, 256, 1 << 19), None);
+        assert_eq!(s.credit(cfg, 1, 256, 1 << 19), None);
         assert_eq!(
-            s.credit(cfg, 1, (1 << 19) - 1),
+            s.credit(cfg, 1, 1, (1 << 19) - 1),
             Some(Update {
                 consumed: 257,
                 window: 262144
             })
         );
-        assert_eq!(s.credit(cfg, 131071, 1 << 19), None);
+        assert_eq!(s.credit(cfg, 1, 131071, 1 << 19), None);
         assert_eq!(
-            s.credit(cfg, 1, 1 << 19),
+            s.credit(cfg, 1, 1, 1 << 19),
             Some(Update {
                 consumed: 131329,
                 window: 524288
             })
         );
-        assert_eq!(s.credit(cfg, 262144, 0).unwrap().window, 524288);
+        assert_eq!(s.credit(cfg, 1, 262144, 0).unwrap().window, 524288);
         cfg.secure = false;
         let mut s = Slot::new(cfg, false);
         assert_eq!(
-            s.credit(cfg, 1, 0),
+            s.credit(cfg, 1, 1, 0),
             Some(Update {
                 consumed: 1,
                 window: 1 << 20
