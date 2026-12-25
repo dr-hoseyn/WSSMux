@@ -103,23 +103,25 @@ pub async fn backend(
     limit: Instant,
 ) -> Result<()> {
     let target = tokio::time::timeout_at(limit, async {
-        let mut bytes = vec![0; u16::from_be_bytes(len) as usize];
-        exact(stream, &mut bytes).await?;
-        Result::Ok(String::from_utf8(bytes)?)
+        // Keep common host:port targets inline only while reading the prelude.
+        let mut inline = [0; 64];
+        let mut large;
+        let size = usize::from(u16::from_be_bytes(len));
+        let bytes = if size <= inline.len() {
+            &mut inline[..size]
+        } else {
+            large = vec![0; size];
+            &mut large[..]
+        };
+        exact(stream, bytes).await?;
+        app.backend_dials.allowed_target(bytes)
     })
     .await??;
-    if !app.backend_dials.targets.contains_key(target.as_str())
-        || target.contains("://")
-        || target.is_empty()
-        || target.chars().any(char::is_control)
-    {
-        return Err(ops::Failure::TargetNotAllowed.into());
-    }
     let budget =
         Deadline::after(Duration::from_secs(app.cfg.dial)).ok_or("invalid dial deadline")?;
     // Drop queued permits, pacing waits and in-flight dials on reset. A
     // cancelled request says nothing about the health of the destination.
-    let dial = connect_target(app, &target, &stop, budget);
+    let dial = connect_target(app, target, &stop, budget);
     let tcp = match either(aborted(stream, second), dial).await {
         Side::First(e) => return Err(e.into()),
         Side::Second(result) => result.inspect_err(|_| {
@@ -228,6 +230,17 @@ impl BackendDials {
             global: Semaphore::new(parallel),
             targets,
         }
+    }
+
+    fn allowed_target(&self, bytes: &[u8]) -> Result<&str> {
+        let target = std::str::from_utf8(bytes)?;
+        let Some((known, _)) = self.targets.get_key_value(target) else {
+            return Err(ops::Failure::TargetNotAllowed.into());
+        };
+        if target.contains("://") || target.is_empty() || target.chars().any(char::is_control) {
+            return Err(ops::Failure::TargetNotAllowed.into());
+        }
+        Ok(known)
     }
 
     async fn acquire(&self, target: &str) -> Result<BackendDialPermit<'_>> {
@@ -468,7 +481,7 @@ const COMPACT_PRELUDE: usize = 512;
 
 fn proxy(src: SocketAddr, dst: SocketAddr, out: &mut [u8]) -> Result<usize> {
     out[..13].copy_from_slice(b"\r\n\r\n\0\r\nQUIT\n\x21");
-    let ports = match (src.ip(), dst.ip()) {
+    let ports = match (src.ip().to_canonical(), dst.ip().to_canonical()) {
         (IpAddr::V4(a), IpAddr::V4(b)) => {
             out[13..16].copy_from_slice(&[0x11, 0, 12]);
             out[16..20].copy_from_slice(&a.octets());
@@ -1205,6 +1218,30 @@ mod tests {
     }
 
     #[test]
+    fn backend_target_borrows_the_configured_key_after_validation() {
+        let long = "127.0.0.1:8080|".repeat(6) + "localhost:80";
+        let targets = [
+            "localhost:80".to_owned(),
+            long,
+            String::new(),
+            "a\nb".to_owned(),
+            "http://host".to_owned(),
+        ];
+        let pool = super::BackendDials::new(4, Some(&targets));
+        for target in &targets[..2] {
+            let resolved = pool.allowed_target(target.as_bytes()).unwrap();
+            assert_eq!(resolved, target);
+            assert_eq!(
+                resolved.as_ptr(),
+                pool.targets.get_key_value(target).unwrap().0.as_ptr()
+            );
+        }
+        for invalid in [b"".as_slice(), b"a\nb", b"http://host", b"unknown", &[0xff]] {
+            assert!(pool.allowed_target(invalid).is_err());
+        }
+    }
+
+    #[test]
     fn allowed_targets_remain_indexed_with_one_global_slot() {
         use super::BackendDials;
         let targets = ["a".to_owned(), "b".to_owned(), "a".to_owned()];
@@ -1482,6 +1519,22 @@ mod tests {
         assert_eq!(order::<4>(&pool, key).0, [1, 3, 2, 0]);
         assert_eq!(order::<4>(&pool, key).0, [3, 1, 2, 0]);
     }
+    #[test]
+    fn mapped_proxy_endpoints_encode_the_same_tcp4_header_as_native_ipv4() {
+        let mut native = [0; super::MAX_PROXY_HEADER];
+        let mut mapped = [0; super::MAX_PROXY_HEADER];
+        let src = "192.0.2.1:1234".parse().unwrap();
+        let dst = "198.51.100.2:443".parse().unwrap();
+        let src6 = "[::ffff:192.0.2.1]:1234".parse().unwrap();
+        let dst6 = "[::ffff:198.51.100.2]:443".parse().unwrap();
+        let expected = super::proxy(src, dst, &mut native).unwrap();
+        for (a, b) in [(src6, dst6), (src6, dst), (src, dst6)] {
+            let len = super::proxy(a, b, &mut mapped).unwrap();
+            assert_eq!(len, 28);
+            assert_eq!(&mapped[..len], &native[..expected]);
+        }
+    }
+
     #[test]
     fn proxy_addresses() {
         let mut bytes = [0; super::MAX_PROXY_HEADER];

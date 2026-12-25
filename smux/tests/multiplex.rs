@@ -1004,6 +1004,54 @@ fn simultaneous_short_turns_do_not_mix_streams_or_fin() {
     })
 }
 #[test]
+fn paused_responses_leave_room_for_an_interactive_stream_after_first_reads() {
+    run(async {
+        let mut cfg = config();
+        cfg.receive = 4 << 20;
+        cfg.stream = 2 << 20;
+        let (a, b) = negotiated_links(cfg, true, true).await;
+        let a = Session::start(a, Role::Client, cfg).unwrap();
+        let b = Session::start(b, Role::Server, cfg).unwrap();
+        let mut downloads = Vec::new();
+        for _ in 0..4 {
+            let client = a.open().await.unwrap();
+            let server = b.accept().await.unwrap();
+            downloads.push((client, server));
+        }
+        // Each client reads one small prefix, then stops reading entirely.
+        for (client, server) in &downloads {
+            server.write_all(&[7; 512]).await.unwrap();
+            let mut prefix = [0; 512];
+            let mut offset = 0;
+            while offset < prefix.len() {
+                offset += client.read(&mut prefix[offset..]).await.unwrap();
+            }
+            assert_eq!(prefix, [7; 512]);
+            until(|| server.available().unwrap() >= 256 << 10).await;
+        }
+        let mut queued = 0;
+        for (_, server) in &downloads {
+            let credit = server.available().unwrap().min(1 << 20);
+            queued += credit;
+            server.write_all(&vec![9; credit as usize]).await.unwrap();
+        }
+        until(|| a.status().buffered == queued).await;
+        let short = a.open().await.unwrap();
+        let peer = b.accept().await.unwrap();
+        peer.write_all(b"x").await.unwrap();
+        let mut reply = [0];
+        assert_eq!(timeout(SEC, short.read(&mut reply)).await.unwrap(), Ok(1));
+        assert_eq!(reply, *b"x");
+        assert_eq!(queued, 3 << 20);
+        short.reset();
+        for (client, _) in &downloads {
+            client.reset();
+        }
+        clean(&a, &b).await;
+    })
+}
+
+#[test]
 fn stalled_windows_recover_together_without_corrupting_short_traffic() {
     run(async {
         let (a, b) = pair(config()).await;

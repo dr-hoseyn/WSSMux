@@ -181,7 +181,10 @@ impl ReceiveWindow {
         }
         // Never retract the previously advertised right edge. A quiet
         // bucket lets one active stream recover even with many idle peers.
-        if streams > 1 && free_before < i64::from(self.bucket - self.bucket / 4) {
+        // Concurrent small first reads can all observe an empty bucket
+        // before any of the advertised responses arrive. Share that first
+        // increase too, then allow sustained readers to grow on a quiet link.
+        if streams > 1 && (first || free_before < i64::from(self.bucket - self.bucket / 4)) {
             let share = (self.bucket - self.bucket / 4) / streams.min(u32::MAX as usize) as u32;
             let cap = share
                 .max(INITIAL_GRANT)
@@ -283,6 +286,19 @@ mod tests {
         .unwrap();
         assert_eq!(w.available(), Ok(i32::MAX as u32));
     }
+    #[test]
+    fn first_shared_update_reserves_headroom_but_active_readers_can_grow() {
+        let mut w = ReceiveWindow::ordinary(Version::V2, 2 << 20, 4 << 20).unwrap();
+        let initial = w.consume_shared(512, 4 << 20, 4).unwrap().unwrap();
+        assert_eq!(initial.window, 768 << 10);
+        let sustained = w.consume_shared(384 << 10, 4 << 20, 4).unwrap().unwrap();
+        assert_eq!(sustained.window, 2 << 20);
+        let mut early = ReceiveWindow::ordinary(Version::V2, 2 << 20, 4 << 20).unwrap();
+        let previous = early.early_credit(4 << 20).unwrap();
+        let shared = early.consume_shared(512, 4 << 20, 4).unwrap().unwrap();
+        assert_eq!(shared.consumed + shared.window, previous.window);
+    }
+
     #[test]
     fn shared_pressure_limits_growth_and_restores_solo_credit() {
         let mut w = ReceiveWindow::ordinary(Version::V2, 16 << 20, 32 << 20).unwrap();
