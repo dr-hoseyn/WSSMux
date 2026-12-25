@@ -6,6 +6,27 @@ use rustls::{
 use std::{fs, net::SocketAddr};
 use wssmux_transport::tls::{Client, Server, Versions};
 
+#[cfg(any(unix, test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ReloadFailure {
+    Read,
+    InvalidConfig,
+    InvalidHealthPolicy,
+    RestartRequired,
+}
+
+#[cfg(any(unix, test))]
+impl ReloadFailure {
+    pub(super) fn reason(&self) -> &'static str {
+        match self {
+            Self::Read => "config_read_failed",
+            Self::InvalidConfig => "invalid_config",
+            Self::InvalidHealthPolicy => "invalid_health_policy",
+            Self::RestartRequired => "restart_required",
+        }
+    }
+}
+
 #[derive(serde::Deserialize, serde::Serialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct File {
@@ -152,11 +173,22 @@ impl File {
             streak,
         })
     }
-    #[cfg(unix)]
-    pub fn reload(&self, path: &str) -> Result<(Policy, Arc<Credentials>)> {
-        let candidate = read(path)?;
+    #[cfg(any(unix, test))]
+    pub fn reload(
+        &self,
+        path: &str,
+    ) -> std::result::Result<(Policy, Arc<Credentials>), ReloadFailure> {
+        let candidate = read(path).map_err(|error| {
+            if error.is::<std::io::Error>() {
+                ReloadFailure::Read
+            } else {
+                ReloadFailure::InvalidConfig
+            }
+        })?;
         let mut next = candidate.clone();
-        let policy = next.policy()?;
+        let policy = next
+            .policy()
+            .map_err(|_| ReloadFailure::InvalidHealthPolicy)?;
         // Permit rotation of an existing pin without ever dropping pinning.
         if self.leaf_sha256.is_some() && next.leaf_sha256.is_some() {
             next.leaf_sha256.clone_from(&self.leaf_sha256);
@@ -166,9 +198,12 @@ impl File {
         next.improvement = self.improvement;
         next.streak = self.streak;
         if &next != self {
-            return Err("restart required for other settings".into());
+            return Err(ReloadFailure::RestartRequired);
         }
-        Ok((policy, Config::parse(candidate)?.credentials()))
+        let credentials = Config::parse(candidate)
+            .map_err(|_| ReloadFailure::InvalidConfig)?
+            .credentials();
+        Ok((policy, credentials))
     }
 }
 pub fn read(path: &str) -> Result<File> {
@@ -699,6 +734,15 @@ mod tests {
             assert!(carrier_congestion(Some(name)).is_err());
         }
     }
+    #[test]
+    fn reload_reports_a_read_failure_as_a_fixed_category() {
+        let file: File =
+            toml::from_str("role='client'\nhub='127.0.0.1:8080'\ntoken_file='token'").unwrap();
+        let error = file.reload("").err().unwrap();
+        assert_eq!(error, ReloadFailure::Read);
+        assert_eq!(error.reason(), "config_read_failed");
+    }
+
     #[test]
     fn wan_profile_respects_explicit_limits() {
         let parse = |role: &str, opts: &str| -> Result<File> {
