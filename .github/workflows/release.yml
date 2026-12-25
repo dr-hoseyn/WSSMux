@@ -62,6 +62,13 @@ jobs:
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: dist/*.tar.gz
+      - name: Report the installer pin
+        run: |
+          read -r digest _ < "dist/wssmux-linux-$ARCH.tar.gz.sha256"
+          {
+            printf '### Installer pin for %s (%s)\n\n' "$GITHUB_REF_NAME" "$ARCH"
+            printf '```sh\n  %s/%s) digest=%s ;;\n```\n' "$GITHUB_REF_NAME" "$ARCH" "$digest"
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
           name: wssmux-linux-${{ matrix.arch }}

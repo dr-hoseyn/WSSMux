@@ -17,32 +17,29 @@ package=wssmux-linux-$arch.tar.gz
 base=https://github.com/dr-hoseyn/WSSMux/releases
 case "$tag" in
   latest)
-    latest=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$base/latest")
+    latest=$(curl --proto '=https' --proto-redir '=https' -fsSL -o /dev/null -w '%{url_effective}' "$base/latest")
     tag=${latest##*/}
     url="$base/download/$tag" ;;
   v[0-9]*) url="$base/download/$tag" ;;
   *) echo "Expected latest or a release tag such as v0.2.0" >&2; exit 1 ;;
 esac
 printf '%s\n' "$tag" | grep -Eq '^v[0-9]+[.][0-9]+[.][0-9]+$' || exit 1
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' 0
-cd "$tmp"
 
-curl -fsSLO "$url/$package"
-# The last unsigned release has fixed digests pinned in this installer.
+# Trust only digests reviewed and pinned in this installer. Do not fetch
+# checksums from the release alongside the package being verified.
 case "$tag/$arch" in
   v0.6.0/aarch64) digest=1aa551964dc1ae79611d10e401f5d7811959f451363ba0c454e11f3b693c6745 ;;
   v0.6.0/x86_64) digest=bc0e52fe36d8f13a0f56f6a52fbeba4cbf83e89a18d9fcae10fb0ad93f1a3b54 ;;
   *)
-    command -v gh >/dev/null || { echo "GitHub CLI is required to verify release provenance." >&2; exit 1; }
-    gh attestation verify "$package" --repo dr-hoseyn/WSSMux \
-      --signer-workflow dr-hoseyn/WSSMux/.github/workflows/release.yml \
-      --source-ref "refs/tags/$tag" --deny-self-hosted-runners
-    digest= ;;
+    printf 'No trusted checksum for %s (%s). Use the current installer or build that tag from source.\n' "$tag" "$arch" >&2
+    exit 1 ;;
 esac
-if [ -n "$digest" ]; then
-  printf '%s  %s\n' "$digest" "$package" | sha256sum -c -
-fi
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' 0
+cd "$tmp"
+
+curl --proto '=https' --proto-redir '=https' -fsSL -o "$package" "$url/$package"
+printf '%s  %s\n' "$digest" "$package" | sha256sum -c -
 tar -xzf "$package"
 version=$(./wssmux version)
 echo "Installing $version"
