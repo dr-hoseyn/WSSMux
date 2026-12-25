@@ -300,6 +300,22 @@ struct Input {
     hi: usize,
 }
 impl Input {
+    /// Consume an unwanted payload without assembling a contiguous body.
+    async fn discard(&mut self, c: &Core, mut count: usize, s: &mut Scope) -> Result<()> {
+        while count != 0 {
+            let buffered = count.min(self.hi - self.lo);
+            self.lo += buffered;
+            count -= buffered;
+            if count != 0 {
+                // A one-byte read refills the existing record storage and
+                // handles interleaved controls through the normal parser.
+                self.exact(c, &mut [0], s).await?;
+                count -= 1;
+            }
+        }
+        Ok(())
+    }
+
     async fn exact(&mut self, c: &Core, out: &mut [u8], s: &mut Scope) -> Result<()> {
         let mut next = 0;
         while next < out.len() {
@@ -607,9 +623,11 @@ async fn receive(c: Arc<Core>, reader: Reader) -> Result<()> {
                         continue;
                     }
                 }
-                let keep = !c.cfg.secure || capacity(&c, Some(id)).await?;
-                // Keep the staging buffer for fragmented payloads only.
-                // Both paths consume the payload even if the stream reset.
+                if c.cfg.secure && !capacity(&c, Some(id)).await? {
+                    raw.discard(&c, n, &mut scope).await?;
+                    continue;
+                }
+                // Keep the staging buffer for fragmented live payloads only.
                 let payload = if n <= raw.hi - raw.lo {
                     let start = raw.lo;
                     raw.lo += n;
@@ -623,9 +641,6 @@ async fn receive(c: Arc<Core>, reader: Reader) -> Result<()> {
                     raw.exact(&c, &mut body[..n], &mut scope).await?;
                     &body[..n]
                 };
-                if !keep {
-                    continue;
-                }
                 let mut h = c.lock();
                 h.check()?;
                 deliver(&c, &mut h, id, payload)?;
@@ -1031,6 +1046,40 @@ mod tests {
                 assert_eq!(&second.bytes[second.range], &[5, 6]);
                 assert_eq!(&*buf, &[0, 1, 2, 3]);
                 assert!(reader.try_recv().is_err());
+            });
+    }
+
+    #[test]
+    fn discard_skips_fragmented_records_and_keeps_following_bytes() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (queue, reader) = mpsc::channel(3);
+                let (recycle, _spare) = mpsc::channel(2);
+                let core = test_core(Config::new(Version::V2, true), false);
+                let mut raw = Input {
+                    reader: Reader::Managed(reader, recycle),
+                    buf: vec![0, 1, 2].into_boxed_slice(),
+                    lo: 1,
+                    hi: 3,
+                };
+                for (bytes, range) in [(vec![3, 4, 5], 0..3), (vec![6, 7, 8, 9], 1..4)] {
+                    assert!(
+                        queue
+                            .try_send(Record {
+                                bytes: bytes.into_boxed_slice(),
+                                range
+                            })
+                            .is_ok()
+                    );
+                }
+                let mut scope = core.scope(Duration::from_secs(5));
+                raw.discard(&core, 6, &mut scope).await.unwrap();
+                let mut next = [0; 2];
+                raw.exact(&core, &mut next, &mut scope).await.unwrap();
+                assert_eq!(next, [8, 9]);
             });
     }
 
