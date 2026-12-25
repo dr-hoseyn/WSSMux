@@ -81,6 +81,30 @@ impl Memory {
     }
 }
 
+fn cgroup_working_set(current: u64, stat: &str) -> u64 {
+    let (mut inactive, mut dirty, mut writeback) = (None::<u64>, None, None);
+    for line in stat.lines() {
+        let mut fields = line.split_whitespace();
+        let dest = match fields.next() {
+            Some("inactive_file") => &mut inactive,
+            Some("file_dirty") => &mut dirty,
+            Some("file_writeback") => &mut writeback,
+            _ => continue,
+        };
+        *dest = fields.next().and_then(|value| value.parse().ok());
+    }
+    let (Some(inactive), Some(dirty), Some(writeback)) = (inactive, dirty, writeback) else {
+        return current;
+    };
+    if inactive > current {
+        return current;
+    }
+    // Discount only the part of inactive file cache that can plausibly
+    // be reclaimed without waiting for writeback.
+    let clean = inactive.saturating_sub(dirty).saturating_sub(writeback);
+    current - clean
+}
+
 pub fn memory() -> Memory {
     let mut sample = Memory::default();
     if let Ok(info) = fs::read_to_string("/proc/meminfo") {
@@ -111,7 +135,19 @@ pub fn memory() -> Memory {
                 {
                     let current = fs::read_to_string(p.join("memory.current"))
                         .ok()
-                        .and_then(|s| s.trim().parse().ok());
+                        .and_then(|s| s.trim().parse().ok())
+                        .map(|used| {
+                            // Reclaimable cache can only increase headroom.
+                            // Skip memory.stat if this group cannot be tighter.
+                            if sample
+                                .available
+                                .is_some_and(|available| available <= n.saturating_sub(used))
+                            {
+                                return used;
+                            }
+                            fs::read_to_string(p.join("memory.stat"))
+                                .map_or(used, |stat| cgroup_working_set(used, &stat))
+                        });
                     sample.group(n, current);
                 }
             };
@@ -392,4 +428,24 @@ fn tightest_headroom_can_belong_to_parent() {
     assert_eq!((m.limit, m.available), (Some(500), Some(20)));
     m.group(300, Some(310));
     assert_eq!(m.available, Some(0));
+}
+
+#[test]
+fn cgroup_cache_credit_requires_clean_file_pages_and_consistent_counters() {
+    let stat = "anon 400\nfile_dirty 25\nfile_writeback 5\ninactive_file 200\n";
+    assert_eq!(cgroup_working_set(980, stat), 810);
+    assert_eq!(cgroup_working_set(100, stat), 100);
+    assert_eq!(cgroup_working_set(980, "inactive_file 200\n"), 980);
+    assert_eq!(
+        cgroup_working_set(980, "inactive_file 10\nfile_dirty 25\nfile_writeback 5\n"),
+        980
+    );
+    let mut m = Memory {
+        available: Some(150),
+        ..Memory::default()
+    };
+    m.group(1000, Some(cgroup_working_set(980, stat)));
+    assert_eq!(m.available, Some(150));
+    m.group(900, Some(cgroup_working_set(980, stat)));
+    assert_eq!(m.available, Some(90));
 }
