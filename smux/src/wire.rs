@@ -305,11 +305,16 @@ impl Input {
         while next < out.len() {
             if self.lo == self.hi {
                 if let Reader::Managed(queue, recycle) = &mut self.reader {
-                    let record = queue.recv().await.ok_or(Error::Carrier)?;
-                    let old = std::mem::replace(&mut self.buf, record.bytes);
+                    // Return consumed storage before waiting for another
+                    // record, so the producer can reuse it for that record.
+                    let old = std::mem::take(&mut self.buf);
                     if !old.is_empty() {
                         let _ = recycle.try_send(old);
                     }
+                    self.lo = 0;
+                    self.hi = 0;
+                    let record = queue.recv().await.ok_or(Error::Carrier)?;
+                    self.buf = record.bytes;
                     self.lo = record.range.start;
                     self.hi = record.range.end;
                     continue;
@@ -993,6 +998,49 @@ async fn send(c: Arc<Core>, mut writer: Writer) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn managed_input_recycles_before_waiting_for_the_next_record() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (queue, reader) = mpsc::channel(1);
+                let (recycle, mut spare) = mpsc::channel(2);
+                let core = test_core(Config::new(Version::V2, true), false);
+                let mut raw = Input {
+                    reader: Reader::Managed(reader, recycle),
+                    buf: vec![1, 2, 3].into_boxed_slice(),
+                    lo: 0,
+                    hi: 3,
+                };
+                let original = raw.buf.as_ptr();
+                let mut out = [0; 3];
+                let mut scope = core.scope(Duration::from_secs(5));
+                raw.exact(&core, &mut out, &mut scope).await.unwrap();
+                assert_eq!(out, [1, 2, 3]);
+                let mut next = [0; 1];
+                {
+                    let mut read = std::pin::pin!(raw.exact(&core, &mut next, &mut scope));
+                    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                    assert!(read.as_mut().poll(&mut cx).is_pending());
+                    let mut reused = spare.try_recv().unwrap();
+                    assert_eq!(reused.as_ptr(), original);
+                    reused[1] = 9;
+                    assert!(
+                        queue
+                            .try_send(Record {
+                                bytes: reused,
+                                range: 1..2
+                            })
+                            .is_ok()
+                    );
+                    read.await.unwrap();
+                }
+                assert_eq!(next, [9]);
+            });
+    }
+
     #[test]
     fn blocked_record_can_be_cancelled_and_retried_without_losing_bytes() {
         tokio::runtime::Builder::new_current_thread()
