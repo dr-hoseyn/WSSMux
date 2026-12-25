@@ -44,10 +44,15 @@ impl SendWindow {
     }
     /// Commit only payload actually accepted by the writer, including target bytes.
     pub fn commit(&mut self, n: u16) -> Result<(), Error> {
-        if u32::from(n) > self.available()? {
+        self.commit_group(u32::from(n))
+    }
+
+    /// Charge all payload bytes in a group of already validated PSH frames.
+    pub fn commit_group(&mut self, n: u32) -> Result<(), Error> {
+        if n > self.available()? {
             return Err(Error::Credit);
         }
-        self.written = self.written.wrapping_add(u32::from(n));
+        self.written = self.written.wrapping_add(n);
         Ok(())
     }
 }
@@ -220,6 +225,22 @@ mod tests {
         assert_eq!((u.consumed, u.window), (0, 1 << 20));
         assert_eq!(w.early_credit(2 << 20), None);
         assert_eq!(w.consume(257, 0).unwrap().unwrap().window, u.window);
+    }
+
+    #[test]
+    fn grouped_credit_matches_individual_frames_and_is_atomic_on_failure() {
+        let mut grouped = SendWindow::new(Version::V2);
+        let mut individual = SendWindow::new(Version::V2);
+        grouped.commit_group(131072).unwrap();
+        for n in [32768; 4] {
+            individual.commit(n).unwrap();
+        }
+        assert_eq!(grouped.available(), individual.available());
+        let remaining = grouped.available().unwrap();
+        assert_eq!(grouped.commit_group(remaining + 1), Err(Error::Credit));
+        assert_eq!(grouped.available().unwrap(), remaining);
+        grouped.commit_group(remaining).unwrap();
+        assert_eq!(grouped.available(), Ok(0));
     }
 
     #[test]

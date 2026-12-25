@@ -1244,8 +1244,8 @@ impl Stream {
                                 .unwrap();
                         buf.extend_from_slice(&header.encode());
                         buf.extend_from_slice(part);
-                        st.send.commit(part.len() as u16).expect("reserved window");
                     }
+                    st.send.commit_group(n as u32).expect("reserved window");
                     st.busy = true;
                     st.serial += 1;
                     let serial = st.serial;
