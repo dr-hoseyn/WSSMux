@@ -34,12 +34,18 @@ fn server_auth_and_header_ambiguity() {
         ] {
             let bad = format!("{}\r\n", SAMPLE.replace(from, to));
             assert!(
-                response(&link, bad.as_bytes(), "token", Options::default()).is_err(),
+                response(&link.handshake, bad.as_bytes(), "token", Options::default()).is_err(),
                 "accepted {to}"
             )
         }
         let good = format!("{SAMPLE}Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n");
-        let (head, _, raw) = response(&link, good.as_bytes(), "token", Options::default()).unwrap();
+        let (head, _, raw) = response(
+            &link.handshake,
+            good.as_bytes(),
+            "token",
+            Options::default(),
+        )
+        .unwrap();
         assert!(!raw && !head.contains("Extensions"));
         assert!(head.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
         assert!(lines(b"HTTP/1.1 101\n\r\n").is_err());
@@ -286,8 +292,8 @@ fn credit_preference_preserves_legacy_offers_and_pins() {
         let mut s = scope(&g, 5000);
         let (a, _b) = pair(&mut s).await;
         let mut link = Link::plain(a);
-        link.secure = true;
-        link.binding = Some([7; 32]);
+        link.handshake.secure = true;
+        link.handshake.binding = Some([7; 32]);
         let base = SAMPLE.replace(
             "Bearer token",
             &format!("Bearer {}", proof("token", &[7; 32], false)),
@@ -310,7 +316,7 @@ fn credit_preference_preserves_legacy_offers_and_pins() {
                 data_heartbeat_4s: true,
                 ..Default::default()
             };
-            let (_, info, _) = response(&link, req.as_bytes(), "token", opts).unwrap();
+            let (_, info, _) = response(&link.handshake, req.as_bytes(), "token", opts).unwrap();
             assert_eq!(info.version, want);
         }
     })
@@ -411,17 +417,22 @@ fn wsmux_does_not_send_token_or_accept_an_unsigned_upgrade() {
             ws_challenge(&mut link, None, &mut t).await.unwrap();
             let (data, _) = head(&mut link.rx, &mut t).await.unwrap();
             assert!(!data.windows(secret.len()).any(|w| w == secret.as_bytes()));
-            let (res, _, _) = response(&link, &data, secret, Options::default()).unwrap();
+            let (res, _, _) = response(&link.handshake, &data, secret, Options::default()).unwrap();
             let modified = String::from_utf8(data.to_vec())
                 .unwrap()
                 .replace("\r\n\r\n", "\r\nX-WSSMux-Resume: 1\r\n\r\n");
             assert!(matches!(
-                response(&link, modified.as_bytes(), secret, Options::default()),
+                response(
+                    &link.handshake,
+                    modified.as_bytes(),
+                    secret,
+                    Options::default()
+                ),
                 Err(Error::Authentication)
             ));
-            link.challenge = Some([0; 32]);
+            link.handshake.challenge = Some([0; 32]);
             assert!(matches!(
-                response(&link, &data, secret, Options::default()),
+                response(&link.handshake, &data, secret, Options::default()),
                 Err(Error::Authentication)
             ));
             let unsigned = res.split("X-Backpack-Proof:").next().unwrap().to_owned() + "\r\n";
