@@ -114,7 +114,7 @@ impl Metrics {
         let mut retiring = 0;
         let mut generations = std::collections::HashSet::new();
         let mut routes = std::collections::BTreeMap::<SocketAddr, (usize, usize)>::new();
-        let mut congestion = std::collections::BTreeMap::<String, usize>::new();
+        let mut congestion = std::collections::BTreeMap::<Box<str>, usize>::new();
         for (session, path, generation, route) in sessions {
             let status = session.status();
             if status.error.is_none() {

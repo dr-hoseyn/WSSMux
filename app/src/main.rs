@@ -135,7 +135,7 @@ impl Generation {
 type Endpoints = Option<(std::net::SocketAddr, std::net::SocketAddr)>;
 #[derive(Default)]
 struct TcpPath {
-    congestion: Mutex<Option<String>>,
+    congestion: Mutex<Option<Box<str>>>,
     socket: Mutex<(Endpoints, u64)>,
     penalty: std::sync::atomic::AtomicUsize,
 }

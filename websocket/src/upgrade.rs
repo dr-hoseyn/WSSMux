@@ -458,7 +458,7 @@ fn carrier(
         let socket = Socket::open(input, tx, server, limits);
         #[cfg(target_os = "linux")]
         let socket = Socket {
-            congestion,
+            congestion: congestion.map(String::into_boxed_str),
             ..socket
         };
         Carrier::Framed(socket)

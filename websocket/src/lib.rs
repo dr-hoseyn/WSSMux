@@ -438,7 +438,7 @@ impl Writer {
 /// The combined interface handles control replies. Split owners service controls
 /// explicitly at frame boundaries, with no hidden queues.
 pub struct Socket {
-    pub congestion: Option<String>,
+    pub congestion: Option<Box<str>>,
     pub reader: Reader,
     pub writer: Writer,
 }
