@@ -426,7 +426,11 @@ async fn incoming(c: &Core, id: u32) -> Result<()> {
                 }
             } else if h.accept.len < 1024 {
                 h.queue_accept(id, c.cfg)?;
-                c.incoming.notify_waiters();
+                // Acceptors only park on an empty queue under this lock.
+                // The first queued stream wakes every pending acceptor.
+                if h.accept.len == 1 {
+                    c.incoming.notify_waiters();
+                }
                 return Ok(());
             }
         }
@@ -1478,6 +1482,31 @@ mod tests {
         h.slots.clear();
         assert!(!h.trim_due());
         assert!(h.trim_due());
+    }
+
+    #[test]
+    fn accept_bursts_notify_again_only_after_the_queue_drains() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let core = test_core(Config::new(Version::V2, true), false);
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                let mut first = std::pin::pin!(core.incoming.notified());
+                let mut other = std::pin::pin!(core.incoming.notified());
+                incoming(&core, 3).await.unwrap();
+                assert!(first.as_mut().poll(&mut cx).is_ready());
+                assert!(other.as_mut().poll(&mut cx).is_ready());
+                let mut next = std::pin::pin!(core.incoming.notified());
+                incoming(&core, 5).await.unwrap();
+                assert!(next.as_mut().poll(&mut cx).is_pending());
+                assert_eq!(core.lock().pop_accept().unwrap().0, 3);
+                assert_eq!(core.lock().pop_accept().unwrap().0, 5);
+                incoming(&core, 7).await.unwrap();
+                assert!(next.as_mut().poll(&mut cx).is_ready());
+                assert_eq!(core.lock().pop_accept().unwrap().0, 7);
+            });
     }
 
     #[test]
