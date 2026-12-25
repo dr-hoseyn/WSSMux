@@ -24,6 +24,11 @@ for role in client server; do
     echo "max_workers = $invalid" >> "$tmp/bad.toml"
     if target/debug/wssmux check --config "$tmp/bad.toml"; then exit 1; fi
   done
+  for invalid in 'resume_record_bytes = 16383' 'resume_record_bytes = 65505' 'resume_read_timeout = 4' 'resume_read_timeout = 21'; do
+    cp "$tmp/$role.toml" "$tmp/bad.toml"
+    echo "$invalid" >> "$tmp/bad.toml"
+    if target/debug/wssmux check --config "$tmp/bad.toml"; then exit 1; fi
+  done
   echo 'lossy_wan = true' >> "$tmp/$role.toml"
   echo 'drain_seconds = 180' >> "$tmp/$role.toml"
   target/debug/wssmux check --config "$tmp/$role.toml"

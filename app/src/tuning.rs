@@ -20,9 +20,8 @@ fn worker_range(settings: &Settings, cpus: usize, memory: Option<u64>) -> Result
             let memory_max =
                 memory.map_or(role_max, |bytes| (bytes / (512 << 20)).clamp(1, 8) as usize);
             let ceiling = cpus.clamp(1, role_max).min(memory_max);
-            // Start at two thirds of capacity, rounding up. A dual-core
-            // host can add its second worker only if sustained demand warrants it.
-            let base = if ceiling == 2 {
+            // Keep the conservative start on memory-constrained hosts.
+            let base = if ceiling == 2 && memory.is_none_or(|n| n < 2 << 30) {
                 1
             } else {
                 (ceiling * 2).div_ceil(3)
@@ -266,7 +265,7 @@ mod tests {
             };
             for (cpu, expected) in [
                 (1, (1, 1)),
-                (2, (1, 2)),
+                (2, (2, 2)),
                 (3, (2, 3)),
                 (4, (3, 4)),
                 (6, (4, 6)),
@@ -309,7 +308,7 @@ mod tests {
             server: true,
             ..Default::default()
         };
-        for (cpu, expected) in [(1, 1), (2, 1), (3, 2), (4, 3), (7, 4)] {
+        for (cpu, expected) in [(1, 1), (2, 2), (3, 2), (4, 3), (7, 4)] {
             let plan = defaults.plan(cpu, Some(16 << 30)).unwrap();
             assert_eq!(plan.workers, expected);
             assert_eq!(plan.max, expected * 8192);

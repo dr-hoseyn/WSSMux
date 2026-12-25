@@ -29,6 +29,7 @@ struct Entry {
     floor: Option<usize>,
     can_expand: bool,
     slow_setup: bool,
+    slow_samples: u8,
     idle_since: Option<Instant>,
 }
 
@@ -38,6 +39,12 @@ struct Entry {
 struct Demand(VecDeque<Instant>);
 
 impl Demand {
+    // A one-second request lease includes a single shared 250 ms wait.
+    // Later arrivals use only its remainder, then fall back immediately.
+    fn wait_until(&self, now: Instant, route: Instant) -> Option<Instant> {
+        let until = *self.0.front()? - Duration::from_millis(750);
+        Some(until.min(now + route.saturating_duration_since(now) / 2))
+    }
     fn request(&mut self, now: Instant, waiting: usize, per: usize, epoch: &Epoch) {
         while self.0.front().is_some_and(|due| *due <= now) {
             self.0.pop_front();
@@ -66,6 +73,7 @@ struct State {
     demand: Demand,
     warm_retry: Option<Instant>,
     turn: usize,
+    recovery: Option<(ws::Ticket, mpsc::Sender<ws::Socket>)>,
 }
 // Keep the incumbent until the new upgrade succeeds. A cancelled upgrade
 // only releases the pending reservation, even if the old peer wakes up.
@@ -240,6 +248,26 @@ pub(super) mod scheduler_profile {
 }
 
 // Keep the cost bounded even if every carrier has long-lived downloads.
+fn slow_samples(previous: u8, busy: bool, rate: u32, best: u32) -> u8 {
+    if busy && best >= 65536 && rate < best / 4 {
+        (previous + 1).min(3)
+    } else {
+        0
+    }
+}
+
+#[test]
+fn slow_requires_sustained_demand_and_a_faster_peer() {
+    let mut samples = 0;
+    for n in 1..=3 {
+        samples = slow_samples(samples, true, 10000, 100000);
+        assert_eq!(samples, n);
+    }
+    assert_eq!(slow_samples(samples, false, 0, 100000), 0);
+    assert_eq!(slow_samples(samples, true, 10000, 20000), 0);
+    assert_eq!(slow_samples(samples, true, 30000, 100000), 0);
+}
+
 fn bulk_cost(count: usize) -> usize {
     4 * count.min(3)
 }
@@ -263,7 +291,7 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
         (Arc::ptr_eq(&link.epoch, epoch) && assigned < per && !link.session.recovering()).then(
             || {
                 (
-                    link.session.deprioritized(),
+                    entries[i].slow_samples >= 3 || link.session.deprioritized(),
                     link.session.queue_delay_band(),
                     // Prefer a quiet connection even when its assignment count
                     // is slightly higher. Cap the penalty for long-lived streams.
@@ -339,6 +367,7 @@ impl Pool {
                 e.link.stripe
                     && Arc::ptr_eq(&e.link.epoch, &first.epoch)
                     && e.link.assigned.load(Relaxed) == 0
+                    && e.slow_samples < 3
                     && !e.link.session.deprioritized()
             })?;
             return Some(self.assign(other));
@@ -362,7 +391,10 @@ impl Pool {
                 continue;
             }
             live += 1;
-            if link.assigned.load(Relaxed) != 0 || link.session.deprioritized() {
+            if entry.slow_samples >= 3
+                || link.assigned.load(Relaxed) != 0
+                || link.session.deprioritized()
+            {
                 continue;
             }
             let delay = link.session.queue_delay_band();
@@ -395,6 +427,51 @@ impl Pool {
         Some(assignment)
     }
 
+    // Compare busy downloads only. Idle sockets and short requests have
+    // demand-limited rates. Never move a live stream across TCP sessions.
+    fn check_rates(&self) {
+        let mut state = self.state.lock().unwrap();
+        let State {
+            current,
+            entries,
+            demand,
+            ..
+        } = &mut *state;
+        let Some(epoch) = current else { return };
+        let busy = |e: &Entry| {
+            e.can_expand
+                && Arc::ptr_eq(&e.link.epoch, epoch)
+                && e.link.downloads.load(Relaxed) > 0
+                && !e.link.session.recovering()
+        };
+        let best = entries
+            .iter()
+            .filter(|e| busy(e))
+            .map(|e| e.link.session.recent_receive_rate())
+            .max()
+            .unwrap_or(0);
+        let mut replace = false;
+        for e in entries
+            .iter_mut()
+            .filter(|e| Arc::ptr_eq(&e.link.epoch, epoch))
+        {
+            if e.slow_samples >= 3 && e.link.assigned.load(Relaxed) == 0 {
+                continue;
+            }
+            let previous = e.slow_samples;
+            e.slow_samples = slow_samples(
+                e.slow_samples,
+                busy(e),
+                e.link.session.recent_receive_rate(),
+                best,
+            );
+            replace |= previous < 3 && e.slow_samples == 3;
+        }
+        if replace {
+            demand.request(Instant::now(), 1, 1, epoch);
+        }
+    }
+
     fn retire_idle(&self, now: Instant) {
         let mut retired = Vec::new();
         {
@@ -425,7 +502,7 @@ impl Pool {
                     return true;
                 }
                 let since = *entry.idle_since.get_or_insert(now);
-                if now.duration_since(since) < Duration::from_secs(60) {
+                if entry.slow_samples < 3 && now.duration_since(since) < Duration::from_secs(60) {
                     return true;
                 }
                 count -= 1;
@@ -488,6 +565,7 @@ impl Pool {
                     demand,
                     warm_retry,
                     turn,
+                    ..
                 } = &mut *state;
                 if let Some(epoch) = current {
                     let active = epoch.assigned.load(Relaxed);
@@ -523,7 +601,11 @@ impl Pool {
                     // Match a burst to at most four independent TCP queues.
                     // Only scan small pools and never count an older epoch.
                     let slow = |e: &Entry| e.slow_setup && Arc::ptr_eq(&e.link.epoch, epoch);
-                    let burst = if entries.len() < 4 && entries.iter().any(slow) {
+                    let burst = if (2..8).contains(&entries.len()) && active >= 2 * entries.len() {
+                        // A sustained wave can outgrow sequential setup even
+                        // on low-RTT hosts. Bound speculative growth to eight.
+                        (8 - entries.len()).min(4)
+                    } else if entries.len() < 4 && entries.iter().any(slow) {
                         let users: usize = entries
                             .iter()
                             .filter(|e| Arc::ptr_eq(&e.link.epoch, epoch))
@@ -553,7 +635,7 @@ impl Pool {
                                 continue;
                             }
                             let key = (
-                                e.link.session.deprioritized(),
+                                e.slow_samples >= 3 || e.link.session.deprioritized(),
                                 load,
                                 e.link.downloads.load(Relaxed),
                             );
@@ -571,16 +653,13 @@ impl Pool {
                         // Only negotiated Rust peers can report stalls and retire
                         // the spare. Coalesce requests and bound the wait even if
                         // other assignments repeatedly wake us. No stream is open yet.
-                        if entry.can_expand && entry.link.session.deprioritized() {
+                        if entry.can_expand
+                            && (entry.slow_samples >= 3 || entry.link.session.deprioritized())
+                        {
                             let now = Instant::now();
                             if spare_deadline.is_none() && epoch.capacity.available_permits() > 0 {
                                 demand.request(now, 1, per, epoch);
-                                if !demand.0.is_empty() {
-                                    // Reserve half the remaining routing budget for fallback.
-                                    let remaining = route_deadline.saturating_duration_since(now);
-                                    let wait = Duration::from_millis(1500).min(remaining / 2);
-                                    spare_deadline = Some(now + wait);
-                                }
+                                spare_deadline = demand.wait_until(now, route_deadline);
                             }
                             if let Some(deadline) = spare_deadline.filter(|d| *d > now) {
                                 retry = retry.min(deadline - now);
@@ -600,7 +679,7 @@ impl Pool {
                                 {
                                     demand.request(now, burst.max(1), 1, epoch);
                                     // The client may have a lower session cap.
-                                    *warm_retry = Some(now + Duration::from_secs(10));
+                                    *warm_retry = Some(now + Duration::from_secs(2));
                                 } else if burst > 1
                                     && demand.0.front().is_some_and(|due| now < *due)
                                 {
@@ -651,8 +730,18 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
     };
     let mut candidate = None;
     let mut control = None;
+    let mut replacement = None;
     let pending = ws::accept_if(link, &credentials.token, app.cfg.opts, &mut ctx, |info| {
         // The callback runs after authentication and before the upgrade reply.
+        if info.route == Route::Control && info.rejoining {
+            let state = pool.state.lock().unwrap();
+            let Some((id, tx)) = &state.recovery else {return false;};
+            if Some(*id) != info.ticket || state.current.as_ref().is_none_or(|e| e.agreed != info.capacity) {
+                return false;
+            }
+            replacement = tx.clone().try_reserve_owned().ok();
+            return replacement.is_some();
+        }
         if info.route == Route::Control {
             control = pool.control.reserve();
             if control.is_none() {
@@ -681,13 +770,20 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
             health::send_sample(up, &mut ctx).await
         }
         Route::Probe => Ok(()),
+        Route::Control if pending.info().rejoining => {
+            let socket = pending.admit(true, &mut ctx).await?.framed()?;
+            replacement.ok_or("expired control")?.send(socket);
+            Ok(())
+        }
         Route::Control => {
+            let ticket = pending.info().ticket;
+            let (handoff, mut replacements) = mpsc::channel(1);
             let reservation = control.ok_or("missing control reservation")?;
             let heartbeat_3s = pending.info().heartbeat_3s;
             let agreed = pending.info().capacity;
             let sessions = agreed.map_or(app.cfg.sessions, |c| c.sessions);
             let socket = pending.admit(true, &mut ctx).await?.framed()?;
-            let (ask, rx) = mpsc::channel(sessions.min(32));
+            let (ask, mut rx) = mpsc::channel(sessions.min(32));
             let epoch = Arc::new(Epoch {
                 generation: Generation::new(),
                 ask,
@@ -703,6 +799,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                     .control
                     .activate(reservation, heartbeat_3s)
                     .ok_or("control owner recovered")?;
+                state.recovery = ticket.map(|id| (id, handoff));
                 state.demand.0.clear();
                 state.warm_retry = None;
                 // Serialize reports with replacement so a retiring control
@@ -716,16 +813,38 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                 old.generation.retire(app.cfg.drain)
             }
             pool.changed.notify_waiters();
-            let result = control::channel(
-                app,
-                socket,
-                &epoch.generation.end,
-                control::Peer::Client { heartbeat_3s },
-                rx,
-                mpsc::channel(1).0,
-                || control.heard(),
-            )
-            .await;
+            let mut socket = socket;
+            let result = loop {
+                let work = control::channel(
+                    app,
+                    socket,
+                    &epoch.generation.end,
+                    control::Peer::Client { heartbeat_3s },
+                    &mut rx,
+                    mpsc::channel(1).0,
+                    || control.heard(),
+                );
+                if ticket.is_none() {
+                    break work.await;
+                }
+                let next = match either(work, replacements.recv()).await {
+                    Side::Second(next) => next,
+                    Side::First(done) => {
+                        if done.is_ok() || app.halt.token().requested() {
+                            break done;
+                        }
+                        // Keep this generation usable while the authenticated
+                        // owner reconnects. A newer control can still retire it.
+                        match timeout(Duration::from_secs(4), replacements.recv()).await {
+                            Ok(next) => next,
+                            Err(_) => break done,
+                        }
+                    }
+                };
+                let Some(next) = next else { break Ok(()) };
+                control.heard();
+                socket = next;
+            };
             let mut state = pool.state.lock().unwrap();
             epoch.generation.retire(app.cfg.drain);
             if state
@@ -733,6 +852,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                 .as_ref()
                 .is_some_and(|v| Arc::ptr_eq(v, &epoch))
             {
+                state.recovery = None;
                 state.current = None;
                 *app.metrics.agreed.lock().unwrap() = None;
                 app.report_peer(None);
@@ -798,6 +918,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                     can_expand,
                     // Use setup time as a hint only. Fast handshakes can
                     // grow sequentially without several cold TCP queues.
+                    slow_samples: 0,
                     slow_setup: started.elapsed() >= Duration::from_millis(80),
                     idle_since: Some(Instant::now()),
                 })
@@ -1319,6 +1440,7 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
         .await
         .is_err()
     {
+        pool.check_rates();
         pool.retire_idle(Instant::now());
     }
     finish(&mut tasks).await;
@@ -1426,6 +1548,7 @@ mod tests {
                 floor: None,
                 can_expand: false,
                 slow_setup: false,
+                slow_samples: 0,
                 idle_since: None,
             },
             peer.await.unwrap(),
@@ -1739,6 +1862,27 @@ mod tests {
     }
 
     #[test]
+    fn spare_wait_is_shared_by_late_arrivals() {
+        let start = Instant::now();
+        let route = start + Duration::from_secs(12);
+        let d = Demand(VecDeque::from([start + Duration::from_secs(1)]));
+        let end = start + Duration::from_millis(250);
+        assert_eq!(d.wait_until(start, route), Some(end));
+        assert_eq!(
+            d.wait_until(start + Duration::from_millis(240), route),
+            Some(end)
+        );
+        assert!(
+            d.wait_until(start + Duration::from_millis(300), route)
+                .unwrap()
+                <= end
+        );
+        assert_eq!(
+            d.wait_until(start, start + Duration::from_millis(100)),
+            Some(start + Duration::from_millis(50))
+        );
+    }
+    #[test]
     fn demand_accounts_for_multiple_users_and_retries_dropped_requests() {
         let (ask, mut rx) = mpsc::channel(2);
         let epoch = Epoch {
@@ -1804,6 +1948,9 @@ mod tests {
                 assert!(requests.try_recv().is_err());
                 held.push(pool.acquire(8, 128).await.unwrap());
                 assert!(links.iter().all(|l| l.assigned.load(Relaxed) == 2));
+                assert!(requests.try_recv().is_err());
+                held.push(pool.acquire(8, 128).await.unwrap());
+                assert!(requests.try_recv().is_ok());
                 assert!(requests.try_recv().is_err());
                 drop(held);
                 for link in links {

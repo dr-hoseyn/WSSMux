@@ -163,6 +163,7 @@ async fn exchange(mut x: Socket, case: &str, g: &Supervisor) {
             assert!(frames > 1);
             println!("bytes={seen} frames={frames}");
             x = Socket {
+                congestion: None,
                 reader: r,
                 writer: sender.await.unwrap(),
             };
@@ -235,6 +236,7 @@ async fn one(tcp: Tcp, is_server: bool, case: String) {
         stripe_upload: false,
         probe_payload: false,
         resume: false,
+        control_resume: false,
         rejoin: None,
         allow_raw: case == "raw",
         limits: if case == "oversize" {

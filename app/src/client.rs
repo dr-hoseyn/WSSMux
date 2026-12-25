@@ -491,6 +491,7 @@ async fn generation(
     let peer = control::Peer::Server {
         heartbeat_3s: up.info.heartbeat_3s,
     };
+    let ticket = up.info.ticket;
     let agreed = up.info.capacity;
     let sessions = agreed.map_or(app.cfg.sessions, |c| c.sessions);
     let floor = app.cfg.floor.min(sessions);
@@ -535,15 +536,41 @@ async fn generation(
             }
         }
     };
-    let work = control::channel(
-        &app,
-        socket,
-        &epoch.end,
-        peer,
-        mpsc::channel(1).1,
-        demand,
-        || {},
-    );
+    let work = async {
+        let mut socket = socket;
+        let mut requests = mpsc::channel(1).1;
+        loop {
+            let result = control::channel(
+                &app,
+                socket,
+                &epoch.end,
+                peer,
+                &mut requests,
+                demand.clone(),
+                || {},
+            )
+            .await;
+            let Some(id) = ticket else { return result };
+            if result.is_ok() || app.halt.token().requested() {
+                return result;
+            }
+            let opts = ws::Options {
+                rejoin: Some(id),
+                ..app.cfg.opts
+            };
+            let reconnect = dial_with(&app, "/channel", app.halt.token(), active, opts);
+            let Ok(Ok(((next, _), index))) = timeout(Duration::from_secs(3), reconnect).await
+            else {
+                return result;
+            };
+            if !next.info.rejoining || next.info.ticket != Some(id) || next.info.capacity != agreed
+            {
+                return result;
+            }
+            socket = next.framed()?;
+            app.report_peer(Some(app.cfg.hubs[index]));
+        }
+    };
     // Dropping the monitor cancels its pending probes with this epoch.
     let result = match either(work, either(pool, health::monitor(&app, epoch.end.token()))).await {
         Side::First(r) => r,

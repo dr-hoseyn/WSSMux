@@ -93,6 +93,33 @@ async def run():
             await lab.stop(server)
 
 
+async def recover_control():
+    route = Route()
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(await a.start_server(route.accept, lab.HOST, lab.V4))
+        await stack.enter_async_context(await a.start_server(lab.echo, lab.HOST, lab.TARGET))
+        opts = dict(control_resume=True, sessions=1, pool=1, version="2")
+        server = lab.start("server", **opts)
+        stack.push_async_callback(lab.stop, server)
+        await lab.wait_for(lambda: (lab.ROOT / "server.json").exists()
+                           and status("server")["state"] == "running")
+        client = lab.start("client", hub=f"{lab.HOST}:{lab.V4}", **opts)
+        stack.push_async_callback(lab.stop, client)
+        await lab.wait_for(lambda: status("server")["current_carriers"] == 1)
+        old = await a.open_connection(lab.HOST, lab.USER)
+        stack.callback(old[1].close)
+        assert await echo(old, b"before")
+        data, = [w for w in route.links if w is not route.control]
+        for i in range(1, 4):
+            route.cut_control()
+            await lab.wait_for(lambda: status("client")["reconnects"] >= i)
+            assert await echo(old, b"retained")
+            await lab.transfer(32768)
+            assert data in route.links and len(route.links) == 2
+            assert status("client")["carrier_slots_peak"] == 1
+        print("three control replacements reused a single live data socket")
+
+
 async def overlap(limit, idle=False):
     route = Route()
     async with AsyncExitStack() as stack:
@@ -152,6 +179,7 @@ async def overlap(limit, idle=False):
 
 if __name__ == "__main__":
     a.run(a.wait_for(run(), 50))
+    a.run(a.wait_for(recover_control(), 40))
     os.environ["WSSMUX_STRIPE"] = "1"
     a.run(a.wait_for(overlap(4, idle=True), 35))
     for capacity in (2, 3, 4):
