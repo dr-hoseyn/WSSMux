@@ -1,4 +1,5 @@
 use super::*;
+use crate::settings::MAX_BACKEND_MEMBERS;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use tokio::time::Instant;
@@ -30,22 +31,37 @@ enum Member {
     RetryAt(Instant),
 }
 impl Backends {
-    fn order(&self, key: &str, count: usize) -> (Vec<usize>, u8) {
+    fn order(&self, key: &str, order: &mut [usize]) -> u8 {
         let mut groups = self.0.lock().unwrap();
-        if groups.len() >= 256 && !groups.contains_key(key) {
-            let victim = groups.keys().next().unwrap().clone();
-            groups.remove(&victim);
-        }
-        let group = groups.entry(key.to_owned()).or_default();
+        let group = if let Some(group) = groups.get_mut(key) {
+            group
+        } else {
+            if groups.len() >= 256 {
+                let victim = groups.keys().next().unwrap().clone();
+                groups.remove(&victim);
+            }
+            groups.entry(key.to_owned()).or_default()
+        };
+        let count = order.len();
         group.members.resize(count, Member::Unknown);
         let now = Instant::now();
-        let mut order: Vec<_> = (0..count).map(|i| (group.next + i) % count).collect();
+        let next = group.next % count;
+        let (mut ready, mut cooling) = (0, count);
         // Keep failed members as last-resort choices during cooldown.
-        order.sort_by_key(|&i| matches!(group.members[i], Member::RetryAt(t) if t > now));
+        for i in (next..count).chain(0..next) {
+            if matches!(group.members[i], Member::RetryAt(t) if t > now) {
+                cooling -= 1;
+                order[cooling] = i;
+            } else {
+                order[ready] = i;
+                ready += 1;
+            }
+        }
+        order[cooling..].reverse();
         group.next = (order[0] + 1) % count;
         let ticket = group.ticket;
         group.ticket = ticket.wrapping_add(1);
-        (order, ticket)
+        ticket
     }
     fn record(&self, key: &str, index: usize, ok: bool, remaining: &mut [usize]) {
         if let Some(group) = self.0.lock().unwrap().get_mut(key) {
@@ -90,7 +106,7 @@ pub async fn backend(
         || target.is_empty()
         || target.chars().any(char::is_control)
     {
-        return Err("target not allowed".into());
+        return Err(ops::Failure::TargetNotAllowed.into());
     }
     let budget =
         Deadline::after(Duration::from_secs(app.cfg.dial)).ok_or("invalid dial deadline")?;
@@ -164,23 +180,72 @@ pub(super) async fn check_backends(app: &App) -> Result<()> {
     Ok(())
 }
 
+pub(super) struct BackendDials {
+    global: Semaphore,
+    targets: std::collections::HashMap<String, Semaphore>,
+}
+
+struct BackendDialPermit<'a> {
+    _global: tokio::sync::SemaphorePermit<'a>,
+    _target: Option<tokio::sync::SemaphorePermit<'a>>,
+}
+
+impl BackendDials {
+    pub(super) fn new(parallel: usize, allowed: Option<&[String]>) -> Self {
+        let mut targets = std::collections::HashMap::new();
+        if parallel > 1 {
+            let unique: std::collections::HashSet<_> = allowed.unwrap_or_default().iter().collect();
+            if unique.len() > 1 {
+                let per_target = parallel.div_ceil(unique.len().min(4));
+                targets.extend(
+                    unique
+                        .into_iter()
+                        .map(|target| (target.clone(), Semaphore::new(per_target))),
+                );
+            }
+        }
+        Self {
+            global: Semaphore::new(parallel),
+            targets,
+        }
+    }
+
+    async fn acquire(&self, target: &str) -> Result<BackendDialPermit<'_>> {
+        // A waiter for a busy target must not hold any shared capacity.
+        let local = match self.targets.get(target) {
+            Some(limit) => Some(limit.acquire().await?),
+            None => None,
+        };
+        Ok(BackendDialPermit {
+            _global: self.global.acquire().await?,
+            _target: local,
+        })
+    }
+}
+
 async fn connect_target(app: &App, target: &str, stop: &Stop, budget: Deadline) -> Result<Tcp> {
-    let Ok(permit) = budget.run(app.backend_dials.acquire()).await else {
+    let Ok(permit) = budget.run(app.backend_dials.acquire(target)).await else {
         app.metrics.backend_queue_timeouts.fetch_add(1, Relaxed);
         app.metrics.backend_timeouts.fetch_add(1, Relaxed);
-        return Err("backend dial queue expired".into());
+        return Err(ops::Failure::Timeout.into());
     };
     let _permit = permit?;
     let mut choices = target
         .split('|')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .take(32);
+        .take(MAX_BACKEND_MEMBERS);
     let first = choices.next().ok_or("empty backend list")?;
     if let Some(second) = choices.next() {
-        let entries: Vec<_> = [first, second].into_iter().chain(choices).collect();
+        let mut entries = [first; MAX_BACKEND_MEMBERS];
+        entries[1] = second;
+        let mut count = 2;
+        for entry in choices {
+            entries[count] = entry;
+            count += 1;
+        }
         app.backends
-            .connect(target, entries.len(), budget, |index, limit| {
+            .connect(target, count, budget, |index, limit| {
                 dial_backend(entries[index], stop, limit, app)
             })
             .await
@@ -217,7 +282,9 @@ impl Backends {
         budget: Deadline,
         dial: impl Fn(usize, Deadline) -> F,
     ) -> Result<T> {
-        let (mut order, ticket) = self.order(key, count);
+        let mut order = [0; MAX_BACKEND_MEMBERS];
+        let order = &mut order[..count];
+        let ticket = self.order(key, order);
         for pos in 0..count {
             let index = order[pos];
             let mut share = attempt(budget.remaining(), count - pos);
@@ -228,17 +295,22 @@ impl Backends {
                 break;
             }
             let limit = budget.capped(share);
-            let tcp = limit
-                .run(dial(index, limit))
-                .await
-                .ok()
-                .and_then(Result::ok);
-            self.record(key, index, tcp.is_some(), &mut order[pos + 1..]);
-            if let Some(tcp) = tcp {
-                return Ok(tcp);
+            let result = limit.run(dial(index, limit)).await;
+            self.record(
+                key,
+                index,
+                matches!(result, Ok(Ok(_))),
+                &mut order[pos + 1..],
+            );
+            match result {
+                Ok(Ok(tcp)) => return Ok(tcp),
+                Ok(Err(error)) if pos + 1 == count || budget.remaining().is_zero() => {
+                    return Err(error);
+                }
+                _ => {}
             }
         }
-        Err("backend unavailable".into())
+        Err(ops::Failure::Timeout.into())
     }
 }
 
@@ -259,7 +331,7 @@ async fn connect_address(dst: SocketAddr, stop: &Stop, limit: Deadline, app: &Ap
     if !app.backend_pacer.wait(app.cfg.backend_rate, limit).await {
         app.metrics.backend_pacing_timeouts.fetch_add(1, Relaxed);
         app.metrics.backend_timeouts.fetch_add(1, Relaxed);
-        return Err("backend start exceeds dial deadline".into());
+        return Err(ops::Failure::Timeout.into());
     }
     // Pacing can use the whole address budget. Cap only the TCP handshake,
     // preserving any shorter deadline reserved for fallback addresses.
@@ -278,9 +350,18 @@ async fn connect_address(dst: SocketAddr, stop: &Stop, limit: Deadline, app: &Ap
         })?)
 }
 
-// Keep resolver order, reserving the last slot for a late second family.
+// Keep distinct resolver answers in order, reserving the last slot for
+// a late second family.
 fn select_addresses(mut resolved: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
-    let mut addrs: Vec<_> = resolved.by_ref().take(8).collect();
+    let mut addrs = Vec::with_capacity(8);
+    for addr in resolved.by_ref() {
+        if !addrs.contains(&addr) {
+            addrs.push(addr);
+            if addrs.len() == 8 {
+                break;
+            }
+        }
+    }
     if addrs.len() == 8 {
         let v4 = addrs[0].is_ipv4();
         if addrs.iter().all(|a| a.is_ipv4() == v4)
@@ -300,11 +381,12 @@ async fn dial_hostname(entry: &str, stop: &Stop, budget: Deadline, app: &App) ->
             app.metrics.backend_dns_timeouts.fetch_add(1, Relaxed);
             app.metrics.backend_timeouts.fetch_add(1, Relaxed);
         })?
-        .inspect_err(|_| {
+        .map_err(|_| {
             app.metrics.dns_failures.fetch_add(1, Relaxed);
+            ops::Failure::Dns
         })?;
     let addrs = select_addresses(resolved);
-    let ipv4 = addrs.first().ok_or("no backend addresses")?.is_ipv4();
+    let ipv4 = addrs.first().ok_or(ops::Failure::Dns)?.is_ipv4();
     let primary = dial_family(&addrs, ipv4, stop, budget, app);
     if addrs.iter().all(|addr| addr.is_ipv4() == ipv4) {
         return primary.await;
@@ -347,35 +429,42 @@ async fn dial_family(
 ) -> Result<Tcp> {
     let choices = addrs.iter().filter(|addr| addr.is_ipv4() == ipv4);
     let count = choices.clone().count();
+    let mut failure = ops::Failure::Timeout.into();
     for (pos, &dst) in choices.enumerate() {
         let share = attempt(budget.remaining(), count - pos);
         if share.is_zero() || stop.requested() {
             break;
         }
-        if let Ok(tcp) = connect_address(dst, stop, budget.capped(share), app).await {
-            return Ok(tcp);
+        match connect_address(dst, stop, budget.capped(share), app).await {
+            Ok(tcp) => return Ok(tcp),
+            Err(error) => failure = error,
         }
     }
-    Err("backend unavailable".into())
+    Err(failure)
 }
-fn proxy(src: SocketAddr, dst: SocketAddr) -> Result<Vec<u8>> {
-    let mut out = b"\r\n\r\n\0\r\nQUIT\n\x21".to_vec();
-    match (src.ip(), dst.ip()) {
+const MAX_PROXY_HEADER: usize = 52;
+const COMPACT_PRELUDE: usize = 512;
+
+fn proxy(src: SocketAddr, dst: SocketAddr, out: &mut [u8]) -> Result<usize> {
+    out[..13].copy_from_slice(b"\r\n\r\n\0\r\nQUIT\n\x21");
+    let ports = match (src.ip(), dst.ip()) {
         (IpAddr::V4(a), IpAddr::V4(b)) => {
-            out.extend([0x11, 0, 12]);
-            out.extend(a.octets());
-            out.extend(b.octets())
+            out[13..16].copy_from_slice(&[0x11, 0, 12]);
+            out[16..20].copy_from_slice(&a.octets());
+            out[20..24].copy_from_slice(&b.octets());
+            24
         }
         (IpAddr::V6(a), IpAddr::V6(b)) => {
-            out.extend([0x21, 0, 36]);
-            out.extend(a.octets());
-            out.extend(b.octets())
+            out[13..16].copy_from_slice(&[0x21, 0, 36]);
+            out[16..32].copy_from_slice(&a.octets());
+            out[32..48].copy_from_slice(&b.octets());
+            48
         }
         _ => return Err("address families differ".into()),
-    }
-    out.extend(src.port().to_be_bytes());
-    out.extend(dst.port().to_be_bytes());
-    Ok(out)
+    };
+    out[ports..ports + 2].copy_from_slice(&src.port().to_be_bytes());
+    out[ports + 2..ports + 4].copy_from_slice(&dst.port().to_be_bytes());
+    Ok(ports + 4)
 }
 pub async fn prelude(
     st: &Stream,
@@ -385,29 +474,45 @@ pub async fn prelude(
     compact: bool,
 ) -> Result<(usize, usize)> {
     let len = u16::try_from(target.len())?;
-    let capacity = 2 + target.len() + if with_proxy { 52 } else { 0 };
-    let mut bytes = Vec::with_capacity(if compact { capacity.max(512) } else { capacity });
-    bytes.extend_from_slice(&len.to_be_bytes());
-    bytes.extend_from_slice(target.as_bytes());
+    let target_end = 2 + target.len();
+    let capacity = target_end + if with_proxy { MAX_PROXY_HEADER } else { 0 };
+    let mut inline = [0; COMPACT_PRELUDE];
+    let mut large;
+    let bytes = if capacity <= inline.len() {
+        &mut inline[..]
+    } else {
+        large = vec![0; capacity];
+        &mut large[..]
+    };
+    bytes[..2].copy_from_slice(&len.to_be_bytes());
+    bytes[2..target_end].copy_from_slice(target.as_bytes());
+    let mut header = target_end;
     if with_proxy {
-        bytes.extend(proxy(tcp.peer_addr()?, tcp.local_addr()?)?)
+        header += proxy(
+            tcp.peer_addr()?,
+            tcp.local_addr()?,
+            &mut bytes[target_end..],
+        )?;
     }
     // A compact PSH fits beside SYN in the existing short-frame batch.
     // Never wait on a server-first protocol or read before committing to
     // this carrier. The peer consumes the exact target length before relay.
-    let header = bytes.len();
-    if compact && bytes.len() < 512 {
-        let start = bytes.len();
-        bytes.resize(512, 0);
-        let n = match tcp.relay_halves().0.try_read(&mut bytes[start..]) {
+    let early = if compact && header < COMPACT_PRELUDE {
+        match tcp
+            .relay_halves()
+            .0
+            .try_read(&mut bytes[header..COMPACT_PRELUDE])
+        {
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
             Err(e) => return Err(e.into()),
-        };
-        bytes.truncate(start + n);
-    }
-    st.write_relay(&bytes).await?;
-    Ok((bytes.len() - header, bytes.len() - 2 - target.len()))
+        }
+    } else {
+        0
+    };
+    let end = header + early;
+    st.write_relay(&bytes[..end]).await?;
+    Ok((early, end - target_end))
 }
 // No parked stream owns a scratch buffer. Cache only one per worker
 // and size tier. A blocked socket may keep its own bounded lease.
@@ -589,57 +694,116 @@ impl Drop for Endpoint {
 
 // Keep a bounded placement penalty through gaps between TCP bursts.
 // Dropping the download future releases both lanes even on cancellation.
-pub(super) struct BulkDownload<'a>([Option<&'a AtomicUsize>; 2]);
+pub(super) struct BulkDownload<'a> {
+    lanes: [Option<&'a AtomicUsize>; 2],
+    expires: Instant,
+}
+
+const BULK_IDLE: Duration = Duration::from_secs(4);
 
 impl<'a> BulkDownload<'a> {
     pub(super) fn mark(lanes: [Option<&'a AtomicUsize>; 2]) -> Self {
         for lane in lanes.into_iter().flatten() {
             lane.fetch_add(1, Relaxed);
         }
-        Self(lanes)
+        Self {
+            lanes,
+            expires: Instant::now() + BULK_IDLE,
+        }
     }
 }
 
 impl Drop for BulkDownload<'_> {
     fn drop(&mut self) {
-        for lane in self.0.into_iter().flatten() {
+        for lane in self.lanes.into_iter().flatten() {
             lane.fetch_sub(1, Relaxed);
         }
     }
 }
 
-// Sample low-rate writers only. A healthy writer clears the sample
-// without locking the mux. Require pressure at both ends of a slow interval.
+async fn expire_bulk<F: Future>(io: F, bulk: &mut Option<BulkDownload<'_>>) -> F::Output {
+    let mut io = pin!(io);
+    if let Some(mark) = bulk {
+        match tokio::time::timeout_at(mark.expires, &mut io).await {
+            Ok(result) => return result,
+            Err(_) => *bulk = None,
+        }
+    }
+    io.await
+}
+
+type ReceivePressure = [Option<u64>; 2];
+
+// Across buffers, retain evidence only while the same carrier stays pressured.
 #[derive(Default)]
 struct SlowWriter {
-    since: Option<Instant>,
-    bytes: usize,
+    waiting: Duration,
+    bytes: u64,
+    pressure: ReceivePressure,
 }
 
 impl SlowWriter {
-    fn stalled(&mut self, n: usize, blocked: impl FnOnce() -> bool) -> bool {
-        self.bytes += n;
-        if self.bytes >= 4096 {
-            *self = Self::default();
+    fn sample(&mut self, pressure: ReceivePressure) -> bool {
+        for (previous, current) in self.pressure.iter_mut().zip(pressure) {
+            if *previous != current {
+                *previous = None;
+            }
+        }
+        if self.pressure.iter().any(Option::is_some) {
+            return true;
+        }
+        *self = Self {
+            pressure,
+            ..Self::default()
+        };
+        false
+    }
+
+    fn stalled(&mut self, n: usize, elapsed: Duration, pressure: ReceivePressure) -> bool {
+        if !self.sample(pressure) {
             return false;
         }
-        if !blocked() {
-            *self = Self::default();
+        self.waiting += elapsed;
+        self.bytes += n as u64;
+        if self.waiting < Duration::from_secs(15) {
             return false;
         }
-        self.since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(15)
+        let stalled = u128::from(self.bytes) * 1000 < self.waiting.as_millis() * 1024;
+        *self = Self::default();
+        stalled
     }
 }
 
 #[test]
 fn trickle_requires_persistent_pressure() {
     let mut slow = SlowWriter::default();
-    assert!(!slow.stalled(1, || true));
-    slow.since = Some(Instant::now() - Duration::from_secs(16));
-    assert!(slow.stalled(1, || true));
-    assert!(!slow.stalled(1, || false));
-    assert!(!slow.stalled(1, || true));
-    assert!(!slow.stalled(4096, || true));
+    let pressure = [Some(1), None];
+    let tick = Duration::from_secs(4);
+    slow.sample(pressure);
+    for _ in 0..3 {
+        assert!(!slow.stalled(1024, tick, pressure));
+    }
+    assert!(slow.stalled(1024, tick, pressure));
+    slow.sample(pressure);
+    for _ in 0..8 {
+        assert!(!slow.stalled(4096, tick, pressure));
+    }
+}
+
+#[test]
+fn trickle_discards_time_before_pressure_and_across_episodes() {
+    let mut slow = SlowWriter::default();
+    slow.sample([None, None]);
+    assert!(!slow.stalled(1, Duration::from_secs(16), [Some(1), None]));
+    assert!(slow.waiting.is_zero());
+
+    for _ in 0..3 {
+        assert!(!slow.stalled(1, Duration::from_secs(4), [Some(1), None]));
+    }
+    let next = [Some(2), None];
+    assert!(!slow.stalled(1, Duration::from_secs(4), next));
+    assert!(slow.waiting.is_zero());
+    assert!(!slow.stalled(1, Duration::from_secs(4), next));
 }
 
 // Poll one write throughout. Each successful partial write starts a fresh interval.
@@ -648,16 +812,33 @@ fn trickle_requires_persistent_pressure() {
 async fn write_progress(
     write: impl Future<Output = std::io::Result<usize>>,
     interval: Duration,
-    pressured: impl Fn() -> bool,
+    slow: &mut SlowWriter,
+    pressure: impl Fn() -> ReceivePressure,
 ) -> Result<usize> {
     let mut write = pin!(write);
+    if let Side::First(result) = either(&mut write, std::future::ready(())).await {
+        let sent = result?;
+        if sent != 0 && !slow.waiting.is_zero() && slow.sample(pressure()) {
+            slow.bytes += sent as u64;
+        }
+        return Ok(sent);
+    }
+    slow.sample(pressure());
+    let mut started = Instant::now();
     loop {
         if let Ok(result) = timeout(interval, &mut write).await {
-            return Ok(result?);
+            let sent = result?;
+            if sent != 0 && slow.stalled(sent, started.elapsed(), pressure()) {
+                return Err("slow TCP writer under sustained carrier pressure".into());
+            }
+            return Ok(sent);
         }
-        if pressured() {
+        let current = pressure();
+        if current.iter().any(Option::is_some) {
             return Err("stalled TCP writer under carrier pressure".into());
         }
+        slow.sample(current);
+        started = Instant::now();
     }
 }
 
@@ -670,15 +851,55 @@ fn stalled_write_checks_its_own_receive_pressure() {
         .block_on(async {
             for pressured_at in [1, 20] {
                 let polls = std::cell::Cell::new(0);
-                let result =
-                    write_progress(std::future::pending(), Duration::from_millis(1), || {
+                let result = write_progress(
+                    std::future::pending(),
+                    Duration::from_millis(1),
+                    &mut SlowWriter::default(),
+                    || {
+                        let pressured = polls.get() == pressured_at;
                         polls.set(polls.get() + 1);
-                        polls.get() == pressured_at
-                    })
-                    .await;
+                        [pressured.then_some(1), None]
+                    },
+                )
+                .await;
                 assert!(result.is_err());
-                assert_eq!(polls.get(), pressured_at);
+                assert_eq!(polls.get(), pressured_at + 1);
             }
+        });
+}
+
+#[test]
+fn bulk_mark_expires_without_cancelling_a_pending_write() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let primary = AtomicUsize::new(0);
+            let secondary = AtomicUsize::new(0);
+            let mut mark = BulkDownload::mark([Some(&primary), Some(&secondary)]);
+            mark.expires = Instant::now();
+            let mut bulk = Some(mark);
+            let mut first_poll = true;
+            let write = poll_fn(|_| {
+                if std::mem::take(&mut first_poll) {
+                    assert_eq!(primary.load(Relaxed), 1);
+                    assert_eq!(secondary.load(Relaxed), 1);
+                }
+                if primary.load(Relaxed) != 0 {
+                    return Poll::Pending;
+                }
+                assert_eq!(secondary.load(Relaxed), 0);
+                Poll::Ready(Ok(1))
+            });
+            let mut slow = SlowWriter::default();
+            let write = write_progress(write, Duration::from_secs(5), &mut slow, || [None, None]);
+            let sent = timeout(Duration::from_secs(1), expire_bulk(write, &mut bulk))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(sent, 1);
+            assert!(bulk.is_none());
         });
 }
 
@@ -768,18 +989,33 @@ pub(super) async fn bridge(
     });
     let mut down = pin!(async {
         let mut download_bytes = 0u64;
-        let mut _bulk_guard = None;
+        let mut bulk_guard = None;
+        let mut slow = SlowWriter::default();
+        let pressure = || {
+            [
+                stream.receive_pressure_epoch(),
+                extra_rx.and_then(Stream::receive_pressure_epoch),
+            ]
+        };
         let mut first_byte = None;
         let mut rx = stripe::Cursor::new(stream, extra_rx);
         loop {
-            let next = rx
-                .current()
-                .read_sized(|available| {
+            let next = {
+                let read = rx.current().read_sized(|available| {
                     let mut b = app.grants.for_read(rx.cap(available));
                     b.len = rx.cap(b.len);
                     b
-                })
-                .await?;
+                });
+                let mut read = pin!(read);
+                let read = poll_fn(|cx| {
+                    let result = read.as_mut().poll(cx);
+                    if result.is_pending() {
+                        slow = SlowWriter::default();
+                    }
+                    result
+                });
+                expire_bulk(read, &mut bulk_guard).await?
+            };
             let Some((b, n)) = next else {
                 rx.finish().await?;
                 check()?;
@@ -796,58 +1032,67 @@ pub(super) async fn bridge(
             };
             rx.advance(n);
             if download_lanes[0].is_some() || endpoint.history.is_some() {
-                const THRESHOLD: u64 = 256 * 1024;
                 let previous = download_bytes;
                 download_bytes = download_bytes.saturating_add(n as u64);
                 if previous == 0 && endpoint.history.is_some() {
                     first_byte = Some(Instant::now());
                 }
-                if download_lanes[0].is_some()
-                    && previous < THRESHOLD
-                    && download_bytes >= THRESHOLD
-                {
-                    _bulk_guard = Some(BulkDownload::mark(download_lanes));
-                }
             }
-            // Measure only partial writes within this pending buffer. Idle
-            // time waiting for the next mux read is not writer backpressure.
-            let mut slow = SlowWriter::default();
+            // Do not charge the preceding wait for inbound data.
             let mut off = 0;
             while off < n {
                 check()?;
                 let sent = write_progress(
                     writer.write(&b.as_ref()[off..n]),
                     Duration::from_secs(5),
-                    || stream.receive_blocked() || extra_rx.is_some_and(Stream::receive_blocked),
-                )
-                .await?;
+                    &mut slow,
+                    pressure,
+                );
+                let sent = expire_bulk(sent, &mut bulk_guard).await?;
                 if sent == 0 {
                     return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
                 }
                 app.metrics.received.fetch_add(sent as u64, Relaxed);
                 off += sent;
-                if off < n
-                    && slow.stalled(sent, || {
-                        stream.receive_blocked() || extra_rx.is_some_and(Stream::receive_blocked)
-                    })
-                {
-                    return Err("slow TCP writer under sustained carrier pressure".into());
+                if download_lanes[0].is_some() && download_bytes >= 256 * 1024 {
+                    if let Some(mark) = &mut bulk_guard {
+                        mark.expires = Instant::now() + BULK_IDLE;
+                    } else {
+                        bulk_guard = Some(BulkDownload::mark(download_lanes));
+                    }
                 }
                 payload_progress()
             }
         }
     });
-    let rest: &mut (dyn Future<Output = Result<()>> + Send + Unpin) =
-        match either(&mut up, &mut down).await {
-            Side::First(a) => {
-                a?;
-                &mut down
-            }
-            Side::Second(b) => {
-                b?;
-                &mut up
+    let first = either(&mut up, &mut down).await;
+    // After mux EOF there is no reader left to observe a later reset.
+    // Wake even when the TCP source is idle and half expiry is disabled.
+    let mut send_rest = pin!(async {
+        let abort = async {
+            if let Some(side) = extra_tx {
+                match either(stream.aborted(), side.aborted()).await {
+                    Side::First(e) | Side::Second(e) => e,
+                }
+            } else {
+                stream.aborted().await
             }
         };
+        match either(up, abort).await {
+            Side::First(done) => done,
+            Side::Second(e) => Err(e.into()),
+        }
+    });
+    let rest: &mut (dyn Future<Output = Result<()>> + Send + Unpin) = match first {
+        Side::First(a) => {
+            a?;
+            &mut down
+        }
+        Side::Second(b) => {
+            b?;
+            &mut send_rest
+        }
+    };
     struct HalfClosed<'a>(&'a std::sync::atomic::AtomicUsize);
     impl Drop for HalfClosed<'_> {
         fn drop(&mut self) {
@@ -873,18 +1118,84 @@ pub(super) async fn bridge(
 }
 #[cfg(test)]
 mod tests {
+    fn order<const N: usize>(pool: &super::Backends, key: &str) -> ([usize; N], u8) {
+        let mut plan = [0; N];
+        let ticket = pool.order(key, &mut plan);
+        (plan, ticket)
+    }
+
+    #[test]
+    fn busy_backend_dials_leave_shared_capacity_for_other_targets() {
+        use super::*;
+        runtime(RuntimeConfig::new(1, 2).unwrap())
+            .unwrap()
+            .block_on(async {
+                let targets = ["slow", "ready", "third", "fourth"].map(str::to_owned);
+                let pool = BackendDials::new(64, Some(&targets));
+                let mut slow = Vec::new();
+                for _ in 0..16 {
+                    slow.push(pool.acquire("slow").await.unwrap());
+                }
+                let mut waiting = pin!(pool.acquire("slow"));
+                assert!(timeout(Duration::ZERO, &mut waiting).await.is_err());
+                assert_eq!(pool.global.available_permits(), 48);
+
+                let ready = timeout(Duration::from_secs(1), pool.acquire("ready"))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(pool.global.available_permits(), 47);
+                drop(slow.pop());
+                let _next = timeout(Duration::from_secs(1), waiting)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                drop(ready);
+                assert_eq!(pool.global.available_permits(), 48);
+            });
+    }
+
+    #[test]
+    fn one_backend_keeps_the_whole_dial_pool() {
+        use super::*;
+        runtime(RuntimeConfig::new(1, 2).unwrap())
+            .unwrap()
+            .block_on(async {
+                let targets = ["only".to_owned(), "only".to_owned()];
+                let pool = BackendDials::new(2, Some(&targets));
+                let _first = pool.acquire("only").await.unwrap();
+                let _second = timeout(Duration::from_secs(1), pool.acquire("only"))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(pool.global.available_permits(), 0);
+            });
+    }
+
     #[test]
     fn late_dns_family_survives_address_cap() {
         use super::{SocketAddr, select_addresses};
         let v4: SocketAddr = "127.0.0.1:80".parse().unwrap();
         let v6: SocketAddr = "[::1]:80".parse().unwrap();
         for (first, last) in [(v4, v6), (v6, v4)] {
-            let answers = std::iter::repeat_n(first, 9);
-            assert_eq!(select_addresses(answers.clone()), vec![first; 8]);
+            let same_family: Vec<_> = (80..89)
+                .map(|port| SocketAddr::new(first.ip(), port))
+                .collect();
+            let answers = same_family.iter().copied();
+            assert_eq!(select_addresses(answers.clone()), same_family[..8]);
             let picked = select_addresses(answers.chain([last]));
-            assert_eq!(&picked[..7], &[first; 7]);
+            assert_eq!(&picked[..7], &same_family[..7]);
             assert_eq!(picked[7], last);
         }
+    }
+
+    #[test]
+    fn duplicate_dns_answers_leave_room_for_same_family_fallback() {
+        use super::{SocketAddr, select_addresses};
+        let first = SocketAddr::from(([127, 0, 0, 1], 80));
+        let next = SocketAddr::from(([127, 0, 0, 2], 80));
+        let answers = std::iter::repeat_n(first, 12).chain([next, first, next]);
+        assert_eq!(select_addresses(answers), [first, next]);
     }
 
     #[cfg(any(target_os = "linux", windows))]
@@ -1037,7 +1348,7 @@ mod tests {
                 // The rotation wraps around after the next success. A timed-out
                 // member must still sort behind the responsive one.
                 for _ in 0..3 {
-                    assert_eq!(pool.order(key, 2).0, [1, 0]);
+                    assert_eq!(order::<2>(&pool, key).0, [1, 0]);
                 }
                 assert!(
                     pool.connect(key, 2, Deadline::after(Duration::ZERO).unwrap(), |_, _| {
@@ -1054,13 +1365,13 @@ mod tests {
         use super::*;
         let pool = Backends::default();
         for n in 0..=u8::MAX {
-            let (order, ticket) = pool.order("a|b", 2);
-            assert_eq!(order[0], usize::from(n % 2));
+            let (plan, ticket) = order::<2>(&pool, "a|b");
+            assert_eq!(plan[0], usize::from(n % 2));
             assert_eq!(ticket, n);
             let d = first_share(Duration::from_millis(250), ticket);
             assert!((Duration::from_millis(200)..=Duration::from_millis(250)).contains(&d));
         }
-        assert_eq!(pool.order("a|b", 2).1, 0);
+        assert_eq!(order::<2>(&pool, "a|b").1, 0);
         assert_eq!(
             first_share(Duration::from_secs(3), 7),
             Duration::from_millis(2950)
@@ -1068,44 +1379,81 @@ mod tests {
     }
 
     #[test]
+    fn backend_fallback_preserves_the_last_failure_reason() {
+        use super::*;
+        runtime(RuntimeConfig::new(1, 2).unwrap())
+            .unwrap()
+            .block_on(async {
+                let backends = Backends::default();
+                let budget = Deadline::after(Duration::from_secs(2)).unwrap();
+                let result = backends
+                    .connect("a|b", 2, budget, |index, _| async move {
+                        if index == 0 {
+                            Err::<(), _>(ops::Failure::Dns.into())
+                        } else {
+                            Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into())
+                        }
+                    })
+                    .await;
+                assert_eq!(ops::failure_reason(result.unwrap_err().as_ref()), "refused");
+            });
+    }
+
+    #[test]
     fn backend_retry_uses_concurrent_success_without_replaying() {
         let pool = super::Backends::default();
         let key = "a|b|c|d";
-        let mut plan = pool.order(key, 4).0;
+        let mut plan = order::<4>(&pool, key).0;
         pool.record(key, 3, true, &mut []);
         pool.record(key, 0, false, &mut plan[1..]);
         assert_eq!(plan, [0, 3, 1, 2]);
         pool.record(key, 3, false, &mut plan[2..]);
         assert_eq!(plan, [0, 3, 1, 2]);
-        assert_eq!(pool.order(key, 4).0, [1, 2, 3, 0]);
+        assert_eq!(order::<4>(&pool, key).0, [1, 2, 3, 0]);
     }
 
     #[test]
     fn backend_rotation_and_recovery() {
         let pool = super::Backends::default();
         let key = "a|b|c";
-        assert_eq!(pool.order(key, 3).0, [0, 1, 2]);
-        assert_eq!(pool.order(key, 3).0, [1, 2, 0]);
+        assert_eq!(order::<3>(&pool, key).0, [0, 1, 2]);
+        assert_eq!(order::<3>(&pool, key).0, [1, 2, 0]);
         pool.record(key, 2, false, &mut []);
-        assert_eq!(pool.order(key, 3).0, [0, 1, 2]);
-        assert_eq!(pool.order(key, 3).0, [1, 0, 2]);
+        assert_eq!(order::<3>(&pool, key).0, [0, 1, 2]);
+        assert_eq!(order::<3>(&pool, key).0, [1, 0, 2]);
         pool.record(key, 2, true, &mut []);
-        assert_eq!(pool.order(key, 3).0, [2, 0, 1]);
+        assert_eq!(order::<3>(&pool, key).0, [2, 0, 1]);
+    }
+
+    #[test]
+    fn cooldown_partition_keeps_rotated_order_within_both_groups() {
+        let pool = super::Backends::default();
+        let key = "a|b|c|d";
+        assert_eq!(order::<4>(&pool, key).0, [0, 1, 2, 3]);
+        pool.record(key, 0, false, &mut []);
+        pool.record(key, 2, false, &mut []);
+        assert_eq!(order::<4>(&pool, key).0, [1, 3, 2, 0]);
+        assert_eq!(order::<4>(&pool, key).0, [3, 1, 2, 0]);
     }
     #[test]
     fn proxy_addresses() {
-        let p = super::proxy(
-            "127.0.0.1:42".parse().unwrap(),
-            "127.0.0.1:443".parse().unwrap(),
-        )
-        .unwrap();
-        assert_eq!(&p[12..16], &[33, 17, 0, 12]);
-        assert_eq!(&p[24..], &[0, 42, 1, 187]);
+        let mut bytes = [0; super::MAX_PROXY_HEADER];
+        let src4 = "127.0.0.1:42".parse().unwrap();
+        let dst4 = "127.0.0.2:443".parse().unwrap();
+        let src6 = "[::1]:42".parse().unwrap();
+        let dst6 = "[::2]:443".parse().unwrap();
+        let len = super::proxy(src4, dst4, &mut bytes).unwrap();
+        assert_eq!(&bytes[..12], b"\r\n\r\n\0\r\nQUIT\n");
         assert_eq!(
-            super::proxy("[::1]:42".parse().unwrap(), "[::1]:443".parse().unwrap())
-                .unwrap()
-                .len(),
-            52
-        )
+            &bytes[12..len],
+            &[33, 17, 0, 12, 127, 0, 0, 1, 127, 0, 0, 2, 0, 42, 1, 187]
+        );
+        let len = super::proxy(src6, dst6, &mut bytes).unwrap();
+        assert_eq!(len, 52);
+        assert_eq!(&bytes[12..16], &[33, 33, 0, 36]);
+        assert_eq!(bytes[31], 1);
+        assert_eq!(bytes[47], 2);
+        assert_eq!(&bytes[48..len], &[0, 42, 1, 187]);
+        assert!(super::proxy(src4, dst6, &mut bytes).is_err());
     }
 }

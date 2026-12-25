@@ -194,7 +194,7 @@ struct App {
     carriers: Semaphore,
     handshakes: Semaphore,
     fresh_handshakes: Semaphore,
-    backend_dials: Semaphore,
+    backend_dials: relay::BackendDials,
     backend_pacer: relay::Pacer,
     resources: descriptors::Resources,
     pressure: tokio::sync::watch::Sender<bool>,
@@ -223,7 +223,7 @@ impl App {
             handshakes: Semaphore::new(8),
             // Keep one of the eight handshake permits available for recovery.
             fresh_handshakes: Semaphore::new(7),
-            backend_dials: Semaphore::new(cfg.backend_parallel),
+            backend_dials: relay::BackendDials::new(cfg.backend_parallel, cfg.allowed.as_deref()),
             backend_pacer: relay::Pacer::default(),
             resources: Default::default(),
             pressure: tokio::sync::watch::Sender::new(false),

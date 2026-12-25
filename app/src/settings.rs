@@ -6,6 +6,27 @@ use rustls::{
 use std::{fs, net::SocketAddr};
 use wssmux_transport::tls::{Client, Server, Versions};
 
+#[cfg(any(unix, test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ReloadFailure {
+    Read,
+    InvalidConfig,
+    InvalidHealthPolicy,
+    RestartRequired,
+}
+
+#[cfg(any(unix, test))]
+impl ReloadFailure {
+    pub(super) fn reason(&self) -> &'static str {
+        match self {
+            Self::Read => "config_read_failed",
+            Self::InvalidConfig => "invalid_config",
+            Self::InvalidHealthPolicy => "invalid_health_policy",
+            Self::RestartRequired => "restart_required",
+        }
+    }
+}
+
 #[derive(serde::Deserialize, serde::Serialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct File {
@@ -105,6 +126,14 @@ fn carrier_congestion(value: Option<&str>) -> Result<wssmux_transport::CarrierCo
     Ok(policy)
 }
 
+fn backend_limits(rate: Option<u32>, parallel: Option<usize>, workers: usize) -> (u32, usize) {
+    let scale = workers.clamp(1, 4);
+    (
+        rate.unwrap_or(2048 * scale as u32),
+        parallel.unwrap_or(64 * scale),
+    )
+}
+
 impl File {
     // Policy is compared independently because it can change without a restart.
     // Hash parsed settings, never secret file contents or the original TOML.
@@ -152,11 +181,22 @@ impl File {
             streak,
         })
     }
-    #[cfg(unix)]
-    pub fn reload(&self, path: &str) -> Result<(Policy, Arc<Credentials>)> {
-        let candidate = read(path)?;
+    #[cfg(any(unix, test))]
+    pub fn reload(
+        &self,
+        path: &str,
+    ) -> std::result::Result<(Policy, Arc<Credentials>), ReloadFailure> {
+        let candidate = read(path).map_err(|error| {
+            if error.is::<std::io::Error>() {
+                ReloadFailure::Read
+            } else {
+                ReloadFailure::InvalidConfig
+            }
+        })?;
         let mut next = candidate.clone();
-        let policy = next.policy()?;
+        let policy = next
+            .policy()
+            .map_err(|_| ReloadFailure::InvalidHealthPolicy)?;
         // Permit rotation of an existing pin without ever dropping pinning.
         if self.leaf_sha256.is_some() && next.leaf_sha256.is_some() {
             next.leaf_sha256.clone_from(&self.leaf_sha256);
@@ -166,9 +206,12 @@ impl File {
         next.improvement = self.improvement;
         next.streak = self.streak;
         if &next != self {
-            return Err("restart required for other settings".into());
+            return Err(ReloadFailure::RestartRequired);
         }
-        Ok((policy, Config::parse(candidate)?.credentials()))
+        let credentials = Config::parse(candidate)
+            .map_err(|_| ReloadFailure::InvalidConfig)?
+            .credentials();
+        Ok((policy, credentials))
     }
 }
 pub fn read(path: &str) -> Result<File> {
@@ -203,13 +246,49 @@ fn secret(path: &str) -> Result<Vec<u8>> {
     std::io::Read::read_to_end(&mut &file, &mut bytes)?;
     Ok(bytes)
 }
-fn certs(path: &str) -> Result<Vec<CertificateDer<'static>>> {
-    let b = fs::read(path)?;
-    if b.starts_with(b"-----") {
-        Ok(CertificateDer::pem_slice_iter(&b).collect::<std::result::Result<_, _>>()?)
+fn is_pem(bytes: &[u8]) -> bool {
+    bytes
+        .split(|&byte| matches!(byte, b'\r' | b'\n'))
+        .any(|line| line.starts_with(b"-----BEGIN "))
+}
+
+fn certs(bytes: Vec<u8>) -> Result<Vec<CertificateDer<'static>>> {
+    if is_pem(&bytes) {
+        Ok(CertificateDer::pem_slice_iter(&bytes).collect::<std::result::Result<_, _>>()?)
     } else {
-        Ok(vec![CertificateDer::from(b)])
+        Ok(vec![CertificateDer::from(bytes)])
     }
+}
+
+fn private_key(bytes: Vec<u8>) -> Result<PrivateKeyDer<'static>> {
+    if is_pem(&bytes) {
+        Ok(PrivateKeyDer::from_pem_slice(&bytes)?)
+    } else {
+        Ok(PrivateKeyDer::try_from(bytes)?)
+    }
+}
+
+fn root_store(bytes: Vec<u8>) -> Result<RootCertStore> {
+    let mut store = RootCertStore::empty();
+    if is_pem(&bytes) {
+        let mut malformed = 0;
+        let certs = CertificateDer::pem_slice_iter(&bytes)
+            .filter_map(|cert| cert.map_err(|_| malformed += 1).ok());
+        let (added, invalid) = store.add_parsable_certificates(certs);
+        if added == 0 {
+            return Err("CA bundle contains no usable trust roots".into());
+        }
+        let ignored = malformed + invalid;
+        if ignored > 0 {
+            eprintln!(
+                "{}",
+                serde_json::json!({"event": "ca_bundle_ignored_entries", "count": ignored})
+            );
+        }
+    } else {
+        store.add(CertificateDer::from(bytes))?;
+    }
+    Ok(store)
 }
 fn listeners_overlap(a: SocketAddr, b: SocketAddr) -> bool {
     a.port() == b.port()
@@ -237,10 +316,12 @@ fn normalize_target(target: &str) -> Result<String> {
     Ok(target)
 }
 
+pub(super) const MAX_BACKEND_MEMBERS: usize = 32;
+
 fn valid_target(t: &str) -> bool {
     !t.is_empty()
         && t.len() <= 65535
-        && t.split('|').count() <= 32
+        && t.split('|').count() <= MAX_BACKEND_MEMBERS
         && t.split('|').all(|addr| {
             if let Ok(port) = addr.parse::<u16>() {
                 return port > 0;
@@ -420,23 +501,15 @@ impl Config {
         let security = if plain {
             Security::WsMux
         } else if server {
-            let b = secret(&f.key.ok_or("missing key")?)?;
-            let key = if b.starts_with(b"-----") {
-                PrivateKeyDer::from_pem_slice(&b)?
-            } else {
-                PrivateKeyDer::try_from(b)?
-            };
+            let key = private_key(secret(&f.key.ok_or("missing key")?)?)?;
             Security::Listen(Server::new(
-                certs(&f.cert.ok_or("missing cert")?)?,
+                certs(fs::read(f.cert.ok_or("missing cert")?)?)?,
                 key,
                 tls,
                 false,
             )?)
         } else {
-            let mut store = RootCertStore::empty();
-            for ca in certs(&f.ca.ok_or("missing ca")?)? {
-                store.add(ca)?
-            }
+            let store = root_store(fs::read(f.ca.ok_or("missing ca")?)?)?;
             Security::Dial(Client::new(store, tls, false)?)
         };
         let tuning::Plan {
@@ -461,7 +534,8 @@ impl Config {
         let resume_record_bytes = f
             .resume_record_bytes
             .unwrap_or(if f.lossy_wan == Some(true) {
-                16384
+                // Include smux framing for ordinary 16/32/64 KiB reads.
+                16400
             } else {
                 65504
             });
@@ -491,11 +565,11 @@ impl Config {
         }
         let receive = share.min(u64::from(receive)) as u32;
         let stream = stream.min(receive);
-        let backend_rate = f.backend_rate.unwrap_or(2048);
+        let (backend_rate, backend_parallel) =
+            backend_limits(f.backend_rate, f.backend_parallel, workers);
         if backend_rate > 1_000_000 {
             return Err("backend_rate must be in 0..=1000000".into());
         }
-        let backend_parallel = f.backend_parallel.unwrap_or(64);
         if !(1..=65536).contains(&backend_parallel) {
             return Err("backend_parallel must be in 1..=65536".into());
         }
@@ -697,6 +771,25 @@ fn addresses(primary: SocketAddr, backups: &str) -> Result<Vec<SocketAddr>> {
 mod tests {
     use super::*;
     #[test]
+    fn backend_defaults_scale_and_respect_overrides() {
+        let mut f: File =
+            toml::from_str("role='client'\nhub='127.0.0.1:8080'\ntoken_file='token'").unwrap();
+        assert_eq!(
+            backend_limits(f.backend_rate, f.backend_parallel, 1),
+            (2048, 64)
+        );
+        assert_eq!(
+            backend_limits(f.backend_rate, f.backend_parallel, 8),
+            (8192, 256)
+        );
+        f.backend_rate = Some(0);
+        f.backend_parallel = Some(10);
+        assert_eq!(
+            backend_limits(f.backend_rate, f.backend_parallel, 8),
+            (0, 10)
+        );
+    }
+    #[test]
     fn carrier_congestion_policy() {
         use wssmux_transport::CarrierCongestion::*;
         assert_eq!(carrier_congestion(None).unwrap(), Auto);
@@ -708,6 +801,15 @@ mod tests {
             assert!(carrier_congestion(Some(name)).is_err());
         }
     }
+    #[test]
+    fn reload_reports_a_read_failure_as_a_fixed_category() {
+        let file: File =
+            toml::from_str("role='client'\nhub='127.0.0.1:8080'\ntoken_file='token'").unwrap();
+        let error = file.reload("").err().unwrap();
+        assert_eq!(error, ReloadFailure::Read);
+        assert_eq!(error.reason(), "config_read_failed");
+    }
+
     #[test]
     fn wan_profile_respects_explicit_limits() {
         let parse = |role: &str, opts: &str| -> Result<File> {
@@ -776,5 +878,43 @@ mod tests {
         for bad in ["bad", "127.0.0.1:0", "0.0.0.0", "::1,"] {
             assert!(addresses(hub, bad).is_err());
         }
+    }
+
+    #[test]
+    fn pem_comments_and_key_attributes_preserve_der_material() {
+        let cert = include_bytes!("../../fixtures/pki/root.pem");
+        let cert_der = include_bytes!("../../fixtures/pki/root.der");
+        let prefixed = [b"# certificate with a preamble\r\n".as_slice(), cert].concat();
+        assert_eq!(certs(prefixed).unwrap()[0].as_ref(), cert_der);
+
+        let key = include_bytes!("../../fixtures/pki/valid.key");
+        let der = include_bytes!("../../fixtures/pki/valid-key.der");
+        let prefixed = [
+            b"Bag Attributes\r\nfriendlyName: server\r\n".as_slice(),
+            key,
+        ]
+        .concat();
+        assert_eq!(private_key(prefixed).unwrap().secret_der(), der);
+        assert_eq!(private_key(der.to_vec()).unwrap().secret_der(), der);
+    }
+
+    #[test]
+    fn ca_bundle_keeps_usable_entries_and_rejects_empty_trust() {
+        let root = include_bytes!("../../fixtures/pki/root.pem");
+        let root_der = include_bytes!("../../fixtures/pki/root.der");
+        let malformed = b"-----BEGIN CERTIFICATE-----\n!\n-----END CERTIFICATE-----\n";
+        let invalid = b"-----BEGIN CERTIFICATE-----\nMAMCAQA=\n-----END CERTIFICATE-----\n";
+        let bundle = [
+            b"# comments are allowed\n".as_slice(),
+            malformed,
+            invalid,
+            root,
+        ]
+        .concat();
+        assert_eq!(root_store(bundle.clone()).unwrap().len(), 1);
+        assert!(certs(bundle).is_err());
+        assert_eq!(root_store(root_der.to_vec()).unwrap().len(), 1);
+        assert!(root_store(invalid.to_vec()).is_err());
+        assert!(root_store(Vec::new()).is_err());
     }
 }
