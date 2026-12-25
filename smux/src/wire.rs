@@ -448,11 +448,29 @@ fn deliver(c: &Core, h: &mut Hub, id: u32, payload: &[u8]) -> Result<()> {
         let copy = std::time::Instant::now();
         // A short prelude may have left a tiny allocation in this slot.
         let cacheable = c.cfg.cache_rx && st.rx.is_empty() && n >= MIN_POOLED_RX;
-        if cacheable
-            && st.rx.capacity() < n
-            && let Some(buf) = rx_pool.pop()
-        {
-            st.rx = buf;
+        if cacheable && st.rx.capacity() < n {
+            // The pool is bounded to 16 entries. Prefer the smallest
+            // sufficient allocation, or the largest undersized one that
+            // improves on the stream's current buffer.
+            let best = rx_pool
+                .iter()
+                .enumerate()
+                .filter(|(_, buf)| buf.capacity() > st.rx.capacity())
+                .min_by_key(|(_, buf)| {
+                    let capacity = buf.capacity();
+                    (
+                        capacity < n,
+                        if capacity >= n {
+                            capacity
+                        } else {
+                            usize::MAX - capacity
+                        },
+                    )
+                })
+                .map(|(index, _)| index);
+            if let Some(index) = best {
+                st.rx = rx_pool.swap_remove(index);
+            }
         }
         #[cfg(feature = "diagnostics")]
         let grow = st.rx.capacity() - st.rx.len() < n;
@@ -1197,6 +1215,28 @@ mod tests {
                     assert!(h.slots[&5].rx.iter().all(|&v| v == 7));
                 }
             });
+    }
+
+    #[test]
+    fn receive_cache_selects_fitting_storage_and_keeps_larger_local_buffer() {
+        let cfg = Config::new(Version::V2, true);
+        let core = test_core(cfg, false);
+        let mut h = core.lock();
+        h.register(3, cfg, false).unwrap();
+        let large = VecDeque::with_capacity(65536);
+        let small = VecDeque::with_capacity(4096);
+        h.rx_pool.push(large);
+        h.rx_pool.push(small);
+        deliver(&core, &mut h, 3, &vec![7; 32768]).unwrap();
+        assert_eq!(h.slots[&3].rx.capacity(), 65536);
+        assert_eq!(h.rx_pool.len(), 1);
+        assert_eq!(h.rx_pool[0].capacity(), 4096);
+        h.register(5, cfg, false).unwrap();
+        h.slots.get_mut(&5).unwrap().rx = VecDeque::with_capacity(8192);
+        deliver(&core, &mut h, 5, &vec![8; 16384]).unwrap();
+        assert_eq!(h.rx_pool.len(), 1);
+        assert!(h.slots[&5].rx.capacity() >= 16384);
+        assert!(h.slots[&5].rx.iter().all(|&b| b == 8));
     }
 
     #[test]
