@@ -349,6 +349,17 @@ pub struct Credentials {
     pub token: String,
     pub security: Security,
 }
+
+impl Credentials {
+    pub fn warn_if_short(&self) {
+        if self.token.len() < 32 {
+            eprintln!(
+                "WARNING: token is shorter than 32 characters. Use a random token generated with openssl rand -hex 32."
+            );
+        }
+    }
+}
+
 pub struct Config {
     pub hub: SocketAddr,
     pub role: String,

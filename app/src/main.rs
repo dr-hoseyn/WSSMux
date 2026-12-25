@@ -395,6 +395,7 @@ fn main() -> Result<()> {
         snapshot = Some(v["pid"].clone());
     }
     let mut cfg = Config::parse(f.clone())?;
+    cfg.credentials().warn_if_short();
     if matches!(cfg.credentials().security, Security::WsMux) {
         eprintln!(
             "WARNING: wsmux is plaintext. Use only on a trusted or separately encrypted path."

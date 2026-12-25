@@ -579,6 +579,7 @@ async fn signal(_app: &App, _path: &str, _file: &settings::File) -> Result<()> {
                     let next = tokio::task::spawn_blocking(move || file.reload(&path)).await?;
                     let (accepted, reason) = match next {
                         Ok((policy, credentials)) => {
+                            credentials.warn_if_short();
                             *_app.cfg.credentials.write().unwrap() = credentials;
                             _app.cfg.policy.send_if_modified(|old| {
                                 let changed = *old != policy;
