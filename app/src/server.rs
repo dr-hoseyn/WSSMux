@@ -1,7 +1,7 @@
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod feedback;
 use super::*;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use tokio::{sync::Notify, time::Instant};
 
@@ -21,6 +21,7 @@ struct Carrier {
     session: Arc<Session>,
     epoch: Arc<Epoch>,
     assigned: AtomicUsize,
+    idle: Notify,
 }
 // Only idle-capable peers advertise a floor. A live assignment includes
 // opening, half-closed and completely silent users.
@@ -58,11 +59,26 @@ impl Demand {
     }
 }
 
-struct Waiting<'a>(&'a AtomicUsize);
+struct Waiting<'a> {
+    pool: &'a Pool,
+    local: &'a AtomicUsize,
+    ticket: u64,
+    turn: Arc<Notify>,
+}
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Relaxed);
+        let mut state = self.pool.state.lock().unwrap();
+        let first = state
+            .waiters
+            .first_key_value()
+            .is_some_and(|(&id, _)| id == self.ticket);
+        state.waiters.remove(&self.ticket);
+        self.pool.waiting.fetch_sub(1, Relaxed);
+        self.local.fetch_sub(1, Relaxed);
+        if first && let Some((_, turn)) = state.waiters.first_key_value() {
+            turn.notify_one();
+        }
     }
 }
 
@@ -74,6 +90,7 @@ struct State {
     warm_retry: Option<Instant>,
     turn: usize,
     recovery: Option<(ws::Ticket, mpsc::Sender<ws::Socket>)>,
+    waiters: BTreeMap<u64, Arc<Notify>>,
 }
 // Keep the incumbent until the new upgrade succeeds. A cancelled upgrade
 // only releases the pending reservation, even if the old peer wakes up.
@@ -200,8 +217,11 @@ impl Drop for Assignment<'_> {
         }
         self.pool.live_lanes.fetch_sub(1, Relaxed);
         self.link.epoch.assigned.fetch_sub(1, Relaxed);
-        self.link.assigned.fetch_sub(1, Relaxed);
-        self.pool.changed.notify_waiters()
+        if self.link.assigned.fetch_sub(1, Relaxed) == 1 {
+            self.link.idle.notify_one();
+        }
+        // Only the FIFO head waits on changes to carrier capacity.
+        self.pool.changed.notify_waiters();
     }
 }
 #[derive(Debug)]
@@ -562,150 +582,35 @@ impl Pool {
         local_limit: usize,
         route_deadline: Instant,
     ) -> std::result::Result<Assignment<'_>, Refusal> {
-        let mut waiting = None;
+        let mut waiting: Option<Waiting<'_>> = None;
         let mut spare_deadline = None;
         loop {
-            let wake = self.changed.notified();
+            // Construct before checking capacity so a release racing the check
+            // stays visible to the head even before it starts waiting.
+            let changed = self.changed.notified();
             let mut retry = Duration::from_millis(250);
-            {
+            let head = {
                 let mut state = self.state.lock().unwrap();
-                let State {
-                    current,
-                    entries,
-                    demand,
-                    warm_retry,
-                    turn,
-                    ..
-                } = &mut *state;
-                if let Some(epoch) = current {
-                    let active = epoch.assigned.load(Relaxed);
-                    // Retired lanes still hold client permits. Growth and placement
-                    // below continue to use only this generation's load.
-                    if epoch
-                        .agreed
-                        .is_some_and(|c| self.live_lanes.load(Relaxed) >= c.users)
-                    {
-                        return Err(Refusal::Capacity);
-                    }
-                    let can_spread = entries.len() < 8;
-                    if let Some(target) = epoch.growth_target
-                        && active >= target
-                        && epoch.capacity.available_permits() > 0
-                    {
-                        // Discount recovering queues, but never let transient
-                        // pressure alone more than double the density target.
-                        let mut ready = 0usize;
-                        let mut recovering = 0;
-                        for e in entries.iter() {
-                            if e.can_expand && Arc::ptr_eq(&e.link.epoch, epoch) {
-                                ready += 1;
-                                recovering += usize::from(e.link.session.recovering());
-                            }
-                        }
-                        let ready = ready - recovering.min(ready / 2);
-                        let extra = spare_count(active + 1, ready, target);
-                        if ready > 0 && extra > 0 {
-                            demand.request(Instant::now(), extra, 1, epoch);
-                        }
-                    }
-                    // Match a burst to at most four independent TCP queues.
-                    // Only scan small pools and never count an older epoch.
-                    let slow = |e: &Entry| e.slow_setup && Arc::ptr_eq(&e.link.epoch, epoch);
-                    let burst = if (2..8).contains(&entries.len()) && active >= 2 * entries.len() {
-                        // A sustained wave can outgrow sequential setup even
-                        // on low-RTT hosts. Bound speculative growth to eight.
-                        (8 - entries.len()).min(4)
-                    } else if entries.len() < 4 && entries.iter().any(slow) {
-                        let users: usize = entries
-                            .iter()
-                            .filter(|e| Arc::ptr_eq(&e.link.epoch, epoch))
-                            .map(|e| e.link.assigned.load(Relaxed))
-                            .sum();
-                        (users + 1).min(4).saturating_sub(entries.len())
-                    } else {
-                        0
-                    };
-                    let choice = if self.load_aware {
-                        *turn = turn.wrapping_add(1);
-                        candidate(entries, epoch, per, *turn).map(|i| {
-                            let entry = &mut entries[i];
-                            (entry.link.assigned.load(Relaxed), entry)
-                        })
-                    } else {
-                        // No later entry can beat a healthy, idle carrier.
-                        // Use bulk counts only to break ties on occupied carriers.
-                        let mut best = None;
-                        let mut rank = (true, usize::MAX, usize::MAX);
-                        for e in entries.iter_mut() {
-                            if !Arc::ptr_eq(&e.link.epoch, epoch) {
-                                continue;
-                            }
-                            let load = e.link.assigned.load(Relaxed);
-                            if load >= per || e.link.session.recovering() {
-                                continue;
-                            }
-                            let key = (
-                                e.slow_samples >= 3 || e.link.session.deprioritized(),
-                                load,
-                                e.link.downloads.load(Relaxed),
-                            );
-                            if key < rank {
-                                rank = key;
-                                best = Some((load, e));
-                                if key == (false, 0, 0) {
-                                    break;
-                                }
-                            }
-                        }
-                        best
-                    };
-                    if let Some((load, entry)) = choice {
-                        // Only negotiated Rust peers can report stalls and retire
-                        // the spare. Coalesce requests and bound the wait even if
-                        // other assignments repeatedly wake us. No stream is open yet.
-                        if entry.can_expand
-                            && (entry.slow_samples >= 3 || entry.link.session.deprioritized())
-                        {
-                            let now = Instant::now();
-                            if spare_deadline.is_none() && epoch.capacity.available_permits() > 0 {
-                                demand.request(now, 1, per, epoch);
-                                spare_deadline = demand.wait_until(now, route_deadline);
-                            }
-                            if let Some(deadline) = spare_deadline.filter(|d| *d > now) {
-                                retry = retry.min(deadline - now);
-                            } else {
-                                return Ok(self.assign(entry));
-                            }
-                        } else {
-                            // A lost TCP segment holds up every stream on the
-                            // carrier. When all healthy carriers are occupied,
-                            // warm another for subsequent users without making
-                            // this one wait for a handshake. Only peers with
-                            // idle retirement may grow speculatively.
-                            if can_spread && load != 0 && entry.can_expand {
-                                let now = Instant::now();
-                                if warm_retry.is_none_or(|due| now >= due)
-                                    && epoch.capacity.available_permits() != 0
-                                {
-                                    demand.request(now, burst.max(1), 1, epoch);
-                                    // The client may have a lower session cap.
-                                    *warm_retry = Some(now + Duration::from_secs(2));
-                                } else if burst > 1
-                                    && demand.0.front().is_some_and(|due| now < *due)
-                                {
-                                    // Grow only a still-outstanding burst. The cooldown
-                                    // remains anchored to the first request.
-                                    demand.request(now, burst, 1, epoch);
-                                }
-                            }
-                            return Ok(self.assign(entry));
-                        }
-                    }
+                let head = match state.waiters.first_key_value() {
+                    None => true,
+                    Some((&ticket, _)) => waiting.as_ref().is_some_and(|w| w.ticket == ticket),
+                };
+                if head
+                    && let Some(assignment) = self.try_assign(
+                        &mut state,
+                        per,
+                        route_deadline,
+                        &mut spare_deadline,
+                        &mut retry,
+                    )?
+                {
+                    return Ok(assignment);
                 }
-                // The pool lock serializes queue admission across all mapped listeners.
-                if waiting.is_none() {
+
+                let joined = waiting.is_none();
+                if joined {
                     if self.waiting.load(Relaxed) >= queue_limit {
-                        let reason = if current.is_some() {
+                        let reason = if state.current.is_some() {
                             "data_queue_full"
                         } else {
                             "control_queue_full"
@@ -715,16 +620,180 @@ impl Pool {
                     if local.load(Relaxed) >= local_limit {
                         return Err(Refusal::Queue("mapping_queue_full"));
                     }
+                    let ticket = match state.waiters.last_key_value() {
+                        Some((&last, _)) => {
+                            last.checked_add(1).ok_or(Refusal::Queue("queue_full"))?
+                        }
+                        None => 0,
+                    };
+                    let turn = Arc::new(Notify::new());
+                    state.waiters.insert(ticket, turn.clone());
                     self.waiting.fetch_add(1, Relaxed);
                     local.fetch_add(1, Relaxed);
-                    waiting = Some((Waiting(&self.waiting), Waiting(local)));
+                    waiting = Some(Waiting {
+                        pool: self,
+                        local,
+                        ticket,
+                        turn,
+                    });
                 }
-                if let Some(epoch) = current {
-                    demand.request(Instant::now(), self.waiting.load(Relaxed), per, epoch);
+                if (head || joined)
+                    && let Some(epoch) = state.current.clone()
+                {
+                    state
+                        .demand
+                        .request(Instant::now(), self.waiting.load(Relaxed), per, &epoch);
+                }
+                head
+            };
+            if head {
+                let _ = timeout(retry, changed).await;
+            } else {
+                waiting.as_ref().unwrap().turn.notified().await;
+            }
+        }
+    }
+
+    fn try_assign(
+        &self,
+        state: &mut State,
+        per: usize,
+        route_deadline: Instant,
+        spare_deadline: &mut Option<Instant>,
+        retry: &mut Duration,
+    ) -> std::result::Result<Option<Assignment<'_>>, Refusal> {
+        let State {
+            current,
+            entries,
+            demand,
+            warm_retry,
+            turn,
+            ..
+        } = state;
+        if let Some(epoch) = current {
+            let active = epoch.assigned.load(Relaxed);
+            // Retired lanes still hold client permits. Growth and placement
+            // below continue to use only this generation's load.
+            if epoch
+                .agreed
+                .is_some_and(|c| self.live_lanes.load(Relaxed) >= c.users)
+            {
+                return Err(Refusal::Capacity);
+            }
+            let can_spread = entries.len() < 8;
+            if let Some(target) = epoch.growth_target
+                && active >= target
+                && epoch.capacity.available_permits() > 0
+            {
+                // Discount recovering queues, but never let transient
+                // pressure alone more than double the density target.
+                let mut ready = 0usize;
+                let mut recovering = 0;
+                for e in entries.iter() {
+                    if e.can_expand && Arc::ptr_eq(&e.link.epoch, epoch) {
+                        ready += 1;
+                        recovering += usize::from(e.link.session.recovering());
+                    }
+                }
+                let ready = ready - recovering.min(ready / 2);
+                let extra = spare_count(active + 1, ready, target);
+                if ready > 0 && extra > 0 {
+                    demand.request(Instant::now(), extra, 1, epoch);
                 }
             }
-            let _ = timeout(retry, wake).await;
+            // Match a burst to at most four independent TCP queues.
+            // Only scan small pools and never count an older epoch.
+            let slow = |e: &Entry| e.slow_setup && Arc::ptr_eq(&e.link.epoch, epoch);
+            let burst = if (2..8).contains(&entries.len()) && active >= 2 * entries.len() {
+                // A sustained wave can outgrow sequential setup even
+                // on low-RTT hosts. Bound speculative growth to eight.
+                (8 - entries.len()).min(4)
+            } else if entries.len() < 4 && entries.iter().any(slow) {
+                let users: usize = entries
+                    .iter()
+                    .filter(|e| Arc::ptr_eq(&e.link.epoch, epoch))
+                    .map(|e| e.link.assigned.load(Relaxed))
+                    .sum();
+                (users + 1).min(4).saturating_sub(entries.len())
+            } else {
+                0
+            };
+            let choice = if self.load_aware {
+                *turn = turn.wrapping_add(1);
+                candidate(entries, epoch, per, *turn).map(|i| {
+                    let entry = &mut entries[i];
+                    (entry.link.assigned.load(Relaxed), entry)
+                })
+            } else {
+                // No later entry can beat a healthy, idle carrier.
+                // Use bulk counts only to break ties on occupied carriers.
+                let mut best = None;
+                let mut rank = (true, usize::MAX, usize::MAX);
+                for e in entries.iter_mut() {
+                    if !Arc::ptr_eq(&e.link.epoch, epoch) {
+                        continue;
+                    }
+                    let load = e.link.assigned.load(Relaxed);
+                    if load >= per || e.link.session.recovering() {
+                        continue;
+                    }
+                    let key = (
+                        e.slow_samples >= 3 || e.link.session.deprioritized(),
+                        load,
+                        e.link.downloads.load(Relaxed),
+                    );
+                    if key < rank {
+                        rank = key;
+                        best = Some((load, e));
+                        if key == (false, 0, 0) {
+                            break;
+                        }
+                    }
+                }
+                best
+            };
+            if let Some((load, entry)) = choice {
+                // Only negotiated Rust peers can report stalls and retire
+                // the spare. Coalesce requests and bound the wait even if
+                // other assignments repeatedly wake us. No stream is open yet.
+                if entry.can_expand
+                    && (entry.slow_samples >= 3 || entry.link.session.deprioritized())
+                {
+                    let now = Instant::now();
+                    if spare_deadline.is_none() && epoch.capacity.available_permits() > 0 {
+                        demand.request(now, 1, per, epoch);
+                        *spare_deadline = demand.wait_until(now, route_deadline);
+                    }
+                    if let Some(deadline) = spare_deadline.filter(|d| *d > now) {
+                        *retry = (*retry).min(deadline - now);
+                    } else {
+                        return Ok(Some(self.assign(entry)));
+                    }
+                } else {
+                    // A lost TCP segment holds up every stream on the
+                    // carrier. When all healthy carriers are occupied,
+                    // warm another for subsequent users without making
+                    // this one wait for a handshake. Only peers with
+                    // idle retirement may grow speculatively.
+                    if can_spread && load != 0 && entry.can_expand {
+                        let now = Instant::now();
+                        if warm_retry.is_none_or(|due| now >= due)
+                            && epoch.capacity.available_permits() != 0
+                        {
+                            demand.request(now, burst.max(1), 1, epoch);
+                            // The client may have a lower session cap.
+                            *warm_retry = Some(now + Duration::from_secs(2));
+                        } else if burst > 1 && demand.0.front().is_some_and(|due| now < *due) {
+                            // Grow only a still-outstanding burst. The cooldown
+                            // remains anchored to the first request.
+                            demand.request(now, burst, 1, epoch);
+                        }
+                    }
+                    return Ok(Some(self.assign(entry)));
+                }
+            }
         }
+        Ok(None)
     }
 }
 async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -> Result<()> {
@@ -910,6 +979,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                 session: app.start(ready, Role::Client, &epoch.generation, None, path)?,
                 epoch: epoch.clone(),
                 assigned: AtomicUsize::new(0),
+                idle: Notify::new(),
             });
             {
                 #[cfg(target_os = "linux")]
@@ -951,7 +1021,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                 // relays finish while the data socket is still healthy.
                 let idle = async {
                     loop {
-                        let changed = pool.changed.notified();
+                        let changed = carrier.idle.notified();
                         if carrier.assigned.load(Relaxed) == 0 {
                             break;
                         }
@@ -1551,6 +1621,7 @@ mod tests {
             ),
             epoch: epoch.clone(),
             assigned: AtomicUsize::new(0),
+            idle: Notify::new(),
         });
         (
             Entry {
@@ -2004,6 +2075,66 @@ mod tests {
                 for link in links {
                     link.session.shutdown().await.unwrap();
                 }
+            });
+    }
+
+    #[test]
+    fn ingress_releases_wake_only_the_head_and_cancellation_hands_off() {
+        use std::task::{Context, Wake, Waker};
+
+        #[derive(Default)]
+        struct WakeCount(AtomicUsize);
+        impl Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Relaxed);
+            }
+        }
+
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let epoch = Arc::new(Epoch {
+                    agreed: None,
+                    assigned: AtomicUsize::new(0),
+                    growth_target: None,
+                    generation: Generation::new(),
+                    ask: mpsc::channel(1).0,
+                    capacity: Arc::new(Semaphore::new(0)),
+                });
+                let pool = Pool::default();
+                let (link, _peer) = quiet_link(&epoch, false).await;
+                {
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(epoch);
+                    state.entries.push(link);
+                }
+                let used = pool.acquire(1, 4).await.unwrap();
+                let head_wakes = Arc::new(WakeCount::default());
+                let follower_wakes = Arc::new(WakeCount::default());
+                let head_waker = Waker::from(head_wakes.clone());
+                let follower_waker = Waker::from(follower_wakes.clone());
+                let mut head_cx = Context::from_waker(&head_waker);
+                let mut follower_cx = Context::from_waker(&follower_waker);
+                let mut head = Box::pin(pool.acquire(1, 4));
+                let mut follower = Box::pin(pool.acquire(1, 4));
+                assert!(head.as_mut().poll(&mut head_cx).is_pending());
+                assert!(follower.as_mut().poll(&mut follower_cx).is_pending());
+
+                drop(used);
+                assert_eq!(head_wakes.0.load(Relaxed), 1);
+                assert_eq!(follower_wakes.0.load(Relaxed), 0);
+                let mut newcomer = Box::pin(pool.acquire(1, 4));
+                assert!(newcomer.as_mut().poll(&mut follower_cx).is_pending());
+                let Poll::Ready(Ok(first)) = head.as_mut().poll(&mut head_cx) else {
+                    panic!("the head must receive the released slot");
+                };
+                assert_eq!(follower_wakes.0.load(Relaxed), 1);
+                drop(first);
+                drop(follower);
+                let Poll::Ready(Ok(_next)) = newcomer.as_mut().poll(&mut follower_cx) else {
+                    panic!("cancelling the head must hand off the free slot");
+                };
+                assert_eq!(pool.waiting.load(Relaxed), 0);
             });
     }
 }
