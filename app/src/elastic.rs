@@ -188,7 +188,7 @@ impl Pool {
             s.active += 1;
             self.enabled.store(true, Relaxed);
         } else {
-            eprintln!(r#"{{"event":"relay_worker_unavailable"}}"#);
+            log_event!(r#"{{"event":"relay_worker_unavailable"}}"#);
         }
     }
 
@@ -240,7 +240,7 @@ impl Pool {
                         guard.changed(action, now);
                     }
                     if n != workers && app.cfg.log {
-                        eprintln!(
+                        log_event!(
                             "{}",
                             serde_json::json!({"event":"relay_workers_changed",
                             "reason":format!("{action:?}"),"previous":n,"workers":workers,"draining_workers":draining,"busy_percent":(100.0*load).round()})

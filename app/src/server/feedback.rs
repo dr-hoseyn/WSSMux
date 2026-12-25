@@ -132,7 +132,7 @@ mod linux {
                             "event": "tcp_feedback_unavailable",
                             "error": err.to_string()
                         });
-                        eprintln!("{event}");
+                        log_event!("{event}");
                     });
                 }
             })
