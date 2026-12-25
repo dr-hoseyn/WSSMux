@@ -105,12 +105,15 @@ done
 |stripe_first|Off by default. On an adaptive v2 server, try pairing the first transfer per source IP and mapping when capacity allows.|
 |probe_payload|Enabled on both peers by default. Health monitoring samples 16 KiB on the first round and every 12 rounds thereafter. See [probe costs](docs/FAILOVER.md).|
 |carrier_congestion|Local data sockets on either peer. Default `auto` retains conditional Linux BBR. Use `system` to inherit the OS policy or explicitly request `bbr` or `cubic` on Linux. See [carrier congestion control](docs/WAN.md#carrier-congestion-control).|
+|resume_record_bytes|Maximum outbound replay payload, 16384–65504 bytes. Defaults to 65504 or 16384 with lossy_wan.|
+|resume_read_timeout|Read progress timeout in seconds, 5–20. Defaults to 5 or 10 with lossy_wan.|
 |lossy_wan|Experimental, off by default. Enable on both upgraded peers. See [WAN tradeoffs](docs/WAN.md).|
 |dial, half|10 s total dial budget, 300 s inactivity after either half closes. Explicit half=0 disables expiry|
 |backend_parallel, backend_rate|Client defaults to 64 concurrent backend setups and 2,048 TCP attempts/s including address retries and dual-stack fallback with an initial burst of 32. Set backend_rate=0 to disable pacing|
 |receive_total|Nominal payload credit in bytes per process. Automatic sizing ranges from 512 MiB to 2 GiB. An explicit byte count takes priority.|
 |primary_first|Client only. False by default. True starts each control reconnect at the configured hub.|
 |spread_routes|Client only, off by default. Rotate new data carriers across reachable addresses of the same server. Start with pool=2 and sessions=2 for two routes.|
+|control_resume|Enable on both WSS peers to reattach a failed control socket to its existing generation. Defaults to the value of `lossy_wan` (otherwise false). Requires authenticated TLS.|
 |control_silence|7–12 seconds, default 12. Local receive deadline for negotiated 3-second control heartbeats. Shorter deadlines increase false reconnects under jitter.|
 |probe_timeout|1–60 seconds, default 3. Independent budget for each background health check, including TCP, TLS, upgrade and optional payload.|
 |backups, health|Empty backup list. Client health monitoring is enabled by default. See [policy](docs/FAILOVER.md).|
@@ -126,7 +129,9 @@ The effective receive window is the smaller of receive and receive_total divided
 
 **Automatic connection recovery.** Two upgraded peers using either WSSMux or WSMux keep smux v1 or v2 streams alive across a broken data socket. The client has up to 30 seconds after detection to reconnect to the same running server. Existing TCP endpoints stay open and only missing mux bytes are retransmitted. Older peers continue to use the original transport. See [recovery limits, memory and counters](docs/RESUME.md).
 
-After control loss, new users wait for a current carrier. With both peers upgraded, established streams can finish on healthy carriers across repeated control losses. With a positive setting each generation gets up to `drain_seconds` from its own control loss. Reconnecting does not reset that timer. Use the default `drain_seconds = 0` on both peers to let active streams finish without this timer. The retiring carrier samples aggregate payload progress every `drain_idle_seconds` (default 300). An entire sample interval without progress ends that carrier unless recovering. Activity on one stream keeps its siblings alive. Payload progress on either lane of a striped relay keeps both carriers active. Setting both values to zero allows indefinite retention. Restarting either process still interrupts streams. Idle carriers leave early. Shutdown or an unrecoverable data failure can end streams sooner.
+With negotiated `control_resume`, a transport error allows the client three seconds to reconnect using a server-issued ticket. The server waits up to four seconds and can keep assigning healthy carriers. The ticket is scoped to the current process and generation. Replacement requires normal authentication and matching capacity. WSMux, older peers, graceful shutdown and failed recovery use the usual retirement path.
+
+After generation retirement, new users wait for a current carrier. With both peers upgraded, established streams can finish on healthy carriers across repeated control losses. With a positive setting each generation gets up to `drain_seconds` from its own control loss. Reconnecting does not reset that timer. Use the default `drain_seconds = 0` on both peers to let active streams finish without this timer. The retiring carrier samples aggregate payload progress every `drain_idle_seconds` (default 300). An entire sample interval without progress ends that carrier unless recovering. Activity on one stream keeps its siblings alive. Payload progress on either lane of a striped relay keeps both carriers active. Setting both values to zero allows indefinite retention. Restarting either process still interrupts streams. Idle carriers leave early. Shutdown or an unrecoverable data failure can end streams sooner.
 
 Each peer limits all data carriers together to `sessions + min(2 * sessions, 8)`. Up to eight extra slots cover retiring carriers. When every slot is busy, refill waits for a slot to return. Existing carriers keep their streams. New requests can hit the queue limit or route timeout during this wait. Keep a finite drain deadline when admission latency matters. Upgrade both peers together and check receive_total and descriptor headroom for the larger overlap on small pools. Status reports `current_carriers`, `retiring_carriers`, `retiring_generations`, `carrier_slots_used`, `carrier_slots_peak`, `carrier_limit`, `pressure_retirements` (retained for compatibility, now zero) and `runtime_tasks`.
 
@@ -156,6 +161,14 @@ Both endpoints size themselves on startup. Omit `workers`, `sessions`, `pool`, `
 
 For example, with `sessions = 512`, `per = 512` and 128 healthy warm carriers, proactive growth starts on the 8193rd concurrent assignment. A floor of 256 moves that threshold to 16385. Smaller workloads can measure transfer speed, but cannot demonstrate this growth by themselves.
 
+The short-packet scheduler alternates control or data up to 16 KiB with bulk turns when both queues have work. A competing ready stream limits new bulk admissions to 32 KiB. Existing batches remain ordered. A request for a spare shares a 250 ms wait across arrivals, capped at half the remaining routing budget. Small pools can grow toward eight during a burst, within negotiated limits.
+
+Every five seconds the server compares carriers with active bulk downloads. Three consecutive samples below one quarter of the fastest busy carrier (at least 64 KiB/s) lower assignment priority and request a replacement if capacity permits. Healthy carriers take precedence. Existing streams stay attached and an idle slow carrier above the warm floor can retire early.
+
+Linux data carriers request a 128 KiB TCP_NOTSENT_LOWAT when the system threshold is larger. The status field `carrier_congestion` counts live carriers by the algorithm observed at setup or replacement. Unavailable observations use `unknown`. Check this field when using automatic BBR selection.
+
+After two consecutive credit updates below 25% free space, v2 receivers withhold new credit down to the larger of 256 KiB and one quarter of the bucket. Existing grants remain valid. A trickling writer holding up reception can be disconnected after 15 seconds of observed pressure with less than 4 KiB of progress.
+
 For smux v2, large reads can increase the advertised window beyond half of the receive bucket when enough space remains. The upper bound for large buckets is the smaller of the configured stream limit and three quarters of the bucket. Windows of at least 1 MiB return credit every quarter window. This does not raise `receive_total` or change the wire format.
 
 #### Live relay workers
@@ -165,7 +178,7 @@ Fresh installations use `workers = "auto"` on both endpoints. With enough memory
 | Available CPUs | Server (ingress) | Client (egress) |
 | ---: | ---: | ---: |
 | 1 | 1 | 1 |
-| 2 | 1-2 | 1-2 |
+| 2 | 2 | 2 |
 | 3 | 2-3 | 2-3 |
 | 4 | 3-4 | 3-4 |
 | 5 | 4-5 | 4-5 |
@@ -173,7 +186,7 @@ Fresh installations use `workers = "auto"` on both endpoints. With enough memory
 | 7 | 4-6 | 5-7 |
 | 8 or more | 4-6 | 6-8 |
 
-The automatic ceiling uses the smallest of available parallelism, the role cap and one worker per 512 MiB of detected total memory, with a minimum of one. Linux includes cgroup v2 memory limits. If memory detection fails, only CPU and role apply. This is a sizing heuristic and does not allocate memory. The base is two thirds of the ceiling rounded up, except that a ceiling of two starts at one.
+The automatic ceiling uses the smallest of available parallelism, the role cap and one worker per 512 MiB of detected total memory, with a minimum of one. Linux includes cgroup v2 memory limits. If memory detection fails, only CPU and role apply. This is a sizing heuristic and does not allocate memory. The base is two thirds of the ceiling rounded up, except that a ceiling of two starts at one if detected memory is below 2 GiB or unknown.
 
 The installer preserves existing TOML files. To use the new defaults on upgrade, remove both numeric worker settings and restart the service. Previously omitted or automatic worker counts now use these role-specific ranges. A numeric `max_workers` overrides the automatic ceiling and can cap the starting count. A numeric `workers` without a ceiling keeps the count fixed.
 

@@ -608,6 +608,40 @@ impl Drop for BulkDownload<'_> {
     }
 }
 
+// Sample low-rate writers only. A healthy writer clears the sample
+// without locking the mux. Require pressure at both ends of a slow interval.
+#[derive(Default)]
+struct SlowWriter {
+    since: Option<Instant>,
+    bytes: usize,
+}
+
+impl SlowWriter {
+    fn stalled(&mut self, n: usize, blocked: impl FnOnce() -> bool) -> bool {
+        self.bytes += n;
+        if self.bytes >= 4096 {
+            *self = Self::default();
+            return false;
+        }
+        if !blocked() {
+            *self = Self::default();
+            return false;
+        }
+        self.since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(15)
+    }
+}
+
+#[test]
+fn trickle_requires_persistent_pressure() {
+    let mut slow = SlowWriter::default();
+    assert!(!slow.stalled(1, || true));
+    slow.since = Some(Instant::now() - Duration::from_secs(16));
+    assert!(slow.stalled(1, || true));
+    assert!(!slow.stalled(1, || false));
+    assert!(!slow.stalled(1, || true));
+    assert!(!slow.stalled(4096, || true));
+}
+
 // Poll one write throughout. Each successful partial write starts a fresh interval.
 // A paused reader is legitimate while the carrier still has room for others.
 // Keepalive releases dead peers. Shed a live one only for holding up the carrier.
@@ -775,6 +809,9 @@ pub(super) async fn bridge(
                     _bulk_guard = Some(BulkDownload::mark(download_lanes));
                 }
             }
+            // Measure only partial writes within this pending buffer. Idle
+            // time waiting for the next mux read is not writer backpressure.
+            let mut slow = SlowWriter::default();
             let mut off = 0;
             while off < n {
                 check()?;
@@ -789,6 +826,13 @@ pub(super) async fn bridge(
                 }
                 app.metrics.received.fetch_add(sent as u64, Relaxed);
                 off += sent;
+                if off < n
+                    && slow.stalled(sent, || {
+                        stream.receive_blocked() || extra_rx.is_some_and(Stream::receive_blocked)
+                    })
+                {
+                    return Err("slow TCP writer under sustained carrier pressure".into());
+                }
                 payload_progress()
             }
         }

@@ -94,6 +94,7 @@ impl Metrics {
             .filter_map(|v| {
                 Some((
                     v.session.upgrade()?,
+                    v.path.clone(),
                     v.generation.upgrade()?,
                     v.route.as_ref().map(|r| r.load(Relaxed)),
                 ))
@@ -113,7 +114,8 @@ impl Metrics {
         let mut retiring = 0;
         let mut generations = std::collections::HashSet::new();
         let mut routes = std::collections::BTreeMap::<SocketAddr, (usize, usize)>::new();
-        for (session, generation, route) in sessions {
+        let mut congestion = std::collections::BTreeMap::<Box<str>, usize>::new();
+        for (session, path, generation, route) in sessions {
             let status = session.status();
             if status.error.is_none() {
                 // A retained session still owns its streams and memory,
@@ -128,6 +130,13 @@ impl Metrics {
                     continue;
                 }
                 carriers += 1;
+                let name = path
+                    .congestion
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| "unknown".into());
+                *congestion.entry(name).or_default() += 1;
                 if let Some(i) = route {
                     let counts = routes.entry(app.cfg.hubs[i]).or_default();
                     counts.0 += 1;
@@ -171,6 +180,7 @@ impl Metrics {
           "received":self.received.load(Relaxed),"reconnects":self.established.load(Relaxed).saturating_sub(1),
           "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),
           "switches":self.switches.load(Relaxed),"health":*self.health.lock().unwrap()});
+        status["carrier_congestion"] = json!(congestion);
         status["protocol"] = json!(
             if matches!(app.cfg.credentials().security, Security::WsMux) {
                 "wsmux"
