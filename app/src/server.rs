@@ -319,6 +319,23 @@ fn stripe_rejects_lopsided_samples_in_either_order() {
     assert!(compatible_rates(u32::MAX, u32::MAX));
 }
 
+type PlacementRank = (bool, u64, usize, usize);
+
+fn best_exact(ranks: impl Iterator<Item = (PlacementRank, usize)>) -> Option<usize> {
+    let mut best = None;
+    for (key, index) in ranks {
+        // Indices arrive in ascending order, so even a later perfect tie
+        // cannot improve the first healthy, idle, penalty-free result.
+        if key == (false, 0, 0, 0) {
+            return Some(index);
+        }
+        if best.is_none_or(|old| (key, index) < old) {
+            best = Some((key, index));
+        }
+    }
+    best.map(|(_, index)| index)
+}
+
 // Small pools benefit from an exact choice. In larger pools rotate four
 // probes so every entry gets sampled. Fall back before waiting or growing.
 fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> Option<usize> {
@@ -361,10 +378,7 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
             return Some(i);
         }
     }
-    let selected = (0..entries.len())
-        .filter_map(|i| rank(i).map(|key| (key, i)))
-        .min()
-        .map(|(_, i)| i);
+    let selected = best_exact((0..entries.len()).filter_map(|i| rank(i).map(|key| (key, i))));
     #[cfg(feature = "scheduler-profile")]
     scheduler_profile::record(
         if probe {
@@ -1616,6 +1630,24 @@ mod tests {
                     0
                 );
             });
+    }
+
+    #[test]
+    fn exact_ranking_stops_at_the_first_perfect_candidate() {
+        let ranks = [
+            (true, 0, 0, 0),
+            (false, 0, 0, 1),
+            (false, 0, 0, 0),
+            (false, 0, 0, 0),
+        ];
+        let mut choices = ranks.into_iter().enumerate().map(|(i, key)| (key, i));
+        assert_eq!(best_exact(&mut choices), Some(2));
+        assert_eq!(choices.next().unwrap().1, 3);
+        assert_eq!(
+            best_exact([(ranks[1], 4), (ranks[1], 5)].into_iter()),
+            Some(4)
+        );
+        assert_eq!(best_exact(std::iter::empty()), None);
     }
 
     #[test]
