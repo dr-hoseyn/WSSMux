@@ -767,7 +767,6 @@ pub(super) async fn bridge(
         }
     });
     let mut down = pin!(async {
-        let mut slow = SlowWriter::default();
         let mut download_bytes = 0u64;
         let mut _bulk_guard = None;
         let mut first_byte = None;
@@ -810,6 +809,9 @@ pub(super) async fn bridge(
                     _bulk_guard = Some(BulkDownload::mark(download_lanes));
                 }
             }
+            // Measure only partial writes within this pending buffer. Idle
+            // time waiting for the next mux read is not writer backpressure.
+            let mut slow = SlowWriter::default();
             let mut off = 0;
             while off < n {
                 check()?;
@@ -824,9 +826,11 @@ pub(super) async fn bridge(
                 }
                 app.metrics.received.fetch_add(sent as u64, Relaxed);
                 off += sent;
-                if slow.stalled(sent, || {
-                    stream.receive_blocked() || extra_rx.is_some_and(Stream::receive_blocked)
-                }) {
+                if off < n
+                    && slow.stalled(sent, || {
+                        stream.receive_blocked() || extra_rx.is_some_and(Stream::receive_blocked)
+                    })
+                {
                     return Err("slow TCP writer under sustained carrier pressure".into());
                 }
                 payload_progress()

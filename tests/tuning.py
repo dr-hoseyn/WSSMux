@@ -56,6 +56,11 @@ async def exercise():
                 live = await snapshot("client", lambda s: s["carriers"] == 1)
                 assert (live["workers"], live["max_workers"], live["draining_workers"]) == (1, 2, 0)
                 server = await snapshot("server", lambda s: s["carriers"] == 1)
+                for state in (live, server):
+                    algorithms = state["carrier_congestion"]
+                    assert sum(algorithms.values()) == state["carriers"]
+                    if os.path.exists("/proc/sys/net/ipv4/tcp_congestion_control"):
+                        assert "unknown" not in algorithms
                 assert 1 <= server["base_workers"] <= 4
                 assert server["base_workers"] == server["workers"] <= server["max_workers"] <= 6
                 assert not server["draining_workers"]
@@ -79,12 +84,12 @@ async def exercise():
                 client.wait(5)
                 await snapshot("server", lambda s: s["agreed_limit"] is None)
                 pinned = hasattr(os, "sched_getaffinity")
-                client = start("client", single_cpu=pinned, workers="auto")
+                client = start("client", single_cpu=pinned, workers="auto", resume_record_bytes=16384, resume_read_timeout=10)
                 await snapshot("server", lambda s: (s["agreed_limit"] or 0) > 8 and s["carriers"])
                 auto = await snapshot("client", lambda s: s["pid"] == client.pid and s["carriers"] > 0)
                 if pinned:
                     assert (auto["base_workers"], auto["max_workers"]) == (1, 1)
-                await lab.transfer()
+                await lab.transfer(512 * 1024)
             finally:
                 for writer in held:
                     writer.close()
