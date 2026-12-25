@@ -1265,6 +1265,40 @@ mod tests {
     }
 
     #[test]
+    fn receive_shrink_keeps_headroom_for_the_next_frame() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut cfg = Config::new(Version::V2, true);
+                cfg.cache_rx = false;
+                let core = test_core(cfg, false);
+                let sig = core.lock().register(3, cfg, false).unwrap();
+                let stream = Stream {
+                    id: 3,
+                    sig,
+                    core: core.clone(),
+                };
+                for _ in 0..4 {
+                    deliver(&core, &mut core.lock(), 3, &vec![1; 16384]).unwrap();
+                }
+                let mut out = vec![0; 61440];
+                assert_eq!(stream.read(&mut out).await.unwrap(), out.len());
+                assert!(out.iter().all(|&b| b == 1));
+                let capacity = core.lock().slots[&3].rx.capacity();
+                assert!((12288..65536).contains(&capacity));
+                deliver(&core, &mut core.lock(), 3, &vec![2; 8192]).unwrap();
+                assert_eq!(core.lock().slots[&3].rx.capacity(), capacity);
+                let mut tail = vec![0; 12288];
+                assert_eq!(stream.read(&mut tail).await.unwrap(), tail.len());
+                assert!(tail[..4096].iter().all(|&b| b == 1));
+                assert!(tail[4096..].iter().all(|&b| b == 2));
+                assert_eq!(core.lock().budget.used(), 0);
+            });
+    }
+
+    #[test]
     fn promoting_queued_credit_preserves_fifo_and_cancels_empty_turns() {
         let mut cfg = Config::new(Version::V2, true);
         cfg.policy = Policy::Short;

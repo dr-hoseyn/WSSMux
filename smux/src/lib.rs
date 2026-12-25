@@ -1122,7 +1122,15 @@ impl Stream {
                         None
                     };
                     if st.rx.capacity() > 4 * st.rx.len() + 16384 {
-                        st.rx.shrink_to_fit()
+                        let remaining = st.rx.len();
+                        // Reclaim the high-water allocation, but leave room
+                        // for the next arrival while this stream has data.
+                        let target = if remaining == 0 {
+                            0
+                        } else {
+                            2 * remaining + 8192
+                        };
+                        st.rx.shrink_to(target);
                     }
                     // Reading can only create a new writer turn via credit.
                     // Only the last read after remote FIN can finish a live slot.
