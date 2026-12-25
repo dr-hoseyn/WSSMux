@@ -424,9 +424,8 @@ async fn incoming(c: &Core, id: u32) -> Result<()> {
                     c.writer.notify_one();
                     return Ok(());
                 }
-            } else if h.accept.len() < 1024 {
-                h.register(id, c.cfg, false)?;
-                h.accept.push_back(id);
+            } else if h.accept.len < 1024 {
+                h.queue_accept(id, c.cfg)?;
                 c.incoming.notify_waiters();
                 return Ok(());
             }
@@ -1090,7 +1089,7 @@ mod tests {
             let h = core.lock();
             assert_eq!(h.slots[&3].rx.front(), Some(&73));
             assert_eq!(h.budget.used(), 1);
-            assert!(h.refusal.is_none() && h.accept.is_empty());
+            assert!(h.refusal.is_none() && h.accept.head.is_none());
         }
         assert!(
             timeout(Duration::from_millis(10), output.read(&mut response))
@@ -1396,5 +1395,28 @@ mod tests {
         h.slots.clear();
         assert!(!h.trim_due());
         assert!(h.trim_due());
+    }
+
+    #[test]
+    fn reset_releases_pending_accept_without_reordering_the_queue() {
+        let cfg = Config::new(Version::V2, true);
+        let core = test_core(cfg, true);
+        let mut h = core.lock();
+        for id in (1..=1024).rev() {
+            h.queue_accept(id, cfg).unwrap();
+        }
+        assert_eq!(h.pop_accept().unwrap().0, 1024);
+        h.reset(1024, &core, true);
+        assert_eq!(h.accept.len, 1023);
+
+        h.reset(512, &core, true);
+        h.reset(1, &core, true);
+        assert_eq!(h.accept.len, 1021);
+        h.queue_accept(2000, cfg).unwrap();
+
+        for id in (2..1024).rev().filter(|&id| id != 512).chain([2000]) {
+            assert_eq!(h.pop_accept().unwrap().0, id);
+        }
+        assert!(h.pop_accept().is_none());
     }
 }
