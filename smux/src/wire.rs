@@ -782,8 +782,12 @@ impl Hub {
                 sig.write.notify_waiters();
                 id
             }
-            Item::Control(id, Command::Fin | Command::Push, _) => {
-                let sig = &self.slots[&id].sig;
+            Item::Control(id, op @ (Command::Fin | Command::Push), _) => {
+                let st = self.slots.get_mut(&id).unwrap();
+                if op == Command::Push {
+                    st.reset_pending = false;
+                }
+                let sig = &st.sig;
                 sig.fin.store(true, Ordering::Release);
                 sig.write.notify_waiters();
                 id
@@ -1127,6 +1131,44 @@ mod tests {
                     assert!(h.slots[&5].rx.iter().all(|&v| v == 7));
                 }
             });
+    }
+
+    #[test]
+    fn abort_upgrades_a_queued_fin_or_follows_an_in_flight_fin() {
+        let cfg = Config::new(Version::V2, true);
+        for negotiated in [false, true] {
+            for in_flight in [false, true] {
+                let core = test_core(cfg, negotiated);
+                let mut h = core.lock();
+                h.register(3, cfg, false).unwrap();
+                let st = h.slots.get_mut(&3).unwrap();
+                st.sealed = true;
+                st.fin_pending = true;
+                h.enqueue(3, &core);
+                let fin = in_flight.then(|| h.take(&core, false).unwrap());
+                h.reset(3, &core, false);
+                if let Some(fin) = fin {
+                    assert!(matches!(fin, Item::Control(3, Command::Fin, _)));
+                    h.complete(fin, &core);
+                }
+                if negotiated || !in_flight {
+                    let last = h.take(&core, false).unwrap();
+                    let expected = if negotiated {
+                        Command::Push
+                    } else {
+                        Command::Fin
+                    };
+                    assert!(matches!(last, Item::Control(3, op, _) if op == expected));
+                    // A crossing peer FIN must not retire an in-flight reset.
+                    h.slots.get_mut(&3).unwrap().remote = true;
+                    h.reap(3);
+                    assert!(h.slots.contains_key(&3));
+                    h.complete(last, &core);
+                }
+                assert!(h.slots.is_empty());
+                assert_eq!(h.ready_count(), 0);
+            }
+        }
     }
 
     #[test]

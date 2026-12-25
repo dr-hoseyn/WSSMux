@@ -509,6 +509,39 @@ fn abort_is_distinct_from_eof_only_with_mutual_support() {
     })
 }
 #[test]
+fn abort_after_local_fin_releases_the_peer_and_reuses_capacity() {
+    run(async {
+        for version in [Version::V1, Version::V2] {
+            let mut cfg = config();
+            cfg.version = version;
+            cfg.max_streams = 1;
+            cfg.policy = Policy::Short;
+            let (x, y) = negotiated_links(cfg, true, true).await;
+            let a = Session::start(x, Role::Client, cfg).unwrap();
+            let b = Session::start(y, Role::Server, cfg).unwrap();
+            let request = a.open().await.unwrap();
+            let response = b.accept().await.unwrap();
+            request.close_write().await.unwrap();
+            assert_eq!(response.read(&mut [0]).await, Ok(0));
+            response.write_all(b"x").await.unwrap();
+            assert_eq!(request.read(&mut [0]).await, Ok(1));
+            drop(request);
+            until(|| a.status().active == 0 && b.status().active == 0).await;
+            assert_eq!(response.write_all(b"y").await, Err(Error::Reset));
+
+            let next = a.open().await.unwrap();
+            let peer = b.accept().await.unwrap();
+            next.write_all(b"z").await.unwrap();
+            let mut byte = [0];
+            assert_eq!(peer.read(&mut byte).await, Ok(1));
+            assert_eq!(byte, *b"z");
+            next.close_write().await.unwrap();
+            peer.close_write().await.unwrap();
+            clean(&a, &b).await;
+        }
+    })
+}
+#[test]
 fn simultaneous_aborts_reclaim_both_queues_and_keep_the_carrier_live() {
     run(async {
         for policy in [Policy::RoundRobin, Policy::Short, Policy::Batch] {

@@ -365,6 +365,8 @@ impl Hub {
         }
 
         if st.sig.fin.load(Ordering::Acquire)
+            // A previous FIN may have completed before the reset write.
+            && !st.reset_pending
             && (st.remote || st.sig.reset.load(Ordering::Acquire))
             && st.rx.is_empty()
             && !st.queued
@@ -388,12 +390,14 @@ impl Hub {
         let n = s.rx.len();
         s.rx = VecDeque::new();
         s.update = None;
-        if !s.sealed {
+        // FIN seals only our writes. A later local abort must still stop
+        // the peer's response. Upgrade a queued FIN or follow a sent one.
+        // Never reflect a reset or send a second FIN to a legacy peer.
+        let send_reset = core.stream_reset && !from_peer;
+        if !s.sealed || (send_reset && !s.remote) {
             s.sealed = true;
             s.fin_pending = true;
-            // Do not reflect a reset. An ordinary FIN lets the writer
-            // complete any in-flight turn before the slot is reaped.
-            s.reset_pending = core.stream_reset && !from_peer;
+            s.reset_pending = send_reset;
         }
         s.sig.wake();
         if from_peer {
@@ -1216,6 +1220,21 @@ impl Stream {
         .await
         .map_err(|_| Error::Timeout)?
     }
+    /// Wait for a reset or carrier failure even after read EOF. Clean FINs
+    /// do not resolve this future. Race it against the remaining send work.
+    pub async fn aborted(&self) -> Error {
+        loop {
+            let wake = self.sig.read.notified();
+            if self.sig.reset.load(Ordering::Acquire) {
+                return Error::Reset;
+            }
+            if let Some(err) = self.core.lock().failure {
+                return err;
+            }
+            wake.await;
+        }
+    }
+
     /// Full close. Negotiated peers distinguish an abort from a clean FIN.
     pub fn reset(&self) {
         let mut h = self.core.lock();

@@ -837,17 +837,34 @@ pub(super) async fn bridge(
             }
         }
     });
-    let rest: &mut (dyn Future<Output = Result<()>> + Send + Unpin) =
-        match either(&mut up, &mut down).await {
-            Side::First(a) => {
-                a?;
-                &mut down
-            }
-            Side::Second(b) => {
-                b?;
-                &mut up
+    let first = either(&mut up, &mut down).await;
+    // After mux EOF there is no reader left to observe a later reset.
+    // Wake even when the TCP source is idle and half expiry is disabled.
+    let mut send_rest = pin!(async {
+        let abort = async {
+            if let Some(side) = extra_tx {
+                match either(stream.aborted(), side.aborted()).await {
+                    Side::First(e) | Side::Second(e) => e,
+                }
+            } else {
+                stream.aborted().await
             }
         };
+        match either(up, abort).await {
+            Side::First(done) => done,
+            Side::Second(e) => Err(e.into()),
+        }
+    });
+    let rest: &mut (dyn Future<Output = Result<()>> + Send + Unpin) = match first {
+        Side::First(a) => {
+            a?;
+            &mut down
+        }
+        Side::Second(b) => {
+            b?;
+            &mut send_rest
+        }
+    };
     struct HalfClosed<'a>(&'a std::sync::atomic::AtomicUsize);
     impl Drop for HalfClosed<'_> {
         fn drop(&mut self) {
