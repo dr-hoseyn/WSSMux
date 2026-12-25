@@ -115,12 +115,11 @@ pub(super) fn start(
     )?)
 }
 
-// Keep more than one MiB in flight on busy WAN carriers. Limit the
-// boost to leave room for a final batch below the 2 MiB allocation
-// boundary. Preserve larger existing windows and the small-peer floor.
+// Scale with effective per-carrier receive credit. Keep room for one
+// final grouped batch without crossing the 8 MiB allocation boundary.
 fn replay_limit(receive: u32) -> usize {
     let bytes = receive as usize;
-    let base = (bytes / 4).clamp(CHUNK, 4 << 20);
+    let base = (bytes / 4).clamp(CHUNK, (8 << 20) - (132 << 10));
     let extra = bytes.saturating_sub(1 << 20).min(3 << 20);
     base.max((bytes / 2).min(1792 << 10)).max(extra)
 }
@@ -165,7 +164,15 @@ impl Replay {
         header[..8].copy_from_slice(&cursor.to_be_bytes());
         header[8..].copy_from_slice(&ack.to_be_bytes());
         let pos = (cursor - self.base) as usize;
-        let end = (pos + chunk).min(self.bytes.len());
+        // Split the last two records evenly when a smux header would
+        // otherwise force a tiny trailing WebSocket write.
+        let left = self.bytes.len() - pos;
+        let size = if left > chunk && left - chunk < 1024 {
+            left.div_ceil(2)
+        } else {
+            chunk.min(left)
+        };
+        let end = pos + size;
         let (a, b) = self.bytes.as_slices();
         let first = &a[pos.min(a.len())..end.min(a.len())];
         let second = &b[pos.saturating_sub(a.len())..end.saturating_sub(a.len())];
@@ -818,6 +825,19 @@ token_file={}"#,
         assert_eq!(&bytes[8..], &100u64.to_be_bytes());
     }
     #[test]
+    fn tiny_tail_is_balanced_without_changing_offsets() {
+        for len in [16392, 16400, 16408] {
+            let mut tx = Replay::default();
+            tx.append(&vec![7; len]).unwrap();
+            let mut header = [0; HEADER];
+            let first = tx.parts(0, 0, 16384, &mut header).concat();
+            assert_eq!(first.len(), HEADER + len / 2);
+            let second = tx.parts((len / 2) as u64, 0, 16384, &mut header).concat();
+            assert_eq!(&second[..8], &((len / 2) as u64).to_be_bytes());
+            assert_eq!(second.len(), first.len());
+        }
+    }
+    #[test]
     fn short_records_preserve_offsets_and_tail() {
         let mut tx = Replay::default();
         tx.append(&vec![1; CHUNK]).unwrap();
@@ -852,7 +872,8 @@ token_file={}"#,
         assert_eq!(replay_limit(4_129_776), 4_129_776 - (1 << 20));
         assert_eq!(replay_limit(7_456_540), 3 << 20);
         assert_eq!(replay_limit(8 << 20), 3 << 20);
-        assert_eq!(replay_limit(32 << 20), 4 << 20);
+        assert_eq!(replay_limit(24 << 20), 6 << 20);
+        assert_eq!(replay_limit(32 << 20), (8 << 20) - (132 << 10));
     }
 
     #[test]
@@ -866,10 +887,9 @@ token_file={}"#,
             tx.packet(&mut frame, pos as u64, 42);
             assert_eq!(&frame[..8], &(pos as u64).to_be_bytes());
             assert_eq!(&frame[8..HEADER], &42u64.to_be_bytes());
-            assert_eq!(
-                &frame[HEADER..],
-                &payload[pos..(pos + SEND_CHUNK).min(payload.len())]
-            );
+            let n = frame.len() - HEADER;
+            assert!((1..=SEND_CHUNK).contains(&n));
+            assert_eq!(&frame[HEADER..], &payload[pos..pos + n]);
         }
         assert!(tx.accept(0).is_err());
         assert!(tx.accept(tx.end() + 1).is_err());

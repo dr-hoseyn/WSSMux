@@ -1,5 +1,10 @@
 /target/
-/fixtures/pki/
+/fixtures/lab-pki/
+/fixtures/pki/*
 *.pem
 *.key
 *.env
+!/fixtures/pki/*.der
+!/fixtures/pki/root.pem
+!/fixtures/pki/valid.key
+!/fixtures/pki/README.md

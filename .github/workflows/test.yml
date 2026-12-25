@@ -18,9 +18,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: cargo fmt --all -- --check
-      - run: sh fixtures/generate.sh
       - run: cargo test --workspace --locked -- --test-threads=1
       - run: cargo build --locked
+      - run: sh fixtures/generate.sh
       - uses: actions/checkout@v7
         with:
           # Previous published v0.2.0, used as each role in a mixed pair.
@@ -31,6 +31,7 @@ jobs:
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/generations.py previous/target/debug/wssmux
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B tests/tuning.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B tests/wsmux.py
+      - run: sh tests/release_installer.sh
       - run: bash tests/deployment.sh
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/stream_capacity.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/descriptors.py
