@@ -1388,17 +1388,16 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
                     Box::pin(incoming(&cfg, &pool, tcp, lease)).await
                 }
             };
-            if let Err(_e) = response {
+            if let Err(e) = response {
                 cfg.metrics.connection_error(
                     if target_is_user {
                         "forward"
                     } else {
                         "handshake"
                     },
+                    e.as_ref(),
                     cfg.cfg.log,
                 );
-                #[cfg(feature = "diagnostics")]
-                eprintln!("connection ended {_e}");
             }
         });
         if halt.requested() {

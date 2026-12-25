@@ -90,7 +90,7 @@ pub async fn backend(
         || target.is_empty()
         || target.chars().any(char::is_control)
     {
-        return Err("target not allowed".into());
+        return Err(ops::Failure::TargetNotAllowed.into());
     }
     let budget =
         Deadline::after(Duration::from_secs(app.cfg.dial)).ok_or("invalid dial deadline")?;
@@ -168,7 +168,7 @@ async fn connect_target(app: &App, target: &str, stop: &Stop, budget: Deadline) 
     let Ok(permit) = budget.run(app.backend_dials.acquire()).await else {
         app.metrics.backend_queue_timeouts.fetch_add(1, Relaxed);
         app.metrics.backend_timeouts.fetch_add(1, Relaxed);
-        return Err("backend dial queue expired".into());
+        return Err(ops::Failure::Timeout.into());
     };
     let _permit = permit?;
     let mut choices = target
@@ -228,17 +228,22 @@ impl Backends {
                 break;
             }
             let limit = budget.capped(share);
-            let tcp = limit
-                .run(dial(index, limit))
-                .await
-                .ok()
-                .and_then(Result::ok);
-            self.record(key, index, tcp.is_some(), &mut order[pos + 1..]);
-            if let Some(tcp) = tcp {
-                return Ok(tcp);
+            let result = limit.run(dial(index, limit)).await;
+            self.record(
+                key,
+                index,
+                matches!(result, Ok(Ok(_))),
+                &mut order[pos + 1..],
+            );
+            match result {
+                Ok(Ok(tcp)) => return Ok(tcp),
+                Ok(Err(error)) if pos + 1 == count || budget.remaining().is_zero() => {
+                    return Err(error);
+                }
+                _ => {}
             }
         }
-        Err("backend unavailable".into())
+        Err(ops::Failure::Timeout.into())
     }
 }
 
@@ -259,7 +264,7 @@ async fn connect_address(dst: SocketAddr, stop: &Stop, limit: Deadline, app: &Ap
     if !app.backend_pacer.wait(app.cfg.backend_rate, limit).await {
         app.metrics.backend_pacing_timeouts.fetch_add(1, Relaxed);
         app.metrics.backend_timeouts.fetch_add(1, Relaxed);
-        return Err("backend start exceeds dial deadline".into());
+        return Err(ops::Failure::Timeout.into());
     }
     // Pacing can use the whole address budget. Cap only the TCP handshake,
     // preserving any shorter deadline reserved for fallback addresses.
@@ -300,11 +305,12 @@ async fn dial_hostname(entry: &str, stop: &Stop, budget: Deadline, app: &App) ->
             app.metrics.backend_dns_timeouts.fetch_add(1, Relaxed);
             app.metrics.backend_timeouts.fetch_add(1, Relaxed);
         })?
-        .inspect_err(|_| {
+        .map_err(|_| {
             app.metrics.dns_failures.fetch_add(1, Relaxed);
+            ops::Failure::Dns
         })?;
     let addrs = select_addresses(resolved);
-    let ipv4 = addrs.first().ok_or("no backend addresses")?.is_ipv4();
+    let ipv4 = addrs.first().ok_or(ops::Failure::Dns)?.is_ipv4();
     let primary = dial_family(&addrs, ipv4, stop, budget, app);
     if addrs.iter().all(|addr| addr.is_ipv4() == ipv4) {
         return primary.await;
@@ -347,16 +353,18 @@ async fn dial_family(
 ) -> Result<Tcp> {
     let choices = addrs.iter().filter(|addr| addr.is_ipv4() == ipv4);
     let count = choices.clone().count();
+    let mut failure = ops::Failure::Timeout.into();
     for (pos, &dst) in choices.enumerate() {
         let share = attempt(budget.remaining(), count - pos);
         if share.is_zero() || stop.requested() {
             break;
         }
-        if let Ok(tcp) = connect_address(dst, stop, budget.capped(share), app).await {
-            return Ok(tcp);
+        match connect_address(dst, stop, budget.capped(share), app).await {
+            Ok(tcp) => return Ok(tcp),
+            Err(error) => failure = error,
         }
     }
-    Err("backend unavailable".into())
+    Err(failure)
 }
 fn proxy(src: SocketAddr, dst: SocketAddr) -> Result<Vec<u8>> {
     let mut out = b"\r\n\r\n\0\r\nQUIT\n\x21".to_vec();
@@ -1065,6 +1073,27 @@ mod tests {
             first_share(Duration::from_secs(3), 7),
             Duration::from_millis(2950)
         );
+    }
+
+    #[test]
+    fn backend_fallback_preserves_the_last_failure_reason() {
+        use super::*;
+        runtime(RuntimeConfig::new(1, 2).unwrap())
+            .unwrap()
+            .block_on(async {
+                let backends = Backends::default();
+                let budget = Deadline::after(Duration::from_secs(2)).unwrap();
+                let result = backends
+                    .connect("a|b", 2, budget, |index, _| async move {
+                        if index == 0 {
+                            Err::<(), _>(ops::Failure::Dns.into())
+                        } else {
+                            Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into())
+                        }
+                    })
+                    .await;
+                assert_eq!(ops::failure_reason(result.unwrap_err().as_ref()), "refused");
+            });
     }
 
     #[test]
