@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import signal
+import ssl
 import subprocess
 
 import lab
@@ -58,6 +59,28 @@ async def rotate(server, client, reader, writer):
         await lab.wait_for(lambda: lab.status()["reload_ok"] == 1)
         assert lab.status()["restart_id"] != before
         await verify(cfg, True)
+        await exchange(reader, writer)
+
+        # Renew without SIGHUP. Existing traffic and explicit reload counters
+        # stay intact. The new TLS handshake must present the original leaf.
+        context = ssl.create_default_context(
+            cadata=ssl.DER_cert_to_PEM_cert((lab.ROOT / "root.der").read_bytes()))
+        for path, data in zip((cert, key), original):
+            path.write_bytes(data)
+        deadline = lab.NOW() + 40
+        while lab.NOW() < deadline:
+            _, tls = await a.wait_for(a.open_connection(
+                lab.HOST, lab.HUB, ssl=context, server_hostname="test.local"), 4)
+            presented = tls.get_extra_info("ssl_object").getpeercert(binary_form=True)
+            tls.close()
+            await tls.wait_closed()
+            if presented == original[0]:
+                break
+            await a.sleep(1)
+        else:
+            raise AssertionError("certificate was not automatically reloaded")
+        assert status()["reload_ok"] == 1
+        assert status()["reload_rejected"] == 1
         await exchange(reader, writer)
     finally:
         cert.write_bytes(original[0])
