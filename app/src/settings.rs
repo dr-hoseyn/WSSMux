@@ -12,6 +12,10 @@ pub(super) enum ReloadFailure {
     Read,
     InvalidConfig,
     InvalidHealthPolicy,
+    CertificateValidity,
+    KeyRead,
+    KeyPermissions,
+    KeyInvalid,
     RestartRequired,
 }
 
@@ -22,6 +26,10 @@ impl ReloadFailure {
             Self::Read => "config_read_failed",
             Self::InvalidConfig => "invalid_config",
             Self::InvalidHealthPolicy => "invalid_health_policy",
+            Self::CertificateValidity => "certificate_validity_failed",
+            Self::KeyRead => "private_key_read_failed",
+            Self::KeyPermissions => "private_key_permissions",
+            Self::KeyInvalid => "private_key_invalid",
             Self::RestartRequired => "restart_required",
         }
     }
@@ -239,7 +247,13 @@ impl File {
             return Err(ReloadFailure::RestartRequired);
         }
         let credentials = Config::parse(candidate)
-            .map_err(|_| ReloadFailure::InvalidConfig)?
+            .map_err(|error| match error.downcast_ref::<KeyFailure>() {
+                Some(KeyFailure::Read) => ReloadFailure::KeyRead,
+                Some(KeyFailure::Permissions) => ReloadFailure::KeyPermissions,
+                Some(KeyFailure::Invalid) => ReloadFailure::KeyInvalid,
+                None if error.is::<LeafDateError>() => ReloadFailure::CertificateValidity,
+                None => ReloadFailure::InvalidConfig,
+            })?
             .credentials();
         Ok((policy, credentials))
     }
@@ -259,6 +273,54 @@ pub fn read(path: &str) -> Result<File> {
     })
 }
 
+#[derive(Debug)]
+enum KeyFailure {
+    Read,
+    Permissions,
+    Invalid,
+}
+impl std::fmt::Display for KeyFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(match self {
+            Self::Read => "private key could not be read",
+            Self::Permissions => "private key must have mode 0600 or 0400",
+            Self::Invalid => "invalid private key file",
+        })
+    }
+}
+impl std::error::Error for KeyFailure {}
+
+fn read_private_key(path: &str) -> Result<PrivateKeyDer<'static>> {
+    let bytes = secret(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.is::<SecretPermissions>() {
+            return KeyFailure::Permissions;
+        }
+        if e.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            KeyFailure::Permissions
+        } else if e.is::<std::io::Error>() {
+            KeyFailure::Read
+        } else {
+            KeyFailure::Invalid
+        }
+    })?;
+    private_key(bytes).map_err(|_| KeyFailure::Invalid.into())
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct SecretPermissions;
+#[cfg(unix)]
+impl std::fmt::Display for SecretPermissions {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("key and token require mode 0600 or 0400")
+    }
+}
+#[cfg(unix)]
+impl std::error::Error for SecretPermissions {}
+
 fn secret(path: &str) -> Result<Vec<u8>> {
     let file = fs::File::open(path)?;
     let meta = file.metadata()?;
@@ -269,7 +331,7 @@ fn secret(path: &str) -> Result<Vec<u8>> {
     {
         use std::os::unix::fs::PermissionsExt;
         if meta.permissions().mode() & 0o077 != 0 {
-            return Err("key and token require mode 0600 or 0400".into());
+            return Err(SecretPermissions.into());
         }
     }
     let mut bytes = Vec::new();
@@ -320,10 +382,32 @@ fn root_store(bytes: Vec<u8>) -> Result<RootCertStore> {
     }
     Ok(store)
 }
-fn listeners_overlap(a: SocketAddr, b: SocketAddr) -> bool {
-    a.port() == b.port()
-        && a.is_ipv4() == b.is_ipv4()
-        && (a == b || a.ip().is_unspecified() || b.ip().is_unspecified())
+fn listeners_overlap(a: SocketAddr, b: SocketAddr, dual_stack: bool) -> bool {
+    if a.port() != b.port() {
+        return false;
+    }
+    if a.is_ipv4() == b.is_ipv4() {
+        return a == b || a.ip().is_unspecified() || b.ip().is_unspecified();
+    }
+    let (v6, v4) = if a.is_ipv6() { (a, b) } else { (b, a) };
+    dual_stack
+        && (v6.ip().is_unspecified()
+            || (v6.ip().to_canonical().is_ipv4()
+                && (v4.ip().is_unspecified() || v6.ip().to_canonical() == v4.ip())))
+}
+
+fn dual_stack_default() -> bool {
+    // Match Listener::bind without claiming a port or assuming a sysctl
+    // value. Linux permits separate wildcard listeners with bindv6only=1.
+    #[cfg(target_os = "linux")]
+    {
+        use socket2::{Domain, Socket, Type};
+        Socket::new(Domain::IPV6, Type::STREAM, None)
+            .and_then(|socket| socket.only_v6())
+            .is_ok_and(|only_v6| !only_v6)
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
 }
 
 fn normalize_target(target: &str) -> Result<String> {
@@ -373,7 +457,44 @@ pub enum Security {
     Listen(Server),
     Dial(Client),
 }
+const RENEW_SOON: u64 = 30 * 86400;
+
+#[derive(Debug)]
+struct LeafDateError(&'static str);
+
+impl std::fmt::Display for LeafDateError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(self.0)
+    }
+}
+impl std::error::Error for LeafDateError {}
+
+fn leaf_expiry(chain: &[CertificateDer<'_>], now: u64) -> Result<u64> {
+    use x509_cert::{Certificate, der::Decode};
+    let der = chain.first().ok_or("empty server certificate chain")?;
+    let leaf = Certificate::from_der(der.as_ref())
+        .map_err(|_| LeafDateError("cannot read server certificate validity"))?;
+    let validity = leaf.tbs_certificate().validity();
+    let start = validity.not_before.to_unix_duration().as_secs();
+    let end = validity.not_after.to_unix_duration().as_secs();
+    if now < start {
+        return Err(LeafDateError("server certificate is not yet valid").into());
+    }
+    if now > end {
+        return Err(LeafDateError("server certificate has expired").into());
+    }
+    Ok(end)
+}
+
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 pub struct Credentials {
+    pub leaf_expires_at: Option<u64>,
     pub restart_id: String,
     pub pin: Option<[u8; 32]>,
     pub token: String,
@@ -381,6 +502,24 @@ pub struct Credentials {
 }
 
 impl Credentials {
+    pub fn leaf_seconds_left(&self) -> Option<i64> {
+        self.leaf_expires_at
+            .map(|end| end as i64 - unix_seconds() as i64)
+    }
+
+    pub fn warn_if_expiring(&self) {
+        use std::io::Write;
+        if let Some(left) = self.leaf_seconds_left()
+            && left <= RENEW_SOON as i64
+        {
+            let _ = writeln!(
+                std::io::stderr(),
+                "WARNING: server certificate expires in {} whole days. Renew and reload the service.",
+                left / 86400
+            );
+        }
+    }
+
     pub fn warn_if_short(&self) {
         if self.token.len() < 32 {
             log_event!(
@@ -533,16 +672,14 @@ impl Config {
             "both" => Versions::Both,
             _ => return Err("bad TLS version".into()),
         };
+        let mut leaf_expires_at = None;
         let security = if plain {
             Security::WsMux
         } else if server {
-            let key = private_key(secret(&f.key.ok_or("missing key")?)?)?;
-            Security::Listen(Server::new(
-                certs(fs::read(f.cert.ok_or("missing cert")?)?)?,
-                key,
-                tls,
-                false,
-            )?)
+            let key = read_private_key(&f.key.ok_or("missing key")?)?;
+            let chain = certs(fs::read(f.cert.ok_or("missing cert")?)?)?;
+            leaf_expires_at = Some(leaf_expiry(&chain, unix_seconds())?);
+            Security::Listen(Server::new(chain, key, tls, false)?)
         } else {
             let store = root_store(fs::read(f.ca.ok_or("missing ca")?)?)?;
             Security::Dial(Client::new(store, tls, false)?)
@@ -609,6 +746,9 @@ impl Config {
             return Err("backend_parallel must be in 1..=65536".into());
         }
         let mut maps = Vec::new();
+        let dual_stack = server
+            && (hub.is_ipv6() || f.map.iter().any(|rule| rule.starts_with('[')))
+            && dual_stack_default();
         if server {
             if !(1..=256).contains(&f.map.len()) {
                 return Err("require 1 to 256 mappings".into());
@@ -618,8 +758,10 @@ impl Config {
                 let addr: SocketAddr = addr.parse()?;
                 let target = normalize_target(target)?;
                 if addr.port() == 0
-                    || listeners_overlap(addr, hub)
-                    || maps.iter().any(|(a, _)| listeners_overlap(addr, *a))
+                    || listeners_overlap(addr, hub, dual_stack)
+                    || maps
+                        .iter()
+                        .any(|(a, _)| listeners_overlap(addr, *a, dual_stack))
                 {
                     return Err(format!("invalid or overlapping listener: {addr}").into());
                 }
@@ -715,10 +857,10 @@ impl Config {
             && (!addr.ip().is_loopback()
                 || addr.port() == 0
                 || (server
-                    && (listeners_overlap(addr, hub)
+                    && (listeners_overlap(addr, hub, dual_stack)
                         || maps
                             .iter()
-                            .any(|(listener, _)| listeners_overlap(addr, *listener)))))
+                            .any(|(listener, _)| listeners_overlap(addr, *listener, dual_stack)))))
         {
             return Err(
                 "metrics_bind requires a separate loopback address and nonzero port".into(),
@@ -738,6 +880,7 @@ impl Config {
             credentials: std::sync::RwLock::new(Arc::new(Credentials {
                 token,
                 security,
+                leaf_expires_at,
                 pin,
                 restart_id,
             })),
@@ -840,6 +983,58 @@ mod tests {
             (0, 10)
         );
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_listener_check_matches_wildcard_bind_behavior() {
+        let Ok(listener) = std::net::TcpListener::bind("[::]:0") else {
+            // Some test hosts disable IPv6 entirely.
+            return;
+        };
+        let addr = listener.local_addr().unwrap();
+        let other = SocketAddr::from(([0, 0, 0, 0], addr.port()));
+        let overlap = listeners_overlap(addr, other, dual_stack_default());
+        match std::net::TcpListener::bind(other) {
+            Ok(_) => assert!(!overlap),
+            Err(err) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+                assert!(overlap);
+            }
+        }
+    }
+
+    #[test]
+    fn cross_family_listener_conflicts_follow_the_socket_mode() {
+        let any6 = "[::]:8443".parse().unwrap();
+        let any4 = "0.0.0.0:8443".parse().unwrap();
+        let local = "127.0.0.1:8443".parse().unwrap();
+        let mapped = "[::ffff:127.0.0.1]:8443".parse().unwrap();
+        for (a, b) in [(any6, any4), (local, any6), (mapped, local), (any4, mapped)] {
+            assert!(listeners_overlap(a, b, true));
+            assert!(listeners_overlap(b, a, true));
+            assert!(!listeners_overlap(a, b, false));
+        }
+        assert!(!listeners_overlap(
+            "[::1]:8443".parse().unwrap(),
+            any4,
+            true
+        ));
+        assert!(!listeners_overlap(
+            any6,
+            "127.0.0.1:8444".parse().unwrap(),
+            true
+        ));
+        assert!(!listeners_overlap(
+            mapped,
+            "127.0.0.2:8443".parse().unwrap(),
+            true
+        ));
+        assert!(listeners_overlap(
+            any6,
+            "[::1]:8443".parse().unwrap(),
+            false
+        ));
+    }
+
     #[test]
     fn carrier_congestion_policy() {
         use wssmux_transport::CarrierCongestion::*;
@@ -876,6 +1071,34 @@ mod tests {
         fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
         assert_ne!(replaced, file.certificate_stamp().unwrap().unwrap());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn private_key_read_errors_have_safe_categories() {
+        let missing = read_private_key("").unwrap_err();
+        assert!(matches!(
+            missing.downcast_ref::<KeyFailure>(),
+            Some(KeyFailure::Read)
+        ));
+        let path = std::env::temp_dir().join(format!("wssmux-key-reason-{}", std::process::id()));
+        fs::write(&path, b"invalid key").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            let error = read_private_key(path.to_str().unwrap()).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<KeyFailure>(),
+                Some(KeyFailure::Permissions)
+            ));
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let error = read_private_key(path.to_str().unwrap()).unwrap_err();
+        fs::remove_file(path).unwrap();
+        assert!(matches!(
+            error.downcast_ref::<KeyFailure>(),
+            Some(KeyFailure::Invalid)
+        ));
     }
 
     #[test]
@@ -955,6 +1178,30 @@ mod tests {
         for bad in ["bad", "127.0.0.1:0", "0.0.0.0", "::1,"] {
             assert!(addresses(hub, bad).is_err());
         }
+    }
+
+    #[test]
+    fn validity_uses_the_leaf_and_handles_both_time_boundaries() {
+        let expired = include_bytes!("../../fixtures/pki/expired.der");
+        let valid = include_bytes!("../../fixtures/pki/valid.der");
+        let now = 1_800_000_000;
+        let chain = [
+            CertificateDer::from(valid.as_slice()),
+            CertificateDer::from(expired.as_slice()),
+        ];
+        let end = leaf_expiry(&chain, now).unwrap();
+        assert_eq!(leaf_expiry(&chain, end).unwrap(), end);
+        assert_eq!(
+            leaf_expiry(&chain, end + 1).unwrap_err().to_string(),
+            "server certificate has expired"
+        );
+        assert_eq!(
+            leaf_expiry(&chain, 1).unwrap_err().to_string(),
+            "server certificate is not yet valid"
+        );
+        assert!(leaf_expiry(&[chain[1].clone(), chain[0].clone()], now).is_err());
+        assert!(leaf_expiry(&[], now).is_err());
+        assert!(leaf_expiry(&[CertificateDer::from(&[0u8; 3][..])], now).is_err());
     }
 
     #[test]

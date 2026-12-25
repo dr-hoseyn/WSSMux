@@ -264,13 +264,16 @@ impl Metrics {
           "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),
           "switches":self.switches.load(Relaxed),"health":*self.health.lock().unwrap()});
         status["carrier_congestion"] = json!(congestion);
-        status["protocol"] = json!(
-            if matches!(app.cfg.credentials().security, Security::WsMux) {
-                "wsmux"
-            } else {
-                "wssmux"
-            }
-        );
+        let credentials = app.cfg.credentials();
+        if let Some(left) = credentials.leaf_seconds_left() {
+            status["tls_leaf_seconds_remaining"] = json!(left);
+            status["tls_leaf_days_remaining"] = json!(left.div_euclid(86400));
+        }
+        status["protocol"] = json!(if matches!(credentials.security, Security::WsMux) {
+            "wsmux"
+        } else {
+            "wssmux"
+        });
         status["draining_workers"] = json!(draining);
         status["worker_guard"] = app.pool.guard_status();
         status["base_workers"] = json!(app.cfg.workers);
@@ -313,10 +316,7 @@ impl Metrics {
                 "drain_idle_seconds".into(),
                 app.cfg.drain_idle.as_secs().into(),
             );
-            snapshot.insert(
-                "restart_id".into(),
-                app.cfg.credentials().restart_id.clone().into(),
-            );
+            snapshot.insert("restart_id".into(), credentials.restart_id.clone().into());
             snapshot.insert("current_streams".into(), current_streams.into());
             snapshot.insert("maintenance".into(), maintenance.into());
             snapshot.insert(
@@ -564,6 +564,7 @@ async fn reload_credentials(
     let next = tokio::task::spawn_blocking(move || file.reload(&path)).await?;
     let (accepted, reason) = match next {
         Ok((policy, mut credentials)) => {
+            credentials.warn_if_expiring();
             if automatic {
                 let mut active = app.cfg.credentials.write().unwrap();
                 // Only rotate TLS on a file-triggered reload. Pending token
