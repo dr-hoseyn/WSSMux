@@ -131,6 +131,17 @@ impl Input {
             hi: tail.len(),
         }
     }
+    // Raw carriers read straight into the caller buffer after the HTTP tail.
+    // Only framed readers need STEP bytes for incremental frame parsing.
+    fn raw(rx: Rx, tail: &[u8]) -> Self {
+        Self {
+            rx,
+            buf: Box::from(tail),
+            lo: 0,
+            hi: tail.len(),
+        }
+    }
+
     fn pending(&self) -> &[u8] {
         &self.buf[self.lo..self.hi]
     }
@@ -375,11 +386,10 @@ impl Writer {
         let actual = seq.start(h, self.limits)?;
         seq.body(actual, data, fin)?;
         if self.scratch.len() < self.scratch_limit && data.len() > self.scratch.len() - size {
-            let capacity = if data.len() <= STEP - size {
-                STEP
-            } else {
-                self.scratch_limit
-            };
+            // Grow to the next fitting tier instead of allocating the full
+            // packed buffer for one medium-sized frame.
+            let total = data.len().min(self.scratch_limit - size) + size;
+            let capacity = total.next_power_of_two().max(STEP);
             self.scratch = vec![0; capacity].into_boxed_slice();
         }
         self.busy = true;

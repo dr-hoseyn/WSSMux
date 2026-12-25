@@ -238,6 +238,25 @@ fn spare_count(users: usize, carriers: usize, target: usize) -> usize {
     users.div_ceil(target).saturating_sub(carriers).min(4)
 }
 
+fn growth_request(users: usize, target: usize, recovering: impl Iterator<Item = bool>) -> usize {
+    let needed = users.div_ceil(target);
+    let mut ready = 0usize;
+    let mut healthy = 0usize;
+    for stalled in recovering {
+        ready += 1;
+        healthy += usize::from(!stalled);
+        // Even if all remaining links are recovering, the effective
+        // count cannot fall below either of these lower bounds.
+        if healthy >= needed || ready.div_ceil(2) >= needed {
+            return 0;
+        }
+    }
+    if ready == 0 {
+        return 0;
+    }
+    spare_count(users, healthy.max(ready.div_ceil(2)), target)
+}
+
 #[cfg(feature = "scheduler-profile")]
 pub(super) mod scheduler_profile {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -319,6 +338,23 @@ fn stripe_rejects_lopsided_samples_in_either_order() {
     assert!(compatible_rates(u32::MAX, u32::MAX));
 }
 
+type PlacementRank = (bool, u64, usize, usize);
+
+fn best_exact(ranks: impl Iterator<Item = (PlacementRank, usize)>) -> Option<usize> {
+    let mut best = None;
+    for (key, index) in ranks {
+        // Indices arrive in ascending order, so even a later perfect tie
+        // cannot improve the first healthy, idle, penalty-free result.
+        if key == (false, 0, 0, 0) {
+            return Some(index);
+        }
+        if best.is_none_or(|old| (key, index) < old) {
+            best = Some((key, index));
+        }
+    }
+    best.map(|(_, index)| index)
+}
+
 // Small pools benefit from an exact choice. In larger pools rotate four
 // probes so every entry gets sampled. Fall back before waiting or growing.
 fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> Option<usize> {
@@ -361,10 +397,7 @@ fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> 
             return Some(i);
         }
     }
-    let selected = (0..entries.len())
-        .filter_map(|i| rank(i).map(|key| (key, i)))
-        .min()
-        .map(|(_, i)| i);
+    let selected = best_exact((0..entries.len()).filter_map(|i| rank(i).map(|key| (key, i))));
     #[cfg(feature = "scheduler-profile")]
     scheduler_profile::record(
         if probe {
@@ -704,17 +737,12 @@ impl Pool {
             {
                 // Discount recovering queues, but never let transient
                 // pressure alone more than double the density target.
-                let mut ready = 0usize;
-                let mut recovering = 0;
-                for e in entries.iter() {
-                    if e.can_expand && Arc::ptr_eq(&e.link.epoch, epoch) {
-                        ready += 1;
-                        recovering += usize::from(e.link.session.recovering());
-                    }
-                }
-                let ready = ready - recovering.min(ready / 2);
-                let extra = spare_count(active + 1, ready, target);
-                if ready > 0 && extra > 0 {
+                let recovering = entries
+                    .iter()
+                    .filter(|e| e.can_expand && Arc::ptr_eq(&e.link.epoch, epoch))
+                    .map(|e| e.link.session.recovering());
+                let extra = growth_request(active + 1, target, recovering);
+                if extra > 0 {
                     demand.request(Instant::now(), extra, 1, epoch);
                 }
             }
@@ -1619,6 +1647,24 @@ mod tests {
     }
 
     #[test]
+    fn exact_ranking_stops_at_the_first_perfect_candidate() {
+        let ranks = [
+            (true, 0, 0, 0),
+            (false, 0, 0, 1),
+            (false, 0, 0, 0),
+            (false, 0, 0, 0),
+        ];
+        let mut choices = ranks.into_iter().enumerate().map(|(i, key)| (key, i));
+        assert_eq!(best_exact(&mut choices), Some(2));
+        assert_eq!(choices.next().unwrap().1, 3);
+        assert_eq!(
+            best_exact([(ranks[1], 4), (ranks[1], 5)].into_iter()),
+            Some(4)
+        );
+        assert_eq!(best_exact(std::iter::empty()), None);
+    }
+
+    #[test]
     fn growth_is_bounded_and_precedes_saturation() {
         for target in [32, 128] {
             assert_eq!(spare_count(8 * target, 8, target), 0);
@@ -2053,6 +2099,29 @@ mod tests {
             Some(start + Duration::from_millis(50))
         );
     }
+    #[test]
+    fn growth_stops_when_existing_capacity_covers_demand() {
+        let mut healthy = [false; 32].into_iter();
+        assert_eq!(growth_request(33, 32, &mut healthy), 0);
+        assert_eq!(healthy.len(), 30);
+        let mut stalled = [true; 32].into_iter();
+        assert_eq!(growth_request(33, 32, &mut stalled), 0);
+        assert_eq!(stalled.len(), 29);
+        assert_eq!(growth_request(33, 32, std::iter::empty()), 0);
+        for total in 1usize..=16 {
+            for recovering in 0..=total {
+                let links = (0..total).map(|i| i < recovering);
+                let effective = total - recovering.min(total / 2);
+                for users in [33, 64, 65, 128, 513] {
+                    assert_eq!(
+                        growth_request(users, 32, links.clone()),
+                        spare_count(users, effective, 32)
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn demand_accounts_for_multiple_users_and_retries_dropped_requests() {
         let (ask, mut rx) = mpsc::channel(2);

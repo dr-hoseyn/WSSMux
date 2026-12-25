@@ -148,6 +148,14 @@ impl Replay {
         self.base = ack;
         Ok(())
     }
+    // Small records can fill a large replay window before credits arrive.
+    // Re-arm trimming once per burst, even if no record reaches 16 KiB.
+    fn observe_backlog(&self, last_bulk: &mut Option<Instant>) {
+        if last_bulk.is_none() && self.bytes.capacity() > 16384 {
+            *last_bulk = Some(Instant::now());
+        }
+    }
+
     fn trim_cold(&mut self) {
         if self.bytes.len() <= 4096 && self.bytes.capacity() > 16384 {
             self.bytes.shrink_to(4096);
@@ -381,14 +389,18 @@ async fn sync(app: &App, r: &mut ws::Reader, w: &mut ws::Writer, rx: u64) -> Res
 
 // The peer's acknowledgement is independent of our local delivery.
 // Keep the advertised receive offset pinned until the mux owns the record.
-fn publish_ack(progress: &watch::Sender<(u64, u64)>, ack: u64) {
-    progress.send_if_modified(|old| {
-        if old.0 == ack {
-            return false;
-        }
-        old.0 = ack;
-        true
-    });
+fn publish_ack(progress: &watch::Sender<(u64, u64)>, ack: u64) -> Result<()> {
+    // The receive loop is the only publisher. Repeated credits need no
+    // exclusive watch lock while the opposite direction is busy.
+    let previous = progress.borrow().0;
+    if ack < previous {
+        return Err("invalid record offset".into());
+    }
+    if ack == previous {
+        return Ok(());
+    }
+    progress.send_modify(|old| old.0 = ack);
+    Ok(())
 }
 
 #[derive(Default)]
@@ -496,7 +508,7 @@ async fn receive(
         }
         let offset = u64::from_be_bytes(buf[..8].try_into()?);
         let ack = u64::from_be_bytes(buf[8..16].try_into()?);
-        if offset != *rx || ack < progress.borrow().0 {
+        if offset != *rx {
             return Err("invalid record offset".into());
         }
         // No cancellation point between queue insertion and offset commit.
@@ -504,7 +516,7 @@ async fn receive(
             let next = rx
                 .checked_add((n - HEADER) as u64)
                 .ok_or("receive overflow")?;
-            publish_ack(&progress, ack);
+            publish_ack(&progress, ack)?;
             let mut commit = pin!(output.commit(&mut buf, HEADER..n));
             loop {
                 if let Ok(result) = timeout(PROBE_AFTER, &mut commit).await {
@@ -516,15 +528,10 @@ async fn receive(
                 heartbeats.request(|pending| pending.pulse = true);
             }
             *rx = next;
+            progress.send_replace((ack, next));
+        } else {
+            publish_ack(&progress, ack)?;
         }
-        progress.send_if_modified(|old| {
-            let next = (ack, *rx);
-            if *old == next {
-                return false;
-            }
-            *old = next;
-            true
-        });
     }
 }
 
@@ -611,6 +618,7 @@ async fn send(
             for data in input.payloads() {
                 tx.append(data)?;
             }
+            tx.observe_backlog(&mut last_bulk);
         }
         if pulse || cursor < tx.end() || received - reported >= CREDIT_STEP {
             pulse = false;
@@ -811,10 +819,13 @@ token_file={}"#,
     #[test]
     fn blocked_delivery_releases_reverse_credit_without_advancing_rx() {
         let (progress, mut changed) = watch::channel((0, 100));
-        publish_ack(&progress, 500);
+        publish_ack(&progress, 500).unwrap();
         assert_eq!(*changed.borrow_and_update(), (500, 100));
-        publish_ack(&progress, 500);
+        publish_ack(&progress, 500).unwrap();
         assert!(!changed.has_changed().unwrap());
+        assert!(publish_ack(&progress, 499).is_err());
+        assert!(!changed.has_changed().unwrap());
+        assert_eq!(*changed.borrow(), (500, 100));
         let tx = Replay {
             base: 500,
             ..Default::default()
@@ -850,6 +861,26 @@ token_file={}"#,
         }
         assert_eq!(tx.bytes.len(), CHUNK);
     }
+    #[test]
+    fn small_records_rearm_cold_replay_trimming_after_idle() {
+        let mut tx = Replay::default();
+        let mut last_bulk = None;
+        for _ in 0..4 {
+            tx.append(&[1; 4096]).unwrap();
+            tx.observe_backlog(&mut last_bulk);
+        }
+        assert!(last_bulk.is_none());
+        tx.append(&[2; 4096]).unwrap();
+        tx.observe_backlog(&mut last_bulk);
+        let armed = last_bulk.unwrap();
+        tx.observe_backlog(&mut last_bulk);
+        assert_eq!(last_bulk, Some(armed));
+        tx.accept(16384).unwrap();
+        tx.trim_cold();
+        assert_eq!(tx.bytes.capacity(), 4096);
+        assert!(tx.bytes.iter().all(|&b| b == 2));
+    }
+
     #[test]
     fn cold_replay_preserves_the_unacknowledged_tail() {
         let mut tx = Replay::default();

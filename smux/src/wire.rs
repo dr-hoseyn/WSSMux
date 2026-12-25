@@ -426,7 +426,11 @@ async fn incoming(c: &Core, id: u32) -> Result<()> {
                 }
             } else if h.accept.len < 1024 {
                 h.queue_accept(id, c.cfg)?;
-                c.incoming.notify_waiters();
+                // Acceptors only park on an empty queue under this lock.
+                // The first queued stream wakes every pending acceptor.
+                if h.accept.len == 1 {
+                    c.incoming.notify_waiters();
+                }
                 return Ok(());
             }
         }
@@ -474,8 +478,13 @@ fn deliver(c: &Core, h: &mut Hub, id: u32, payload: &[u8]) -> Result<()> {
             // Leave room for the grouped tail of a TLS-aligned frame.
             st.rx.reserve_exact(n.next_power_of_two());
         }
+        let was_empty = st.rx.is_empty();
         st.rx.extend(payload);
-        st.sig.read.notify_waiters();
+        // A reader only parks when its queue is empty. The first push
+        // wakes all pending readers; further pushes need no notification.
+        if was_empty && n != 0 {
+            st.sig.read.notify_waiters();
+        }
         h.budget.admit(n as u16).map_err(|_| Error::Protocol)?;
         if c.track_load {
             h.publish_backlog(c);
@@ -767,7 +776,9 @@ impl Hub {
                 self.stats.updates_out += 1
             }
         }
-        self.enqueue(id, c);
+        // The sole writer is already dispatching and checks the ready
+        // queues again before sleeping. Do not leave a stale notify permit.
+        self.queue_turn(id, c);
         Some(item)
     }
     fn complete(&mut self, item: Item, c: &Core) {
@@ -818,8 +829,9 @@ impl Hub {
         self.reap(id)
     }
 }
-fn select_batch(c: &Core, batch: &mut Vec<Item>, give_data: &mut bool) -> Result<()> {
+fn select_batch(c: &Core, batch: &mut Vec<Item>, give_data: &mut bool) -> Result<usize> {
     debug_assert!(batch.is_empty());
+    let mut size = 0;
     {
         let mut h = c.lock();
         h.check()?;
@@ -829,7 +841,7 @@ fn select_batch(c: &Core, batch: &mut Vec<Item>, give_data: &mut bool) -> Result
                 first,
                 Item::Refusal(_) | Item::Pong(_) | Item::Control(_, Command::Nop, _)
             );
-            let mut size = first.data().len();
+            size = first.data().len();
             batch.push(first);
             if c.cfg.policy == Policy::Short
                 && !*give_data
@@ -869,7 +881,7 @@ fn select_batch(c: &Core, batch: &mut Vec<Item>, give_data: &mut bool) -> Result
         }
     }
 
-    Ok(())
+    Ok(size)
 }
 
 /// The transport owner pulls directly from the mux queue. A selected batch
@@ -921,13 +933,24 @@ impl Outbound {
         Ok(())
     }
 }
+fn pack_batch<'a>(batch: &[Item], size: usize, scratch: &'a mut Vec<u8>) -> &'a [u8] {
+    scratch.clear();
+    // The full batch is ready. Avoid growing and copying partial prefixes
+    // when the first item is much smaller than the rest.
+    scratch.reserve(size);
+    for item in batch {
+        scratch.extend_from_slice(item.data());
+    }
+    scratch
+}
+
 async fn send(c: Arc<Core>, mut writer: Writer) -> Result<()> {
     let mut batch = Vec::with_capacity(16);
     let mut scratch = Vec::new();
     let mut give_data = false;
     loop {
         let wait = c.writer.notified();
-        select_batch(&c, &mut batch, &mut give_data)?;
+        let size = select_batch(&c, &mut batch, &mut give_data)?;
         if batch.is_empty() {
             wait.await;
             #[cfg(feature = "diagnostics")]
@@ -949,11 +972,7 @@ async fn send(c: Arc<Core>, mut writer: Writer) -> Result<()> {
                 let data = if batch.len() == 1 {
                     batch[0].data()
                 } else {
-                    scratch.clear();
-                    for item in &batch {
-                        scratch.extend_from_slice(item.data())
-                    }
-                    &scratch
+                    pack_batch(&batch, size, &mut scratch)
                 };
                 writer.payload(data, &mut scope).await
             }
@@ -1144,6 +1163,24 @@ mod tests {
     }
 
     #[test]
+    fn receive_wakes_only_when_the_queue_becomes_readable() {
+        let cfg = Config::new(Version::V2, true);
+        let core = test_core(cfg, false);
+        let signal = core.lock().register(3, cfg, false).unwrap();
+        let first = signal.read.notified();
+        deliver(&core, &mut core.lock(), 3, &[1]).unwrap();
+        let mut first = std::pin::pin!(first);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_ready());
+        let second = signal.read.notified();
+        deliver(&core, &mut core.lock(), 3, &[2]).unwrap();
+        let mut second = std::pin::pin!(second);
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        core.lock().reset(3, &core, true);
+        assert!(second.as_mut().poll(&mut cx).is_ready());
+    }
+
+    #[test]
     fn medium_rx_recycles_only_after_the_last_byte() {
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -1282,6 +1319,40 @@ mod tests {
     }
 
     #[test]
+    fn receive_shrink_keeps_headroom_for_the_next_frame() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut cfg = Config::new(Version::V2, true);
+                cfg.cache_rx = false;
+                let core = test_core(cfg, false);
+                let sig = core.lock().register(3, cfg, false).unwrap();
+                let stream = Stream {
+                    id: 3,
+                    sig,
+                    core: core.clone(),
+                };
+                for _ in 0..4 {
+                    deliver(&core, &mut core.lock(), 3, &vec![1; 16384]).unwrap();
+                }
+                let mut out = vec![0; 61440];
+                assert_eq!(stream.read(&mut out).await.unwrap(), out.len());
+                assert!(out.iter().all(|&b| b == 1));
+                let capacity = core.lock().slots[&3].rx.capacity();
+                assert!((12288..65536).contains(&capacity));
+                deliver(&core, &mut core.lock(), 3, &vec![2; 8192]).unwrap();
+                assert_eq!(core.lock().slots[&3].rx.capacity(), capacity);
+                let mut tail = vec![0; 12288];
+                assert_eq!(stream.read(&mut tail).await.unwrap(), tail.len());
+                assert!(tail[..4096].iter().all(|&b| b == 1));
+                assert!(tail[4096..].iter().all(|&b| b == 2));
+                assert_eq!(core.lock().budget.used(), 0);
+            });
+    }
+
+    #[test]
     fn promoting_queued_credit_preserves_fifo_and_cancels_empty_turns() {
         let mut cfg = Config::new(Version::V2, true);
         cfg.policy = Policy::Short;
@@ -1356,6 +1427,57 @@ mod tests {
         }
         assert!(!out.try_batch().unwrap());
         assert_eq!(core.lock().payloads, 0);
+    }
+
+    #[test]
+    fn uneven_batch_reserves_the_combined_size_and_reuses_it() {
+        let mut scratch = Vec::new();
+        let batch = [
+            Item::Refusal([1; 8]),
+            Item::Data(3, vec![2; 32768]),
+            Item::Data(5, vec![3; 512]),
+        ];
+        let packed = pack_batch(&batch, 33288, &mut scratch);
+        assert_eq!(&packed[..8], &[1; 8]);
+        assert!(packed[8..32776].iter().all(|&b| b == 2));
+        assert_eq!(&packed[32776..], &[3; 512]);
+        assert_eq!(scratch.capacity(), 33288);
+        let ptr = scratch.as_ptr();
+        assert_eq!(pack_batch(&batch[..2], 32776, &mut scratch).len(), 32776);
+        assert_eq!(scratch.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn writer_requeues_follow_up_turn_without_waking_itself() {
+        let cfg = Config::new(Version::V2, true);
+        let core = test_core(cfg, false);
+        let mut h = core.lock();
+        h.register(3, cfg, true).unwrap();
+        h.slots.get_mut(&3).unwrap().fin_pending = true;
+        h.enqueue(3, &core);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            std::pin::pin!(core.writer.notified())
+                .as_mut()
+                .poll(&mut cx)
+                .is_ready()
+        );
+        assert!(matches!(
+            h.take(&core, false),
+            Some(Item::Control(3, Command::Syn, _))
+        ));
+        assert_eq!(h.ready_count(), 1);
+        assert!(
+            std::pin::pin!(core.writer.notified())
+                .as_mut()
+                .poll(&mut cx)
+                .is_pending()
+        );
+        assert!(matches!(
+            h.take(&core, false),
+            Some(Item::Control(3, Command::Fin, _))
+        ));
+        assert_eq!(h.ready_count(), 0);
     }
 
     #[test]
@@ -1435,6 +1557,31 @@ mod tests {
         h.slots.clear();
         assert!(!h.trim_due());
         assert!(h.trim_due());
+    }
+
+    #[test]
+    fn accept_bursts_notify_again_only_after_the_queue_drains() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let core = test_core(Config::new(Version::V2, true), false);
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                let mut first = std::pin::pin!(core.incoming.notified());
+                let mut other = std::pin::pin!(core.incoming.notified());
+                incoming(&core, 3).await.unwrap();
+                assert!(first.as_mut().poll(&mut cx).is_ready());
+                assert!(other.as_mut().poll(&mut cx).is_ready());
+                let mut next = std::pin::pin!(core.incoming.notified());
+                incoming(&core, 5).await.unwrap();
+                assert!(next.as_mut().poll(&mut cx).is_pending());
+                assert_eq!(core.lock().pop_accept().unwrap().0, 3);
+                assert_eq!(core.lock().pop_accept().unwrap().0, 5);
+                incoming(&core, 7).await.unwrap();
+                assert!(next.as_mut().poll(&mut cx).is_ready());
+                assert_eq!(core.lock().pop_accept().unwrap().0, 7);
+            });
     }
 
     #[test]

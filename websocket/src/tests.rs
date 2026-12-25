@@ -321,7 +321,9 @@ fn packed_buffers_grow_only_for_payloads() {
                 (256, SMALL_FRAME),
                 (257, SMALL_FRAME),
                 (512, STEP),
-                (STEP, PACKED_FRAME),
+                (STEP, 2 * STEP),
+                (2 * STEP, 4 * STEP),
+                (4 * STEP, PACKED_FRAME),
                 (8, PACKED_FRAME),
             ] {
                 let payload = vec![0x55; n];

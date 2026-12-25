@@ -335,6 +335,17 @@ struct Hub {
     stats: Counters,
 }
 impl Hub {
+    fn take_packet_buffer(&mut self, needed: usize) -> Option<Vec<u8>> {
+        // Keep the common LIFO path constant time. Only search the bounded
+        // pool on a miss, before growing a buffer under the session lock.
+        if self.pool.last()?.capacity() < needed
+            && let Some(index) = self.pool.iter().rposition(|buf| buf.capacity() >= needed)
+        {
+            return Some(self.pool.swap_remove(index));
+        }
+        self.pool.pop()
+    }
+
     fn check(&self) -> Result<()> {
         self.failure.map_or(Ok(()), Err)
     }
@@ -474,6 +485,12 @@ impl Hub {
         queue.len -= 1;
     }
     fn enqueue(&mut self, id: u32, core: &Core) {
+        if self.queue_turn(id, core) && self.ready_count() == 1 {
+            core.writer.notify_one();
+        }
+    }
+
+    fn queue_turn(&mut self, id: u32, core: &Core) -> bool {
         let st = &self.slots[&id];
         // An UPDATE can arrive while a bulk payload is already queued.
         // Promote the existing turn only once and preserve per-stream order.
@@ -482,7 +499,7 @@ impl Hub {
                 self.unschedule(id);
                 self.schedule(id, ReadyLane::Priority);
             }
-            return;
+            return false;
         }
         if st.has_turn() {
             let lane = if core.cfg.policy == Policy::Short && st.large() {
@@ -495,10 +512,9 @@ impl Hub {
             {
                 self.stats.peak_ready = self.stats.peak_ready.max(self.ready_count());
             }
-            if self.ready_count() == 1 {
-                core.writer.notify_one()
-            }
+            return true;
         }
+        false
     }
     fn reap(&mut self, id: u32) {
         let Some(mut st) = self.slots.get(&id) else {
@@ -1122,7 +1138,15 @@ impl Stream {
                         None
                     };
                     if st.rx.capacity() > 4 * st.rx.len() + 16384 {
-                        st.rx.shrink_to_fit()
+                        let remaining = st.rx.len();
+                        // Reclaim the high-water allocation, but leave room
+                        // for the next arrival while this stream has data.
+                        let target = if remaining == 0 {
+                            0
+                        } else {
+                            2 * remaining + 8192
+                        };
+                        st.rx.shrink_to(target);
                     }
                     // Reading can only create a new writer turn via credit.
                     // Only the last read after remote FIN can finish a live slot.
@@ -1197,7 +1221,9 @@ impl Stream {
                 let eligible = n > 0 && !st.busy;
                 full = eligible && h.payloads == cfg.output_slots;
                 if eligible && !full {
-                    let existing = h.pool.pop();
+                    let frame = usize::from(cfg.frame);
+                    let needed = n + 8 * n.div_ceil(frame);
+                    let existing = h.take_packet_buffer(needed);
                     #[cfg(feature = "diagnostics")]
                     {
                         if existing.is_some() {
@@ -1208,8 +1234,7 @@ impl Stream {
                     let build = std::time::Instant::now();
                     let mut buf = existing.unwrap_or_default();
                     buf.clear();
-                    let frame = usize::from(cfg.frame);
-                    buf.reserve(n + 8 * n.div_ceil(frame));
+                    buf.reserve(needed);
                     let st = self.slot(&mut h)?;
                     // Each piece is still a real Go-compatible PSH with its
                     // own length. Credit is reserved once under the hub lock.
@@ -1417,6 +1442,17 @@ impl Drop for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mixed_packet_sizes_reuse_a_fitting_send_buffer() {
+        let mut h = hub(1);
+        assert!(h.take_packet_buffer(1).is_none());
+        h.pool.push(Vec::with_capacity(32784));
+        h.pool.push(Vec::with_capacity(520));
+        assert_eq!(h.take_packet_buffer(32784).unwrap().capacity(), 32784);
+        assert_eq!(h.take_packet_buffer(128).unwrap().capacity(), 520);
+        assert!(h.pool.is_empty());
+    }
+
     pub(super) fn hub(next: u32) -> Hub {
         Hub {
             slots: HashMap::new(),
