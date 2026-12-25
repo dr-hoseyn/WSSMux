@@ -633,11 +633,13 @@ async fn send(
         }
         if pulse || cursor < tx.end() || received - reported >= CREDIT_STEP {
             pulse = false;
-            if tx.end() - cursor >= 16384 {
-                last_bulk = Some(Instant::now());
-            }
+            let bulk = tx.end() - cursor >= 16384;
             let parts = tx.parts(cursor, received, app.cfg.resume_record_bytes, &mut header);
             let size = HEADER + parts[1].len() + parts[2].len();
+            // The framing header can push an otherwise small record over STEP.
+            if bulk || size + 14 > 16384 {
+                last_bulk = Some(Instant::now());
+            }
             let started = std::time::Instant::now();
             writer
                 .send_parts(parts, &mut scope(app.halt.token(), 13))
@@ -657,6 +659,7 @@ async fn send(
             && tx.bytes.len() <= 4096
         {
             tx.trim_cold();
+            writer.trim_idle_scratch();
             input.trim_idle_buffers();
             last_bulk = None;
         }
