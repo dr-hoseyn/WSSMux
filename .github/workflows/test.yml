@@ -34,6 +34,7 @@ jobs:
       - run: sh tests/release_installer.sh
       - run: bash tests/deployment.sh
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/stream_capacity.py
+      - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/cancellation.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/descriptors.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/resume.py previous/target/debug/wssmux
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/routes.py

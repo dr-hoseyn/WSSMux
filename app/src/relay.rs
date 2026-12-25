@@ -82,6 +82,17 @@ impl Backends {
     }
 }
 
+// Observe both lanes even when the relay is waiting on a different socket.
+// A clean FIN leaves the opposite direction usable.
+async fn aborted(stream: &Stream, second: Option<&Stream>) -> wssmux_smux::Error {
+    match second {
+        Some(side) => match either(stream.aborted(), side.aborted()).await {
+            Side::First(e) | Side::Second(e) => e,
+        },
+        None => stream.aborted().await,
+    }
+}
+
 pub async fn backend(
     app: &App,
     stream: &Stream,
@@ -110,11 +121,15 @@ pub async fn backend(
     }
     let budget =
         Deadline::after(Duration::from_secs(app.cfg.dial)).ok_or("invalid dial deadline")?;
-    let tcp = connect_target(app, &target, &stop, budget)
-        .await
-        .inspect_err(|_| {
+    // Drop queued permits, pacing waits and in-flight dials on reset. A
+    // cancelled request says nothing about the health of the destination.
+    let dial = connect_target(app, &target, &stop, budget);
+    let tcp = match either(aborted(stream, second), dial).await {
+        Side::First(e) => return Err(e.into()),
+        Side::Second(result) => result.inspect_err(|_| {
             app.metrics.backend_failures.fetch_add(1, Relaxed);
-        })?;
+        })?,
+    };
     bridge(
         Endpoint::new(tcp, true),
         stream,
@@ -133,28 +148,42 @@ pub async fn backend(
 // Limit starts as well as concurrent connects. Fast local handshakes
 // can fill a slow accept queue before any connect starts to block.
 #[derive(Default)]
-pub(super) struct Pacer(Mutex<Option<Instant>>);
+pub(super) struct Pacer(tokio::sync::Mutex<Option<Instant>>);
 
 impl Pacer {
     async fn wait(&self, rate: u32, budget: Deadline) -> bool {
+        if rate == 0 {
+            return !budget.remaining().is_zero();
+        }
+        // Only the FIFO head sleeps. Commit its slot immediately before the
+        // dial so cancellation anywhere in the queue leaves no pacing debt.
+        let Ok(mut next) = budget.run(self.0.lock()).await else {
+            return false;
+        };
         let now = Instant::now();
-        let Some(due) = self.reserve(rate, now, budget.remaining()) else {
+        let mut proposed = *next;
+        let Some(due) = Self::reserve(&mut proposed, rate, now, budget.remaining()) else {
             return false;
         };
         if due > now {
             tokio::time::sleep_until(due).await;
         }
         // A late timer wake must not start a TCP dial after the shared deadline.
-        !budget.remaining().is_zero()
+        if budget.remaining().is_zero() {
+            return false;
+        }
+        *next = proposed;
+        true
     }
 
-    fn reserve(&self, rate: u32, now: Instant, remaining: Duration) -> Option<Instant> {
-        if rate == 0 {
-            return Some(now);
-        }
+    fn reserve(
+        next: &mut Option<Instant>,
+        rate: u32,
+        now: Instant,
+        remaining: Duration,
+    ) -> Option<Instant> {
         let interval = Duration::from_nanos(1_000_000_000u64.div_ceil(u64::from(rate)));
         let burst = interval * (rate.min(32) - 1);
-        let mut next = self.0.lock().unwrap();
         let slot = next.unwrap_or(now).max(now);
         let due = slot.checked_sub(burst).unwrap_or(now).max(now);
         if due.duration_since(now) >= remaining {
@@ -806,6 +835,19 @@ fn trickle_discards_time_before_pressure_and_across_episodes() {
     assert!(!slow.stalled(1, Duration::from_secs(4), next));
 }
 
+// Fast writes need no extra mux lookup. Once blocked, a reset must wake
+// this task even if the reset already emptied the shared receive queue.
+async fn write_or_abort(
+    write: impl Future<Output = std::io::Result<usize>>,
+    stream: &Stream,
+    second: Option<&Stream>,
+) -> std::io::Result<usize> {
+    match either(write, aborted(stream, second)).await {
+        Side::First(result) => result,
+        Side::Second(e) => Err(std::io::Error::other(e)),
+    }
+}
+
 // Poll one write throughout. Each successful partial write starts a fresh interval.
 // A paused reader is legitimate while the carrier still has room for others.
 // Keepalive releases dead peers. Shed a live one only for holding up the carrier.
@@ -1043,7 +1085,11 @@ pub(super) async fn bridge(
             while off < n {
                 check()?;
                 let sent = write_progress(
-                    writer.write(&b.as_ref()[off..n]),
+                    write_or_abort(
+                        writer.write(&b.as_ref()[off..n]),
+                        stream,
+                        extra_rx.or(extra_tx),
+                    ),
                     Duration::from_secs(5),
                     &mut slow,
                     pressure,
@@ -1069,16 +1115,7 @@ pub(super) async fn bridge(
     // After mux EOF there is no reader left to observe a later reset.
     // Wake even when the TCP source is idle and half expiry is disabled.
     let mut send_rest = pin!(async {
-        let abort = async {
-            if let Some(side) = extra_tx {
-                match either(stream.aborted(), side.aborted()).await {
-                    Side::First(e) | Side::Second(e) => e,
-                }
-            } else {
-                stream.aborted().await
-            }
-        };
-        match either(up, abort).await {
+        match either(up, aborted(stream, extra_tx)).await {
             Side::First(done) => done,
             Side::Second(e) => Err(e.into()),
         }
@@ -1304,19 +1341,24 @@ mod tests {
     #[test]
     fn pacing_allows_a_burst_and_skips_expired_reservations() {
         use super::{Duration, Instant, Pacer};
-        let pacer = Pacer::default();
+        let mut next = None;
         let now = Instant::now();
         let second = Duration::from_secs(1);
         for _ in 0..32 {
-            assert_eq!(pacer.reserve(100, now, second), Some(now));
+            assert_eq!(Pacer::reserve(&mut next, 100, now, second), Some(now));
         }
-        assert_eq!(pacer.reserve(100, now, Duration::from_millis(5)), None);
         assert_eq!(
-            pacer.reserve(100, now, second),
+            Pacer::reserve(&mut next, 100, now, Duration::from_millis(5)),
+            None
+        );
+        assert_eq!(
+            Pacer::reserve(&mut next, 100, now, second),
             Some(now + Duration::from_millis(10))
         );
-        assert_eq!(pacer.reserve(0, now, second), Some(now));
-        assert_eq!(pacer.reserve(100, now + second, second), Some(now + second));
+        assert_eq!(
+            Pacer::reserve(&mut next, 100, now + second, second),
+            Some(now + second)
+        );
     }
 
     #[test]
