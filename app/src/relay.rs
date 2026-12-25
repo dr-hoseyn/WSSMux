@@ -164,8 +164,51 @@ pub(super) async fn check_backends(app: &App) -> Result<()> {
     Ok(())
 }
 
+pub(super) struct BackendDials {
+    global: Semaphore,
+    targets: std::collections::HashMap<String, Semaphore>,
+}
+
+struct BackendDialPermit<'a> {
+    _global: tokio::sync::SemaphorePermit<'a>,
+    _target: Option<tokio::sync::SemaphorePermit<'a>>,
+}
+
+impl BackendDials {
+    pub(super) fn new(parallel: usize, allowed: Option<&[String]>) -> Self {
+        let mut targets = std::collections::HashMap::new();
+        if parallel > 1 {
+            let unique: std::collections::HashSet<_> = allowed.unwrap_or_default().iter().collect();
+            if unique.len() > 1 {
+                let per_target = parallel.div_ceil(unique.len().min(4));
+                targets.extend(
+                    unique
+                        .into_iter()
+                        .map(|target| (target.clone(), Semaphore::new(per_target))),
+                );
+            }
+        }
+        Self {
+            global: Semaphore::new(parallel),
+            targets,
+        }
+    }
+
+    async fn acquire(&self, target: &str) -> Result<BackendDialPermit<'_>> {
+        // A waiter for a busy target must not hold any shared capacity.
+        let local = match self.targets.get(target) {
+            Some(limit) => Some(limit.acquire().await?),
+            None => None,
+        };
+        Ok(BackendDialPermit {
+            _global: self.global.acquire().await?,
+            _target: local,
+        })
+    }
+}
+
 async fn connect_target(app: &App, target: &str, stop: &Stop, budget: Deadline) -> Result<Tcp> {
-    let Ok(permit) = budget.run(app.backend_dials.acquire()).await else {
+    let Ok(permit) = budget.run(app.backend_dials.acquire(target)).await else {
         app.metrics.backend_queue_timeouts.fetch_add(1, Relaxed);
         app.metrics.backend_timeouts.fetch_add(1, Relaxed);
         return Err("backend dial queue expired".into());
@@ -873,6 +916,54 @@ pub(super) async fn bridge(
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn busy_backend_dials_leave_shared_capacity_for_other_targets() {
+        use super::*;
+        runtime(RuntimeConfig::new(1, 2).unwrap())
+            .unwrap()
+            .block_on(async {
+                let targets = ["slow", "ready", "third", "fourth"].map(str::to_owned);
+                let pool = BackendDials::new(64, Some(&targets));
+                let mut slow = Vec::new();
+                for _ in 0..16 {
+                    slow.push(pool.acquire("slow").await.unwrap());
+                }
+                let mut waiting = pin!(pool.acquire("slow"));
+                assert!(timeout(Duration::ZERO, &mut waiting).await.is_err());
+                assert_eq!(pool.global.available_permits(), 48);
+
+                let ready = timeout(Duration::from_secs(1), pool.acquire("ready"))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(pool.global.available_permits(), 47);
+                drop(slow.pop());
+                let _next = timeout(Duration::from_secs(1), waiting)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                drop(ready);
+                assert_eq!(pool.global.available_permits(), 48);
+            });
+    }
+
+    #[test]
+    fn one_backend_keeps_the_whole_dial_pool() {
+        use super::*;
+        runtime(RuntimeConfig::new(1, 2).unwrap())
+            .unwrap()
+            .block_on(async {
+                let targets = ["only".to_owned(), "only".to_owned()];
+                let pool = BackendDials::new(2, Some(&targets));
+                let _first = pool.acquire("only").await.unwrap();
+                let _second = timeout(Duration::from_secs(1), pool.acquire("only"))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(pool.global.available_permits(), 0);
+            });
+    }
+
     #[test]
     fn late_dns_family_survives_address_cap() {
         use super::{SocketAddr, select_addresses};
