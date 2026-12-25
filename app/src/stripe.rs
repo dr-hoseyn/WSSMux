@@ -9,7 +9,13 @@ use tokio::time::{Instant, timeout_at};
 pub(super) struct Histories(std::collections::VecDeque<(std::net::IpAddr, Arc<History>)>);
 impl Histories {
     pub fn get(&mut self, ip: std::net::IpAddr) -> Arc<History> {
-        let history = if let Some(index) = self.0.iter().position(|(key, _)| *key == ip) {
+        // The last source is already in its final LRU position.
+        if let Some((key, history)) = self.0.back()
+            && *key == ip
+        {
+            return history.clone();
+        }
+        let history = if let Some(index) = self.0.iter().rposition(|(key, _)| *key == ip) {
             self.0.remove(index).unwrap().1
         } else {
             if self.0.len() >= 256 {
@@ -265,6 +271,25 @@ mod tests {
         assert_eq!(cache.0.len(), 256);
         assert!(!Arc::ptr_eq(&first, &cache.get([10, 0, 0, 1].into())));
     }
+    #[test]
+    fn recent_source_hits_preserve_recency_and_eviction_order() {
+        let mut cache = Histories::default();
+        let oldest = cache.get([10, 0, 0, 0].into());
+        let next = cache.get([10, 0, 0, 1].into());
+        for i in 2..=255 {
+            cache.get([10, 0, 0, i].into());
+        }
+        let recent = cache.get([10, 0, 0, 0].into());
+        assert!(Arc::ptr_eq(&oldest, &recent));
+        for _ in 0..8 {
+            assert!(Arc::ptr_eq(&recent, &cache.get([10, 0, 0, 0].into())));
+        }
+        cache.get([10, 0, 1, 0].into());
+        assert_eq!(cache.0.len(), 256);
+        assert!(Arc::ptr_eq(&oldest, &cache.get([10, 0, 0, 0].into())));
+        assert!(!Arc::ptr_eq(&next, &cache.get([10, 0, 0, 1].into())));
+    }
+
     #[test]
     fn require_streak_and_rate_gain_before_frequent_pairing() {
         let history = History::default();
