@@ -901,7 +901,7 @@ impl Outbound {
     pub async fn notified(&self) {
         self.core.writer.notified().await;
     }
-    pub fn payloads(&self) -> impl Iterator<Item = &[u8]> {
+    pub fn payloads(&self) -> impl Iterator<Item = &[u8]> + Clone {
         self.batch.iter().map(Item::data)
     }
     pub fn complete(&mut self) -> Result<()> {

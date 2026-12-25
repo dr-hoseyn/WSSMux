@@ -133,11 +133,24 @@ impl Replay {
     fn end(&self) -> u64 {
         self.base + self.bytes.len() as u64
     }
+    #[cfg(test)]
     fn append(&mut self, data: &[u8]) -> Result<()> {
-        self.end()
-            .checked_add(data.len() as u64)
+        self.append_batch(std::iter::once(data))
+    }
+
+    fn append_batch<'a>(&mut self, parts: impl Iterator<Item = &'a [u8]> + Clone) -> Result<()> {
+        let size = parts
+            .clone()
+            .try_fold(0usize, |total, part| total.checked_add(part.len()))
             .ok_or("offset exhausted")?;
-        self.bytes.extend(data);
+        self.end()
+            .checked_add(size as u64)
+            .ok_or("offset exhausted")?;
+        // Reserve once before copying any part of the selected smux batch.
+        self.bytes.reserve(size);
+        for part in parts {
+            self.bytes.extend(part);
+        }
         Ok(())
     }
     fn accept(&mut self, ack: u64) -> Result<()> {
@@ -615,9 +628,7 @@ async fn send(
         observed = received;
         // Piggyback credits on ready data, even when inbound traffic is continuous.
         if cursor == tx.end() && tx.bytes.len() < limit && input.try_batch()? {
-            for data in input.payloads() {
-                tx.append(data)?;
-            }
+            tx.append_batch(input.payloads())?;
             tx.observe_backlog(&mut last_bulk);
         }
         if pulse || cursor < tx.end() || received - reported >= CREDIT_STEP {
@@ -927,6 +938,28 @@ token_file={}"#,
         tx.accept(tx.end()).unwrap();
         assert!(tx.bytes.is_empty());
     }
+    #[test]
+    fn replay_batch_copies_in_order_and_rejects_overflow_before_mutation() {
+        let mut tx = Replay::default();
+        tx.append(&[1; 64]).unwrap();
+        tx.accept(48).unwrap();
+        let parts = [&[2; 128][..], &[3; 512][..], &[4; 32][..]];
+        tx.append_batch(parts.into_iter()).unwrap();
+        assert_eq!(tx.bytes.len(), 688);
+        let expected: Vec<_> = [&[1; 16][..], parts[0], parts[1], parts[2]].concat();
+        assert!(tx.bytes.iter().copied().eq(expected));
+        let mut overflow = Replay {
+            base: u64::MAX - 2,
+            bytes: VecDeque::new(),
+        };
+        assert!(
+            overflow
+                .append_batch([&[5][..], &[6, 7][..]].into_iter())
+                .is_err()
+        );
+        assert!(overflow.bytes.is_empty());
+    }
+
     #[test]
     fn wrapped_replay_keeps_order_and_cumulative_offsets() {
         let mut tx = Replay::default();
