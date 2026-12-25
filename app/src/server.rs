@@ -1567,6 +1567,33 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
     }
     finish(&mut tasks).await
 }
+async fn supervise_listeners(tasks: &mut JoinSet<()>, mut halt: Stop, pool: &Pool) -> Result<()> {
+    loop {
+        match either(
+            halt.cancelled(),
+            timeout(Duration::from_secs(5), tasks.join_next()),
+        )
+        .await
+        {
+            Side::First(()) => return Ok(()),
+            Side::Second(Ok(done)) => {
+                // A listener can observe shutdown before this task is polled.
+                if halt.requested() {
+                    return Ok(());
+                }
+                if let Some(Err(error)) = done {
+                    return Err(error.into());
+                }
+                return Err("server listener or feedback task exited unexpectedly".into());
+            }
+            Side::Second(Err(_)) => {
+                pool.check_rates();
+                pool.retire_idle(Instant::now());
+            }
+        }
+    }
+}
+
 pub async fn serve(app: Arc<App>) -> Result<()> {
     let mut sockets = vec![(Listener::bind(app.cfg.hub).await?, None)];
     for (addr, target) in &app.cfg.maps {
@@ -1595,14 +1622,7 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
     if app.cfg.log {
         eprintln!(r#"{{"event":"listening"}}"#);
     }
-    let mut halt = app.halt.token();
-    while timeout(Duration::from_secs(5), halt.cancelled())
-        .await
-        .is_err()
-    {
-        pool.check_rates();
-        pool.retire_idle(Instant::now());
-    }
+    supervise_listeners(&mut tasks, app.halt.token(), &pool).await?;
     finish(&mut tasks).await;
     Ok(())
 }
@@ -1610,6 +1630,38 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listener_failure_ends_service_but_requested_stop_is_clean() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let pool = Pool::default();
+                let halt = owner();
+                let mut tasks = JoinSet::new();
+                tasks.spawn(std::future::pending::<()>());
+                tasks.spawn(async {});
+                assert!(
+                    supervise_listeners(&mut tasks, halt.token(), &pool)
+                        .await
+                        .is_err()
+                );
+                tasks.spawn(async { panic!("listener failed") });
+                let err = supervise_listeners(&mut tasks, halt.token(), &pool)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    err.downcast_ref::<tokio::task::JoinError>()
+                        .unwrap()
+                        .is_panic()
+                );
+                halt.request_stop();
+                supervise_listeners(&mut tasks, halt.token(), &pool)
+                    .await
+                    .unwrap();
+                tasks.shutdown().await;
+            });
+    }
 
     #[test]
     fn separate_mapping_queues_release_cancelled_waiters() {
