@@ -97,6 +97,7 @@ pub struct ReceiveWindow {
     since: u32,
     threshold: u32,
     adaptive: bool,
+    tight: bool,
 }
 impl ReceiveWindow {
     /// Secure ordinary non-LAN, non-batched, framed policy only.
@@ -115,6 +116,7 @@ impl ReceiveWindow {
             since: 0,
             threshold: if adaptive { 257 } else { ceiling / 2 },
             adaptive,
+            tight: false,
         })
     }
     /// Advertise response credit before the first read on a managed stream.
@@ -148,6 +150,15 @@ impl ReceiveWindow {
         if self.since < self.threshold && (!first || self.adaptive) {
             return Ok(None);
         }
+        // Require two low-headroom updates. Withhold at most the bytes
+        // consumed since our last grant so its right edge never retreats.
+        let tight = free_before < i64::from(self.bucket / 4);
+        let floor = INITIAL_GRANT.max(self.bucket / 4);
+        if tight && self.tight && self.grant > floor {
+            self.grant -= self.since.min(self.grant - floor);
+            self.adaptive = true;
+        }
+        self.tight = tight;
         if self.adaptive && free_before >= i64::from(self.bucket / 2) {
             // Reserve a quarter for competing streams. Grow beyond half
             // only after a sustained read with that much headroom.
@@ -262,6 +273,24 @@ mod tests {
             3 << 20
         );
         assert_eq!(w.consume(1 << 19, 4 << 20).unwrap(), None);
+        assert_eq!(
+            w.consume(1 << 18, 4 << 20).unwrap().unwrap().window,
+            3 << 20
+        );
+    }
+    #[test]
+    fn pressure_reclaims_credit_without_revoking_in_flight_bytes() {
+        let mut w = ReceiveWindow::ordinary(Version::V2, 4 << 20, 4 << 20).unwrap();
+        w.consume(257, 4 << 20).unwrap().unwrap();
+        w.consume(1 << 19, 4 << 20).unwrap().unwrap();
+        let mut prev = w.consume(3 << 18, 0).unwrap().unwrap();
+        assert_eq!(prev.window, 3 << 20);
+        for _ in 0..8 {
+            let next = w.consume(prev.window / 4, 0).unwrap().unwrap();
+            assert!(next.consumed + next.window >= prev.consumed + prev.window);
+            prev = next;
+        }
+        assert_eq!(prev.window, 1 << 20);
         assert_eq!(
             w.consume(1 << 18, 4 << 20).unwrap().unwrap().window,
             3 << 20

@@ -44,13 +44,13 @@ target or reconstructs a request from an incomplete stream.
 
 ## Resource and time limits
 
-The outbound replay window per logical carrier uses the larger of
-one quarter of the effective receive window (64 KiB to 4 MiB) and
-half that receive window capped at 1792 KiB. This allows more data
-in flight while cumulative acknowledgements cross a high-RTT path.
-At 4 MiB of receive credit, the threshold rises from 1 MiB to 1.75 MiB.
-Across 256 saturated carriers that permits an additional 192 MiB of
-outstanding payload per process. Memory is allocated on demand.
+Both directions use the same per-carrier replay threshold. Take the largest of
+one quarter of receive credit clamped to 64 KiB–4 MiB, half of receive credit
+capped at 1792 KiB, and receive credit minus 1 MiB capped at 3 MiB.
+At 4 MiB of credit either direction can buffer 3 MiB. Across 256 saturated
+download carriers the change from 1.75 MiB can cost another 320 MiB.
+Memory is allocated on demand. The sender can limit individual records
+with `resume_record_bytes` while still accepting full-size records.
 One additional
 smux batch can cross the threshold. A full window applies backpressure.
 The window is shared by all streams on that carrier. Budget additional
@@ -64,7 +64,7 @@ traffic carries cumulative acknowledgements. With no reverse traffic, a
 smallest replay window. Heartbeats also carry smaller advances.
 
 After two seconds without a record the reader requests a WebSocket ping.
-A pong confirms liveness. The read deadline is five seconds, including the
+A pong confirms liveness. The read deadline (`resume_read_timeout`) defaults to five seconds (ten with `lossy_wan`), including the
 probe wait. Each nonempty binary fragment renews this deadline. Time blocked on the local mux queue is excluded. A slow or
 congested link can therefore trigger a replacement earlier. Data writes
 retain their 13-second deadline. The client

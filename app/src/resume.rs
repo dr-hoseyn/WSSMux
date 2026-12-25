@@ -95,11 +95,7 @@ pub(super) fn start(
                 rx: 0,
                 tx: Replay::default(),
                 path,
-                limit: if route.is_none() {
-                    upload_limit(cfg.receive)
-                } else {
-                    replay_limit(cfg.receive)
-                },
+                limit: replay_limit(cfg.receive),
             };
             let result = app
                 .halt
@@ -125,7 +121,8 @@ pub(super) fn start(
 fn replay_limit(receive: u32) -> usize {
     let bytes = receive as usize;
     let base = (bytes / 4).clamp(CHUNK, 4 << 20);
-    base.max((bytes / 2).min(1792 << 10))
+    let extra = bytes.saturating_sub(1 << 20).min(3 << 20);
+    base.max((bytes / 2).min(1792 << 10)).max(extra)
 }
 
 #[derive(Default)]
@@ -158,11 +155,17 @@ impl Replay {
         }
     }
 
-    fn parts<'a>(&'a self, cursor: u64, ack: u64, header: &'a mut [u8; HEADER]) -> [&'a [u8]; 3] {
+    fn parts<'a>(
+        &'a self,
+        cursor: u64,
+        ack: u64,
+        chunk: usize,
+        header: &'a mut [u8; HEADER],
+    ) -> [&'a [u8]; 3] {
         header[..8].copy_from_slice(&cursor.to_be_bytes());
         header[8..].copy_from_slice(&ack.to_be_bytes());
         let pos = (cursor - self.base) as usize;
-        let end = (pos + SEND_CHUNK).min(self.bytes.len());
+        let end = (pos + chunk).min(self.bytes.len());
         let (a, b) = self.bytes.as_slices();
         let first = &a[pos.min(a.len())..end.min(a.len())];
         let second = &b[pos.saturating_sub(a.len())..end.saturating_sub(a.len())];
@@ -171,16 +174,10 @@ impl Replay {
 
     #[cfg(test)]
     fn packet(&self, buf: &mut Vec<u8>, cursor: u64, ack: u64) {
-        *buf = self.parts(cursor, ack, &mut [0; HEADER]).concat();
+        *buf = self
+            .parts(cursor, ack, SEND_CHUNK, &mut [0; HEADER])
+            .concat();
     }
-}
-
-// Upload senders can fill the old 1.75 MiB replay allowance in under
-// one WAN RTT. Grow on demand only and keep at least 1 MiB of headroom
-// for credit updates on large receive budgets.
-fn upload_limit(receive: u32) -> usize {
-    let extra = (receive as usize).saturating_sub(1 << 20).min(3 << 20);
-    replay_limit(receive).max(extra)
 }
 
 struct State {
@@ -312,6 +309,7 @@ impl State {
                     .await?
                     .ok_or("registry closed")?
             };
+            *self.path.congestion.lock().unwrap() = next.congestion.clone();
             socket = next;
             replacement = Some(endpoints);
         }
@@ -385,7 +383,7 @@ async fn receive(
     let mut buf = vec![0; CHUNK + HEADER + 125].into_boxed_slice();
     loop {
         let mut n = 0;
-        let mut ctx = scope(app.halt.token(), 5);
+        let mut ctx = scope(app.halt.token(), app.cfg.resume_read_timeout);
         loop {
             let part = if n == 0 {
                 // Keep polling the same read after probing. Dropping a partial
@@ -408,7 +406,7 @@ async fn receive(
                 }
                 Kind::Pong => {
                     if n == 0 {
-                        ctx = scope(app.halt.token(), 5);
+                        ctx = scope(app.halt.token(), app.cfg.resume_read_timeout);
                     }
                     continue;
                 }
@@ -421,7 +419,7 @@ async fn receive(
             // A record can span many TLS reads on a low-bandwidth link.
             // Empty fragments and interleaved controls are not data progress.
             if part.len != 0 && !part.message_end {
-                ctx = scope(app.halt.token(), 5);
+                ctx = scope(app.halt.token(), app.cfg.resume_read_timeout);
             }
             n += part.len;
             if n > CHUNK + HEADER {
@@ -533,7 +531,7 @@ async fn send(
             if tx.end() - cursor >= 16384 {
                 last_bulk = Some(Instant::now());
             }
-            let parts = tx.parts(cursor, received, &mut header);
+            let parts = tx.parts(cursor, received, app.cfg.resume_record_bytes, &mut header);
             let size = HEADER + parts[1].len() + parts[2].len();
             let started = std::time::Instant::now();
             writer
@@ -689,9 +687,6 @@ token_file={}"#,
         assert_eq!(path.socket.lock().unwrap().0, None);
         path.replace(pair);
         assert_eq!(*path.socket.lock().unwrap(), (pair, 2));
-        assert_eq!(upload_limit(65536), CHUNK);
-        assert_eq!(upload_limit(4 << 20), 3 << 20);
-        assert_eq!(upload_limit(32 << 20), 4 << 20);
     }
 
     #[test]
@@ -716,6 +711,19 @@ token_file={}"#,
     }
 
     #[test]
+    fn short_records_preserve_offsets_and_tail() {
+        let mut tx = Replay::default();
+        tx.append(&vec![1; CHUNK]).unwrap();
+        let mut header = [0; HEADER];
+        for cursor in (0..CHUNK).step_by(16384) {
+            let record = tx.parts(cursor as u64, 42, 16384, &mut header).concat();
+            assert_eq!(record.len(), HEADER + 16384);
+            assert_eq!(&record[..8], &(cursor as u64).to_be_bytes());
+            assert_eq!(&record[8..HEADER], &42u64.to_be_bytes());
+        }
+        assert_eq!(tx.bytes.len(), CHUNK);
+    }
+    #[test]
     fn cold_replay_preserves_the_unacknowledged_tail() {
         let mut tx = Replay::default();
         tx.append(&vec![7; CHUNK]).unwrap();
@@ -734,8 +742,9 @@ token_file={}"#,
     fn replay_window_grows_with_budget_and_preserves_large_windows() {
         assert_eq!(replay_limit(65536), CHUNK);
         assert_eq!(replay_limit(1 << 20), 512 << 10);
-        assert_eq!(replay_limit(4_129_776), 1792 << 10);
-        assert_eq!(replay_limit(8 << 20), 2 << 20);
+        assert_eq!(replay_limit(4_129_776), 4_129_776 - (1 << 20));
+        assert_eq!(replay_limit(7_456_540), 3 << 20);
+        assert_eq!(replay_limit(8 << 20), 3 << 20);
         assert_eq!(replay_limit(32 << 20), 4 << 20);
     }
 

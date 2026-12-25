@@ -135,6 +135,7 @@ impl Generation {
 type Endpoints = Option<(std::net::SocketAddr, std::net::SocketAddr)>;
 #[derive(Default)]
 struct TcpPath {
+    congestion: Mutex<Option<String>>,
     socket: Mutex<(Endpoints, u64)>,
     penalty: std::sync::atomic::AtomicUsize,
 }
@@ -156,7 +157,6 @@ impl TcpPath {
 }
 
 struct Tracked {
-    #[cfg(target_os = "linux")]
     path: Arc<TcpPath>,
     route: Option<Arc<std::sync::atomic::AtomicUsize>>,
     session: Weak<Session>,
@@ -262,6 +262,9 @@ impl App {
         route: Option<usize>,
         path: Arc<TcpPath>,
     ) -> Result<Arc<Session>> {
+        if let ws::Carrier::Framed(socket) = &up.carrier {
+            *path.congestion.lock().unwrap() = socket.congestion.clone();
+        }
         let mut cfg = MuxConfig::new(up.info.version, true);
         cfg.max_streams = self.cfg.max.max(self.cfg.per);
         if up.info.data_heartbeat_4s {
@@ -289,7 +292,6 @@ impl App {
         let mut all = self.sessions.lock().unwrap();
         all.retain(|v| v.session.strong_count() > 0);
         all.push(Tracked {
-            #[cfg(target_os = "linux")]
             path,
             route,
             session: Arc::downgrade(&s),

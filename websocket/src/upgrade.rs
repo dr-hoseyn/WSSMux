@@ -437,14 +437,14 @@ fn carrier(
 ) -> Result<Upgraded> {
     let (rx, tx) = (link.rx, link.tx);
     #[cfg(target_os = "linux")]
-    let (rx, tx) = if info.route == Route::Data
+    let (rx, tx, congestion) = if info.route == Route::Data
         && !raw
         && (info.data_heartbeat_4s
             || opts.carrier_congestion != wssmux_transport::CarrierCongestion::Auto)
     {
         opts.carrier_congestion.tune(rx, tx)?
     } else {
-        (rx, tx)
+        (rx, tx, None)
     };
     let input = Input::new(rx, tail);
     let limits = if info.route == Route::Control {
@@ -455,7 +455,13 @@ fn carrier(
     let carrier = if raw {
         Carrier::Raw(input, tx)
     } else {
-        Carrier::Framed(Socket::open(input, tx, server, limits))
+        let socket = Socket::open(input, tx, server, limits);
+        #[cfg(target_os = "linux")]
+        let socket = Socket {
+            congestion,
+            ..socket
+        };
+        Carrier::Framed(socket)
     };
     Ok(Upgraded { carrier, info })
 }

@@ -105,6 +105,8 @@ done
 |stripe_first|Off by default. On an adaptive v2 server, try pairing the first transfer per source IP and mapping when capacity allows.|
 |probe_payload|Enabled on both peers by default. Health monitoring samples 16 KiB on the first round and every 12 rounds thereafter. See [probe costs](docs/FAILOVER.md).|
 |carrier_congestion|Local data sockets on either peer. Default `auto` retains conditional Linux BBR. Use `system` to inherit the OS policy or explicitly request `bbr` or `cubic` on Linux. See [carrier congestion control](docs/WAN.md#carrier-congestion-control).|
+|resume_record_bytes|Maximum outbound replay payload, 16384–65504 bytes. Defaults to 65504 or 16384 with lossy_wan.|
+|resume_read_timeout|Read progress timeout in seconds, 5–20. Defaults to 5 or 10 with lossy_wan.|
 |lossy_wan|Experimental, off by default. Enable on both upgraded peers. See [WAN tradeoffs](docs/WAN.md).|
 |dial, half|10 s total dial budget, 300 s inactivity after either half closes. Explicit half=0 disables expiry|
 |backend_parallel, backend_rate|Client defaults to 64 concurrent backend setups and 2,048 TCP attempts/s including address retries and dual-stack fallback with an initial burst of 32. Set backend_rate=0 to disable pacing|
@@ -156,6 +158,10 @@ Both endpoints size themselves on startup. Omit `workers`, `sessions`, `pool`, `
 
 For example, with `sessions = 512`, `per = 512` and 128 healthy warm carriers, proactive growth starts on the 8193rd concurrent assignment. A floor of 256 moves that threshold to 16385. Smaller workloads can measure transfer speed, but cannot demonstrate this growth by themselves.
 
+Linux data carriers request a 128 KiB TCP_NOTSENT_LOWAT when the system threshold is larger. The status field `carrier_congestion` counts live carriers by the algorithm observed at setup or replacement. Unavailable observations use `unknown`. Check this field when using automatic BBR selection.
+
+After two consecutive credit updates below 25% free space, v2 receivers withhold new credit down to the larger of 256 KiB and one quarter of the bucket. Existing grants remain valid. A trickling writer holding up reception can be disconnected after 15 seconds of observed pressure with less than 4 KiB of progress.
+
 For smux v2, large reads can increase the advertised window beyond half of the receive bucket when enough space remains. The upper bound for large buckets is the smaller of the configured stream limit and three quarters of the bucket. Windows of at least 1 MiB return credit every quarter window. This does not raise `receive_total` or change the wire format.
 
 #### Live relay workers
@@ -165,7 +171,7 @@ Fresh installations use `workers = "auto"` on both endpoints. With enough memory
 | Available CPUs | Server (ingress) | Client (egress) |
 | ---: | ---: | ---: |
 | 1 | 1 | 1 |
-| 2 | 1-2 | 1-2 |
+| 2 | 2 | 2 |
 | 3 | 2-3 | 2-3 |
 | 4 | 3-4 | 3-4 |
 | 5 | 4-5 | 4-5 |
@@ -173,7 +179,7 @@ Fresh installations use `workers = "auto"` on both endpoints. With enough memory
 | 7 | 4-6 | 5-7 |
 | 8 or more | 4-6 | 6-8 |
 
-The automatic ceiling uses the smallest of available parallelism, the role cap and one worker per 512 MiB of detected total memory, with a minimum of one. Linux includes cgroup v2 memory limits. If memory detection fails, only CPU and role apply. This is a sizing heuristic and does not allocate memory. The base is two thirds of the ceiling rounded up, except that a ceiling of two starts at one.
+The automatic ceiling uses the smallest of available parallelism, the role cap and one worker per 512 MiB of detected total memory, with a minimum of one. Linux includes cgroup v2 memory limits. If memory detection fails, only CPU and role apply. This is a sizing heuristic and does not allocate memory. The base is two thirds of the ceiling rounded up, except that a ceiling of two starts at one if detected memory is below 2 GiB or unknown.
 
 The installer preserves existing TOML files. To use the new defaults on upgrade, remove both numeric worker settings and restart the service. Previously omitted or automatic worker counts now use these role-specific ranges. A numeric `max_workers` overrides the automatic ceiling and can cap the starting count. A numeric `workers` without a ceiling keeps the count fixed.
 

@@ -195,19 +195,36 @@ impl CarrierCongestion {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    fn configure(self, socket: &socket2::Socket) -> io::Result<Option<String>> {
+        // Do not override a tighter host-wide limit. Zero inherits the sysctl.
+        let limit = 128 * 1024;
+        let inherited = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_notsent_lowat")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok());
+        if inherited.is_some_and(|n| n > limit) {
+            let _ = socket.set_tcp_notsent_lowat(limit);
+        }
+        self.apply(socket)?;
+        Ok(socket.tcp_congestion().ok().and_then(|name| {
+            let bytes = name.split(|b| *b == 0).next()?;
+            Some(std::str::from_utf8(bytes).ok()?.to_owned())
+        }))
+    }
+
     /// Reunite matching TLS halves to borrow the original TCP socket, never a duplicate.
     #[cfg(target_os = "linux")]
-    pub fn tune(self, rx: Rx, tx: Tx) -> io::Result<(Rx, Tx)> {
+    pub fn tune(self, rx: Rx, tx: Tx) -> io::Result<(Rx, Tx, Option<String>)> {
         use socket2::SockRef;
-        if self == Self::System
-            || (self == Self::Auto && !bbr_available(|path| std::fs::read_to_string(path)))
-        {
-            return Ok((rx, tx));
-        }
+        let policy = if self == Self::Auto && !bbr_available(|path| std::fs::read_to_string(path)) {
+            Self::System
+        } else {
+            self
+        };
         match (rx, tx) {
             (Rx(Input::Plain(r)), tx) => {
-                self.apply(&SockRef::from(r.as_ref()))?;
-                Ok((Rx(Input::Plain(r)), tx))
+                let name = policy.configure(&SockRef::from(r.as_ref()))?;
+                Ok((Rx(Input::Plain(r)), tx, name))
             }
             (
                 Rx(Input::Tls(r)),
@@ -217,10 +234,11 @@ impl CarrierCongestion {
                 },
             ) if r.is_pair_of(&w) => {
                 let tls = r.unsplit(w);
-                self.apply(&SockRef::from(tls.get_ref().0))?;
-                Ok(split_secure(tls))
+                let name = policy.configure(&SockRef::from(tls.get_ref().0))?;
+                let (rx, tx) = split_secure(tls);
+                Ok((rx, tx, name))
             }
-            pair if self == Self::Auto => Ok(pair),
+            (rx, tx) if self.explicit().is_none() => Ok((rx, tx, None)),
             _ => Err(io::ErrorKind::InvalidInput.into()),
         }
     }
@@ -386,6 +404,11 @@ mod congestion_tests {
         let other = tcp();
         let inherited = other.tcp_congestion().unwrap();
         let target = tcp();
+        let name = CarrierCongestion::System
+            .configure(&target)
+            .unwrap()
+            .unwrap();
+        assert_eq!(Some(name.as_bytes()), inherited.split(|b| *b == 0).next());
         for policy in [CarrierCongestion::Cubic, CarrierCongestion::Bbr] {
             let result = policy.apply(&target);
             if policy.check().is_err() {

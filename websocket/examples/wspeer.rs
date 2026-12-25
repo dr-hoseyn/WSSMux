@@ -163,6 +163,7 @@ async fn exchange(mut x: Socket, case: &str, g: &Supervisor) {
             assert!(frames > 1);
             println!("bytes={seen} frames={frames}");
             x = Socket {
+                congestion: None,
                 reader: r,
                 writer: sender.await.unwrap(),
             };

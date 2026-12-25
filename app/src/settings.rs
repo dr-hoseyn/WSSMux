@@ -47,6 +47,8 @@ pub struct File {
     #[serde(default)]
     allow: Vec<String>,
     frame: Option<u32>,
+    resume_record_bytes: Option<usize>,
+    resume_read_timeout: Option<u64>,
     receive: Option<u32>,
     receive_total: Option<u64>,
     backend_parallel: Option<usize>,
@@ -125,7 +127,7 @@ impl File {
             self.load_aware.get_or_insert(true);
             self.stripe_adaptive.get_or_insert(stripe);
         } else {
-            self.pool.get_or_insert(self.sessions.unwrap_or(4).min(4));
+            self.pool.get_or_insert(self.sessions.unwrap_or(8).min(8));
         }
         Ok(())
     }
@@ -279,6 +281,8 @@ pub struct Config {
     pub maps: Vec<(SocketAddr, String)>,
     pub allowed: Option<Vec<String>>,
     pub frame: u16,
+    pub resume_record_bytes: usize,
+    pub resume_read_timeout: u64,
     pub receive_total: u64,
     pub receive_total_auto: bool,
     pub receive: u32,
@@ -436,6 +440,23 @@ impl Config {
             per: f.per,
         }
         .detect()?;
+        let resume_record_bytes = f
+            .resume_record_bytes
+            .unwrap_or(if f.lossy_wan == Some(true) {
+                16384
+            } else {
+                65504
+            });
+        let resume_read_timeout = f
+            .resume_read_timeout
+            .unwrap_or(if f.lossy_wan == Some(true) { 10 } else { 5 });
+        if !(16384..=65504).contains(&resume_record_bytes)
+            || !(5..=20).contains(&resume_read_timeout)
+        {
+            return Err(
+                "resume_record_bytes must be 16384..65504 and resume_read_timeout 5..20".into(),
+            );
+        }
         let receive = f.receive.unwrap_or(32 << 20);
         let stream = f.stream.unwrap_or(16 << 20);
         if stream == 0 || stream > receive || receive > i32::MAX as u32 {
@@ -583,6 +604,8 @@ impl Config {
             load_aware: f.load_aware.unwrap_or(false),
             maps,
             allowed,
+            resume_record_bytes,
+            resume_read_timeout,
             frame: MuxConfig::frame_size(f.frame.unwrap_or(32768), true)?,
             receive_total: total,
             receive_total_auto: f.receive_total.is_none(),
@@ -672,6 +695,8 @@ mod tests {
             f.apply_wan()?;
             Ok(f)
         };
+        assert_eq!(parse("client", "").unwrap().pool, Some(8));
+        assert_eq!(parse("client", "pool=3").unwrap().pool, Some(3));
         let client = parse("client", "sessions=2").unwrap();
         assert_eq!(client.pool, Some(2));
         assert_eq!(client.version.as_deref(), Some("2"));
