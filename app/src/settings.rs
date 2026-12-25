@@ -237,10 +237,12 @@ fn normalize_target(target: &str) -> Result<String> {
     Ok(target)
 }
 
+pub(super) const MAX_BACKEND_MEMBERS: usize = 32;
+
 fn valid_target(t: &str) -> bool {
     !t.is_empty()
         && t.len() <= 65535
-        && t.split('|').count() <= 32
+        && t.split('|').count() <= MAX_BACKEND_MEMBERS
         && t.split('|').all(|addr| {
             if let Ok(port) = addr.parse::<u16>() {
                 return port > 0;
