@@ -335,6 +335,20 @@ async fn run_role(app: Arc<App>) -> Result<()> {
         client::connect(app).await
     }
 }
+fn run_command(
+    rt: tokio::runtime::Runtime,
+    probing: bool,
+    command: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    let result = rt.block_on(command);
+    if probing {
+        // A timed-out lookup_host can leave a blocking resolver running.
+        // One-shot commands exit immediately. Services still drain normally.
+        rt.shutdown_background();
+    }
+    result
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["version"] || args == ["--version"] {
@@ -430,7 +444,7 @@ fn main() -> Result<()> {
         );
     }
     let app = App::new(cfg, budget);
-    rt.block_on(async {
+    run_command(rt, probing, async {
         if let Some(pid) = snapshot {
             relay::check_backends(&app).await?;
             let path = f.status_file.as_ref().ok_or("no status_file configured")?;
@@ -461,4 +475,22 @@ fn main() -> Result<()> {
         app.pool.start(Arc::downgrade(&app));
         ops::serve(app, path, &f).await
     })
+}
+
+#[test]
+fn readiness_returns_while_blocking_lookup_is_pending() {
+    let rt = runtime(RuntimeConfig::new(1, 1).unwrap()).unwrap();
+    let (release, wait) = std::sync::mpsc::channel();
+    let (started, running) = tokio::sync::oneshot::channel();
+    let result = run_command(rt, true, async move {
+        let lookup = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+        });
+        running.await.unwrap();
+        drop(lookup);
+        Err("backend not ready".into())
+    });
+    release.send(()).expect("shutdown waited for the resolver");
+    assert_eq!(result.unwrap_err().to_string(), "backend not ready");
 }

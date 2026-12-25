@@ -92,6 +92,18 @@ dial = 3
             ):
                 (root / "invalid").write_text(value)
                 run("check", "invalid", False)
+        for listen, mappings, valid in (
+            ("0.0.0.0:8443", ["127.0.0.1:8443"], False),
+            ("127.0.0.1:8443", ["0.0.0.0:8443"], False),
+            ("[::]:8443", ["[::1]:8443"], False),
+            ("127.0.0.1:8443", ["127.0.0.1:8444", "0.0.0.0:8444"], False),
+            ("0.0.0.0:8443", ["127.0.0.1:8444", "127.0.0.2:8444"], True),
+        ):
+            config = common.replace(f"127.0.0.1:{hub}", listen)
+            rules = json.dumps([f"{addr}={backend}" for addr in mappings])
+            (root / "listeners").write_text(config + f'role = "server"\nmap = {rules}\n')
+            run("check", "listeners", valid)
+
         (root / "wrong").write_text(client.replace('"token"', '"bad"'))
         peers = []
         try:
