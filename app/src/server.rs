@@ -247,6 +247,8 @@ pub(super) mod scheduler_profile {
     }
 }
 
+const SLOW_IDLE_RETRY: Duration = Duration::from_secs(15);
+
 // Keep the cost bounded even if every carrier has long-lived downloads.
 fn slow_samples(previous: u8, busy: bool, rate: u32, best: u32) -> u8 {
     if busy && best >= 65536 && rate < best / 4 {
@@ -490,19 +492,27 @@ impl Pool {
                     floor = floor.max(minimum);
                 }
             }
-            if count <= floor {
-                return;
-            }
             entries.retain_mut(|entry| {
-                if count <= floor
-                    || entry.floor.is_none()
+                if entry.floor.is_none()
                     || !Arc::ptr_eq(&entry.link.epoch, epoch)
                     || entry.link.assigned.load(Relaxed) != 0
                 {
                     return true;
                 }
+                if count <= floor && entry.slow_samples < 3 {
+                    return true;
+                }
                 let since = *entry.idle_since.get_or_insert(now);
-                if entry.slow_samples < 3 && now.duration_since(since) < Duration::from_secs(60) {
+                let idle = now.duration_since(since);
+                if count <= floor {
+                    // This carrier must stay warm. Let new demand measure
+                    // it again once the old sample has been idle long enough.
+                    if idle >= SLOW_IDLE_RETRY {
+                        entry.slow_samples = 0;
+                    }
+                    return true;
+                }
+                if entry.slow_samples < 3 && idle < Duration::from_secs(60) {
                     return true;
                 }
                 count -= 1;
@@ -1553,6 +1563,44 @@ mod tests {
             },
             peer.await.unwrap(),
         )
+    }
+
+    #[test]
+    fn slow_idle_carriers_retry_at_the_floor_and_retire_above_it() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let epoch = Arc::new(Epoch {
+                    agreed: None,
+                    assigned: AtomicUsize::new(0),
+                    growth_target: None,
+                    generation: Generation::new(),
+                    ask: mpsc::channel(1).0,
+                    capacity: Arc::new(Semaphore::new(0)),
+                });
+                let pool = Pool::default();
+                let now = Instant::now();
+                let (mut original, _peer) = quiet_link(&epoch, false).await;
+                original.floor = Some(1);
+                original.slow_samples = 3;
+                {
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(epoch.clone());
+                    state.entries.push(original);
+                }
+                pool.retire_idle(now);
+                pool.retire_idle(now + SLOW_IDLE_RETRY - Duration::from_millis(1));
+                assert_eq!(pool.state.lock().unwrap().entries[0].slow_samples, 3);
+                pool.retire_idle(now + SLOW_IDLE_RETRY);
+                assert_eq!(pool.state.lock().unwrap().entries[0].slow_samples, 0);
+
+                let (mut extra, _extra_peer) = quiet_link(&epoch, false).await;
+                extra.floor = Some(1);
+                extra.slow_samples = 3;
+                pool.state.lock().unwrap().entries.push(extra);
+                pool.retire_idle(now + SLOW_IDLE_RETRY);
+                assert_eq!(pool.state.lock().unwrap().entries.len(), 1);
+            });
     }
 
     #[test]
