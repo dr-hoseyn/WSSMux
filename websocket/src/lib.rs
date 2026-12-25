@@ -131,6 +131,17 @@ impl Input {
             hi: tail.len(),
         }
     }
+    // Raw carriers read straight into the caller buffer after the HTTP tail.
+    // Only framed readers need STEP bytes for incremental frame parsing.
+    fn raw(rx: Rx, tail: &[u8]) -> Self {
+        Self {
+            rx,
+            buf: Box::from(tail),
+            lo: 0,
+            hi: tail.len(),
+        }
+    }
+
     fn pending(&self) -> &[u8] {
         &self.buf[self.lo..self.hi]
     }

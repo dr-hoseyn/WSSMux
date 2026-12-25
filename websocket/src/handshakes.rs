@@ -218,6 +218,27 @@ fn client_response_selection_and_proofs() {
     }
 }
 #[test]
+fn raw_input_only_buffers_the_upgrade_tail() {
+    run(async {
+        let g = Supervisor::new(cfg());
+        let mut s = scope(&g, 5000);
+        for tail in [b"".as_slice(), b"abc"] {
+            let (a, b) = pair(&mut s).await;
+            let (rx, _tx) = a.split();
+            let (_rx, mut tx) = b.split();
+            let mut input = Input::raw(rx, tail);
+            assert_eq!(input.buf.len(), tail.len());
+            all(&mut tx, b"z", &mut s).await.unwrap();
+            let mut out = [0; 1];
+            for &byte in tail.iter().chain(b"z") {
+                assert_eq!(input.read(&mut out, &mut s).await.unwrap(), 1);
+                assert_eq!(out[0], byte);
+            }
+        }
+    })
+}
+
+#[test]
 fn client_keeps_prefetched_payload() {
     run(async {
         let g = Supervisor::new(cfg());
@@ -264,6 +285,7 @@ fn client_keeps_prefetched_payload() {
             match c.carrier {
                 Carrier::Raw(mut r, _) => {
                     assert!(raw);
+                    assert_eq!(r.buf.len(), r.pending().len());
                     while bytes.len() < 3 {
                         let n = r.read(&mut out, &mut s).await.unwrap();
                         assert!(n > 0);
