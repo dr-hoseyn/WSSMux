@@ -32,7 +32,7 @@ sudo sh scripts/install.sh
 
 The installer creates the service account and installs the binary, systemd template and missing configuration examples. It does not start a service. To use a supplied Linux executable instead, pass its absolute path to the script. Existing binary and unit are replaced. Preserve a known-good copy for rollback.
 
-1. Choose a DNS identity in the server certificate SAN, such as tunnel.example.org. On the server, install a PEM certificate chain (leaf first) at /etc/wssmux/fullchain.pem and its private key at /etc/wssmux/private.key. On the client, install the issuing CA at /etc/wssmux/ca.pem. Use a securely provisioned CA or a public CA bundle. Never deploy fixtures/pki.
+1. Choose a DNS identity in the server certificate SAN, such as tunnel.example.org. On the server, install a PEM certificate chain (leaf first) at /etc/wssmux/fullchain.pem and its private key at /etc/wssmux/private.key. On the client, install the issuing CA at /etc/wssmux/ca.pem. Use a securely provisioned CA or a public CA bundle. Never deploy material from `fixtures/pki` or `fixtures/lab-pki`.
 2. Generate one high-entropy token on a trusted host with `(umask 077 && openssl rand -hex 32 > token)`. Transfer the identical file privately to both machines. On each, use `sudo install -o wssmux -g wssmux -m 0400 token /etc/wssmux/token`. Apply the same owner and mode to the server private key. Certificates must be readable by the service. Keep the configuration and trust store under administrator control.
 3. Edit [server.toml](configs/server.toml) on the ingress machine and [client.toml](configs/client.toml) near the backend. Replace all example addresses and names. The example listens on TCP 8443 for WSS and exposes TCP 8080 only on server loopback. New installations rotate connections across client loopback addresses 127.0.0.1 through 127.0.0.4 on TCP 9000. Verify that every address serves the intended backend before starting either peer. Only open the intended ports in the host firewall. For IPv6, configure a listener or forwarding path that actually reaches the same server. An IPv4 wildcard alone cannot receive IPv6.
 4. Start the server first, then the client. On each host set ROLE to the appropriate value.
@@ -233,13 +233,20 @@ Normal termination still allows five seconds. This procedure lets active connect
 
 ## Development
 
+The Rust checks use the public test fixtures checked into `fixtures/pki`. Run them directly from a fresh clone.
+
 ```sh
-sh fixtures/generate.sh
 cargo fmt --all -- --check
 cargo test --locked --workspace -- --test-threads=1
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo build --locked --release -p wssmux
+```
+
+Generate short-lived certificates before running the Python integration tests on Linux.
+
+```sh
+sh fixtures/generate.sh
 python3 tests/lab.py
 ```
 
-Use a dedicated Linux runner. Test certificates are short-lived. The optional [Lab workflow](.github/workflows/lab.yml) fetches only a pinned stock Rust workspace for comparison. [Original benchmark notes](BENCHMARKS.md), patches and CSVs are archived evidence. Paths and Go commands in those notes refer to the upstream lab.
+Use a dedicated Linux runner for the integration tests. The optional [Lab workflow](.github/workflows/lab.yml) fetches only a pinned stock Rust workspace for comparison. [Original benchmark notes](BENCHMARKS.md), patches and CSVs are archived evidence. Paths and Go commands in those notes refer to the upstream lab.
