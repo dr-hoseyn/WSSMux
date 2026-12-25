@@ -310,7 +310,7 @@ fn root_store(bytes: Vec<u8>) -> Result<RootCertStore> {
         }
         let ignored = malformed + invalid;
         if ignored > 0 {
-            eprintln!(
+            log_event!(
                 "{}",
                 serde_json::json!({"event": "ca_bundle_ignored_entries", "count": ignored})
             );
@@ -383,7 +383,7 @@ pub struct Credentials {
 impl Credentials {
     pub fn warn_if_short(&self) {
         if self.token.len() < 32 {
-            eprintln!(
+            log_event!(
                 "WARNING: token is shorter than 32 characters. Use a random token generated with openssl rand -hex 32."
             );
         }

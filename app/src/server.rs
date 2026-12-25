@@ -906,7 +906,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
             control = pool.control.reserve();
             if control.is_none() {
                 if app.cfg.log {
-                    eprintln!("{}", serde_json::json!({"event":"control_rejected","reason":"control_already_active","peer":peer}));
+                    log_event!("{}", serde_json::json!({"event":"control_rejected","reason":"control_already_active","peer":peer}));
                 }
                 return false;
             }
@@ -1177,7 +1177,7 @@ async fn forward(
             Ok(Err(Refusal::Queue(reason))) => {
                 app.metrics.queue_full.fetch_add(1, Relaxed);
                 if app.cfg.log {
-                    eprintln!(
+                    log_event!(
                         "{}",
                         serde_json::json!({"event":"user_rejected","reason":reason})
                     );
@@ -1268,7 +1268,7 @@ async fn forward(
             .iter()
             .position(|v| v.session.as_ptr() == Arc::as_ptr(&assignment.link.session));
         if let (Ok(addr), Some(id)) = (endpoint.tcp.peer_addr(), id) {
-            println!("ASSIGN {} {id}", addr.port());
+            trace_line!("ASSIGN {} {id}", addr.port());
         }
     }
     let mut stop = app.halt.token();
@@ -1480,7 +1480,7 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
             match either(tasks.join_next(), accept).await {
                 Side::First(done) => {
                     if let Some(Err(e)) = done {
-                        eprintln!("task error {e}")
+                        log_event!("task error {e}")
                     };
                     continue;
                 }
@@ -1495,7 +1495,7 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
                     descriptors::set_pressure(&app, true);
                     let errors = app.metrics.fd_errors.fetch_add(1, Relaxed) + 1;
                     if errors.is_power_of_two() {
-                        eprintln!(
+                        log_event!(
                             "{}",
                             serde_json::json!({"event":"fd_accept_error","count":errors,
                                 "errno":e.raw_os_error(),"hub":target.is_none()})
@@ -1658,7 +1658,7 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
         tasks.spawn(listen(app.clone(), pool.clone(), socket, target));
     }
     if app.cfg.log {
-        eprintln!(r#"{{"event":"listening"}}"#);
+        log_event!(r#"{{"event":"listening"}}"#);
     }
     supervise_listeners(&mut tasks, app.halt.token(), &pool).await?;
     finish(&mut tasks).await;

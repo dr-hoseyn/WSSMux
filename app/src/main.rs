@@ -1,4 +1,23 @@
 #![forbid(unsafe_code)]
+// Service diagnostics must not terminate the task when a log sink fills
+// or closes. Keep command output on the normal stdout path.
+fn log_line(mut sink: impl std::io::Write, line: std::fmt::Arguments<'_>) {
+    let _ = writeln!(sink, "{line}");
+}
+
+macro_rules! log_event {
+    ($($arg:tt)*) => {
+        crate::log_line(std::io::stderr(), format_args!($($arg)*))
+    };
+}
+
+#[cfg(feature = "diagnostics")]
+macro_rules! trace_line {
+    ($($arg:tt)*) => {
+        crate::log_line(std::io::stdout(), format_args!($($arg)*))
+    };
+}
+
 mod client;
 mod control;
 mod descriptors;
@@ -60,14 +79,14 @@ async fn finish(tasks: &mut JoinSet<()>) {
     if timeout(Duration::from_secs(5), async {
         while let Some(done) = tasks.join_next().await {
             if let Err(err) = done {
-                eprintln!("task error {err}")
+                log_event!("task error {err}")
             }
         }
     })
     .await
     .is_err()
     {
-        eprintln!("shutdown grace elapsed");
+        log_event!("shutdown grace elapsed");
         tasks.shutdown().await
     }
 }
@@ -397,7 +416,7 @@ fn main() -> Result<()> {
     let mut cfg = Config::parse(f.clone())?;
     cfg.credentials().warn_if_short();
     if matches!(cfg.credentials().security, Security::WsMux) {
-        eprintln!(
+        log_event!(
             "WARNING: wsmux is plaintext. Use only on a trusted or separately encrypted path."
         );
     }
@@ -438,7 +457,7 @@ fn main() -> Result<()> {
         });
     }
     if !probing && budget.users < cfg.max {
-        eprintln!(
+        log_event!(
             "{}",
             serde_json::json!({"event":"fd_limit_clamped","configured":cfg.max,
                 "effective":budget.users,"soft":budget.soft})
@@ -476,6 +495,23 @@ fn main() -> Result<()> {
         app.pool.start(Arc::downgrade(&app));
         ops::serve(app, path, &f).await
     })
+}
+
+#[test]
+fn logging_tolerates_failed_writes_and_preserves_line_format() {
+    struct Full;
+    impl std::io::Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::StorageFull.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    log_line(Full, format_args!("event {}", 3));
+    let mut output = Vec::new();
+    log_line(&mut output, format_args!("event {}", 3));
+    assert_eq!(output, b"event 3\n");
 }
 
 #[test]

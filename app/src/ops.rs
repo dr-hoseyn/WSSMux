@@ -146,7 +146,7 @@ impl Metrics {
             self.established.fetch_add(1, Relaxed);
         }
         if app.cfg.log {
-            eprintln!("{}", json!({"event":"control","peer":peer}));
+            log_event!("{}", json!({"event":"control","peer":peer}));
         }
     }
     pub fn connection_error(&self, stage: &'static str, error: &(dyn Error + 'static), log: bool) {
@@ -162,7 +162,7 @@ impl Metrics {
             *value
         };
         if reason_count.is_power_of_two() {
-            eprintln!(
+            log_event!(
                 "{}",
                 json!({"event":"connection_error","stage":stage,"reason":reason,"count":count,"reason_count":reason_count})
             );
@@ -595,9 +595,7 @@ async fn reload_credentials(
         };
         counter.fetch_add(1, Relaxed);
     }
-    use std::io::Write;
-    let _ = writeln!(
-        std::io::stderr(),
+    log_event!(
         "{}",
         json!({"event": if automatic {"certificate_reload"} else {"reload"}, "accepted":accepted,"reason":reason})
     );
@@ -641,7 +639,7 @@ async fn signal(_app: &App, _path: &str, _file: &settings::File) -> Result<()> {
                     let enabled = matches!(change, Side::First(_));
                     _app.maintenance
                         .store(enabled, std::sync::atomic::Ordering::SeqCst);
-                    eprintln!("{}", json!({"event":"maintenance","enabled":enabled}));
+                    log_event!("{}", json!({"event":"maintenance","enabled":enabled}));
                     continue;
                 }
             };
@@ -696,7 +694,7 @@ pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<(
             let result = job.await;
             pending.take();
             if let Err(e) = result.unwrap_or_else(|e| Err(e.into())) {
-                eprintln!("{}", json!({"event":"status_error","error":e.to_string()}));
+                log_event!("{}", json!({"event":"status_error","error":e.to_string()}));
             }
             // Coalesce bursts at the admission boundary. Do not write a
             // status file for every short-lived connection at capacity.
