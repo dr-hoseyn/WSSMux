@@ -375,11 +375,10 @@ impl Writer {
         let actual = seq.start(h, self.limits)?;
         seq.body(actual, data, fin)?;
         if self.scratch.len() < self.scratch_limit && data.len() > self.scratch.len() - size {
-            let capacity = if data.len() <= STEP - size {
-                STEP
-            } else {
-                self.scratch_limit
-            };
+            // Grow to the next fitting tier instead of allocating the full
+            // packed buffer for one medium-sized frame.
+            let total = data.len().min(self.scratch_limit - size) + size;
+            let capacity = total.next_power_of_two().max(STEP);
             self.scratch = vec![0; capacity].into_boxed_slice();
         }
         self.busy = true;
