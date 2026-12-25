@@ -203,13 +203,49 @@ fn secret(path: &str) -> Result<Vec<u8>> {
     std::io::Read::read_to_end(&mut &file, &mut bytes)?;
     Ok(bytes)
 }
-fn certs(path: &str) -> Result<Vec<CertificateDer<'static>>> {
-    let b = fs::read(path)?;
-    if b.starts_with(b"-----") {
-        Ok(CertificateDer::pem_slice_iter(&b).collect::<std::result::Result<_, _>>()?)
+fn is_pem(bytes: &[u8]) -> bool {
+    bytes
+        .split(|&byte| matches!(byte, b'\r' | b'\n'))
+        .any(|line| line.starts_with(b"-----BEGIN "))
+}
+
+fn certs(bytes: Vec<u8>) -> Result<Vec<CertificateDer<'static>>> {
+    if is_pem(&bytes) {
+        Ok(CertificateDer::pem_slice_iter(&bytes).collect::<std::result::Result<_, _>>()?)
     } else {
-        Ok(vec![CertificateDer::from(b)])
+        Ok(vec![CertificateDer::from(bytes)])
     }
+}
+
+fn private_key(bytes: Vec<u8>) -> Result<PrivateKeyDer<'static>> {
+    if is_pem(&bytes) {
+        Ok(PrivateKeyDer::from_pem_slice(&bytes)?)
+    } else {
+        Ok(PrivateKeyDer::try_from(bytes)?)
+    }
+}
+
+fn root_store(bytes: Vec<u8>) -> Result<RootCertStore> {
+    let mut store = RootCertStore::empty();
+    if is_pem(&bytes) {
+        let mut malformed = 0;
+        let certs = CertificateDer::pem_slice_iter(&bytes)
+            .filter_map(|cert| cert.map_err(|_| malformed += 1).ok());
+        let (added, invalid) = store.add_parsable_certificates(certs);
+        if added == 0 {
+            return Err("CA bundle contains no usable trust roots".into());
+        }
+        let ignored = malformed + invalid;
+        if ignored > 0 {
+            eprintln!(
+                "{}",
+                serde_json::json!({"event": "ca_bundle_ignored_entries", "count": ignored})
+            );
+        }
+    } else {
+        store.add(CertificateDer::from(bytes))?;
+    }
+    Ok(store)
 }
 fn listeners_overlap(a: SocketAddr, b: SocketAddr) -> bool {
     a.port() == b.port()
@@ -409,23 +445,15 @@ impl Config {
         let security = if plain {
             Security::WsMux
         } else if server {
-            let b = secret(&f.key.ok_or("missing key")?)?;
-            let key = if b.starts_with(b"-----") {
-                PrivateKeyDer::from_pem_slice(&b)?
-            } else {
-                PrivateKeyDer::try_from(b)?
-            };
+            let key = private_key(secret(&f.key.ok_or("missing key")?)?)?;
             Security::Listen(Server::new(
-                certs(&f.cert.ok_or("missing cert")?)?,
+                certs(fs::read(f.cert.ok_or("missing cert")?)?)?,
                 key,
                 tls,
                 false,
             )?)
         } else {
-            let mut store = RootCertStore::empty();
-            for ca in certs(&f.ca.ok_or("missing ca")?)? {
-                store.add(ca)?
-            }
+            let store = root_store(fs::read(f.ca.ok_or("missing ca")?)?)?;
             Security::Dial(Client::new(store, tls, false)?)
         };
         let tuning::Plan {
@@ -765,5 +793,43 @@ mod tests {
         for bad in ["bad", "127.0.0.1:0", "0.0.0.0", "::1,"] {
             assert!(addresses(hub, bad).is_err());
         }
+    }
+
+    #[test]
+    fn pem_comments_and_key_attributes_preserve_der_material() {
+        let cert = include_bytes!("../../fixtures/pki/root.pem");
+        let cert_der = include_bytes!("../../fixtures/pki/root.der");
+        let prefixed = [b"# certificate with a preamble\r\n".as_slice(), cert].concat();
+        assert_eq!(certs(prefixed).unwrap()[0].as_ref(), cert_der);
+
+        let key = include_bytes!("../../fixtures/pki/valid.key");
+        let der = include_bytes!("../../fixtures/pki/valid-key.der");
+        let prefixed = [
+            b"Bag Attributes\r\nfriendlyName: server\r\n".as_slice(),
+            key,
+        ]
+        .concat();
+        assert_eq!(private_key(prefixed).unwrap().secret_der(), der);
+        assert_eq!(private_key(der.to_vec()).unwrap().secret_der(), der);
+    }
+
+    #[test]
+    fn ca_bundle_keeps_usable_entries_and_rejects_empty_trust() {
+        let root = include_bytes!("../../fixtures/pki/root.pem");
+        let root_der = include_bytes!("../../fixtures/pki/root.der");
+        let malformed = b"-----BEGIN CERTIFICATE-----\n!\n-----END CERTIFICATE-----\n";
+        let invalid = b"-----BEGIN CERTIFICATE-----\nMAMCAQA=\n-----END CERTIFICATE-----\n";
+        let bundle = [
+            b"# comments are allowed\n".as_slice(),
+            malformed,
+            invalid,
+            root,
+        ]
+        .concat();
+        assert_eq!(root_store(bundle.clone()).unwrap().len(), 1);
+        assert!(certs(bundle).is_err());
+        assert_eq!(root_store(root_der.to_vec()).unwrap().len(), 1);
+        assert!(root_store(invalid.to_vec()).is_err());
+        assert!(root_store(Vec::new()).is_err());
     }
 }
