@@ -208,6 +208,12 @@ fn certs(path: &str) -> Result<Vec<CertificateDer<'static>>> {
         Ok(vec![CertificateDer::from(b)])
     }
 }
+fn listeners_overlap(a: SocketAddr, b: SocketAddr) -> bool {
+    a.port() == b.port()
+        && a.is_ipv4() == b.is_ipv4()
+        && (a == b || a.ip().is_unspecified() || b.ip().is_unspecified())
+}
+
 fn normalize_target(target: &str) -> Result<String> {
     let target = match target
         .strip_prefix("loopback4(")
@@ -469,8 +475,11 @@ impl Config {
                 let (addr, target) = rule.split_once('=').ok_or("map must be listener=target")?;
                 let addr: SocketAddr = addr.parse()?;
                 let target = normalize_target(target)?;
-                if addr.port() == 0 || addr == hub || maps.iter().any(|(a, _)| *a == addr) {
-                    return Err("invalid or duplicate listener".into());
+                if addr.port() == 0
+                    || listeners_overlap(addr, hub)
+                    || maps.iter().any(|(a, _)| listeners_overlap(addr, *a))
+                {
+                    return Err(format!("invalid or overlapping listener: {addr}").into());
                 }
                 maps.push((addr, target));
             }
