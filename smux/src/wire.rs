@@ -456,8 +456,13 @@ fn deliver(c: &Core, h: &mut Hub, id: u32, payload: &[u8]) -> Result<()> {
             // Leave room for the grouped tail of a TLS-aligned frame.
             st.rx.reserve_exact(n.next_power_of_two());
         }
+        let was_empty = st.rx.is_empty();
         st.rx.extend(payload);
-        st.sig.read.notify_waiters();
+        // A reader only parks when its queue is empty. The first push
+        // wakes all pending readers; further pushes need no notification.
+        if was_empty && n != 0 {
+            st.sig.read.notify_waiters();
+        }
         h.budget.admit(n as u16).map_err(|_| Error::Protocol)?;
         if c.track_load {
             h.publish_backlog(c);
@@ -1123,6 +1128,24 @@ mod tests {
                 assert!(capacity(&core, None).await.unwrap());
                 assert!(!core.lock().pressured);
             });
+    }
+
+    #[test]
+    fn receive_wakes_only_when_the_queue_becomes_readable() {
+        let cfg = Config::new(Version::V2, true);
+        let core = test_core(cfg, false);
+        let signal = core.lock().register(3, cfg, false).unwrap();
+        let first = signal.read.notified();
+        deliver(&core, &mut core.lock(), 3, &[1]).unwrap();
+        let mut first = std::pin::pin!(first);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_ready());
+        let second = signal.read.notified();
+        deliver(&core, &mut core.lock(), 3, &[2]).unwrap();
+        let mut second = std::pin::pin!(second);
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        core.lock().reset(3, &core, true);
+        assert!(second.as_mut().poll(&mut cx).is_ready());
     }
 
     #[test]
