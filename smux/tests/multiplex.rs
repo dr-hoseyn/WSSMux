@@ -509,6 +509,28 @@ fn abort_is_distinct_from_eof_only_with_mutual_support() {
     })
 }
 #[test]
+fn reaped_stream_abort_wait_observes_session_close() {
+    run(async {
+        let (a, b) = pair(config()).await;
+        let request = a.open().await.unwrap();
+        let response = b.accept().await.unwrap();
+        request.close_write().await.unwrap();
+        response.close_write().await.unwrap();
+        assert_eq!(request.read(&mut [0]).await, Ok(0));
+        assert_eq!(response.read(&mut [0]).await, Ok(0));
+        until(|| a.status().active == 0 && b.status().active == 0).await;
+
+        let mut aborted = std::pin::pin!(request.aborted());
+        assert!(
+            timeout(Duration::from_millis(20), &mut aborted)
+                .await
+                .is_err()
+        );
+        a.close();
+        assert_eq!(timeout(SEC, &mut aborted).await, Ok(Error::Closed));
+    })
+}
+#[test]
 fn abort_after_local_fin_releases_the_peer_and_reuses_capacity() {
     run(async {
         for version in [Version::V1, Version::V2] {

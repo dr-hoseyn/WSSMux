@@ -1223,15 +1223,25 @@ impl Stream {
     /// Wait for a reset or carrier failure even after read EOF. Clean FINs
     /// do not resolve this future. Race it against the remaining send work.
     pub async fn aborted(&self) -> Error {
-        loop {
-            let wake = self.sig.read.notified();
-            if self.sig.reset.load(Ordering::Acquire) {
-                return Error::Reset;
-            }
-            if let Some(err) = self.core.lock().failure {
-                return err;
-            }
-            wake.await;
+        // Session failure only wakes stream signals still registered in the hub.
+        let _ = self
+            .core
+            .stop
+            .token()
+            .until(async {
+                loop {
+                    let wake = self.sig.read.notified();
+                    if self.sig.reset.load(Ordering::Acquire) {
+                        break;
+                    }
+                    wake.await;
+                }
+            })
+            .await;
+        if self.sig.reset.load(Ordering::Acquire) {
+            Error::Reset
+        } else {
+            self.core.lock().failure.unwrap_or(Error::Driver)
         }
     }
 
