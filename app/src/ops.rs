@@ -1,4 +1,5 @@
 use super::*;
+mod prometheus;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -440,12 +441,18 @@ fn snapshot_file(path: &str) -> std::io::Result<(String, fs::File)> {
     Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
-fn publish(app: &App, state: &str) -> Result<()> {
+fn publish(app: &App, state: &str, metrics: Option<&prometheus::Cache>) -> Result<()> {
     use std::io::Write;
+    if metrics.is_none() && app.cfg.status_file.is_none() {
+        return Ok(());
+    }
+    let snapshot = app.metrics.snapshot(app, state);
+    if let Some(cache) = metrics {
+        cache.send_replace(prometheus::render(&snapshot).into());
+    }
     if let Some(path) = &app.cfg.status_file {
         let (tmp, mut file) = snapshot_file(path)?;
-        let result = writeln!(file, "{}", app.metrics.snapshot(app, state))
-            .and_then(|_| fs::rename(&tmp, path));
+        let result = writeln!(file, "{snapshot}").and_then(|_| fs::rename(&tmp, path));
         if result.is_err() {
             let _ = fs::remove_file(tmp);
         }
@@ -615,16 +622,24 @@ pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<(
         .as_deref()
         .map(|path| claim_status(path, &app.cfg.role))
         .transpose()?;
-    publish(&app, "starting")?;
+    let listener = match app.cfg.metrics_bind {
+        Some(addr) => Some(tokio::net::TcpListener::bind(addr).await?),
+        None => None,
+    };
+    let cache = listener
+        .as_ref()
+        .map(|_| tokio::sync::watch::Sender::new(Arc::from("")));
+    publish(&app, "starting", cache.as_ref())?;
     let mut pending = None;
     let monitor = async {
-        if app.cfg.status_file.is_none() {
+        if app.cfg.status_file.is_none() && cache.is_none() {
             return std::future::pending::<()>().await;
         }
         loop {
             let owner = app.clone();
+            let metrics = cache.clone();
             let job = pending.insert(tokio::task::spawn_blocking(move || {
-                publish(&owner, "running")
+                publish(&owner, "running", metrics.as_ref())
             }));
             let result = job.await;
             pending.take();
@@ -637,18 +652,33 @@ pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<(
             let _ = timeout(Duration::from_millis(900), app.metrics.saturated.notified()).await;
         }
     };
+    let endpoint = async {
+        match (listener, &cache) {
+            (Some(listener), Some(cache)) => prometheus::serve(listener, cache).await,
+            _ => std::future::pending().await,
+        }
+    };
     let mut service = pin!(run(app.clone()));
-    let result = match either(&mut service, either(signal(&app, path, file), monitor)).await {
+    let result = match either(
+        &mut service,
+        either(either(signal(&app, path, file), endpoint), monitor),
+    )
+    .await
+    {
         Side::First(r) => r,
         Side::Second(event) => {
             app.users.close();
             let prior = pending.take();
             let stopping = app.clone();
+            let metrics = cache.clone();
             pending = Some(tokio::spawn(async move {
                 if let Some(job) = prior {
                     let _ = job.await;
                 }
-                tokio::task::spawn_blocking(move || publish(&stopping, "stopping")).await?
+                tokio::task::spawn_blocking(move || {
+                    publish(&stopping, "stopping", metrics.as_ref())
+                })
+                .await?
             }));
             let drain = async {
                 while app.users.available_permits() != app.budget.users {
@@ -662,7 +692,7 @@ pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<(
                     service.await
                 }
             };
-            if let Side::First(Err(e)) = event {
+            if let Side::First(Side::First(Err(e)) | Side::Second(Err(e))) = event {
                 Err(e)
             } else {
                 r
@@ -673,7 +703,7 @@ pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<(
     if let Some(job) = pending {
         let _ = job.await;
     }
-    publish(&app, "stopped")?;
+    publish(&app, "stopped", cache.as_ref())?;
     result
 }
 

@@ -1,6 +1,7 @@
 """Two-process WSMux loopback checks. Set WSSMUX_BIN to a built binary."""
 
 import concurrent.futures
+import http.client
 import json
 import os
 import secrets
@@ -13,6 +14,18 @@ import time
 from pathlib import Path
 
 BIN = str(Path(os.getenv("WSSMUX_BIN", "target/debug/wssmux")).resolve())
+
+
+def scrape(port, method="GET", path="/metrics", expected=200):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        conn.request(method, path)
+        response = conn.getresponse()
+        assert response.status == expected
+        assert response.getheader("Content-Type").startswith("text/plain; version=0.0.4")
+        return response.read().decode()
+    finally:
+        conn.close()
 
 
 class Echo(socketserver.BaseRequestHandler):
@@ -46,9 +59,11 @@ def main():
     ):
         threading.Thread(target=echo.serve_forever, daemon=True).start()
         backend = "127.0.0.1:" + str(echo.server_address[1])
-        with socket.socket() as a, socket.socket() as b:
+        with socket.socket() as a, socket.socket() as b, socket.socket() as c:
             a.bind(("127.0.0.1", 0))
             b.bind(("127.0.0.1", 0))
+            c.bind(("127.0.0.1", 0))
+            metrics = c.getsockname()[1]
             hub, port = a.getsockname()[1], b.getsockname()[1]
         root = Path(tmp)
         for token in ("token", "bad"):
@@ -65,6 +80,7 @@ workers = 2
 dial = 3
 """
         client = common + f'role = "client"\npool = 4\nallow = ["{backend}"]\n'
+        client += f'metrics_bind = "127.0.0.1:{metrics}"\n'
         server = (
             common
             + f'role = "server"\nmap = ["127.0.0.1:{port}={backend}"]\nstatus_file = "server.json"\n'
@@ -114,6 +130,9 @@ dial = 3
             (root / "listeners").write_text(config + f'role = "server"\nmap = {rules}\n')
             run("check", "listeners", valid)
 
+        for addr in ("0.0.0.0:9090", "127.0.0.1:0", f"127.0.0.1:{hub}", f"127.0.0.1:{port}"):
+            (root / "invalid").write_text(server + f'metrics_bind = "{addr}"\n')
+            run("check", "invalid", False)
         (root / "wrong").write_text(client.replace('"token"', '"bad"'))
         peers = []
         try:
@@ -130,6 +149,8 @@ dial = 3
             else:
                 raise RuntimeError("no carrier pool")
             assert json.loads((root / "server.json").read_text())["protocol"] == "wsmux"
+            assert scrape(metrics, path="/", expected=404) == ""
+            assert scrape(metrics, method="POST", expected=405) == ""
             run("probe", "client")
             run("probe", "wrong", False)
             # A valid default TLS client must never retry the plaintext transport.
@@ -149,6 +170,20 @@ dial = 3
                 time.sleep(0.1)
             else:
                 raise RuntimeError("no duplex stripe observed")
+            until = time.monotonic() + 6
+            while time.monotonic() < until:
+                body = scrape(metrics)
+                assert (root / "token").read_text() not in body
+                assert "127.0.0.1" not in body
+                assert '# TYPE wssmux_connections gauge\n' in body
+                assert '# TYPE wssmux_sent_bytes_total counter\n' in body
+                sent = next(line for line in body.splitlines() if line.startswith(
+                    'wssmux_sent_bytes_total{role="client"} '))
+                if int(sent.split()[1]) >= 2 * (2 * 1024 * 1024 + 17):
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("missing relay traffic in metrics")
             print(
                 "WSMux loopback, token validation, concurrent byte checks and half-close passed"
             )
