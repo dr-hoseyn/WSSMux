@@ -57,9 +57,27 @@ export ARCH=x86_64 LATEST=v9.8.7 ASSET="$stage/package.tar.gz"
 export DOWNLOADS="$stage/downloads" GH_USED="$stage/gh-used"
 export INSTALLED="$stage/installed" EXECUTED="$stage/executed"
 tar -czf "$ASSET" -C "$stage/package" wssmux scripts
-digest=$(sha256sum "$ASSET")
-digest=${digest%% *}
-sed "s@v0\.6\.0/\(x86_64\|aarch64\)) digest=[0-9a-f]*@v9.8.7/\1) digest=$digest@" "$repo/install.sh" > "$stage/install.sh"
+cp "$repo/install.sh" "$stage/install.sh"
+(
+  cd "$stage"
+  for arch in aarch64 x86_64; do
+    archive="wssmux-linux-$arch.tar.gz"
+    cp "$ASSET" "$archive"
+    sha256sum "$archive" > "$archive.sha256"
+  done
+  sh "$repo/scripts/pin-release.sh" "$LATEST" .
+  if sh "$repo/scripts/pin-release.sh" "$LATEST" . 2>/dev/null; then
+    echo "Existing pins were overwritten" >&2
+    exit 1
+  fi
+  cp install.sh before
+  printf 'tampered\n' >> "$archive"
+  if sh "$repo/scripts/pin-release.sh" v9.8.8 . > log 2>&1; then
+    echo "A mismatched package was pinned" >&2
+    exit 1
+  fi
+  cmp before install.sh
+)
 
 sh "$stage/install.sh"
 test -f "$INSTALLED"

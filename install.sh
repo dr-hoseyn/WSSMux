@@ -28,6 +28,7 @@ printf '%s\n' "$tag" | grep -Eq '^v[0-9]+[.][0-9]+[.][0-9]+$' || exit 1
 # Trust only digests reviewed and pinned in this installer. Do not fetch
 # checksums from the release alongside the package being verified.
 case "$tag/$arch" in
+  # Release pins
   v0.6.0/aarch64) digest=1aa551964dc1ae79611d10e401f5d7811959f451363ba0c454e11f3b693c6745 ;;
   v0.6.0/x86_64) digest=bc0e52fe36d8f13a0f56f6a52fbeba4cbf83e89a18d9fcae10fb0ad93f1a3b54 ;;
   *)

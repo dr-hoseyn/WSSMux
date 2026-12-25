@@ -18,7 +18,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/dr-hoseyn/WSSMux/main/instal
 
 Pass a tag as the first argument to select a release. The installer verifies the archive against the SHA-256 digest pinned in the installer for that tag and architecture. Use a current copy of the installer from a trusted checkout. If a tag has no pin, build that tag from source.
 
-Maintainers should dispatch Release packages on the version tag (for example `v0.6.1`). Tests and cargo audit must pass before packaging. The workflow attests each archive and prints the installer pin for each architecture in the job summary. Review and merge both pin entries into `install.sh` on the default branch before publishing those exact archives. The installer reads its pins from the reviewed source, independently of the release assets.
+Maintainers should dispatch Release packages on the version tag (for example `v0.6.1`). Tests and cargo audit must pass before packaging. The workflow attests each archive, checks both package digests and creates an installer update branch from `main`. Follow the comparison link in the job summary to review and merge the pins before publishing those exact archives. The installer reads its pins from the reviewed source, independently of the release assets.
 
 The command downloads and checks the prebuilt binary before calling the installer with `sudo`. Install the same version on both endpoints.
 
