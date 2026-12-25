@@ -3,10 +3,10 @@
 use super::*;
 use std::{
     collections::{HashMap, VecDeque},
-    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
 };
 use tokio::{
-    sync::watch,
+    sync::{Notify, watch},
     time::{Instant, timeout_at},
 };
 use wssmux_smux::{Inbound, Outbound, Port};
@@ -321,14 +321,14 @@ impl State {
         writer: &mut ws::Writer,
     ) -> Result<()> {
         let (progress, changed) = watch::channel((self.tx.base, self.rx));
-        let (ping, pong) = mpsc::channel(4);
+        let heartbeats = Heartbeats::default();
         let read = receive(
             app,
             reader,
             &mut self.port.inbound,
             &mut self.rx,
             progress,
-            ping,
+            &heartbeats,
         );
         let write = send(
             app,
@@ -337,7 +337,7 @@ impl State {
             &mut self.tx,
             self.limit,
             changed,
-            pong,
+            &heartbeats,
         );
         match either(read, write).await {
             Side::First(r) | Side::Second(r) => r,
@@ -384,13 +384,56 @@ fn publish_ack(progress: &watch::Sender<(u64, u64)>, ack: u64) {
     });
 }
 
+#[derive(Default)]
+struct PendingHeartbeats {
+    ping: bool,
+    pong: Option<Vec<u8>>,
+    pulse: bool,
+}
+
+#[derive(Default)]
+struct Heartbeats {
+    pending: Mutex<PendingHeartbeats>,
+    // Let the data writer skip the lock when no control frames are pending.
+    ready: AtomicBool,
+    wake: Notify,
+}
+
+impl Heartbeats {
+    fn request(&self, update: impl FnOnce(&mut PendingHeartbeats)) {
+        let mut pending = self.pending.lock().unwrap();
+        update(&mut pending);
+        self.ready.store(true, Relaxed);
+        drop(pending);
+        self.wake.notify_one();
+    }
+
+    fn reply_to(&self, data: &[u8]) {
+        // RFC 6455 permits replying to the latest pending Ping.
+        self.request(|pending| {
+            let pong = pending.pong.get_or_insert_with(Vec::new);
+            pong.clear();
+            pong.extend_from_slice(data);
+        });
+    }
+
+    fn take(&self) -> PendingHeartbeats {
+        if !self.ready.load(Relaxed) {
+            return PendingHeartbeats::default();
+        }
+        let mut pending = self.pending.lock().unwrap();
+        self.ready.store(false, Relaxed);
+        std::mem::take(&mut *pending)
+    }
+}
+
 async fn receive(
     app: &App,
     mut reader: ws::Reader,
     output: &mut Inbound,
     rx: &mut u64,
     progress: watch::Sender<(u64, u64)>,
-    ping: mpsc::Sender<(Kind, Vec<u8>)>,
+    heartbeats: &Heartbeats,
 ) -> Result<()> {
     let mut buf = vec![0; CHUNK + HEADER + 125].into_boxed_slice();
     loop {
@@ -404,7 +447,7 @@ async fn receive(
                 match tokio::time::timeout(PROBE_AFTER, &mut read).await {
                     Ok(result) => result?,
                     Err(_) => {
-                        ping.try_send((Kind::Ping, Vec::new()))?;
+                        heartbeats.request(|pending| pending.ping = true);
                         read.await?
                     }
                 }
@@ -413,7 +456,7 @@ async fn receive(
             };
             match part.kind {
                 Kind::Ping => {
-                    ping.try_send((Kind::Pong, buf[n..n + part.len].to_vec()))?;
+                    heartbeats.reply_to(&buf[n..n + part.len]);
                     continue;
                 }
                 Kind::Pong => {
@@ -463,7 +506,7 @@ async fn receive(
                 }
                 // A header-only record is legal on old peers too. Coalesce
                 // heartbeats if the socket writer is itself blocked.
-                let _ = ping.try_send((Kind::Binary, Vec::new()));
+                heartbeats.request(|pending| pending.pulse = true);
             }
             *rx = next;
         }
@@ -523,7 +566,7 @@ async fn send(
     tx: &mut Replay,
     limit: usize,
     mut changed: watch::Receiver<(u64, u64)>,
-    mut pong: mpsc::Receiver<(Kind, Vec<u8>)>,
+    heartbeats: &Heartbeats,
 ) -> Result<()> {
     let mut cursor = tx.base;
     let mut budget = WriteBudget::default();
@@ -538,6 +581,18 @@ async fn send(
             return Err("ack beyond write".into());
         }
         tx.accept(ack)?;
+        let pending = heartbeats.take();
+        if let Some(data) = pending.pong {
+            writer
+                .send(Kind::Pong, true, &data, &mut scope(app.halt.token(), 5))
+                .await?;
+        }
+        if pending.ping {
+            writer
+                .send(Kind::Ping, true, &[], &mut scope(app.halt.token(), 5))
+                .await?;
+        }
+        pulse |= pending.pulse;
         // Observe traffic in both directions. Use existing wakes, including
         // heartbeats, so idle carriers need no extra timer or background task.
         if received.saturating_sub(observed) >= 16384 {
@@ -588,17 +643,8 @@ async fn send(
             input.notified().await;
             false
         };
-        match either(either(pong.recv(), next), changed.changed()).await {
-            Side::First(Side::First(p)) => {
-                let (kind, data) = p.ok_or("reader ended")?;
-                if kind == Kind::Binary {
-                    pulse = true;
-                    continue;
-                }
-                writer
-                    .send(kind, true, &data, &mut scope(app.halt.token(), 5))
-                    .await?;
-            }
+        match either(either(heartbeats.wake.notified(), next), changed.changed()).await {
+            Side::First(Side::First(())) => {}
             Side::First(Side::Second(due)) => pulse = due,
             Side::Second(r) => r?,
         }
@@ -608,6 +654,21 @@ async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_writer_coalesces_pulses_and_keeps_latest_pong_payload() {
+        let heartbeats = Heartbeats::default();
+        for i in 0..32 {
+            heartbeats.request(|pending| pending.ping = true);
+            heartbeats.request(|pending| pending.pulse = true);
+            heartbeats.reply_to(&[i]);
+        }
+        let pending = heartbeats.take();
+        assert!(pending.ping && pending.pulse);
+        assert_eq!(pending.pong.as_deref(), Some([31].as_slice()));
+        let empty = heartbeats.take();
+        assert!(!empty.ping && !empty.pulse && empty.pong.is_none());
+    }
     #[test]
     fn negotiated_sync_releases_carrier_and_wakes_server_waiters() {
         runtime(RuntimeConfig::new(1, 8).unwrap())
