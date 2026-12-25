@@ -1,4 +1,5 @@
 use super::*;
+#[derive(Clone, Copy)]
 pub enum Peer {
     Client { heartbeat_3s: bool },
     Server { heartbeat_3s: bool },
@@ -29,7 +30,7 @@ pub async fn channel(
     socket: ws::Socket,
     session: &Supervisor,
     peer: Peer,
-    mut requests: mpsc::Receiver<()>,
+    requests: &mut mpsc::Receiver<()>,
     demand: mpsc::Sender<()>,
     heard: impl Fn(),
 ) -> Result<()> {

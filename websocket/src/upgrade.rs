@@ -118,6 +118,7 @@ impl Capacity {
     }
 }
 
+const CONTROL_RESUME: &str = "X-WSSMux-Control-Resume";
 const RESUME: &str = "X-WSSMux-Resume";
 
 /// Random server-issued capability scoped to one live logical carrier.
@@ -166,6 +167,7 @@ pub struct Options {
     pub stripe_upload: bool,
     pub probe_payload: bool,
     pub resume: bool,
+    pub control_resume: bool,
     pub rejoin: Option<Ticket>,
     pub allow_raw: bool,
     pub limits: Limits,
@@ -186,6 +188,7 @@ impl Default for Options {
             stripe_upload: false,
             probe_payload: false,
             resume: false,
+            control_resume: false,
             rejoin: None,
             allow_raw: false,
             limits: Limits::DATA,
@@ -570,6 +573,15 @@ fn validate_response(
     }
     if path == Route::Control && extensions && opts.heartbeat_3s {
         info.heartbeat_3s = field(h, "X-Backpack-Control-Heartbeat")? == Some("3");
+        if opts.control_resume && info.heartbeat_3s {
+            info.ticket = field(h, CONTROL_RESUME)?.map(Ticket::parse).transpose()?;
+            if let Some(expected) = opts.rejoin {
+                if info.ticket != Some(expected) {
+                    return Err(BAD);
+                }
+                info.rejoining = true;
+            }
+        }
     }
     if path == Route::Data {
         if let Some(s) = field(h, "X-Backpack-Mux-Version")?.filter(|s| !s.is_empty()) {
@@ -719,6 +731,13 @@ async fn connect_inner(
     }
     if purpose == Route::Control && link.extensions() && opts.heartbeat_3s {
         req.push_str("X-Backpack-Control-Heartbeat: 3\r\n");
+        if opts.control_resume && link.binding.is_some() {
+            if let Some(ticket) = opts.rejoin {
+                write!(req, "{CONTROL_RESUME}: 1.{}\r\n", STANDARD.encode(ticket.0)).unwrap();
+            } else {
+                write!(req, "{CONTROL_RESUME}: 1\r\n").unwrap();
+            }
+        }
     }
     if purpose == Route::Data {
         let versions = match opts.version {
@@ -768,6 +787,7 @@ async fn connect_inner(
     let (data, end) = head(&mut link.rx, ctx).await?;
     let proof = link.binding.as_ref().map(|k| proof(token, k, true));
     let mut response_opts = opts;
+    response_opts.control_resume &= link.binding.is_some();
     if link.wsmux {
         response_opts.allow_raw = false;
     }
@@ -928,6 +948,23 @@ fn response(
     {
         info.heartbeat_3s = true;
         res.push_str("X-Backpack-Control-Heartbeat: 3\r\n");
+        if link.binding.is_some()
+            && let Some(value) = field(h, CONTROL_RESUME)?
+        {
+            if value != "1" && !opts.control_resume {
+                return Err(BAD);
+            }
+            if opts.control_resume {
+                let ticket = if value == "1" {
+                    Ticket::issue()?
+                } else {
+                    info.rejoining = true;
+                    Ticket::parse(value)?
+                };
+                info.ticket = Some(ticket);
+                write!(res, "{CONTROL_RESUME}: 1.{}\r\n", STANDARD.encode(ticket.0)).unwrap();
+            }
+        }
     }
     if path == Route::Data {
         let binary = list(h, "Sec-WebSocket-Protocol", "binary", true)?;

@@ -56,7 +56,7 @@ async def echo(r, w):
 def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, workers=2, interval=1,
           version="auto", sessions=16, pool=1, limit=16384, binary=None, per=1024, stripe_adaptive=False,
           load_aware=False, stripe_upload=False, probe_payload=None, stripe_first=False,
-          spread_routes=None, control_silence=None, dial=3, probe_timeout=1, drain_seconds=None,
+          spread_routes=None, control_resume=None, control_silence=None, dial=3, probe_timeout=1, drain_seconds=None,
           drain_idle_seconds=None, queue_per_map=None, target=None, protocol="wssmux",
           users_per_ip=None, users_per_map=None, backend_rate=None, instance=None):
     binary = binary or BIN
@@ -83,6 +83,8 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
         opts["queue_per_map"] = queue_per_map
     if spread_routes is not None:
         opts["spread_routes"] = spread_routes
+    if control_resume is not None:
+        opts["control_resume"] = control_resume
     if control_silence is not None:
         opts["control_silence"] = control_silence
     if os.getenv("WSSMUX_STRIPE") == "1":

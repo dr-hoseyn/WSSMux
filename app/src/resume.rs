@@ -372,6 +372,18 @@ async fn sync(app: &App, r: &mut ws::Reader, w: &mut ws::Writer, rx: u64) -> Res
     }
 }
 
+// The peer's acknowledgement is independent of our local delivery.
+// Keep the advertised receive offset pinned until the mux owns the record.
+fn publish_ack(progress: &watch::Sender<(u64, u64)>, ack: u64) {
+    progress.send_if_modified(|old| {
+        if old.0 == ack {
+            return false;
+        }
+        old.0 = ack;
+        true
+    });
+}
+
 async fn receive(
     app: &App,
     mut reader: ws::Reader,
@@ -442,7 +454,17 @@ async fn receive(
             let next = rx
                 .checked_add((n - HEADER) as u64)
                 .ok_or("receive overflow")?;
-            output.commit(&mut buf, HEADER..n).await?;
+            publish_ack(&progress, ack);
+            let mut commit = pin!(output.commit(&mut buf, HEADER..n));
+            loop {
+                if let Ok(result) = timeout(PROBE_AFTER, &mut commit).await {
+                    result?;
+                    break;
+                }
+                // A header-only record is legal on old peers too. Coalesce
+                // heartbeats if the socket writer is itself blocked.
+                let _ = ping.try_send((Kind::Binary, Vec::new()));
+            }
             *rx = next;
         }
         progress.send_if_modified(|old| {
@@ -506,6 +528,7 @@ async fn send(
     let mut cursor = tx.base;
     let mut budget = WriteBudget::default();
     let mut reported = changed.borrow().1;
+    let mut pulse = false;
     let mut observed = reported;
     let mut last_bulk = Some(Instant::now());
     let mut header = [0; HEADER];
@@ -527,7 +550,8 @@ async fn send(
                 tx.append(data)?;
             }
         }
-        if cursor < tx.end() || received - reported >= CREDIT_STEP {
+        if pulse || cursor < tx.end() || received - reported >= CREDIT_STEP {
+            pulse = false;
             if tx.end() - cursor >= 16384 {
                 last_bulk = Some(Instant::now());
             }
@@ -558,18 +582,24 @@ async fn send(
         budget.reset_turn();
         let next = async {
             if tx.bytes.len() >= limit {
-                std::future::pending::<()>().await;
+                sleep(PROBE_AFTER).await;
+                return true;
             }
-            input.notified().await
+            input.notified().await;
+            false
         };
         match either(either(pong.recv(), next), changed.changed()).await {
             Side::First(Side::First(p)) => {
                 let (kind, data) = p.ok_or("reader ended")?;
+                if kind == Kind::Binary {
+                    pulse = true;
+                    continue;
+                }
                 writer
                     .send(kind, true, &data, &mut scope(app.halt.token(), 5))
                     .await?;
             }
-            Side::First(Side::Second(())) => {}
+            Side::First(Side::Second(due)) => pulse = due,
             Side::Second(r) => r?,
         }
     }
@@ -710,6 +740,22 @@ token_file={}"#,
         assert!(b.charge(HEADER, (limit / 2) as u64, limit, fast));
     }
 
+    #[test]
+    fn blocked_delivery_releases_reverse_credit_without_advancing_rx() {
+        let (progress, mut changed) = watch::channel((0, 100));
+        publish_ack(&progress, 500);
+        assert_eq!(*changed.borrow_and_update(), (500, 100));
+        publish_ack(&progress, 500);
+        assert!(!changed.has_changed().unwrap());
+        let tx = Replay {
+            base: 500,
+            ..Default::default()
+        };
+        let mut bytes = Vec::new();
+        tx.packet(&mut bytes, 500, 100);
+        assert_eq!(bytes.len(), HEADER);
+        assert_eq!(&bytes[8..], &100u64.to_be_bytes());
+    }
     #[test]
     fn short_records_preserve_offsets_and_tail() {
         let mut tx = Replay::default();

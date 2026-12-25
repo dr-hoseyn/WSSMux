@@ -16,6 +16,7 @@ pub struct File {
     primary_first: Option<bool>,
     spread_routes: Option<bool>,
     control_silence: Option<u64>,
+    control_resume: Option<bool>,
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     protocol: Option<String>,
@@ -533,6 +534,7 @@ impl Config {
             idle: true,
             admission: true,
             resume: true,
+            control_resume: f.control_resume.unwrap_or(f.lossy_wan == Some(true)),
             heartbeat_3s: true,
             data_heartbeat_4s: true,
             stream_reset: true,

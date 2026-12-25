@@ -115,6 +115,9 @@ impl Generation {
                         sleep(interval).await;
                         let next = session.drain_progress();
                         if progress == next && !session.recovering() {
+                            // Expiry is intentional. Notify the peer so it
+                            // does not attempt to replay a retired socket.
+                            session.evict();
                             return;
                         }
                         progress = next;
@@ -275,7 +278,8 @@ impl App {
         cfg.stream = self.cfg.stream;
         cfg.policy = wssmux_smux::Policy::Short;
         let route = route.map(|i| Arc::new(std::sync::atomic::AtomicUsize::new(i)));
-        let track = self.cfg.load_aware || self.cfg.stripe_adaptive || self.cfg.health;
+        let track =
+            route.is_none() || self.cfg.load_aware || self.cfg.stripe_adaptive || self.cfg.health;
         let s = Arc::new(if up.info.ticket.is_some() {
             resume::start(
                 self.clone(),

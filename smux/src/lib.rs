@@ -271,6 +271,7 @@ struct Hub {
     next: u32,
     accept: VecDeque<u32>,
     ready: VecDeque<u32>,
+    bulk_ready: VecDeque<u32>,
     refusal: Option<u32>,
     budget: Bucket,
     payloads: usize,
@@ -319,16 +320,26 @@ impl Hub {
         }
         Ok(sig)
     }
+    fn ready_count(&self) -> usize {
+        self.ready.len() + self.bulk_ready.len()
+    }
+    fn schedule(&mut self, id: u32, policy: Policy) {
+        if policy == Policy::Short && self.slots[&id].large() {
+            self.bulk_ready.push_back(id);
+        } else {
+            self.ready.push_back(id);
+        }
+    }
     fn enqueue(&mut self, id: u32, core: &Core) {
         let st = self.slots.get_mut(&id).unwrap();
         if st.has_turn() && !st.queued {
             st.queued = true;
-            self.ready.push_back(id);
+            self.schedule(id, core.cfg.policy);
             #[cfg(feature = "diagnostics")]
             {
-                self.stats.peak_ready = self.stats.peak_ready.max(self.ready.len());
+                self.stats.peak_ready = self.stats.peak_ready.max(self.ready_count());
             }
-            if self.ready.len() == 1 {
+            if self.ready_count() == 1 {
                 core.writer.notify_one()
             }
         }
@@ -340,6 +351,7 @@ impl Hub {
         if st.queued && !st.has_turn() {
             st.queued = false;
             self.ready.retain(|&sid| sid != id);
+            self.bulk_ready.retain(|&sid| sid != id);
         }
 
         if st.sig.fin.load(Ordering::Acquire)
@@ -470,6 +482,7 @@ impl Core {
         let retired = std::mem::take(&mut h.slots);
         h.accept.clear();
         h.ready.clear();
+        h.bulk_ready.clear();
         h.refusal = None;
         h.pool.clear();
         h.rx_pool.clear();
@@ -571,6 +584,7 @@ impl Session {
             next: u32::from(role == Role::Client),
             accept: VecDeque::new(),
             ready: VecDeque::new(),
+            bulk_ready: VecDeque::new(),
             refusal: None,
             budget: Bucket::new(cfg.receive).unwrap(),
             payloads: 0,
@@ -719,7 +733,7 @@ impl Session {
         let h = self.core.lock();
         Status {
             active: h.slots.len(),
-            ready: h.ready.len(),
+            ready: h.ready_count(),
             payloads: h.payloads,
             pending_accept: h.accept.len(),
             buffered: h.budget.used(),
@@ -992,6 +1006,11 @@ impl Stream {
             let no_credit;
             {
                 let mut h = self.core.lock();
+                let turn = if cfg.policy == Policy::Short && h.ready_count() != 0 {
+                    32768
+                } else {
+                    131072
+                };
                 let st = self.slot(&mut h)?;
                 if st.sealed {
                     return Err(Error::Closed);
@@ -1005,7 +1024,7 @@ impl Stream {
                             } else {
                                 1
                             }))
-                        .min(131072),
+                        .min(turn),
                     )
                     .min(st.send.available().map_err(|_| Error::ConsumedAhead)? as usize);
                 let eligible = n > 0 && !st.busy;
@@ -1212,6 +1231,7 @@ mod tests {
             next,
             accept: VecDeque::new(),
             ready: VecDeque::new(),
+            bulk_ready: VecDeque::new(),
             refusal: None,
             budget: Bucket::new(1 << 20).unwrap(),
             payloads: 0,
