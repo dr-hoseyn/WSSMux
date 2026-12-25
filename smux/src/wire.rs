@@ -499,6 +499,19 @@ fn deliver(c: &Core, h: &mut Hub, id: u32, payload: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn update_send_credit(st: &mut Slot, update: Update) -> Result<()> {
+    // Writers only park for credit when the available window is empty.
+    // Busy packets, output slots and FIN have their own wakeups.
+    let blocked = st.send.available() == Ok(0);
+    if st.send.update(update).map_err(|_| Error::Protocol)?
+        && blocked
+        && st.send.available() != Ok(0)
+    {
+        st.sig.write.notify_waiters();
+    }
+    Ok(())
+}
+
 async fn receive(c: Arc<Core>, reader: Reader) -> Result<()> {
     let mut raw = Input {
         buf: if matches!(reader, Reader::Managed(..)) {
@@ -566,10 +579,8 @@ async fn receive(c: Arc<Core>, reader: Reader) -> Result<()> {
                 {
                     h.stats.updates_in += 1;
                 }
-                if let Some(st) = h.slots.get_mut(&id)
-                    && st.send.update(u).map_err(|_| Error::Protocol)?
-                {
-                    st.sig.write.notify_waiters()
+                if let Some(st) = h.slots.get_mut(&id) {
+                    update_send_credit(st, u)?;
                 }
             }
             Command::Push => {
@@ -1160,6 +1171,54 @@ mod tests {
                 assert!(capacity(&core, None).await.unwrap());
                 assert!(!core.lock().pressured);
             });
+    }
+
+    #[test]
+    fn credit_updates_wake_only_when_a_blocked_writer_can_retry() {
+        let cfg = Config::new(Version::V2, true);
+        let mut st = Slot::new(cfg, false);
+        let sig = st.sig.clone();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut wake = std::pin::pin!(sig.write.notified());
+        update_send_credit(
+            &mut st,
+            Update {
+                consumed: 0,
+                window: 4,
+            },
+        )
+        .unwrap();
+        assert!(wake.as_mut().poll(&mut cx).is_pending());
+        st.send.commit(4).unwrap();
+        update_send_credit(
+            &mut st,
+            Update {
+                consumed: 0,
+                window: 4,
+            },
+        )
+        .unwrap();
+        assert!(wake.as_mut().poll(&mut cx).is_pending());
+        update_send_credit(
+            &mut st,
+            Update {
+                consumed: 1,
+                window: 4,
+            },
+        )
+        .unwrap();
+        assert!(wake.as_mut().poll(&mut cx).is_ready());
+        st.send.commit(1).unwrap();
+        let mut wake = std::pin::pin!(sig.write.notified());
+        update_send_credit(
+            &mut st,
+            Update {
+                consumed: 6,
+                window: 4,
+            },
+        )
+        .unwrap();
+        assert!(wake.as_mut().poll(&mut cx).is_ready());
     }
 
     #[test]
