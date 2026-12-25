@@ -1,4 +1,5 @@
 use super::*;
+use crate::settings::MAX_BACKEND_MEMBERS;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use tokio::time::Instant;
@@ -30,22 +31,37 @@ enum Member {
     RetryAt(Instant),
 }
 impl Backends {
-    fn order(&self, key: &str, count: usize) -> (Vec<usize>, u8) {
+    fn order(&self, key: &str, order: &mut [usize]) -> u8 {
         let mut groups = self.0.lock().unwrap();
-        if groups.len() >= 256 && !groups.contains_key(key) {
-            let victim = groups.keys().next().unwrap().clone();
-            groups.remove(&victim);
-        }
-        let group = groups.entry(key.to_owned()).or_default();
+        let group = if let Some(group) = groups.get_mut(key) {
+            group
+        } else {
+            if groups.len() >= 256 {
+                let victim = groups.keys().next().unwrap().clone();
+                groups.remove(&victim);
+            }
+            groups.entry(key.to_owned()).or_default()
+        };
+        let count = order.len();
         group.members.resize(count, Member::Unknown);
         let now = Instant::now();
-        let mut order: Vec<_> = (0..count).map(|i| (group.next + i) % count).collect();
+        let next = group.next % count;
+        let (mut ready, mut cooling) = (0, count);
         // Keep failed members as last-resort choices during cooldown.
-        order.sort_by_key(|&i| matches!(group.members[i], Member::RetryAt(t) if t > now));
+        for i in (next..count).chain(0..next) {
+            if matches!(group.members[i], Member::RetryAt(t) if t > now) {
+                cooling -= 1;
+                order[cooling] = i;
+            } else {
+                order[ready] = i;
+                ready += 1;
+            }
+        }
+        order[cooling..].reverse();
         group.next = (order[0] + 1) % count;
         let ticket = group.ticket;
         group.ticket = ticket.wrapping_add(1);
-        (order, ticket)
+        ticket
     }
     fn record(&self, key: &str, index: usize, ok: bool, remaining: &mut [usize]) {
         if let Some(group) = self.0.lock().unwrap().get_mut(key) {
@@ -218,12 +234,18 @@ async fn connect_target(app: &App, target: &str, stop: &Stop, budget: Deadline) 
         .split('|')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .take(32);
+        .take(MAX_BACKEND_MEMBERS);
     let first = choices.next().ok_or("empty backend list")?;
     if let Some(second) = choices.next() {
-        let entries: Vec<_> = [first, second].into_iter().chain(choices).collect();
+        let mut entries = [first; MAX_BACKEND_MEMBERS];
+        entries[1] = second;
+        let mut count = 2;
+        for entry in choices {
+            entries[count] = entry;
+            count += 1;
+        }
         app.backends
-            .connect(target, entries.len(), budget, |index, limit| {
+            .connect(target, count, budget, |index, limit| {
                 dial_backend(entries[index], stop, limit, app)
             })
             .await
@@ -260,7 +282,9 @@ impl Backends {
         budget: Deadline,
         dial: impl Fn(usize, Deadline) -> F,
     ) -> Result<T> {
-        let (mut order, ticket) = self.order(key, count);
+        let mut order = [0; MAX_BACKEND_MEMBERS];
+        let order = &mut order[..count];
+        let ticket = self.order(key, order);
         for pos in 0..count {
             let index = order[pos];
             let mut share = attempt(budget.remaining(), count - pos);
@@ -321,9 +345,18 @@ async fn connect_address(dst: SocketAddr, stop: &Stop, limit: Deadline, app: &Ap
         })?)
 }
 
-// Keep resolver order, reserving the last slot for a late second family.
+// Keep distinct resolver answers in order, reserving the last slot for
+// a late second family.
 fn select_addresses(mut resolved: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
-    let mut addrs: Vec<_> = resolved.by_ref().take(8).collect();
+    let mut addrs = Vec::with_capacity(8);
+    for addr in resolved.by_ref() {
+        if !addrs.contains(&addr) {
+            addrs.push(addr);
+            if addrs.len() == 8 {
+                break;
+            }
+        }
+    }
     if addrs.len() == 8 {
         let v4 = addrs[0].is_ipv4();
         if addrs.iter().all(|a| a.is_ipv4() == v4)
@@ -916,6 +949,12 @@ pub(super) async fn bridge(
 }
 #[cfg(test)]
 mod tests {
+    fn order<const N: usize>(pool: &super::Backends, key: &str) -> ([usize; N], u8) {
+        let mut plan = [0; N];
+        let ticket = pool.order(key, &mut plan);
+        (plan, ticket)
+    }
+
     #[test]
     fn busy_backend_dials_leave_shared_capacity_for_other_targets() {
         use super::*;
@@ -970,12 +1009,24 @@ mod tests {
         let v4: SocketAddr = "127.0.0.1:80".parse().unwrap();
         let v6: SocketAddr = "[::1]:80".parse().unwrap();
         for (first, last) in [(v4, v6), (v6, v4)] {
-            let answers = std::iter::repeat_n(first, 9);
-            assert_eq!(select_addresses(answers.clone()), vec![first; 8]);
+            let same_family: Vec<_> = (80..89)
+                .map(|port| SocketAddr::new(first.ip(), port))
+                .collect();
+            let answers = same_family.iter().copied();
+            assert_eq!(select_addresses(answers.clone()), same_family[..8]);
             let picked = select_addresses(answers.chain([last]));
-            assert_eq!(&picked[..7], &[first; 7]);
+            assert_eq!(&picked[..7], &same_family[..7]);
             assert_eq!(picked[7], last);
         }
+    }
+
+    #[test]
+    fn duplicate_dns_answers_leave_room_for_same_family_fallback() {
+        use super::{SocketAddr, select_addresses};
+        let first = SocketAddr::from(([127, 0, 0, 1], 80));
+        let next = SocketAddr::from(([127, 0, 0, 2], 80));
+        let answers = std::iter::repeat_n(first, 12).chain([next, first, next]);
+        assert_eq!(select_addresses(answers), [first, next]);
     }
 
     #[cfg(any(target_os = "linux", windows))]
@@ -1128,7 +1179,7 @@ mod tests {
                 // The rotation wraps around after the next success. A timed-out
                 // member must still sort behind the responsive one.
                 for _ in 0..3 {
-                    assert_eq!(pool.order(key, 2).0, [1, 0]);
+                    assert_eq!(order::<2>(&pool, key).0, [1, 0]);
                 }
                 assert!(
                     pool.connect(key, 2, Deadline::after(Duration::ZERO).unwrap(), |_, _| {
@@ -1145,13 +1196,13 @@ mod tests {
         use super::*;
         let pool = Backends::default();
         for n in 0..=u8::MAX {
-            let (order, ticket) = pool.order("a|b", 2);
-            assert_eq!(order[0], usize::from(n % 2));
+            let (plan, ticket) = order::<2>(&pool, "a|b");
+            assert_eq!(plan[0], usize::from(n % 2));
             assert_eq!(ticket, n);
             let d = first_share(Duration::from_millis(250), ticket);
             assert!((Duration::from_millis(200)..=Duration::from_millis(250)).contains(&d));
         }
-        assert_eq!(pool.order("a|b", 2).1, 0);
+        assert_eq!(order::<2>(&pool, "a|b").1, 0);
         assert_eq!(
             first_share(Duration::from_secs(3), 7),
             Duration::from_millis(2950)
@@ -1162,26 +1213,37 @@ mod tests {
     fn backend_retry_uses_concurrent_success_without_replaying() {
         let pool = super::Backends::default();
         let key = "a|b|c|d";
-        let mut plan = pool.order(key, 4).0;
+        let mut plan = order::<4>(&pool, key).0;
         pool.record(key, 3, true, &mut []);
         pool.record(key, 0, false, &mut plan[1..]);
         assert_eq!(plan, [0, 3, 1, 2]);
         pool.record(key, 3, false, &mut plan[2..]);
         assert_eq!(plan, [0, 3, 1, 2]);
-        assert_eq!(pool.order(key, 4).0, [1, 2, 3, 0]);
+        assert_eq!(order::<4>(&pool, key).0, [1, 2, 3, 0]);
     }
 
     #[test]
     fn backend_rotation_and_recovery() {
         let pool = super::Backends::default();
         let key = "a|b|c";
-        assert_eq!(pool.order(key, 3).0, [0, 1, 2]);
-        assert_eq!(pool.order(key, 3).0, [1, 2, 0]);
+        assert_eq!(order::<3>(&pool, key).0, [0, 1, 2]);
+        assert_eq!(order::<3>(&pool, key).0, [1, 2, 0]);
         pool.record(key, 2, false, &mut []);
-        assert_eq!(pool.order(key, 3).0, [0, 1, 2]);
-        assert_eq!(pool.order(key, 3).0, [1, 0, 2]);
+        assert_eq!(order::<3>(&pool, key).0, [0, 1, 2]);
+        assert_eq!(order::<3>(&pool, key).0, [1, 0, 2]);
         pool.record(key, 2, true, &mut []);
-        assert_eq!(pool.order(key, 3).0, [2, 0, 1]);
+        assert_eq!(order::<3>(&pool, key).0, [2, 0, 1]);
+    }
+
+    #[test]
+    fn cooldown_partition_keeps_rotated_order_within_both_groups() {
+        let pool = super::Backends::default();
+        let key = "a|b|c|d";
+        assert_eq!(order::<4>(&pool, key).0, [0, 1, 2, 3]);
+        pool.record(key, 0, false, &mut []);
+        pool.record(key, 2, false, &mut []);
+        assert_eq!(order::<4>(&pool, key).0, [1, 3, 2, 0]);
+        assert_eq!(order::<4>(&pool, key).0, [3, 1, 2, 0]);
     }
     #[test]
     fn proxy_addresses() {
