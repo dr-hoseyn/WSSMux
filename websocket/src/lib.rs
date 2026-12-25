@@ -304,6 +304,14 @@ impl Writer {
         // until a validated frame actually needs the larger write buffer.
         self.scratch_limit = PACKED_FRAME;
     }
+    /// Release large packing storage after an externally observed quiet
+    /// period. A partial frame still owns its scratch until the socket closes.
+    pub fn trim_idle_scratch(&mut self) {
+        if !self.busy && self.scratch.len() > STEP {
+            self.scratch = vec![0; STEP].into_boxed_slice();
+        }
+    }
+
     /// Gather a replay header and both ring slices into one TLS write buffer.
     /// No source bytes are modified, even on cancellation or partial writes.
     pub async fn send_parts(&mut self, parts: [&[u8]; 3], ctx: &mut Scope) -> Result<()> {
