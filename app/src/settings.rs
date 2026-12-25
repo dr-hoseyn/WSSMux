@@ -12,6 +12,7 @@ pub(super) enum ReloadFailure {
     Read,
     InvalidConfig,
     InvalidHealthPolicy,
+    CertificateValidity,
     RestartRequired,
 }
 
@@ -22,6 +23,7 @@ impl ReloadFailure {
             Self::Read => "config_read_failed",
             Self::InvalidConfig => "invalid_config",
             Self::InvalidHealthPolicy => "invalid_health_policy",
+            Self::CertificateValidity => "certificate_validity_failed",
             Self::RestartRequired => "restart_required",
         }
     }
@@ -211,7 +213,13 @@ impl File {
             return Err(ReloadFailure::RestartRequired);
         }
         let credentials = Config::parse(candidate)
-            .map_err(|_| ReloadFailure::InvalidConfig)?
+            .map_err(|error| {
+                if error.is::<LeafDateError>() {
+                    ReloadFailure::CertificateValidity
+                } else {
+                    ReloadFailure::InvalidConfig
+                }
+            })?
             .credentials();
         Ok((policy, credentials))
     }
@@ -367,7 +375,44 @@ pub enum Security {
     Listen(Server),
     Dial(Client),
 }
+const RENEW_SOON: u64 = 30 * 86400;
+
+#[derive(Debug)]
+struct LeafDateError(&'static str);
+
+impl std::fmt::Display for LeafDateError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(self.0)
+    }
+}
+impl std::error::Error for LeafDateError {}
+
+fn leaf_expiry(chain: &[CertificateDer<'_>], now: u64) -> Result<u64> {
+    use x509_cert::{Certificate, der::Decode};
+    let der = chain.first().ok_or("empty server certificate chain")?;
+    let leaf = Certificate::from_der(der.as_ref())
+        .map_err(|_| LeafDateError("cannot read server certificate validity"))?;
+    let validity = leaf.tbs_certificate().validity();
+    let start = validity.not_before.to_unix_duration().as_secs();
+    let end = validity.not_after.to_unix_duration().as_secs();
+    if now < start {
+        return Err(LeafDateError("server certificate is not yet valid").into());
+    }
+    if now > end {
+        return Err(LeafDateError("server certificate has expired").into());
+    }
+    Ok(end)
+}
+
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 pub struct Credentials {
+    pub leaf_expires_at: Option<u64>,
     pub restart_id: String,
     pub pin: Option<[u8; 32]>,
     pub token: String,
@@ -375,6 +420,24 @@ pub struct Credentials {
 }
 
 impl Credentials {
+    pub fn leaf_seconds_left(&self) -> Option<i64> {
+        self.leaf_expires_at
+            .map(|end| end as i64 - unix_seconds() as i64)
+    }
+
+    pub fn warn_if_expiring(&self) {
+        use std::io::Write;
+        if let Some(left) = self.leaf_seconds_left()
+            && left <= RENEW_SOON as i64
+        {
+            let _ = writeln!(
+                std::io::stderr(),
+                "WARNING: server certificate expires in {} whole days. Renew and reload the service.",
+                left / 86400
+            );
+        }
+    }
+
     pub fn warn_if_short(&self) {
         if self.token.len() < 32 {
             log_event!(
@@ -523,16 +586,14 @@ impl Config {
             "both" => Versions::Both,
             _ => return Err("bad TLS version".into()),
         };
+        let mut leaf_expires_at = None;
         let security = if plain {
             Security::WsMux
         } else if server {
             let key = private_key(secret(&f.key.ok_or("missing key")?)?)?;
-            Security::Listen(Server::new(
-                certs(fs::read(f.cert.ok_or("missing cert")?)?)?,
-                key,
-                tls,
-                false,
-            )?)
+            let chain = certs(fs::read(f.cert.ok_or("missing cert")?)?)?;
+            leaf_expires_at = Some(leaf_expiry(&chain, unix_seconds())?);
+            Security::Listen(Server::new(chain, key, tls, false)?)
         } else {
             let store = root_store(fs::read(f.ca.ok_or("missing ca")?)?)?;
             Security::Dial(Client::new(store, tls, false)?)
@@ -731,6 +792,7 @@ impl Config {
             credentials: std::sync::RwLock::new(Arc::new(Credentials {
                 token,
                 security,
+                leaf_expires_at,
                 pin,
                 restart_id,
             })),
@@ -974,6 +1036,30 @@ mod tests {
         for bad in ["bad", "127.0.0.1:0", "0.0.0.0", "::1,"] {
             assert!(addresses(hub, bad).is_err());
         }
+    }
+
+    #[test]
+    fn validity_uses_the_leaf_and_handles_both_time_boundaries() {
+        let expired = include_bytes!("../../fixtures/pki/expired.der");
+        let valid = include_bytes!("../../fixtures/pki/valid.der");
+        let now = 1_800_000_000;
+        let chain = [
+            CertificateDer::from(valid.as_slice()),
+            CertificateDer::from(expired.as_slice()),
+        ];
+        let end = leaf_expiry(&chain, now).unwrap();
+        assert_eq!(leaf_expiry(&chain, end).unwrap(), end);
+        assert_eq!(
+            leaf_expiry(&chain, end + 1).unwrap_err().to_string(),
+            "server certificate has expired"
+        );
+        assert_eq!(
+            leaf_expiry(&chain, 1).unwrap_err().to_string(),
+            "server certificate is not yet valid"
+        );
+        assert!(leaf_expiry(&[chain[1].clone(), chain[0].clone()], now).is_err());
+        assert!(leaf_expiry(&[], now).is_err());
+        assert!(leaf_expiry(&[CertificateDer::from(&[0u8; 3][..])], now).is_err());
     }
 
     #[test]

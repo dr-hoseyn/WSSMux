@@ -22,6 +22,7 @@ wssmux-smux = {path="../smux"}
 wssmux-websocket = {path="../websocket"}
 rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 ring = "=0.17.14"
+x509-cert = { version = "=0.3.2", default-features = false }
 
 [lints]
 workspace = true

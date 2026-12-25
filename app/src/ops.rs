@@ -264,13 +264,16 @@ impl Metrics {
           "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),
           "switches":self.switches.load(Relaxed),"health":*self.health.lock().unwrap()});
         status["carrier_congestion"] = json!(congestion);
-        status["protocol"] = json!(
-            if matches!(app.cfg.credentials().security, Security::WsMux) {
-                "wsmux"
-            } else {
-                "wssmux"
-            }
-        );
+        let credentials = app.cfg.credentials();
+        if let Some(left) = credentials.leaf_seconds_left() {
+            status["tls_leaf_seconds_remaining"] = json!(left);
+            status["tls_leaf_days_remaining"] = json!(left.div_euclid(86400));
+        }
+        status["protocol"] = json!(if matches!(credentials.security, Security::WsMux) {
+            "wsmux"
+        } else {
+            "wssmux"
+        });
         status["draining_workers"] = json!(draining);
         status["worker_guard"] = app.pool.guard_status();
         status["base_workers"] = json!(app.cfg.workers);
@@ -313,10 +316,7 @@ impl Metrics {
                 "drain_idle_seconds".into(),
                 app.cfg.drain_idle.as_secs().into(),
             );
-            snapshot.insert(
-                "restart_id".into(),
-                app.cfg.credentials().restart_id.clone().into(),
-            );
+            snapshot.insert("restart_id".into(), credentials.restart_id.clone().into());
             snapshot.insert("current_streams".into(), current_streams.into());
             snapshot.insert("maintenance".into(), maintenance.into());
             snapshot.insert(
@@ -587,6 +587,7 @@ async fn signal(_app: &App, _path: &str, _file: &settings::File) -> Result<()> {
                     let (accepted, reason) = match next {
                         Ok((policy, credentials)) => {
                             credentials.warn_if_short();
+                            credentials.warn_if_expiring();
                             *_app.cfg.credentials.write().unwrap() = credentials;
                             _app.cfg.policy.send_if_modified(|old| {
                                 let changed = *old != policy;
