@@ -800,8 +800,9 @@ impl Hub {
         self.reap(id)
     }
 }
-fn select_batch(c: &Core, batch: &mut Vec<Item>, give_data: &mut bool) -> Result<()> {
+fn select_batch(c: &Core, batch: &mut Vec<Item>, give_data: &mut bool) -> Result<usize> {
     debug_assert!(batch.is_empty());
+    let mut size = 0;
     {
         let mut h = c.lock();
         h.check()?;
@@ -811,7 +812,7 @@ fn select_batch(c: &Core, batch: &mut Vec<Item>, give_data: &mut bool) -> Result
                 first,
                 Item::Refusal(_) | Item::Pong(_) | Item::Control(_, Command::Nop, _)
             );
-            let mut size = first.data().len();
+            size = first.data().len();
             batch.push(first);
             if c.cfg.policy == Policy::Short
                 && !*give_data
@@ -851,7 +852,7 @@ fn select_batch(c: &Core, batch: &mut Vec<Item>, give_data: &mut bool) -> Result
         }
     }
 
-    Ok(())
+    Ok(size)
 }
 
 /// The transport owner pulls directly from the mux queue. A selected batch
@@ -903,13 +904,24 @@ impl Outbound {
         Ok(())
     }
 }
+fn pack_batch<'a>(batch: &[Item], size: usize, scratch: &'a mut Vec<u8>) -> &'a [u8] {
+    scratch.clear();
+    // The full batch is ready. Avoid growing and copying partial prefixes
+    // when the first item is much smaller than the rest.
+    scratch.reserve(size);
+    for item in batch {
+        scratch.extend_from_slice(item.data());
+    }
+    scratch
+}
+
 async fn send(c: Arc<Core>, mut writer: Writer) -> Result<()> {
     let mut batch = Vec::with_capacity(16);
     let mut scratch = Vec::new();
     let mut give_data = false;
     loop {
         let wait = c.writer.notified();
-        select_batch(&c, &mut batch, &mut give_data)?;
+        let size = select_batch(&c, &mut batch, &mut give_data)?;
         if batch.is_empty() {
             wait.await;
             #[cfg(feature = "diagnostics")]
@@ -931,11 +943,7 @@ async fn send(c: Arc<Core>, mut writer: Writer) -> Result<()> {
                 let data = if batch.len() == 1 {
                     batch[0].data()
                 } else {
-                    scratch.clear();
-                    for item in &batch {
-                        scratch.extend_from_slice(item.data())
-                    }
-                    &scratch
+                    pack_batch(&batch, size, &mut scratch)
                 };
                 writer.payload(data, &mut scope).await
             }
@@ -1316,6 +1324,24 @@ mod tests {
         }
         assert!(!out.try_batch().unwrap());
         assert_eq!(core.lock().payloads, 0);
+    }
+
+    #[test]
+    fn uneven_batch_reserves_the_combined_size_and_reuses_it() {
+        let mut scratch = Vec::new();
+        let batch = [
+            Item::Refusal([1; 8]),
+            Item::Data(3, vec![2; 32768]),
+            Item::Data(5, vec![3; 512]),
+        ];
+        let packed = pack_batch(&batch, 33288, &mut scratch);
+        assert_eq!(&packed[..8], &[1; 8]);
+        assert!(packed[8..32776].iter().all(|&b| b == 2));
+        assert_eq!(&packed[32776..], &[3; 512]);
+        assert_eq!(scratch.capacity(), 33288);
+        let ptr = scratch.as_ptr();
+        assert_eq!(pack_batch(&batch[..2], 32776, &mut scratch).len(), 32776);
+        assert_eq!(scratch.as_ptr(), ptr);
     }
 
     #[test]
