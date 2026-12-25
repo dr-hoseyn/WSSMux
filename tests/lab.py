@@ -158,6 +158,7 @@ class Route:
         self.open = True
         self.delay = 0
         self.links = []
+        self.upstream = {}
         self.silent = False
         self.upload_rate = 0
 
@@ -168,6 +169,7 @@ class Route:
         self.links.append(w)
         try:
             rr, ww = await a.open_connection(HOST, HUB)
+            self.upstream[w] = ww.get_extra_info("sockname")
             async def pipe(src, dst):
                 while data := await src.read(4096 if self.upload_rate and src is r else 65536):
                     if self.upload_rate and src is r:
@@ -186,6 +188,7 @@ class Route:
             ww.close()
         finally:
             w.close()
+            self.upstream.pop(w, None)
             self.links.remove(w)
 
     def cut(self):
