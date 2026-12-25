@@ -30,7 +30,7 @@ Edit existing keys in place. Start with one profile on both peers.
 |---|---|---|
 | General traffic | Keep the template defaults. | Keep automatic pool sizing. |
 | Small host, modest load | Set `workers = 1`, `sessions = 2` and `limit = 512`. | Set `pool = 1` to keep one carrier warm. |
-| Lossy WAN, experimental | Set `lossy_wan = true` on both upgraded peers. | Keep automatic pool sizing for up to eight warm carriers. |
+| Lossy WAN, experimental | Set `lossy_wan = true` on both upgraded peers. | Leave `pool` unset. The preset requests up to four warm carriers in v0.6.0 and eight on this branch, subject to session limits. |
 
 The small-host profile caps concurrent users at 512 before descriptor and memory limits. The WAN profile can use more sockets and memory. See [WAN tradeoffs](docs/WAN.md) before enabling it.
 
