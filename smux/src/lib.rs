@@ -287,6 +287,7 @@ struct Hub {
     empty_since_ping: bool,
     failure: Option<Error>,
     pressured: bool,
+    pressure_epoch: u64,
     active: bool,
     last_nop: Option<Instant>,
     promoted: bool,
@@ -610,6 +611,7 @@ impl Session {
             empty_since_ping: false,
             failure: None,
             pressured: false,
+            pressure_epoch: 0,
             active: false,
             last_nop: None,
             promoted: false,
@@ -864,8 +866,14 @@ pub struct Stream {
 impl Stream {
     /// The shared receive budget is blocking the carrier reader.
     pub fn receive_blocked(&self) -> bool {
+        self.receive_pressure_epoch().is_some()
+    }
+
+    /// Identify the current period of receive backpressure while this stream has queued data.
+    pub fn receive_pressure_epoch(&self) -> Option<u64> {
         let hub = self.core.lock();
-        hub.pressured && hub.slots.get(&self.id).is_some_and(|s| !s.rx.is_empty())
+        (hub.pressured && hub.slots.get(&self.id).is_some_and(|s| !s.rx.is_empty()))
+            .then_some(hub.pressure_epoch)
     }
 
     /// A paired relay made progress on one of its two streams.
@@ -1258,6 +1266,7 @@ mod tests {
             empty_since_ping: false,
             failure: None,
             pressured: false,
+            pressure_epoch: 0,
             active: false,
             last_nop: None,
             promoted: false,

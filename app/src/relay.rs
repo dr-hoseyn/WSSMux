@@ -589,40 +589,73 @@ impl Drop for Endpoint {
 
 // Keep a bounded placement penalty through gaps between TCP bursts.
 // Dropping the download future releases both lanes even on cancellation.
-pub(super) struct BulkDownload<'a>([Option<&'a AtomicUsize>; 2]);
+pub(super) struct BulkDownload<'a> {
+    lanes: [Option<&'a AtomicUsize>; 2],
+    expires: Instant,
+}
+
+const BULK_IDLE: Duration = Duration::from_secs(4);
 
 impl<'a> BulkDownload<'a> {
     pub(super) fn mark(lanes: [Option<&'a AtomicUsize>; 2]) -> Self {
         for lane in lanes.into_iter().flatten() {
             lane.fetch_add(1, Relaxed);
         }
-        Self(lanes)
+        Self {
+            lanes,
+            expires: Instant::now() + BULK_IDLE,
+        }
     }
 }
 
 impl Drop for BulkDownload<'_> {
     fn drop(&mut self) {
-        for lane in self.0.into_iter().flatten() {
+        for lane in self.lanes.into_iter().flatten() {
             lane.fetch_sub(1, Relaxed);
         }
     }
 }
 
-// Accumulate only time spent writing, across buffer boundaries.
-// A small successful write must not erase a long pressure interval.
+async fn expire_bulk<F: Future>(io: F, bulk: &mut Option<BulkDownload<'_>>) -> F::Output {
+    let mut io = pin!(io);
+    if let Some(mark) = bulk {
+        match tokio::time::timeout_at(mark.expires, &mut io).await {
+            Ok(result) => return result,
+            Err(_) => *bulk = None,
+        }
+    }
+    io.await
+}
+
+type ReceivePressure = [Option<u64>; 2];
+
+// Across buffers, retain evidence only while the same carrier stays pressured.
 #[derive(Default)]
 struct SlowWriter {
     waiting: Duration,
     bytes: u64,
+    pressure: ReceivePressure,
 }
 
 impl SlowWriter {
-    fn stalled(&mut self, n: usize, elapsed: Duration, blocked: impl FnOnce() -> bool) -> bool {
-        if elapsed < Duration::from_millis(1) && self.waiting.is_zero() {
-            return false;
+    fn sample(&mut self, pressure: ReceivePressure) -> bool {
+        for (previous, current) in self.pressure.iter_mut().zip(pressure) {
+            if *previous != current {
+                *previous = None;
+            }
         }
-        if !blocked() {
-            *self = Self::default();
+        if self.pressure.iter().any(Option::is_some) {
+            return true;
+        }
+        *self = Self {
+            pressure,
+            ..Self::default()
+        };
+        false
+    }
+
+    fn stalled(&mut self, n: usize, elapsed: Duration, pressure: ReceivePressure) -> bool {
+        if !self.sample(pressure) {
             return false;
         }
         self.waiting += elapsed;
@@ -639,18 +672,33 @@ impl SlowWriter {
 #[test]
 fn trickle_requires_persistent_pressure() {
     let mut slow = SlowWriter::default();
+    let pressure = [Some(1), None];
     let tick = Duration::from_secs(4);
+    slow.sample(pressure);
     for _ in 0..3 {
-        assert!(!slow.stalled(1024, tick, || true));
+        assert!(!slow.stalled(1024, tick, pressure));
     }
-    assert!(slow.stalled(1024, tick, || true));
+    assert!(slow.stalled(1024, tick, pressure));
+    slow.sample(pressure);
     for _ in 0..8 {
-        assert!(!slow.stalled(4096, tick, || true));
+        assert!(!slow.stalled(4096, tick, pressure));
     }
-    for _ in 0..8 {
-        assert!(!slow.stalled(1, tick, || true));
-        assert!(!slow.stalled(1, tick, || false));
+}
+
+#[test]
+fn trickle_discards_time_before_pressure_and_across_episodes() {
+    let mut slow = SlowWriter::default();
+    slow.sample([None, None]);
+    assert!(!slow.stalled(1, Duration::from_secs(16), [Some(1), None]));
+    assert!(slow.waiting.is_zero());
+
+    for _ in 0..3 {
+        assert!(!slow.stalled(1, Duration::from_secs(4), [Some(1), None]));
     }
+    let next = [Some(2), None];
+    assert!(!slow.stalled(1, Duration::from_secs(4), next));
+    assert!(slow.waiting.is_zero());
+    assert!(!slow.stalled(1, Duration::from_secs(4), next));
 }
 
 // Poll one write throughout. Each successful partial write starts a fresh interval.
@@ -659,16 +707,33 @@ fn trickle_requires_persistent_pressure() {
 async fn write_progress(
     write: impl Future<Output = std::io::Result<usize>>,
     interval: Duration,
-    pressured: impl Fn() -> bool,
+    slow: &mut SlowWriter,
+    pressure: impl Fn() -> ReceivePressure,
 ) -> Result<usize> {
     let mut write = pin!(write);
+    if let Side::First(result) = either(&mut write, std::future::ready(())).await {
+        let sent = result?;
+        if sent != 0 && !slow.waiting.is_zero() && slow.sample(pressure()) {
+            slow.bytes += sent as u64;
+        }
+        return Ok(sent);
+    }
+    slow.sample(pressure());
+    let mut started = Instant::now();
     loop {
         if let Ok(result) = timeout(interval, &mut write).await {
-            return Ok(result?);
+            let sent = result?;
+            if sent != 0 && slow.stalled(sent, started.elapsed(), pressure()) {
+                return Err("slow TCP writer under sustained carrier pressure".into());
+            }
+            return Ok(sent);
         }
-        if pressured() {
+        let current = pressure();
+        if current.iter().any(Option::is_some) {
             return Err("stalled TCP writer under carrier pressure".into());
         }
+        slow.sample(current);
+        started = Instant::now();
     }
 }
 
@@ -681,15 +746,55 @@ fn stalled_write_checks_its_own_receive_pressure() {
         .block_on(async {
             for pressured_at in [1, 20] {
                 let polls = std::cell::Cell::new(0);
-                let result =
-                    write_progress(std::future::pending(), Duration::from_millis(1), || {
+                let result = write_progress(
+                    std::future::pending(),
+                    Duration::from_millis(1),
+                    &mut SlowWriter::default(),
+                    || {
+                        let pressured = polls.get() == pressured_at;
                         polls.set(polls.get() + 1);
-                        polls.get() == pressured_at
-                    })
-                    .await;
+                        [pressured.then_some(1), None]
+                    },
+                )
+                .await;
                 assert!(result.is_err());
-                assert_eq!(polls.get(), pressured_at);
+                assert_eq!(polls.get(), pressured_at + 1);
             }
+        });
+}
+
+#[test]
+fn bulk_mark_expires_without_cancelling_a_pending_write() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let primary = AtomicUsize::new(0);
+            let secondary = AtomicUsize::new(0);
+            let mut mark = BulkDownload::mark([Some(&primary), Some(&secondary)]);
+            mark.expires = Instant::now();
+            let mut bulk = Some(mark);
+            let mut first_poll = true;
+            let write = poll_fn(|_| {
+                if std::mem::take(&mut first_poll) {
+                    assert_eq!(primary.load(Relaxed), 1);
+                    assert_eq!(secondary.load(Relaxed), 1);
+                }
+                if primary.load(Relaxed) != 0 {
+                    return Poll::Pending;
+                }
+                assert_eq!(secondary.load(Relaxed), 0);
+                Poll::Ready(Ok(1))
+            });
+            let mut slow = SlowWriter::default();
+            let write = write_progress(write, Duration::from_secs(5), &mut slow, || [None, None]);
+            let sent = timeout(Duration::from_secs(1), expire_bulk(write, &mut bulk))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(sent, 1);
+            assert!(bulk.is_none());
         });
 }
 
@@ -781,25 +886,30 @@ pub(super) async fn bridge(
         let mut download_bytes = 0u64;
         let mut bulk_guard = None;
         let mut slow = SlowWriter::default();
+        let pressure = || {
+            [
+                stream.receive_pressure_epoch(),
+                extra_rx.and_then(Stream::receive_pressure_epoch),
+            ]
+        };
         let mut first_byte = None;
         let mut rx = stripe::Cursor::new(stream, extra_rx);
         loop {
-            let read = rx.current().read_sized(|available| {
-                let mut b = app.grants.for_read(rx.cap(available));
-                b.len = rx.cap(b.len);
-                b
-            });
-            let next = if bulk_guard.is_some() {
+            let next = {
+                let read = rx.current().read_sized(|available| {
+                    let mut b = app.grants.for_read(rx.cap(available));
+                    b.len = rx.cap(b.len);
+                    b
+                });
                 let mut read = pin!(read);
-                match timeout(Duration::from_secs(4), &mut read).await {
-                    Ok(result) => result?,
-                    Err(_) => {
-                        bulk_guard = None;
-                        read.await?
+                let read = poll_fn(|cx| {
+                    let result = read.as_mut().poll(cx);
+                    if result.is_pending() {
+                        slow = SlowWriter::default();
                     }
-                }
-            } else {
-                read.await?
+                    result
+                });
+                expire_bulk(read, &mut bulk_guard).await?
             };
             let Some((b, n)) = next else {
                 rx.finish().await?;
@@ -817,39 +927,34 @@ pub(super) async fn bridge(
             };
             rx.advance(n);
             if download_lanes[0].is_some() || endpoint.history.is_some() {
-                const THRESHOLD: u64 = 256 * 1024;
                 let previous = download_bytes;
                 download_bytes = download_bytes.saturating_add(n as u64);
                 if previous == 0 && endpoint.history.is_some() {
                     first_byte = Some(Instant::now());
-                }
-                if download_lanes[0].is_some()
-                    && bulk_guard.is_none()
-                    && download_bytes >= THRESHOLD
-                {
-                    bulk_guard = Some(BulkDownload::mark(download_lanes));
                 }
             }
             // Do not charge the preceding wait for inbound data.
             let mut off = 0;
             while off < n {
                 check()?;
-                let started = Instant::now();
                 let sent = write_progress(
                     writer.write(&b.as_ref()[off..n]),
                     Duration::from_secs(5),
-                    || stream.receive_blocked() || extra_rx.is_some_and(Stream::receive_blocked),
-                )
-                .await?;
+                    &mut slow,
+                    pressure,
+                );
+                let sent = expire_bulk(sent, &mut bulk_guard).await?;
                 if sent == 0 {
                     return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
                 }
                 app.metrics.received.fetch_add(sent as u64, Relaxed);
                 off += sent;
-                if slow.stalled(sent, started.elapsed(), || {
-                    stream.receive_blocked() || extra_rx.is_some_and(Stream::receive_blocked)
-                }) {
-                    return Err("slow TCP writer under sustained carrier pressure".into());
+                if download_lanes[0].is_some() && download_bytes >= 256 * 1024 {
+                    if let Some(mark) = &mut bulk_guard {
+                        mark.expires = Instant::now() + BULK_IDLE;
+                    } else {
+                        bulk_guard = Some(BulkDownload::mark(download_lanes));
+                    }
                 }
                 payload_progress()
             }

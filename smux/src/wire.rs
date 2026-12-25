@@ -397,7 +397,10 @@ async fn capacity(c: &Core, target: Option<u32>) -> Result<bool> {
                 }
                 return Ok(!discard);
             }
-            h.pressured = true;
+            if !h.pressured {
+                h.pressure_epoch = h.pressure_epoch.wrapping_add(1);
+                h.pressured = true;
+            }
         }
         wake.await
     }

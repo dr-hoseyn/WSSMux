@@ -161,7 +161,7 @@ Both endpoints size themselves on startup. Omit `workers`, `sessions`, `pool`, `
 
 For example, with `sessions = 512`, `per = 512` and 128 healthy warm carriers, proactive growth starts on the 8193rd concurrent assignment. A floor of 256 moves that threshold to 16385. Smaller workloads can measure transfer speed, but cannot demonstrate this growth by themselves.
 
-On v2 carriers above 25% receive occupancy, new credit is limited to a share of 75% of the bucket per open stream, subject to initial credit and previously authorized bytes. A blocked TCP sink under persistent carrier pressure may be dropped after 15 seconds of cumulative write time below 1 KiB/s. A four-second gap in incoming download data clears the placement penalty. Both stripe modes avoid pairing known download rates at least 2:1 apart. An established pair still uses ordered 64 KiB runs.
+On v2 carriers above 25% receive occupancy, new credit is limited to a share of 75% of the bucket per open stream, subject to initial credit and previously authorized bytes. A blocked TCP sink under persistent carrier pressure may be dropped after 15 seconds of cumulative write time below 1 KiB/s. Four seconds without download progress at the TCP sink clears the placement penalty. Both stripe modes avoid pairing known download rates at least 2:1 apart. An established pair still uses ordered 64 KiB runs.
 
 The short-packet scheduler alternates control or data up to 16 KiB with bulk turns when both queues have work. A competing ready stream limits new bulk admissions to 32 KiB. Existing batches remain ordered. A request for a spare shares a 250 ms wait across arrivals, capped at half the remaining routing budget. Small pools can grow toward eight during a burst, within negotiated limits.
 
