@@ -1080,7 +1080,6 @@ fn response(
     Ok((res, info, raw))
 }
 
-/// A server-side upgrade cannot expose its payload carrier until resolved.
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub fn fuzz_upgrade(data: &[u8]) {
@@ -1127,6 +1126,7 @@ pub fn fuzz_upgrade(data: &[u8]) {
     }
 }
 
+/// A server-side upgrade cannot expose its payload carrier until resolved.
 pub struct Pending(Upgraded);
 impl Pending {
     pub fn info(&self) -> Negotiated {
