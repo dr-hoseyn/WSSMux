@@ -14,6 +14,77 @@ pub(super) fn cpu_ticks() -> Option<u64> {
     user.checked_add(fields.next()?.parse().ok()?)
 }
 
+#[derive(Debug)]
+pub(super) enum Failure {
+    TargetNotAllowed,
+    Dns,
+    Timeout,
+}
+
+impl Failure {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::TargetNotAllowed => "target_not_allowed",
+            Self::Dns => "dns",
+            Self::Timeout => "timeout",
+        }
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(self.reason())
+    }
+}
+
+impl Error for Failure {}
+
+pub(super) fn failure_reason(mut error: &(dyn Error + 'static)) -> &'static str {
+    loop {
+        if let Some(failure) = error.downcast_ref::<Failure>() {
+            return failure.reason();
+        }
+        if let Some(ws) = error.downcast_ref::<ws::Error>() {
+            match ws {
+                ws::Error::Authentication => return "auth_failed",
+                ws::Error::Handshake => return "handshake_failed",
+                ws::Error::Capacity => return "capacity",
+                ws::Error::Unavailable | ws::Error::Admission => return "admission_rejected",
+                ws::Error::Closed | ws::Error::Truncated => return "closed",
+                ws::Error::Protocol(_) => return "protocol",
+                _ => {}
+            }
+        }
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            use std::io::ErrorKind;
+            match io.kind() {
+                ErrorKind::ConnectionRefused => return "refused",
+                ErrorKind::TimedOut => return "timeout",
+                ErrorKind::Interrupted => return "cancelled",
+                ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe => return "closed",
+                _ => {}
+            }
+            if let Some(inner) = io.get_ref() {
+                error = inner;
+                continue;
+            }
+            return "io";
+        }
+        if error.is::<tokio::time::error::Elapsed>() {
+            return "timeout";
+        }
+        if error.is::<rustls::Error>() {
+            return "tls_failed";
+        }
+        let Some(source) = error.source() else {
+            return "failed";
+        };
+        error = source;
+    }
+}
+
 #[derive(Default, serde::Serialize)]
 pub struct Attempts {
     pub success: u64,
@@ -41,6 +112,7 @@ pub struct Metrics {
     pub backend_refused: AtomicU64,
     pub dns_failures: AtomicU64,
     pub connection_errors: AtomicU64,
+    connection_log_counts: Mutex<std::collections::HashMap<(&'static str, &'static str), u64>>,
     pub relay_failures: AtomicU64,
     pub half_open: AtomicUsize,
     pub half_expired: AtomicU64,
@@ -77,12 +149,22 @@ impl Metrics {
             eprintln!("{}", json!({"event":"control","peer":peer}));
         }
     }
-    pub fn connection_error(&self, stage: &str, log: bool) {
+    pub fn connection_error(&self, stage: &'static str, error: &(dyn Error + 'static), log: bool) {
         let count = self.connection_errors.fetch_add(1, Relaxed) + 1;
-        if log && count.is_power_of_two() {
+        if !log {
+            return;
+        }
+        let reason = failure_reason(error);
+        let reason_count = {
+            let mut counts = self.connection_log_counts.lock().unwrap();
+            let value = counts.entry((stage, reason)).or_default();
+            *value += 1;
+            *value
+        };
+        if reason_count.is_power_of_two() {
             eprintln!(
                 "{}",
-                json!({"event":"connection_error","stage":stage,"count":count})
+                json!({"event":"connection_error","stage":stage,"reason":reason,"count":count,"reason_count":reason_count})
             );
         }
     }
@@ -502,7 +584,7 @@ async fn signal(_app: &App, _path: &str, _file: &settings::File) -> Result<()> {
                     let file = _file.clone();
                     let path = _path.to_owned();
                     let next = tokio::task::spawn_blocking(move || file.reload(&path)).await?;
-                    let accepted = match next {
+                    let (accepted, reason) = match next {
                         Ok((policy, credentials)) => {
                             *_app.cfg.credentials.write().unwrap() = credentials;
                             _app.cfg.policy.send_if_modified(|old| {
@@ -510,9 +592,9 @@ async fn signal(_app: &App, _path: &str, _file: &settings::File) -> Result<()> {
                                 *old = policy;
                                 changed
                             });
-                            true
+                            (true, "applied")
                         }
-                        Err(_) => false,
+                        Err(error) => (false, error.reason()),
                     };
                     let counter = if accepted {
                         &_app.metrics.reload_ok
@@ -520,7 +602,10 @@ async fn signal(_app: &App, _path: &str, _file: &settings::File) -> Result<()> {
                         &_app.metrics.reload_rejected
                     };
                     counter.fetch_add(1, Relaxed);
-                    eprintln!("{}", json!({"event":"reload","accepted":accepted}));
+                    eprintln!(
+                        "{}",
+                        json!({"event":"reload","accepted":accepted,"reason":reason})
+                    );
                 }
             }
         }
@@ -624,6 +709,21 @@ pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failure_reason_uses_types_and_never_error_text() {
+        let auth = ws::Error::Authentication;
+        let refused = ws::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        let unrelated = std::io::Error::other("auth_failed: secret.example");
+        assert_eq!(failure_reason(&auth), "auth_failed");
+        assert_eq!(failure_reason(&refused), "refused");
+        assert_eq!(failure_reason(&Failure::Dns), "dns");
+        assert_eq!(
+            failure_reason(&Failure::TargetNotAllowed),
+            "target_not_allowed"
+        );
+        assert_eq!(failure_reason(&unrelated), "failed");
+    }
     #[test]
     fn paused_admission_is_not_ready() {
         let now = std::time::SystemTime::now()

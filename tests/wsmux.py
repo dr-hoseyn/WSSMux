@@ -144,7 +144,7 @@ dial = 3
             run("probe", "client")
             run("probe", "wrong", False)
             # A valid default TLS client must never retry the plaintext transport.
-            ca = Path(__file__).resolve().parents[1] / "fixtures/pki/root.der"
+            ca = Path(__file__).resolve().parents[1] / "fixtures/lab-pki/root.der"
             (root / "secure").write_text(
                 client.replace('protocol = "wsmux"', f'ca = "{ca.as_posix()}"')
             )

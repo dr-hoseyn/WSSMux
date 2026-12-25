@@ -265,7 +265,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=Path)
     parser.add_argument("--baseline", action="store_true")
-    parser.add_argument("--pki", type=Path, default=Path(__file__).resolve().parents[1]/"fixtures/pki")
+    parser.add_argument("--pki", type=Path, default=Path(__file__).resolve().parents[1]/"fixtures/lab-pki")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as folder:
         try:

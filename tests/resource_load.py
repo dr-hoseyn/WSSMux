@@ -12,7 +12,7 @@ import threading
 import psutil
 
 host = "127.0.0.1"
-pki = Path("fixtures/pki").resolve()
+pki = Path("fixtures/lab-pki").resolve()
 socket.setdefaulttimeout(10)
 
 
