@@ -1,0 +1,31 @@
+name: Parser fuzzing
+
+on:
+  pull_request:
+    paths:
+      - 'fuzz/**'
+      - 'websocket/**'
+      - 'protocol/**'
+      - 'smux/**'
+      - '.github/workflows/fuzz.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  parsers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo +nightly install cargo-fuzz --version 0.13.2 --locked
+      - run: python3 fuzz/seed.py
+      - name: Run bounded parser campaigns
+        run: |
+          for target in websocket_frame http_upgrade smux; do
+            cargo +nightly fuzz run "$target" -- -runs=10000 -max_len=65536 -timeout=5
+          done

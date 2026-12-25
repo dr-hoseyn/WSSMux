@@ -1,0 +1,36 @@
+[package]
+name = "wssmux-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+wssmux-protocol = { path = "../protocol" }
+wssmux-websocket = { path = "../websocket", features = ["fuzzing"] }
+
+[[bin]]
+name = "websocket_frame"
+path = "fuzz_targets/websocket_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_upgrade"
+path = "fuzz_targets/http_upgrade.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "smux"
+path = "fuzz_targets/smux.rs"
+test = false
+doc = false
+bench = false

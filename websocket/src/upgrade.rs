@@ -14,6 +14,11 @@ const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 pub struct Link {
     rx: Rx,
     tx: Tx,
+    handshake: Handshake,
+}
+
+#[derive(Default)]
+struct Handshake {
     secure: bool,
     wsmux: bool,
     challenge: Option<[u8; 32]>,
@@ -25,19 +30,40 @@ impl Link {
         Self {
             rx,
             tx,
-            secure: false,
-            wsmux: false,
-            challenge: None,
-            binding: None,
+            handshake: Handshake::default(),
         }
     }
     /// Explicit unencrypted WSMux. Never selected by TLS negotiation or fallback.
     pub fn wsmux(socket: Tcp) -> Self {
         Self {
-            wsmux: true,
+            handshake: Handshake {
+                wsmux: true,
+                ..Default::default()
+            },
             ..Self::plain(socket)
         }
     }
+    /// Set bound for the mutual exporter proof profile. Unbound verified TLS uses bearer authentication.
+    pub fn secure(socket: Tls, bound: bool) -> Result<Self> {
+        let binding = if bound {
+            Some(socket.export(None).map_err(|_| Error::Authentication)?)
+        } else {
+            None
+        };
+        let (rx, tx) = socket.split();
+        Ok(Self {
+            rx,
+            tx,
+            handshake: Handshake {
+                secure: true,
+                binding,
+                ..Default::default()
+            },
+        })
+    }
+}
+
+impl Handshake {
     fn extensions(&self) -> bool {
         self.secure || self.wsmux
     }
@@ -60,23 +86,6 @@ impl Link {
         Ok(Some(
             hash.finish().as_ref().try_into().expect("SHA256 length"),
         ))
-    }
-    /// Set bound for the mutual exporter proof profile. Unbound verified TLS uses bearer authentication.
-    pub fn secure(socket: Tls, bound: bool) -> Result<Self> {
-        let binding = if bound {
-            Some(socket.export(None).map_err(|_| Error::Authentication)?)
-        } else {
-            None
-        };
-        let (rx, tx) = socket.split();
-        Ok(Self {
-            rx,
-            tx,
-            secure: true,
-            wsmux: false,
-            challenge: None,
-            binding,
-        })
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -426,7 +435,7 @@ async fn ws_challenge(link: &mut Link, host: Option<&str>, ctx: &mut Scope) -> R
         )
         .await?;
     }
-    link.challenge = Some(nonce);
+    link.handshake.challenge = Some(nonce);
     Ok(())
 }
 
@@ -688,7 +697,7 @@ async fn connect_inner(
         return Err(BAD);
     }
     let purpose = route(path)?;
-    if link.wsmux {
+    if link.handshake.wsmux {
         if !binary {
             return Err(BAD);
         }
@@ -701,7 +710,7 @@ async fn connect_inner(
     let key = STANDARD.encode(nonce);
     let offer = (purpose == Route::Data
         && opts.resume
-        && (link.binding.is_some() || link.wsmux)
+        && (link.handshake.binding.is_some() || link.handshake.wsmux)
         && binary
         && opts.admission
         && opts.data_heartbeat_4s)
@@ -711,27 +720,27 @@ async fn connect_inner(
                 |ticket| format!("1.{}", STANDARD.encode(ticket.0)),
             )
         });
-    if link.wsmux && opts.rejoin.is_some() && offer.is_none() {
+    if link.handshake.wsmux && opts.rejoin.is_some() && offer.is_none() {
         return Err(BAD);
     }
-    let auth_key = link.auth_key(&key, path, offer.as_deref())?;
+    let auth_key = link.handshake.auth_key(&key, path, offer.as_deref())?;
     let auth = auth_key.as_ref().map(|k| proof(token, k, false));
     let mut req = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: wssmux-rust\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\nAuthorization: Bearer {}\r\n",
         auth.as_deref().unwrap_or(token)
     );
     if purpose == Route::Control
-        && link.extensions()
+        && link.handshake.extensions()
         && let Some(cap) = opts.capacity
     {
         cap.append(&mut req);
     }
-    if purpose == Route::Probe && link.extensions() && opts.probe_payload {
+    if purpose == Route::Probe && link.handshake.extensions() && opts.probe_payload {
         req.push_str("X-WSSMux-Probe-Bytes: 16384\r\n");
     }
-    if purpose == Route::Control && link.extensions() && opts.heartbeat_3s {
+    if purpose == Route::Control && link.handshake.extensions() && opts.heartbeat_3s {
         req.push_str("X-Backpack-Control-Heartbeat: 3\r\n");
-        if opts.control_resume && link.binding.is_some() {
+        if opts.control_resume && link.handshake.binding.is_some() {
             if let Some(ticket) = opts.rejoin {
                 write!(req, "{CONTROL_RESUME}: 1.{}\r\n", STANDARD.encode(ticket.0)).unwrap();
             } else {
@@ -743,7 +752,7 @@ async fn connect_inner(
         let versions = match opts.version {
             // Older servers ignore ordering and retain their original selection.
             None if opts.resume
-                && (link.binding.is_some() || link.wsmux)
+                && (link.handshake.binding.is_some() || link.handshake.wsmux)
                 && binary
                 && opts.rejoin.is_none() =>
             {
@@ -763,32 +772,36 @@ async fn connect_inner(
         if let Some(value) = offer {
             write!(req, "{RESUME}: {value}\r\n").unwrap();
         }
-        if link.extensions() && binary && opts.stripe && opts.stream_reset {
+        if link.handshake.extensions() && binary && opts.stripe && opts.stream_reset {
             write!(req, "{MUX}Stripe: 1\r\n").unwrap();
             if opts.stripe_upload {
                 write!(req, "{MUX}Stripe-Upload: 1\r\n").unwrap();
             }
         }
-        if link.extensions() && binary && opts.stream_reset {
+        if link.handshake.extensions() && binary && opts.stream_reset {
             write!(req, "{MUX}Reset: 1\r\n").unwrap()
         }
-        if link.extensions() && binary && opts.data_heartbeat_4s {
+        if link.handshake.extensions() && binary && opts.data_heartbeat_4s {
             write!(req, "{MUX}Heartbeat: 4\r\n").unwrap()
         }
-        if link.extensions() && opts.idle {
+        if link.handshake.extensions() && opts.idle {
             write!(req, "{MUX}Idle: 1\r\n").unwrap()
         }
-        if link.extensions() && opts.admission {
+        if link.handshake.extensions() && opts.admission {
             write!(req, "{MUX}Admission: 1\r\n").unwrap()
         }
     }
     req.push_str("\r\n");
     send_head(&mut link.tx, &req, ctx).await?;
     let (data, end) = head(&mut link.rx, ctx).await?;
-    let proof = link.binding.as_ref().map(|k| proof(token, k, true));
+    let proof = link
+        .handshake
+        .binding
+        .as_ref()
+        .map(|k| proof(token, k, true));
     let mut response_opts = opts;
-    response_opts.control_resume &= link.binding.is_some();
-    if link.wsmux {
+    response_opts.control_resume &= link.handshake.binding.is_some();
+    if link.handshake.wsmux {
         response_opts.allow_raw = false;
     }
     let (info, raw) = validate_response(
@@ -796,7 +809,7 @@ async fn connect_inner(
         &key,
         purpose,
         response_opts,
-        if link.wsmux {
+        if link.handshake.wsmux {
             Some(ServerProof::WsMux(
                 token,
                 auth_key.as_ref().ok_or(Error::Authentication)?,
@@ -804,7 +817,7 @@ async fn connect_inner(
         } else {
             proof.as_deref().map(ServerProof::Expected)
         },
-        link.extensions(),
+        link.handshake.extensions(),
     )?;
     let mut ws = carrier(link, &data[end..], false, raw, opts, info)?;
     if info.admission {
@@ -865,7 +878,7 @@ async fn connect_inner(
 }
 
 fn response(
-    link: &Link,
+    ctx: &Handshake,
     bytes: &[u8],
     token: &str,
     opts: Options,
@@ -889,10 +902,10 @@ fn response(
         .filter(|k| valid_key(k))
         .ok_or(BAD)?;
     let auth = field(h, "Authorization")?.ok_or(Error::Authentication)?;
-    let auth_key = link.auth_key(
+    let auth_key = ctx.auth_key(
         key,
         req.path.ok_or(BAD)?,
-        if link.wsmux { field(h, RESUME)? } else { None },
+        if ctx.wsmux { field(h, RESUME)? } else { None },
     )?;
     let expected = auth_key.as_ref().map(|k| proof(token, k, false));
     authenticate(
@@ -903,7 +916,7 @@ fn response(
         "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {}\r\n",
         accept_key(key)
     );
-    if let Some(k) = link.binding.as_ref() {
+    if let Some(k) = ctx.binding.as_ref() {
         write!(res, "X-Backpack-Proof: {}\r\n", proof(token, k, true)).unwrap()
     }
     let mut info = Negotiated {
@@ -925,7 +938,7 @@ fn response(
     let mut raw = false;
     if path == Route::Probe {
         res.push_str("X-Backpack-Probe: 1\r\n");
-        info.probe_payload = link.extensions()
+        info.probe_payload = ctx.extensions()
             && opts.probe_payload
             && field(h, "X-WSSMux-Probe-Bytes")? == Some("16384");
         if info.probe_payload {
@@ -933,7 +946,7 @@ fn response(
         }
     }
     if path == Route::Control
-        && link.extensions()
+        && ctx.extensions()
         && let Some(local) = opts.capacity
         && let Some(value) = field(h, CAPACITY_HEADER)?
     {
@@ -942,13 +955,13 @@ fn response(
         info.capacity = Some(agreed);
     }
     if path == Route::Control
-        && link.extensions()
+        && ctx.extensions()
         && opts.heartbeat_3s
         && field(h, "X-Backpack-Control-Heartbeat")? == Some("3")
     {
         info.heartbeat_3s = true;
         res.push_str("X-Backpack-Control-Heartbeat: 3\r\n");
-        if link.binding.is_some()
+        if ctx.binding.is_some()
             && let Some(value) = field(h, CONTROL_RESUME)?
         {
             if value != "1" && !opts.control_resume {
@@ -970,7 +983,7 @@ fn response(
         let binary = list(h, "Sec-WebSocket-Protocol", "binary", true)?;
         if binary {
             res.push_str("Sec-WebSocket-Protocol: binary\r\n")
-        } else if opts.allow_raw && !link.wsmux {
+        } else if opts.allow_raw && !ctx.wsmux {
             raw = true
         } else {
             return Err(BAD);
@@ -982,7 +995,7 @@ fn response(
             && opts.admission
             && opts.data_heartbeat_4s
             && binary
-            && (link.binding.is_some() || link.wsmux)
+            && (ctx.binding.is_some() || ctx.wsmux)
             && versions == Some("2,1")
             && field(h, RESUME)? == Some("1");
         let pin = opts.version.or(prefer_credit.then_some(Version::V2));
@@ -994,19 +1007,19 @@ fn response(
             if let Some(n) = choice.floor {
                 write!(res, "{MUX}Pool: {n}\r\n").unwrap()
             }
-            info.idle = link.extensions()
+            info.idle = ctx.extensions()
                 && opts.idle
                 && choice.floor.is_some()
                 && field(h, "X-Backpack-Mux-Idle")? == Some("1");
-            info.admission = link.extensions()
+            info.admission = ctx.extensions()
                 && opts.admission
                 && binary
                 && field(h, "X-Backpack-Mux-Admission")? == Some("1");
-            info.data_heartbeat_4s = link.extensions()
+            info.data_heartbeat_4s = ctx.extensions()
                 && binary
                 && opts.data_heartbeat_4s
                 && field(h, "X-Backpack-Mux-Heartbeat")? == Some("4");
-            info.stream_reset = link.extensions()
+            info.stream_reset = ctx.extensions()
                 && binary
                 && opts.stream_reset
                 && field(h, "X-Backpack-Mux-Reset")? == Some("1");
@@ -1018,7 +1031,7 @@ fn response(
                 && opts.stripe_upload
                 && field(h, "X-Backpack-Mux-Stripe-Upload")? == Some("1");
             if opts.resume
-                && (link.binding.is_some() || link.wsmux)
+                && (ctx.binding.is_some() || ctx.wsmux)
                 && info.admission
                 && info.data_heartbeat_4s
                 && let Some(offer) = field(h, RESUME)?
@@ -1052,7 +1065,7 @@ fn response(
             }
         }
     }
-    if link.wsmux {
+    if ctx.wsmux {
         let reply = info
             .ticket
             .map(|ticket| format!("1.{}", STANDARD.encode(ticket.0)));
@@ -1065,6 +1078,52 @@ fn response(
     }
     res.push_str("\r\n");
     Ok((res, info, raw))
+}
+
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub fn fuzz_upgrade(data: &[u8]) {
+    let data = &data[..data.len().min(HTTP_LIMIT)];
+    let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return;
+    };
+    let head = &data[..end + 4];
+    if lines(head).is_err() {
+        return;
+    }
+    let opts = Options {
+        admission: true,
+        heartbeat_3s: true,
+        data_heartbeat_4s: true,
+        stream_reset: true,
+        stripe: true,
+        stripe_upload: true,
+        resume: true,
+        control_resume: true,
+        ..Default::default()
+    };
+    let handshake = Handshake {
+        secure: true,
+        ..Default::default()
+    };
+    if head.len() == data.len()
+        && let Ok((reply, info, raw)) = response(&handshake, head, "token", opts)
+    {
+        assert!(reply.starts_with("HTTP/1.1 101 "));
+        assert!(reply.ends_with("\r\n\r\n"));
+        assert!(!raw);
+        assert!(!info.stripe_upload || info.stripe);
+        assert!(!info.stripe || (info.stream_reset && info.version == Version::V2));
+    }
+    for route in [Route::Data, Route::Control, Route::Probe] {
+        if let Ok((info, raw)) =
+            validate_response(head, "dGhlIHNhbXBsZSBub25jZQ==", route, opts, None, true)
+        {
+            assert!(info.route == route);
+            assert!(!raw);
+            assert!(!info.stripe_upload || info.stripe);
+        }
+    }
 }
 
 /// A server-side upgrade cannot expose its payload carrier until resolved.
@@ -1086,14 +1145,14 @@ pub async fn accept_if(
     ctx: &mut Scope,
     mut permitted: impl FnMut(Negotiated) -> bool,
 ) -> Result<Pending> {
-    if link.wsmux {
+    if link.handshake.wsmux {
         ws_challenge(&mut link, None, ctx).await?;
     }
     let (data, end) = head(&mut link.rx, ctx).await?;
     let decision = if end != data.len() {
         Err(BAD)
     } else {
-        response(&link, &data, token, opts)
+        response(&link.handshake, &data, token, opts)
     };
     let (res, info, raw) = match decision {
         Ok(v) => v,

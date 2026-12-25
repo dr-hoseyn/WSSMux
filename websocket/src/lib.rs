@@ -15,6 +15,40 @@ use std::{
 pub use upgrade::*;
 use wssmux_transport::{Rx, STEP, Scope, Tx};
 
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub fn fuzz_frame(data: &[u8]) {
+    for masked in [false, true] {
+        let mut input = data;
+        let mut sequence = Sequence::default();
+        while let Ok(Some((header, size))) = Header::parse(input, masked) {
+            let mut encoded = [0; 14];
+            assert_eq!(header.encode(&mut encoded).unwrap(), size);
+            assert_eq!(encoded[..size], input[..size]);
+            assert!(matches!(
+                Header::parse(&input[..size - 1], masked),
+                Ok(None)
+            ));
+            let Ok(kind) = sequence.start(header, Limits::DATA) else {
+                break;
+            };
+            input = &input[size..];
+            if header.len > input.len() as u64 {
+                break;
+            }
+            let (body, rest) = input.split_at(header.len as usize);
+            let mut body = body.to_vec();
+            if let Some(key) = header.mask {
+                xor(&mut body, key, 0);
+            }
+            if sequence.body(kind, &body, header.fin).is_err() {
+                break;
+            }
+            input = rest;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error),
