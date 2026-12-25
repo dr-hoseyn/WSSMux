@@ -22,7 +22,26 @@ struct Carrier {
     epoch: Arc<Epoch>,
     assigned: AtomicUsize,
     idle: Notify,
+    exhausted: Notify,
 }
+impl Carrier {
+    async fn wait_idle(&self) {
+        loop {
+            let changed = self.idle.notified();
+            if self.assigned.load(Relaxed) == 0 {
+                break;
+            }
+            changed.await;
+        }
+    }
+
+    async fn retire_after_exhaustion(&self) {
+        self.exhausted.notified().await;
+        self.wait_idle().await;
+        self.session.evict();
+    }
+}
+
 // Only idle-capable peers advertise a floor. A live assignment includes
 // opening, half-closed and completely silent users.
 struct Entry {
@@ -212,6 +231,23 @@ struct Assignment<'a> {
     budgeted_pair: bool,
     link: Arc<Carrier>,
 }
+impl Assignment<'_> {
+    fn check_open(&self, result: &wssmux_smux::Result<Stream>) {
+        if matches!(result, Err(wssmux_smux::Error::Exhausted)) {
+            // IDs cannot be reused. Withdraw before the caller retries, but
+            // keep the carrier alive for every already assigned relay.
+            self.pool
+                .state
+                .lock()
+                .unwrap()
+                .entries
+                .retain(|entry| !Arc::ptr_eq(&entry.link, &self.link));
+            self.link.exhausted.notify_one();
+            self.pool.changed.notify_waiters();
+        }
+    }
+}
+
 impl Drop for Assignment<'_> {
     fn drop(&mut self) {
         if self.budgeted_pair {
@@ -1038,6 +1074,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                 epoch: epoch.clone(),
                 assigned: AtomicUsize::new(0),
                 idle: Notify::new(),
+                exhausted: Notify::new(),
             });
             {
                 #[cfg(target_os = "linux")]
@@ -1066,7 +1103,10 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
             let ended = app
                 .halt
                 .token()
-                .until(epoch.generation.end.token().until(carrier.session.accept()))
+                .until(epoch.generation.end.token().until(either(
+                    carrier.session.accept(),
+                    carrier.retire_after_exhaustion(),
+                )))
                 .await;
             pool.state
                 .lock()
@@ -1077,16 +1117,10 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
             if matches!(ended, Ok(Err(_))) {
                 // Control loss removes admission immediately. Let assigned
                 // relays finish while the data socket is still healthy.
-                let idle = async {
-                    loop {
-                        let changed = carrier.idle.notified();
-                        if carrier.assigned.load(Relaxed) == 0 {
-                            break;
-                        }
-                        changed.await;
-                    }
-                };
-                epoch.generation.drain(app, &carrier.session, idle).await;
+                epoch
+                    .generation
+                    .drain(app, &carrier.session, carrier.wait_idle())
+                    .await;
             }
             carrier.session.shutdown().await?;
             Ok(())
@@ -1171,6 +1205,7 @@ async fn forward(
                 }
             }
         };
+        assignment.check_open(&opened);
         if let Ok(st) = opened
             && pool.owns(&assignment.link.epoch)
         {
@@ -1190,7 +1225,9 @@ async fn forward(
                 .then(|| pool.companion(&assignment.link, adaptive))
                 .flatten()
                 .and_then(|other| {
-                    let lane = other.link.session.open_for_write().ok()?;
+                    let opened = other.link.session.open_for_write();
+                    other.check_open(&opened);
+                    let lane = opened.ok()?;
                     Some((other, lane))
                 });
             let duplex = assignment.link.stripe_upload
@@ -1773,6 +1810,7 @@ mod tests {
             epoch: epoch.clone(),
             assigned: AtomicUsize::new(0),
             idle: Notify::new(),
+            exhausted: Notify::new(),
         });
         (
             Entry {
@@ -1822,6 +1860,53 @@ mod tests {
                 pool.state.lock().unwrap().entries.push(extra);
                 pool.retire_idle(now + SLOW_IDLE_RETRY);
                 assert_eq!(pool.state.lock().unwrap().entries.len(), 1);
+            });
+    }
+
+    #[test]
+    fn exhausted_carrier_leaves_placement_before_its_last_relay_finishes() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let epoch = Arc::new(Epoch {
+                    agreed: None,
+                    growth_target: None,
+                    assigned: AtomicUsize::new(0),
+                    ask: mpsc::channel(1).0,
+                    generation: Generation::new(),
+                    capacity: Arc::new(Semaphore::new(2)),
+                });
+                let (old, _peer_a) = quiet_link(&epoch, false).await;
+                let (fresh, _peer_b) = quiet_link(&epoch, false).await;
+                let link = old.link.clone();
+                let pool = Pool::default();
+                {
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(epoch);
+                    state.entries.push(old);
+                }
+                let active = pool.acquire(8, 8).await.unwrap();
+                let failed = pool.acquire(8, 8).await.unwrap();
+                failed.check_open(&Err(wssmux_smux::Error::Capacity));
+                assert_eq!(pool.state.lock().unwrap().entries.len(), 1);
+                failed.check_open(&Err(wssmux_smux::Error::Exhausted));
+                drop(failed);
+                assert!(pool.state.lock().unwrap().entries.is_empty());
+                pool.state.lock().unwrap().entries.push(fresh);
+                let next = pool.acquire(8, 8).await.unwrap();
+                assert!(!Arc::ptr_eq(&next.link, &link));
+                let mut retire = std::pin::pin!(link.retire_after_exhaustion());
+                assert!(
+                    timeout(Duration::from_millis(10), &mut retire)
+                        .await
+                        .is_err()
+                );
+                assert!(link.session.status().error.is_none());
+                drop(active);
+                timeout(Duration::from_secs(1), &mut retire).await.unwrap();
+                assert!(link.session.status().error.is_some());
+                next.link.session.shutdown().await.unwrap();
+                link.session.shutdown().await.unwrap();
             });
     }
 
