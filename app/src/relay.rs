@@ -103,23 +103,25 @@ pub async fn backend(
     limit: Instant,
 ) -> Result<()> {
     let target = tokio::time::timeout_at(limit, async {
-        let mut bytes = vec![0; u16::from_be_bytes(len) as usize];
-        exact(stream, &mut bytes).await?;
-        Result::Ok(String::from_utf8(bytes)?)
+        // Keep common host:port targets inline only while reading the prelude.
+        let mut inline = [0; 64];
+        let mut large;
+        let size = usize::from(u16::from_be_bytes(len));
+        let bytes = if size <= inline.len() {
+            &mut inline[..size]
+        } else {
+            large = vec![0; size];
+            &mut large[..]
+        };
+        exact(stream, bytes).await?;
+        app.backend_dials.allowed_target(bytes)
     })
     .await??;
-    if !app.backend_dials.targets.contains_key(target.as_str())
-        || target.contains("://")
-        || target.is_empty()
-        || target.chars().any(char::is_control)
-    {
-        return Err(ops::Failure::TargetNotAllowed.into());
-    }
     let budget =
         Deadline::after(Duration::from_secs(app.cfg.dial)).ok_or("invalid dial deadline")?;
     // Drop queued permits, pacing waits and in-flight dials on reset. A
     // cancelled request says nothing about the health of the destination.
-    let dial = connect_target(app, &target, &stop, budget);
+    let dial = connect_target(app, target, &stop, budget);
     let tcp = match either(aborted(stream, second), dial).await {
         Side::First(e) => return Err(e.into()),
         Side::Second(result) => result.inspect_err(|_| {
@@ -228,6 +230,17 @@ impl BackendDials {
             global: Semaphore::new(parallel),
             targets,
         }
+    }
+
+    fn allowed_target(&self, bytes: &[u8]) -> Result<&str> {
+        let target = std::str::from_utf8(bytes)?;
+        let Some((known, _)) = self.targets.get_key_value(target) else {
+            return Err(ops::Failure::TargetNotAllowed.into());
+        };
+        if target.contains("://") || target.is_empty() || target.chars().any(char::is_control) {
+            return Err(ops::Failure::TargetNotAllowed.into());
+        }
+        Ok(known)
     }
 
     async fn acquire(&self, target: &str) -> Result<BackendDialPermit<'_>> {
@@ -1202,6 +1215,30 @@ mod tests {
                     .unwrap();
                 assert_eq!(pool.global.available_permits(), 0);
             });
+    }
+
+    #[test]
+    fn backend_target_borrows_the_configured_key_after_validation() {
+        let long = "127.0.0.1:8080|".repeat(6) + "localhost:80";
+        let targets = [
+            "localhost:80".to_owned(),
+            long,
+            String::new(),
+            "a\nb".to_owned(),
+            "http://host".to_owned(),
+        ];
+        let pool = super::BackendDials::new(4, Some(&targets));
+        for target in &targets[..2] {
+            let resolved = pool.allowed_target(target.as_bytes()).unwrap();
+            assert_eq!(resolved, target);
+            assert_eq!(
+                resolved.as_ptr(),
+                pool.targets.get_key_value(target).unwrap().0.as_ptr()
+            );
+        }
+        for invalid in [b"".as_slice(), b"a\nb", b"http://host", b"unknown", &[0xff]] {
+            assert!(pool.allowed_target(invalid).is_err());
+        }
     }
 
     #[test]
