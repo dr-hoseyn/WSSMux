@@ -1474,17 +1474,9 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
             Carrier(Tcp, Admission),
         }
         let Ok(peer) = tcp.peer_addr() else { continue };
-        let (resource, connection, user) = match target.clone() {
+        let (resource, mut connection, user) = match target.clone() {
             Some(addr) => {
-                let mut endpoint = relay::Endpoint::new(tcp, true);
-                if app.cfg.stripe_adaptive
-                    && let Ok(peer) = endpoint.tcp.peer_addr()
-                {
-                    endpoint.history = Some(histories.get(peer.ip()));
-                    if app.cfg.opts.stripe_upload {
-                        endpoint.upload_history = Some(uploads.get(peer.ip()));
-                    }
-                }
+                let endpoint = relay::Endpoint::new(tcp, true);
                 let Some(user) = admit(&mapping, &app.user_ips, peer.ip(), app.cfg.users_per_ip)
                 else {
                     app.metrics.rejected_users.fetch_add(1, Relaxed);
@@ -1532,6 +1524,15 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
         if target.is_some() && !app.resources.admit() {
             app.metrics.rejected_users.fetch_add(1, Relaxed);
             continue;
+        }
+        // Only admitted users should touch the bounded source histories.
+        if app.cfg.stripe_adaptive
+            && let Connection::User(endpoint, _) = &mut connection
+        {
+            endpoint.history = Some(histories.get(peer.ip()));
+            if app.cfg.opts.stripe_upload {
+                endpoint.upload_history = Some(uploads.get(peer.ip()));
+            }
         }
         let (cfg, pool) = (app.clone(), pool.clone());
         app.pool.spawn(&mut tasks, target.is_some(), async move {
