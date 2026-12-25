@@ -390,10 +390,12 @@ async fn capacity(c: &Core, target: Option<u32>) -> Result<bool> {
                     .get(&id)
                     .is_none_or(|s| s.remote || s.sig.reset.load(Ordering::Acquire))
             });
-            if discard || h.budget.remaining() > 0 {
+            let available = h.budget.remaining() > 0;
+            if discard || available {
                 if h.pressured {
                     h.active = true;
-                    h.pressured = false
+                    // Discarding a reset stream's frame frees no receive credit.
+                    h.pressured = !available;
                 }
                 return Ok(!discard);
             }
@@ -1093,6 +1095,32 @@ mod tests {
                 .is_err()
         );
         drivers.shutdown().await;
+    }
+
+    #[test]
+    fn discarded_frame_preserves_pressure_until_credit_returns() {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let core = test_core(Config::new(Version::V2, true), true);
+                {
+                    let mut h = core.lock();
+                    h.budget = Bucket::new(1).unwrap();
+                    h.budget.admit(1).unwrap();
+                    h.pressured = true;
+                    h.pressure_epoch = 1;
+                }
+                assert!(!capacity(&core, Some(3)).await.unwrap());
+                {
+                    let mut h = core.lock();
+                    assert!(h.pressured && h.active);
+                    assert_eq!(h.pressure_epoch, 1);
+                    h.budget.release(1).unwrap();
+                }
+                assert!(capacity(&core, None).await.unwrap());
+                assert!(!core.lock().pressured);
+            });
     }
 
     #[test]
