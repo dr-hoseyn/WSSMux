@@ -97,11 +97,7 @@ pub async fn backend(
         Result::Ok(String::from_utf8(bytes)?)
     })
     .await??;
-    if app
-        .cfg
-        .allowed
-        .as_ref()
-        .is_some_and(|allowed| !allowed.contains(&target))
+    if !app.backend_dials.targets.contains_key(target.as_str())
         || target.contains("://")
         || target.is_empty()
         || target.chars().any(char::is_control)
@@ -182,7 +178,7 @@ pub(super) async fn check_backends(app: &App) -> Result<()> {
 
 pub(super) struct BackendDials {
     global: Semaphore,
-    targets: std::collections::HashMap<String, Semaphore>,
+    targets: std::collections::HashMap<String, Option<Semaphore>>,
 }
 
 struct BackendDialPermit<'a> {
@@ -192,18 +188,13 @@ struct BackendDialPermit<'a> {
 
 impl BackendDials {
     pub(super) fn new(parallel: usize, allowed: Option<&[String]>) -> Self {
-        let mut targets = std::collections::HashMap::new();
-        if parallel > 1 {
-            let unique: std::collections::HashSet<_> = allowed.unwrap_or_default().iter().collect();
-            if unique.len() > 1 {
-                let per_target = parallel.div_ceil(unique.len().min(4));
-                targets.extend(
-                    unique
-                        .into_iter()
-                        .map(|target| (target.clone(), Semaphore::new(per_target))),
-                );
-            }
-        }
+        let unique: std::collections::HashSet<_> = allowed.unwrap_or_default().iter().collect();
+        let per_target =
+            (parallel > 1 && unique.len() > 1).then(|| parallel.div_ceil(unique.len().min(4)));
+        let targets = unique
+            .into_iter()
+            .map(|target| (target.clone(), per_target.map(Semaphore::new)))
+            .collect();
         Self {
             global: Semaphore::new(parallel),
             targets,
@@ -213,8 +204,9 @@ impl BackendDials {
     async fn acquire(&self, target: &str) -> Result<BackendDialPermit<'_>> {
         // A waiter for a busy target must not hold any shared capacity.
         let local = match self.targets.get(target) {
-            Some(limit) => Some(limit.acquire().await?),
-            None => None,
+            Some(Some(limit)) => Some(limit.acquire().await?),
+            Some(None) => None,
+            None => return Err(ops::Failure::TargetNotAllowed.into()),
         };
         Ok(BackendDialPermit {
             _global: self.global.acquire().await?,
@@ -1163,6 +1155,9 @@ mod tests {
             .block_on(async {
                 let targets = ["only".to_owned(), "only".to_owned()];
                 let pool = BackendDials::new(2, Some(&targets));
+                assert_eq!(pool.targets.len(), 1);
+                assert!(pool.targets["only"].is_none());
+                assert!(pool.acquire("not allowed").await.is_err());
                 let _first = pool.acquire("only").await.unwrap();
                 let _second = timeout(Duration::from_secs(1), pool.acquire("only"))
                     .await
@@ -1170,6 +1165,16 @@ mod tests {
                     .unwrap();
                 assert_eq!(pool.global.available_permits(), 0);
             });
+    }
+
+    #[test]
+    fn allowed_targets_remain_indexed_with_one_global_slot() {
+        use super::BackendDials;
+        let targets = ["a".to_owned(), "b".to_owned(), "a".to_owned()];
+        let pool = BackendDials::new(1, Some(&targets));
+        assert_eq!(pool.targets.len(), 2);
+        assert!(pool.targets["a"].is_none() && pool.targets["b"].is_none());
+        assert!(!pool.targets.contains_key("A"));
     }
 
     #[test]
