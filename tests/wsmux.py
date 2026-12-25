@@ -79,6 +79,7 @@ dial = 3
                 check=False,
             )
             assert (result.returncode == 0) == valid, (cmd, config, result.stderr)
+            return result
 
         for role, config in (("client", client), ("server", server)):
             (root / role).write_text(config)
@@ -92,6 +93,15 @@ dial = 3
             ):
                 (root / "invalid").write_text(value)
                 run("check", "invalid", False)
+        (root / "short").write_text(client.replace('"token"', '"short-token"'))
+        for length in (31, 32):
+            token = secrets.token_hex(16)[:length]
+            (root / "short-token").write_bytes(token.encode() + b"\r\n")
+            (root / "short-token").chmod(0o600)
+            result = run("check", "short")
+            assert (b"token is shorter than 32 characters" in result.stderr) == (length < 32)
+            assert token.encode() not in result.stderr + result.stdout
+
         for listen, mappings, valid in (
             ("0.0.0.0:8443", ["127.0.0.1:8443"], False),
             ("127.0.0.1:8443", ["0.0.0.0:8443"], False),
