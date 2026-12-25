@@ -13,6 +13,9 @@ pub(super) enum ReloadFailure {
     InvalidConfig,
     InvalidHealthPolicy,
     CertificateValidity,
+    KeyRead,
+    KeyPermissions,
+    KeyInvalid,
     RestartRequired,
 }
 
@@ -24,6 +27,9 @@ impl ReloadFailure {
             Self::InvalidConfig => "invalid_config",
             Self::InvalidHealthPolicy => "invalid_health_policy",
             Self::CertificateValidity => "certificate_validity_failed",
+            Self::KeyRead => "private_key_read_failed",
+            Self::KeyPermissions => "private_key_permissions",
+            Self::KeyInvalid => "private_key_invalid",
             Self::RestartRequired => "restart_required",
         }
     }
@@ -213,12 +219,12 @@ impl File {
             return Err(ReloadFailure::RestartRequired);
         }
         let credentials = Config::parse(candidate)
-            .map_err(|error| {
-                if error.is::<LeafDateError>() {
-                    ReloadFailure::CertificateValidity
-                } else {
-                    ReloadFailure::InvalidConfig
-                }
+            .map_err(|error| match error.downcast_ref::<KeyFailure>() {
+                Some(KeyFailure::Read) => ReloadFailure::KeyRead,
+                Some(KeyFailure::Permissions) => ReloadFailure::KeyPermissions,
+                Some(KeyFailure::Invalid) => ReloadFailure::KeyInvalid,
+                None if error.is::<LeafDateError>() => ReloadFailure::CertificateValidity,
+                None => ReloadFailure::InvalidConfig,
             })?
             .credentials();
         Ok((policy, credentials))
@@ -239,6 +245,54 @@ pub fn read(path: &str) -> Result<File> {
     })
 }
 
+#[derive(Debug)]
+enum KeyFailure {
+    Read,
+    Permissions,
+    Invalid,
+}
+impl std::fmt::Display for KeyFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(match self {
+            Self::Read => "private key could not be read",
+            Self::Permissions => "private key must have mode 0600 or 0400",
+            Self::Invalid => "invalid private key file",
+        })
+    }
+}
+impl std::error::Error for KeyFailure {}
+
+fn read_private_key(path: &str) -> Result<PrivateKeyDer<'static>> {
+    let bytes = secret(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.is::<SecretPermissions>() {
+            return KeyFailure::Permissions;
+        }
+        if e.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            KeyFailure::Permissions
+        } else if e.is::<std::io::Error>() {
+            KeyFailure::Read
+        } else {
+            KeyFailure::Invalid
+        }
+    })?;
+    private_key(bytes).map_err(|_| KeyFailure::Invalid.into())
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct SecretPermissions;
+#[cfg(unix)]
+impl std::fmt::Display for SecretPermissions {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("key and token require mode 0600 or 0400")
+    }
+}
+#[cfg(unix)]
+impl std::error::Error for SecretPermissions {}
+
 fn secret(path: &str) -> Result<Vec<u8>> {
     let file = fs::File::open(path)?;
     let meta = file.metadata()?;
@@ -249,7 +303,7 @@ fn secret(path: &str) -> Result<Vec<u8>> {
     {
         use std::os::unix::fs::PermissionsExt;
         if meta.permissions().mode() & 0o077 != 0 {
-            return Err("key and token require mode 0600 or 0400".into());
+            return Err(SecretPermissions.into());
         }
     }
     let mut bytes = Vec::new();
@@ -590,7 +644,7 @@ impl Config {
         let security = if plain {
             Security::WsMux
         } else if server {
-            let key = private_key(secret(&f.key.ok_or("missing key")?)?)?;
+            let key = read_private_key(&f.key.ok_or("missing key")?)?;
             let chain = certs(fs::read(f.cert.ok_or("missing cert")?)?)?;
             leaf_expires_at = Some(leaf_expiry(&chain, unix_seconds())?);
             Security::Listen(Server::new(chain, key, tls, false)?)
@@ -959,6 +1013,34 @@ mod tests {
             assert!(carrier_congestion(Some(name)).is_err());
         }
     }
+    #[test]
+    fn private_key_read_errors_have_safe_categories() {
+        let missing = read_private_key("").unwrap_err();
+        assert!(matches!(
+            missing.downcast_ref::<KeyFailure>(),
+            Some(KeyFailure::Read)
+        ));
+        let path = std::env::temp_dir().join(format!("wssmux-key-reason-{}", std::process::id()));
+        fs::write(&path, b"invalid key").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            let error = read_private_key(path.to_str().unwrap()).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<KeyFailure>(),
+                Some(KeyFailure::Permissions)
+            ));
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let error = read_private_key(path.to_str().unwrap()).unwrap_err();
+        fs::remove_file(path).unwrap();
+        assert!(matches!(
+            error.downcast_ref::<KeyFailure>(),
+            Some(KeyFailure::Invalid)
+        ));
+    }
+
     #[test]
     fn reload_reports_a_read_failure_as_a_fixed_category() {
         let file: File =
