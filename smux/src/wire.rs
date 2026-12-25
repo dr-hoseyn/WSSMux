@@ -637,16 +637,16 @@ impl Hub {
     // packet too, even if an update would normally be sent first. A small
     // head never triggers choose's large-head bypass.
     fn compact_head(&self) -> bool {
-        (!self.promoted || self.bulk_ready.is_empty())
-            && self.ready.front().is_some_and(|id| {
-                let slot = &self.slots[id];
+        (!self.promoted || self.bulk_ready.head.is_none())
+            && self.ready.head.is_some_and(|id| {
+                let slot = &self.slots[&id];
                 slot.has_turn() && slot.packet.as_ref().is_none_or(|p| p.len() <= 520)
             })
     }
     fn medium_head(&self, room: usize) -> bool {
-        (!self.promoted || self.bulk_ready.is_empty())
-            && self.ready.front().is_some_and(|id| {
-                let st = &self.slots[id];
+        (!self.promoted || self.bulk_ready.head.is_none())
+            && self.ready.head.is_some_and(|id| {
+                let st = &self.slots[&id];
                 !st.syn
                     && st.update.is_none()
                     && st
@@ -658,16 +658,16 @@ impl Hub {
     // Two FIFO queues, with at most one priority turn ahead of a
     // pending bulk turn. Never search a prefix of a congested queue.
     fn choose(&mut self, cfg: Config) -> Option<u32> {
-        if cfg.policy == Policy::Short && !self.bulk_ready.is_empty() {
-            if self.promoted || self.ready.is_empty() {
-                self.promoted = false;
-                return self.bulk_ready.pop_front();
-            }
-            self.promoted = true;
+        let bulk_pending = cfg.policy == Policy::Short && self.bulk_ready.head.is_some();
+        let choose_bulk = bulk_pending && (self.promoted || self.ready.head.is_none());
+        self.promoted = bulk_pending && !choose_bulk;
+        let id = if choose_bulk {
+            self.bulk_ready.head
         } else {
-            self.promoted = false;
-        }
-        self.ready.pop_front()
+            self.ready.head
+        }?;
+        self.unschedule(id);
+        Some(id)
     }
     fn take(&mut self, c: &Core, controls: bool) -> Option<Item> {
         if controls {
@@ -706,7 +706,6 @@ impl Hub {
         let id = self.choose(c.cfg)?;
         let solo = self.slots.len() == 1;
         let st = self.slots.get_mut(&id).unwrap();
-        st.queued = false;
         let item = if std::mem::take(&mut st.syn) {
             // Decide at dispatch, after competing opens have had a chance to
             // register. Never give several new responses a head start on the
@@ -1176,11 +1175,12 @@ mod tests {
         let mut h = super::super::tests::hub(3);
         let mut cfg = Config::new(Version::V2, true);
         cfg.policy = Policy::Short;
+        let core = test_core(cfg, false);
         for id in [3, 5, 7] {
             h.register(id, cfg, id != 3).unwrap();
             let size = if id == 3 { 32768 } else { 128 };
             h.slots.get_mut(&id).unwrap().packet = Some(vec![0; size]);
-            h.schedule(id, cfg.policy);
+            h.enqueue(id, &core);
         }
         assert_eq!(h.choose(cfg), Some(5));
         assert_eq!(h.choose(cfg), Some(3));
@@ -1191,6 +1191,7 @@ mod tests {
     fn credit_and_interactive_turns_pass_a_deep_bulk_queue() {
         let mut cfg = Config::new(Version::V2, true);
         cfg.policy = Policy::Short;
+        let core = test_core(cfg, false);
         let mut h = super::super::tests::hub(1);
         for id in 0..34 {
             h.register(id, cfg, false).unwrap();
@@ -1203,11 +1204,53 @@ mod tests {
             } else {
                 slot.packet = Some(vec![0; if id == 32 { 1033 } else { 32768 }]);
             }
-            h.schedule(id, cfg.policy);
+            h.enqueue(id, &core);
         }
         for id in [32, 0, 33, 1] {
             assert_eq!(h.choose(cfg), Some(id));
         }
+    }
+
+    #[test]
+    fn promoting_queued_credit_preserves_fifo_and_cancels_empty_turns() {
+        let mut cfg = Config::new(Version::V2, true);
+        cfg.policy = Policy::Short;
+        let core = test_core(cfg, false);
+        let mut h = core.lock();
+        for id in 1..=6 {
+            h.register(id, cfg, false).unwrap();
+            let slot = h.slots.get_mut(&id).unwrap();
+            if id == 6 {
+                slot.update = Some(Update {
+                    consumed: 1,
+                    window: 4096,
+                });
+            } else {
+                slot.packet = Some(vec![0; MEDIUM_MAX + 1]);
+            }
+            h.enqueue(id, &core);
+        }
+        for id in [3, 5, 1, 3] {
+            h.slots.get_mut(&id).unwrap().update = Some(Update {
+                consumed: 2,
+                window: 4096,
+            });
+            h.enqueue(id, &core);
+        }
+        assert_eq!(h.ready_count(), 6);
+
+        h.slots.get_mut(&6).unwrap().update = None;
+        h.reap(6);
+        assert_eq!(h.ready_count(), 5);
+        for id in [3, 2, 5, 4, 1] {
+            assert_eq!(h.choose(cfg), Some(id));
+        }
+        assert_eq!(h.choose(cfg), None);
+        assert_eq!(h.ready_count(), 0);
+
+        h.enqueue(2, &core);
+        assert_eq!(h.choose(cfg), Some(2));
+        assert_eq!(h.choose(cfg), None);
     }
     #[test]
     fn ready_medium_batches_preserve_turns_and_retry_boundaries() {
@@ -1249,7 +1292,7 @@ mod tests {
     fn medium_turn_stops_at_control_and_size_boundaries() {
         let mut h = super::super::tests::hub(1);
         h.register(2, Config::new(Version::V2, true), true).unwrap();
-        h.ready.push_back(2);
+        h.schedule(2, ReadyLane::Priority);
         h.slots.get_mut(&2).unwrap().packet = Some(vec![0; 8192]);
         assert!(!h.medium_head(8192)); // SYN before data
         h.slots.get_mut(&2).unwrap().syn = false;
@@ -1272,7 +1315,7 @@ mod tests {
         let mut h = super::super::tests::hub(1);
         assert!(!h.compact_head());
         h.register(2, Config::new(Version::V2, true), true).unwrap();
-        h.ready.push_back(2);
+        h.schedule(2, ReadyLane::Priority);
         assert!(h.compact_head());
         h.slots.get_mut(&2).unwrap().packet = Some(vec![0; 521]);
         assert!(!h.compact_head());
@@ -1290,19 +1333,20 @@ mod tests {
         let mut cfg = Config::new(Version::V2, true);
         for policy in [Policy::Short, Policy::RoundRobin, Policy::Batch] {
             cfg.policy = policy;
+            let core = test_core(cfg, false);
             let mut h = super::super::tests::hub(1);
             for id in 0..64 {
                 h.register(id, cfg, false).unwrap();
                 let s = h.slots.get_mut(&id).unwrap();
                 s.packet = Some(vec![0; if id % 2 == 0 { 20000 } else { 16 }]);
-                h.schedule(id, cfg.policy)
+                h.enqueue(id, &core)
             }
             let mut last = [0usize; 64];
             for turn in 1..8193 {
                 let id = h.choose(cfg).unwrap();
                 assert!(turn - last[id as usize] <= 128);
                 last[id as usize] = turn;
-                h.schedule(id, cfg.policy)
+                h.enqueue(id, &core)
             }
             assert!(last.iter().all(|v| *v >= 8192 - 128))
         }
