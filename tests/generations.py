@@ -10,7 +10,15 @@ import lab
 
 
 def status(role):
-    return json.loads((lab.ROOT / (role + ".json")).read_text())
+    path = lab.ROOT / (role + ".json")
+    try:
+        return json.loads(path.read_text())
+    except PermissionError:
+        if sys.platform != "win32":
+            raise
+        # A concurrent snapshot replacement can briefly deny a Windows open.
+        time.sleep(.01)
+        return json.loads(path.read_text())
 
 
 async def settled(generation, users, old=0, groups=0, current=2):
@@ -59,20 +67,21 @@ async def survivors(pairs, label):
 class Route(lab.Route):
     def __init__(self):
         super().__init__()
-        self.control = None
         self.backends = set()
         self.accepted = 0
 
-    async def accept(self, r, w):
-        # No probes, and the pool is settled before each cut.
-        if self.control is None:
-            self.control = w
-        await super().accept(r, w)
+    @property
+    def control(self):
+        # A failed first dial can precede the live control connection.
+        # Match the server's reported peer to the proxy's upstream socket.
+        peer = status("server")["peer"]
+        matches = [w for w, (host, port) in self.upstream.items()
+                   if f"{host}:{port}" == peer and not w.is_closing()]
+        assert len(matches) == 1, (peer, list(self.upstream.values()))
+        return matches[0]
 
     def cut_control(self):
-        assert self.control in self.links
         self.control.close()
-        self.control = None
 
     async def backend(self, r, w):
         self.backends.add(w)
@@ -146,7 +155,8 @@ async def consecutive():
         await settled(1, 8)
         original = route.backends.copy()
         assert len(original) == 8
-        data = route.links[1:]
+        control = route.control
+        data = [w for w in route.links if w is not control]
         rounds = 0
         pumping = True
 

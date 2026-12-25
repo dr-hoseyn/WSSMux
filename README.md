@@ -16,9 +16,9 @@ Install [the latest published WSSMux release](https://github.com/dr-hoseyn/WSSMu
 bash <(curl -fsSL https://raw.githubusercontent.com/dr-hoseyn/WSSMux/main/install.sh)
 ```
 
-Pass a tag as the first argument to pin a release. The installer pins the two v0.6.0 archive digests. Other tags require an authenticated GitHub CLI with `gh attestation verify` support and a verified build from the matching release tag and workflow. Older unsigned packages will fail verification. Review the installer from a trusted checkout before running it.
+Pass a tag as the first argument to select a release. The installer verifies the archive against the SHA-256 digest pinned in the installer for that tag and architecture. Use a current copy of the installer from a trusted checkout. If a tag has no pin, build that tag from source.
 
-Maintainers should dispatch Release packages on the version tag (for example `v0.6.1`). Tests and cargo audit must pass before packaging. The workflow attests each archive. Publish those exact archives without repacking them.
+Maintainers should dispatch Release packages on the version tag (for example `v0.6.1`). Tests and cargo audit must pass before packaging. The workflow attests each archive, checks both package digests and creates an installer update branch from `main`. Follow the comparison link in the job summary to review and merge the pins before publishing those exact archives. The installer reads its pins from the reviewed source, independently of the release assets.
 
 The command downloads and checks the prebuilt binary before calling the installer with `sudo`. Install the same version on both endpoints.
 
@@ -32,7 +32,7 @@ sudo sh scripts/install.sh
 
 The installer creates the service account and installs the binary, systemd template and missing configuration examples. It does not start a service. To use a supplied Linux executable instead, pass its absolute path to the script. Existing binary and unit are replaced. Preserve a known-good copy for rollback.
 
-1. Choose a DNS identity in the server certificate SAN, such as tunnel.example.org. On the server, install a PEM certificate chain (leaf first) at /etc/wssmux/fullchain.pem and its private key at /etc/wssmux/private.key. On the client, install the issuing CA at /etc/wssmux/ca.pem. Use a securely provisioned CA or a public CA bundle. Never deploy fixtures/pki.
+1. Choose a DNS identity in the server certificate SAN, such as tunnel.example.org. On the server, install a PEM certificate chain (leaf first) at /etc/wssmux/fullchain.pem and its private key at /etc/wssmux/private.key. On the client, install the issuing CA at /etc/wssmux/ca.pem. Use a securely provisioned CA or a public CA bundle. Never deploy material from `fixtures/pki` or `fixtures/lab-pki`.
 2. Generate one high-entropy token on a trusted host with `(umask 077 && openssl rand -hex 32 > token)`. Transfer the identical file privately to both machines. On each, use `sudo install -o wssmux -g wssmux -m 0400 token /etc/wssmux/token`. Apply the same owner and mode to the server private key. Certificates must be readable by the service. Keep the configuration and trust store under administrator control.
 3. Edit [server.toml](configs/server.toml) on the ingress machine and [client.toml](configs/client.toml) near the backend. Replace all example addresses and names. The example listens on TCP 8443 for WSS and exposes TCP 8080 only on server loopback. New installations rotate connections across client loopback addresses 127.0.0.1 through 127.0.0.4 on TCP 9000. Verify that every address serves the intended backend before starting either peer. Only open the intended ports in the host firewall. For IPv6, configure a listener or forwarding path that actually reaches the same server. An IPv4 wildcard alone cannot receive IPv6.
 4. Start the server first, then the client. On each host set ROLE to the appropriate value.
@@ -105,11 +105,11 @@ done
 |stripe_first|Off by default. On an adaptive v2 server, try pairing the first transfer per source IP and mapping when capacity allows.|
 |probe_payload|Enabled on both peers by default. Health monitoring samples 16 KiB on the first round and every 12 rounds thereafter. See [probe costs](docs/FAILOVER.md).|
 |carrier_congestion|Local data sockets on either peer. Default `auto` retains conditional Linux BBR. Use `system` to inherit the OS policy or explicitly request `bbr` or `cubic` on Linux. See [carrier congestion control](docs/WAN.md#carrier-congestion-control).|
-|resume_record_bytes|Maximum outbound replay payload, 16384–65504 bytes. Defaults to 65504 or 16384 with lossy_wan.|
+|resume_record_bytes|Maximum outbound replay payload, 16384–65504 bytes. Defaults to 65504 or 16400 with lossy_wan.|
 |resume_read_timeout|Read progress timeout in seconds, 5–20. Defaults to 5 or 10 with lossy_wan.|
 |lossy_wan|Experimental, off by default. Enable on both upgraded peers. See [WAN tradeoffs](docs/WAN.md).|
 |dial, half|10 s total dial budget, 300 s inactivity after either half closes. Explicit half=0 disables expiry|
-|backend_parallel, backend_rate|Client defaults to 64 concurrent backend setups and 2,048 TCP attempts/s including address retries and dual-stack fallback with an initial burst of 32. Set backend_rate=0 to disable pacing|
+|backend_parallel, backend_rate|Defaults per base worker (up to four workers) are 64 concurrent setups and 2,048 TCP attempts/s. Explicit limits are process-wide. The shared rate covers address retries and dual-stack fallback with an initial burst of 32. Set backend_rate=0 to disable pacing|
 |receive_total|Nominal payload credit in bytes per process. Automatic sizing ranges from 512 MiB to 2 GiB. An explicit byte count takes priority.|
 |primary_first|Client only. False by default. True starts each control reconnect at the configured hub.|
 |spread_routes|Client only, off by default. Rotate new data carriers across reachable addresses of the same server. Start with pool=2 and sessions=2 for two routes.|
@@ -143,7 +143,7 @@ The hub allows five seconds for TLS and upgrade. Public handshakes share a descr
 
 A second authenticated control receives a refusal (`control_already_active`) while the owner responds. After 4.5 seconds of silence (15 for legacy peers), a new authenticated control can take over. A slow or lossy path may trigger takeover if a competing client connects.
 
-Set positive `users_per_ip` and `users_per_map` on the server to cap queued and active users across listeners per source IP and per mapping, respectively. Both default to the global limit. Linux requests TCP keepalive on user and backend sockets after 60 idle seconds with three probes spaced ten seconds apart. A paused reader keeps its connection while the carrier has room. Every five seconds, a stalled writer holding queued data on a blocked carrier can be reset to release shared capacity.
+Set positive `users_per_ip` and `users_per_map` on the server to cap queued and active users per source and per mapping, respectively. The source limit is shared across listeners and counts each IPv4 address or IPv6 /64 as one source. Both default to the global limit. Linux requests TCP keepalive on user and backend sockets after 60 idle seconds with three probes spaced ten seconds apart. A paused reader keeps its connection while the carrier has room. Every five seconds, a stalled writer holding queued data on a blocked carrier can be reset to release shared capacity.
 
 Mapped connections hold an effective user slot until the relay finishes, including while half-closed. By default up to 2048 admitted connections across all mappings can wait for a carrier, within the effective user limit. For example, `queue_limit = 512` and `queue_per_map = 256` prevent one mapping from filling the shared wait queue. The user budget still applies across all mappings. Queued carrier assignments are served in arrival order across listeners. Route setup has a configurable 12-second default deadline, followed by `prelude_timeout` for the forwarding prelude (1–300 seconds, default 30 on each peer). The status snapshot reports capacity refusals in `capacity_rejected` (also `rejected_users`), excess waiters in `queue_full`, and expired waits in `control_timeout` or `data_timeout`. While waiting for assignment, a TCP reset releases both queue reservations on the next check (every 200 ms) and increments `queue_abandoned`. A write half-close keeps its place. A prelude that may have delivered bytes is never replayed.
 
@@ -160,6 +160,8 @@ Both endpoints size themselves on startup. Omit `workers`, `sessions`, `pool`, `
 * With automatic sessions and at least eight available CPUs and four workers, the server requests extra carriers above 32 users per carrier. Other automatically sized servers use 128. With a fixed session ceiling above the configured floor and `per` greater than one, the target is 64. All thresholds are capped at half the per-carrier limit, rounded down with a minimum of one. Recovering connections are discounted by up to half of the eligible pool when estimating demand. Status reports this threshold as `growth_target`. It bounds background requests to four outstanding and retires unused surplus carriers after at least 60 seconds. Active streams stay on their original carrier.
 
 For example, with `sessions = 512`, `per = 512` and 128 healthy warm carriers, proactive growth starts on the 8193rd concurrent assignment. A floor of 256 moves that threshold to 16385. Smaller workloads can measure transfer speed, but cannot demonstrate this growth by themselves.
+
+On v2 carriers above 25% receive occupancy, new credit is limited to a share of 75% of the bucket per open stream, subject to initial credit and previously authorized bytes. A blocked TCP sink under persistent carrier pressure may be dropped after 15 seconds of cumulative write time below 1 KiB/s. Four seconds without download progress at the TCP sink clears the placement penalty. Both stripe modes avoid pairing known download rates at least 2:1 apart. An established pair still uses ordered 64 KiB runs.
 
 The short-packet scheduler alternates control or data up to 16 KiB with bulk turns when both queues have work. A competing ready stream limits new bulk admissions to 32 KiB. Existing batches remain ordered. A request for a spare shares a 250 ms wait across arrivals, capped at half the remaining routing budget. Small pools can grow toward eight during a burst, within negotiated limits.
 
@@ -233,13 +235,20 @@ Normal termination still allows five seconds. This procedure lets active connect
 
 ## Development
 
+The Rust checks use the public test fixtures checked into `fixtures/pki`. Run them directly from a fresh clone.
+
 ```sh
-sh fixtures/generate.sh
 cargo fmt --all -- --check
 cargo test --locked --workspace -- --test-threads=1
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo build --locked --release -p wssmux
+```
+
+Generate short-lived certificates before running the Python integration tests on Linux.
+
+```sh
+sh fixtures/generate.sh
 python3 tests/lab.py
 ```
 
-Use a dedicated Linux runner. Test certificates are short-lived. The optional [Lab workflow](.github/workflows/lab.yml) fetches only a pinned stock Rust workspace for comparison. [Original benchmark notes](BENCHMARKS.md), patches and CSVs are archived evidence. Paths and Go commands in those notes refer to the upstream lab.
+Use a dedicated Linux runner for the integration tests. The optional [Lab workflow](.github/workflows/lab.yml) fetches only a pinned stock Rust workspace for comparison. [Original benchmark notes](BENCHMARKS.md), patches and CSVs are archived evidence. Paths and Go commands in those notes refer to the upstream lab.
