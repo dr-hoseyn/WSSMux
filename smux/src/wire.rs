@@ -754,7 +754,9 @@ impl Hub {
                 self.stats.updates_out += 1
             }
         }
-        self.enqueue(id, c);
+        // The sole writer is already dispatching and checks the ready
+        // queues again before sleeping. Do not leave a stale notify permit.
+        self.queue_turn(id, c);
         Some(item)
     }
     fn complete(&mut self, item: Item, c: &Core) {
@@ -1399,6 +1401,39 @@ mod tests {
         let ptr = scratch.as_ptr();
         assert_eq!(pack_batch(&batch[..2], 32776, &mut scratch).len(), 32776);
         assert_eq!(scratch.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn writer_requeues_follow_up_turn_without_waking_itself() {
+        let cfg = Config::new(Version::V2, true);
+        let core = test_core(cfg, false);
+        let mut h = core.lock();
+        h.register(3, cfg, true).unwrap();
+        h.slots.get_mut(&3).unwrap().fin_pending = true;
+        h.enqueue(3, &core);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            std::pin::pin!(core.writer.notified())
+                .as_mut()
+                .poll(&mut cx)
+                .is_ready()
+        );
+        assert!(matches!(
+            h.take(&core, false),
+            Some(Item::Control(3, Command::Syn, _))
+        ));
+        assert_eq!(h.ready_count(), 1);
+        assert!(
+            std::pin::pin!(core.writer.notified())
+                .as_mut()
+                .poll(&mut cx)
+                .is_pending()
+        );
+        assert!(matches!(
+            h.take(&core, false),
+            Some(Item::Control(3, Command::Fin, _))
+        ));
+        assert_eq!(h.ready_count(), 0);
     }
 
     #[test]

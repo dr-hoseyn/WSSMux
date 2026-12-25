@@ -485,6 +485,12 @@ impl Hub {
         queue.len -= 1;
     }
     fn enqueue(&mut self, id: u32, core: &Core) {
+        if self.queue_turn(id, core) && self.ready_count() == 1 {
+            core.writer.notify_one();
+        }
+    }
+
+    fn queue_turn(&mut self, id: u32, core: &Core) -> bool {
         let st = &self.slots[&id];
         // An UPDATE can arrive while a bulk payload is already queued.
         // Promote the existing turn only once and preserve per-stream order.
@@ -493,7 +499,7 @@ impl Hub {
                 self.unschedule(id);
                 self.schedule(id, ReadyLane::Priority);
             }
-            return;
+            return false;
         }
         if st.has_turn() {
             let lane = if core.cfg.policy == Policy::Short && st.large() {
@@ -506,10 +512,9 @@ impl Hub {
             {
                 self.stats.peak_ready = self.stats.peak_ready.max(self.ready_count());
             }
-            if self.ready_count() == 1 {
-                core.writer.notify_one()
-            }
+            return true;
         }
+        false
     }
     fn reap(&mut self, id: u32) {
         let Some(mut st) = self.slots.get(&id) else {
