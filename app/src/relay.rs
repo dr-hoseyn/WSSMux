@@ -468,7 +468,7 @@ const COMPACT_PRELUDE: usize = 512;
 
 fn proxy(src: SocketAddr, dst: SocketAddr, out: &mut [u8]) -> Result<usize> {
     out[..13].copy_from_slice(b"\r\n\r\n\0\r\nQUIT\n\x21");
-    let ports = match (src.ip(), dst.ip()) {
+    let ports = match (src.ip().to_canonical(), dst.ip().to_canonical()) {
         (IpAddr::V4(a), IpAddr::V4(b)) => {
             out[13..16].copy_from_slice(&[0x11, 0, 12]);
             out[16..20].copy_from_slice(&a.octets());
@@ -1482,6 +1482,22 @@ mod tests {
         assert_eq!(order::<4>(&pool, key).0, [1, 3, 2, 0]);
         assert_eq!(order::<4>(&pool, key).0, [3, 1, 2, 0]);
     }
+    #[test]
+    fn mapped_proxy_endpoints_encode_the_same_tcp4_header_as_native_ipv4() {
+        let mut native = [0; super::MAX_PROXY_HEADER];
+        let mut mapped = [0; super::MAX_PROXY_HEADER];
+        let src = "192.0.2.1:1234".parse().unwrap();
+        let dst = "198.51.100.2:443".parse().unwrap();
+        let src6 = "[::ffff:192.0.2.1]:1234".parse().unwrap();
+        let dst6 = "[::ffff:198.51.100.2]:443".parse().unwrap();
+        let expected = super::proxy(src, dst, &mut native).unwrap();
+        for (a, b) in [(src6, dst6), (src6, dst), (src, dst6)] {
+            let len = super::proxy(a, b, &mut mapped).unwrap();
+            assert_eq!(len, 28);
+            assert_eq!(&mapped[..len], &native[..expected]);
+        }
+    }
+
     #[test]
     fn proxy_addresses() {
         let mut bytes = [0; super::MAX_PROXY_HEADER];
