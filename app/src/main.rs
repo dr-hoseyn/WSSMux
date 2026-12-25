@@ -396,6 +396,7 @@ fn main() -> Result<()> {
     }
     let mut cfg = Config::parse(f.clone())?;
     cfg.credentials().warn_if_short();
+    cfg.credentials().warn_if_expiring();
     if matches!(cfg.credentials().security, Security::WsMux) {
         eprintln!(
             "WARNING: wsmux is plaintext. Use only on a trusted or separately encrypted path."
