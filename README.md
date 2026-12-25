@@ -105,11 +105,11 @@ done
 |stripe_first|Off by default. On an adaptive v2 server, try pairing the first transfer per source IP and mapping when capacity allows.|
 |probe_payload|Enabled on both peers by default. Health monitoring samples 16 KiB on the first round and every 12 rounds thereafter. See [probe costs](docs/FAILOVER.md).|
 |carrier_congestion|Local data sockets on either peer. Default `auto` retains conditional Linux BBR. Use `system` to inherit the OS policy or explicitly request `bbr` or `cubic` on Linux. See [carrier congestion control](docs/WAN.md#carrier-congestion-control).|
-|resume_record_bytes|Maximum outbound replay payload, 16384–65504 bytes. Defaults to 65504 or 16384 with lossy_wan.|
+|resume_record_bytes|Maximum outbound replay payload, 16384–65504 bytes. Defaults to 65504 or 16400 with lossy_wan.|
 |resume_read_timeout|Read progress timeout in seconds, 5–20. Defaults to 5 or 10 with lossy_wan.|
 |lossy_wan|Experimental, off by default. Enable on both upgraded peers. See [WAN tradeoffs](docs/WAN.md).|
 |dial, half|10 s total dial budget, 300 s inactivity after either half closes. Explicit half=0 disables expiry|
-|backend_parallel, backend_rate|Client defaults to 64 concurrent backend setups and 2,048 TCP attempts/s including address retries and dual-stack fallback with an initial burst of 32. Set backend_rate=0 to disable pacing|
+|backend_parallel, backend_rate|Defaults per base worker (up to four workers) are 64 concurrent setups and 2,048 TCP attempts/s. Explicit limits are process-wide. The shared rate covers address retries and dual-stack fallback with an initial burst of 32. Set backend_rate=0 to disable pacing|
 |receive_total|Nominal payload credit in bytes per process. Automatic sizing ranges from 512 MiB to 2 GiB. An explicit byte count takes priority.|
 |primary_first|Client only. False by default. True starts each control reconnect at the configured hub.|
 |spread_routes|Client only, off by default. Rotate new data carriers across reachable addresses of the same server. Start with pool=2 and sessions=2 for two routes.|
@@ -160,6 +160,8 @@ Both endpoints size themselves on startup. Omit `workers`, `sessions`, `pool`, `
 * With automatic sessions and at least eight available CPUs and four workers, the server requests extra carriers above 32 users per carrier. Other automatically sized servers use 128. With a fixed session ceiling above the configured floor and `per` greater than one, the target is 64. All thresholds are capped at half the per-carrier limit, rounded down with a minimum of one. Recovering connections are discounted by up to half of the eligible pool when estimating demand. Status reports this threshold as `growth_target`. It bounds background requests to four outstanding and retires unused surplus carriers after at least 60 seconds. Active streams stay on their original carrier.
 
 For example, with `sessions = 512`, `per = 512` and 128 healthy warm carriers, proactive growth starts on the 8193rd concurrent assignment. A floor of 256 moves that threshold to 16385. Smaller workloads can measure transfer speed, but cannot demonstrate this growth by themselves.
+
+On v2 carriers above 25% receive occupancy, new credit is limited to a share of 75% of the bucket per open stream, subject to initial credit and previously authorized bytes. A blocked TCP sink under persistent carrier pressure may be dropped after 15 seconds of cumulative write time below 1 KiB/s. Four seconds without download progress at the TCP sink clears the placement penalty. Both stripe modes avoid pairing known download rates at least 2:1 apart. An established pair still uses ordered 64 KiB runs.
 
 The short-packet scheduler alternates control or data up to 16 KiB with bulk turns when both queues have work. A competing ready stream limits new bulk admissions to 32 KiB. Existing batches remain ordered. A request for a spare shares a 250 ms wait across arrivals, capped at half the remaining routing budget. Small pools can grow toward eight during a burst, within negotiated limits.
 

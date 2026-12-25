@@ -49,8 +49,9 @@ target or reconstructs a request from an incomplete stream.
 ## Resource and time limits
 
 Both directions use the same per-carrier replay threshold. Take the largest of
-one quarter of receive credit clamped to 64 KiB–4 MiB, half of receive credit
+one quarter of receive credit clamped to 64 KiB through (8 MiB minus 132 KiB), half of receive credit
 capped at 1792 KiB, and receive credit minus 1 MiB capped at 3 MiB.
+At 32 MiB of credit the threshold grows from 4 MiB to 8060 KiB per direction.
 At 4 MiB of credit either direction can buffer 3 MiB. Across 256 saturated
 download carriers the change from 1.75 MiB can cost another 320 MiB.
 Memory is allocated on demand. The sender can limit individual records

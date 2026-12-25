@@ -138,6 +138,15 @@ impl ReceiveWindow {
 
     /// Supply the free bucket sampled immediately before returning this read.
     pub fn consume(&mut self, n: u32, free_before: i64) -> Result<Option<Update>, Error> {
+        self.consume_shared(n, free_before, 1)
+    }
+    /// Reserve headroom when several live streams compete for a bucket.
+    pub fn consume_shared(
+        &mut self,
+        n: u32,
+        free_before: i64,
+        streams: usize,
+    ) -> Result<Option<Update>, Error> {
         if n == 0 || self.version == Version::V1 {
             return Ok(None);
         }
@@ -152,6 +161,7 @@ impl ReceiveWindow {
         }
         // Require two low-headroom updates. Withhold at most the bytes
         // consumed since our last grant so its right edge never retreats.
+        let previous = self.grant;
         let tight = free_before < i64::from(self.bucket / 4);
         let floor = INITIAL_GRANT.max(self.bucket / 4);
         if tight && self.tight && self.grant > floor {
@@ -168,6 +178,16 @@ impl ReceiveWindow {
             }
             self.grant = self.grant.max(next);
             self.adaptive = self.grant < self.ceiling;
+        }
+        // Never retract the previously advertised right edge. A quiet
+        // bucket lets one active stream recover even with many idle peers.
+        if streams > 1 && free_before < i64::from(self.bucket - self.bucket / 4) {
+            let share = (self.bucket - self.bucket / 4) / streams.min(u32::MAX as usize) as u32;
+            let cap = share
+                .max(INITIAL_GRANT)
+                .max(previous.saturating_sub(self.since));
+            self.grant = self.grant.min(cap);
+            self.adaptive = self.grant < self.ceiling && self.ceiling >= INITIAL_GRANT;
         }
         self.since = 0;
         self.threshold = if self.grant >= 1 << 20 {
@@ -262,6 +282,16 @@ mod tests {
         })
         .unwrap();
         assert_eq!(w.available(), Ok(i32::MAX as u32));
+    }
+    #[test]
+    fn shared_pressure_limits_growth_and_restores_solo_credit() {
+        let mut w = ReceiveWindow::ordinary(Version::V2, 16 << 20, 32 << 20).unwrap();
+        let a = w.consume_shared(257, 20 << 20, 8).unwrap().unwrap();
+        assert_eq!(a.window, 3 << 20);
+        let b = w.consume_shared(1 << 20, 1 << 20, 32).unwrap().unwrap();
+        assert_eq!(b.consumed + b.window, a.consumed + a.window);
+        let c = w.consume_shared(1 << 20, 31 << 20, 1).unwrap().unwrap();
+        assert_eq!(c.window, 16 << 20);
     }
     #[test]
     fn bulk_credit_requires_free_space_and_stays_bounded() {
