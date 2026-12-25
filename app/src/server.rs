@@ -238,6 +238,25 @@ fn spare_count(users: usize, carriers: usize, target: usize) -> usize {
     users.div_ceil(target).saturating_sub(carriers).min(4)
 }
 
+fn growth_request(users: usize, target: usize, recovering: impl Iterator<Item = bool>) -> usize {
+    let needed = users.div_ceil(target);
+    let mut ready = 0usize;
+    let mut healthy = 0usize;
+    for stalled in recovering {
+        ready += 1;
+        healthy += usize::from(!stalled);
+        // Even if all remaining links are recovering, the effective
+        // count cannot fall below either of these lower bounds.
+        if healthy >= needed || ready.div_ceil(2) >= needed {
+            return 0;
+        }
+    }
+    if ready == 0 {
+        return 0;
+    }
+    spare_count(users, healthy.max(ready.div_ceil(2)), target)
+}
+
 #[cfg(feature = "scheduler-profile")]
 pub(super) mod scheduler_profile {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -718,17 +737,12 @@ impl Pool {
             {
                 // Discount recovering queues, but never let transient
                 // pressure alone more than double the density target.
-                let mut ready = 0usize;
-                let mut recovering = 0;
-                for e in entries.iter() {
-                    if e.can_expand && Arc::ptr_eq(&e.link.epoch, epoch) {
-                        ready += 1;
-                        recovering += usize::from(e.link.session.recovering());
-                    }
-                }
-                let ready = ready - recovering.min(ready / 2);
-                let extra = spare_count(active + 1, ready, target);
-                if ready > 0 && extra > 0 {
+                let recovering = entries
+                    .iter()
+                    .filter(|e| e.can_expand && Arc::ptr_eq(&e.link.epoch, epoch))
+                    .map(|e| e.link.session.recovering());
+                let extra = growth_request(active + 1, target, recovering);
+                if extra > 0 {
                     demand.request(Instant::now(), extra, 1, epoch);
                 }
             }
@@ -2085,6 +2099,29 @@ mod tests {
             Some(start + Duration::from_millis(50))
         );
     }
+    #[test]
+    fn growth_stops_when_existing_capacity_covers_demand() {
+        let mut healthy = [false; 32].into_iter();
+        assert_eq!(growth_request(33, 32, &mut healthy), 0);
+        assert_eq!(healthy.len(), 30);
+        let mut stalled = [true; 32].into_iter();
+        assert_eq!(growth_request(33, 32, &mut stalled), 0);
+        assert_eq!(stalled.len(), 29);
+        assert_eq!(growth_request(33, 32, std::iter::empty()), 0);
+        for total in 1usize..=16 {
+            for recovering in 0..=total {
+                let links = (0..total).map(|i| i < recovering);
+                let effective = total - recovering.min(total / 2);
+                for users in [33, 64, 65, 128, 513] {
+                    assert_eq!(
+                        growth_request(users, 32, links.clone()),
+                        spare_count(users, effective, 32)
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn demand_accounts_for_multiple_users_and_retries_dropped_requests() {
         let (ask, mut rx) = mpsc::channel(2);
