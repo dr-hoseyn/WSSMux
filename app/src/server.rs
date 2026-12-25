@@ -458,13 +458,14 @@ impl Pool {
             if e.slow_samples >= 3 && e.link.assigned.load(Relaxed) == 0 {
                 continue;
             }
+            let previous = e.slow_samples;
             e.slow_samples = slow_samples(
                 e.slow_samples,
                 busy(e),
                 e.link.session.recent_receive_rate(),
                 best,
             );
-            replace |= e.slow_samples == 3;
+            replace |= previous < 3 && e.slow_samples == 3;
         }
         if replace {
             demand.request(Instant::now(), 1, 1, epoch);
@@ -1947,6 +1948,9 @@ mod tests {
                 assert!(requests.try_recv().is_err());
                 held.push(pool.acquire(8, 128).await.unwrap());
                 assert!(links.iter().all(|l| l.assigned.load(Relaxed) == 2));
+                assert!(requests.try_recv().is_err());
+                held.push(pool.acquire(8, 128).await.unwrap());
+                assert!(requests.try_recv().is_ok());
                 assert!(requests.try_recv().is_err());
                 drop(held);
                 for link in links {

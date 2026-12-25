@@ -236,6 +236,7 @@ async fn one(tcp: Tcp, is_server: bool, case: String) {
         stripe_upload: false,
         probe_payload: false,
         resume: false,
+        control_resume: false,
         rejoin: None,
         allow_raw: case == "raw",
         limits: if case == "oversize" {

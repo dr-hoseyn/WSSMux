@@ -332,6 +332,16 @@ impl Hub {
     }
     fn enqueue(&mut self, id: u32, core: &Core) {
         let st = self.slots.get_mut(&id).unwrap();
+        // An UPDATE can arrive while a bulk payload is already queued.
+        // Promote the existing turn only once and preserve per-stream order.
+        if st.queued
+            && st.update.is_some()
+            && !st.credit_last
+            && let Some(i) = self.bulk_ready.iter().position(|&sid| sid == id)
+        {
+            self.bulk_ready.remove(i);
+            self.ready.push_back(id);
+        }
         if st.has_turn() && !st.queued {
             st.queued = true;
             self.schedule(id, core.cfg.policy);

@@ -34,6 +34,10 @@ expected inbound byte offset. The initial offset is zero. Offsets are unsigned
 64-bit big-endian numbers. Subsequent binary messages contain a send offset,
 the cumulative next expected receive offset and up to 65,536 smux bytes.
 An empty body conveys credit without provoking another acknowledgement.
+A blocked local enqueue can publish the opposite direction's ACK immediately.
+Receive progress advances only after enqueue. While delivery or replay credit
+is blocked, the writer can send a header-only record every two seconds.
+A blocked TCP socket still delays subsequent frames on that connection.
 
 The receiver transfers ownership of a complete record to a single-slot queue
 and advances the committed offset before yielding. If interrupted while the
