@@ -93,6 +93,43 @@ async def run():
             await lab.stop(server)
 
 
+async def abort_after_fin():
+    release = a.Event()
+
+    async def backend(reader, writer):
+        try:
+            data = await reader.read()
+            writer.write(data)
+            await writer.drain()
+            if data == b"hold":
+                await release.wait()  # No TCP activity to wake the client relay.
+        finally:
+            writer.close()
+
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(await a.start_server(backend, lab.HOST, lab.TARGET))
+        stack.callback(release.set)
+        opts = dict(sessions=1, pool=1, limit=1, per=1, version="2")
+        server = lab.start("server", half=2, **opts)
+        stack.push_async_callback(lab.stop, server)
+        await lab.wait_for(lambda: (lab.ROOT / "server.json").exists()
+                           and status("server")["state"] == "running")
+        client = lab.start("client", half=0, **opts)
+        stack.push_async_callback(lab.stop, client)
+        await lab.wait_for(lambda: status("server")["current_carriers"] == 1)
+        reader, writer = await a.open_connection(lab.HOST, lab.USER)
+        stack.callback(writer.close)
+        writer.write(b"hold")
+        writer.write_eof()
+        assert await reader.readexactly(4) == b"hold"
+        await lab.wait_for(lambda: status("server")["half_expired"] == 1)
+        await lab.wait_for(lambda: status("client")["connections"] == 0
+                           and status("client")["streams"] == 0)
+        assert status("client")["half_expired"] == 0
+        await lab.transfer(64)
+        print("post-FIN reset released the only slot with an idle backend")
+
+
 async def recover_control():
     route = Route()
     async with AsyncExitStack() as stack:
@@ -179,6 +216,7 @@ async def overlap(limit, idle=False):
 
 if __name__ == "__main__":
     a.run(a.wait_for(run(), 50))
+    a.run(a.wait_for(abort_after_fin(), 20))
     a.run(a.wait_for(recover_control(), 40))
     os.environ["WSSMUX_STRIPE"] = "1"
     a.run(a.wait_for(overlap(4, idle=True), 35))

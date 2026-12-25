@@ -72,11 +72,7 @@ pub(super) async fn dial_with(
                 let result = tokio::time::timeout_at(end, work).await;
                 let reason = match &result {
                     Err(_) => "timeout",
-                    Ok(Err(err)) => match err.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
-                        Some(std::io::ErrorKind::ConnectionRefused) => "refused",
-                        Some(std::io::ErrorKind::TimedOut) => "timeout",
-                        _ => "failed",
-                    },
+                    Ok(Err(err)) => ops::failure_reason(err.as_ref()),
                     Ok(Ok(_)) => "ok",
                 };
                 if !stop.requested() {
@@ -402,10 +398,9 @@ async fn data(
                     &app, stream, permit, token, &pairs, striped, duplex,
                 ))
                 .await;
-            if let Ok(Err(_e)) = result {
-                app.metrics.connection_error("backend", app.cfg.log);
-                #[cfg(feature = "diagnostics")]
-                eprintln!("backend ended {_e}");
+            if let Ok(Err(e)) = result {
+                app.metrics
+                    .connection_error("backend", e.as_ref(), app.cfg.log);
             }
         });
     }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::settings::MAX_BACKEND_MEMBERS;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use tokio::time::Instant;
@@ -30,22 +31,37 @@ enum Member {
     RetryAt(Instant),
 }
 impl Backends {
-    fn order(&self, key: &str, count: usize) -> (Vec<usize>, u8) {
+    fn order(&self, key: &str, order: &mut [usize]) -> u8 {
         let mut groups = self.0.lock().unwrap();
-        if groups.len() >= 256 && !groups.contains_key(key) {
-            let victim = groups.keys().next().unwrap().clone();
-            groups.remove(&victim);
-        }
-        let group = groups.entry(key.to_owned()).or_default();
+        let group = if let Some(group) = groups.get_mut(key) {
+            group
+        } else {
+            if groups.len() >= 256 {
+                let victim = groups.keys().next().unwrap().clone();
+                groups.remove(&victim);
+            }
+            groups.entry(key.to_owned()).or_default()
+        };
+        let count = order.len();
         group.members.resize(count, Member::Unknown);
         let now = Instant::now();
-        let mut order: Vec<_> = (0..count).map(|i| (group.next + i) % count).collect();
+        let next = group.next % count;
+        let (mut ready, mut cooling) = (0, count);
         // Keep failed members as last-resort choices during cooldown.
-        order.sort_by_key(|&i| matches!(group.members[i], Member::RetryAt(t) if t > now));
+        for i in (next..count).chain(0..next) {
+            if matches!(group.members[i], Member::RetryAt(t) if t > now) {
+                cooling -= 1;
+                order[cooling] = i;
+            } else {
+                order[ready] = i;
+                ready += 1;
+            }
+        }
+        order[cooling..].reverse();
         group.next = (order[0] + 1) % count;
         let ticket = group.ticket;
         group.ticket = ticket.wrapping_add(1);
-        (order, ticket)
+        ticket
     }
     fn record(&self, key: &str, index: usize, ok: bool, remaining: &mut [usize]) {
         if let Some(group) = self.0.lock().unwrap().get_mut(key) {
@@ -90,7 +106,7 @@ pub async fn backend(
         || target.is_empty()
         || target.chars().any(char::is_control)
     {
-        return Err("target not allowed".into());
+        return Err(ops::Failure::TargetNotAllowed.into());
     }
     let budget =
         Deadline::after(Duration::from_secs(app.cfg.dial)).ok_or("invalid dial deadline")?;
@@ -164,23 +180,72 @@ pub(super) async fn check_backends(app: &App) -> Result<()> {
     Ok(())
 }
 
+pub(super) struct BackendDials {
+    global: Semaphore,
+    targets: std::collections::HashMap<String, Semaphore>,
+}
+
+struct BackendDialPermit<'a> {
+    _global: tokio::sync::SemaphorePermit<'a>,
+    _target: Option<tokio::sync::SemaphorePermit<'a>>,
+}
+
+impl BackendDials {
+    pub(super) fn new(parallel: usize, allowed: Option<&[String]>) -> Self {
+        let mut targets = std::collections::HashMap::new();
+        if parallel > 1 {
+            let unique: std::collections::HashSet<_> = allowed.unwrap_or_default().iter().collect();
+            if unique.len() > 1 {
+                let per_target = parallel.div_ceil(unique.len().min(4));
+                targets.extend(
+                    unique
+                        .into_iter()
+                        .map(|target| (target.clone(), Semaphore::new(per_target))),
+                );
+            }
+        }
+        Self {
+            global: Semaphore::new(parallel),
+            targets,
+        }
+    }
+
+    async fn acquire(&self, target: &str) -> Result<BackendDialPermit<'_>> {
+        // A waiter for a busy target must not hold any shared capacity.
+        let local = match self.targets.get(target) {
+            Some(limit) => Some(limit.acquire().await?),
+            None => None,
+        };
+        Ok(BackendDialPermit {
+            _global: self.global.acquire().await?,
+            _target: local,
+        })
+    }
+}
+
 async fn connect_target(app: &App, target: &str, stop: &Stop, budget: Deadline) -> Result<Tcp> {
-    let Ok(permit) = budget.run(app.backend_dials.acquire()).await else {
+    let Ok(permit) = budget.run(app.backend_dials.acquire(target)).await else {
         app.metrics.backend_queue_timeouts.fetch_add(1, Relaxed);
         app.metrics.backend_timeouts.fetch_add(1, Relaxed);
-        return Err("backend dial queue expired".into());
+        return Err(ops::Failure::Timeout.into());
     };
     let _permit = permit?;
     let mut choices = target
         .split('|')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .take(32);
+        .take(MAX_BACKEND_MEMBERS);
     let first = choices.next().ok_or("empty backend list")?;
     if let Some(second) = choices.next() {
-        let entries: Vec<_> = [first, second].into_iter().chain(choices).collect();
+        let mut entries = [first; MAX_BACKEND_MEMBERS];
+        entries[1] = second;
+        let mut count = 2;
+        for entry in choices {
+            entries[count] = entry;
+            count += 1;
+        }
         app.backends
-            .connect(target, entries.len(), budget, |index, limit| {
+            .connect(target, count, budget, |index, limit| {
                 dial_backend(entries[index], stop, limit, app)
             })
             .await
@@ -217,7 +282,9 @@ impl Backends {
         budget: Deadline,
         dial: impl Fn(usize, Deadline) -> F,
     ) -> Result<T> {
-        let (mut order, ticket) = self.order(key, count);
+        let mut order = [0; MAX_BACKEND_MEMBERS];
+        let order = &mut order[..count];
+        let ticket = self.order(key, order);
         for pos in 0..count {
             let index = order[pos];
             let mut share = attempt(budget.remaining(), count - pos);
@@ -228,17 +295,22 @@ impl Backends {
                 break;
             }
             let limit = budget.capped(share);
-            let tcp = limit
-                .run(dial(index, limit))
-                .await
-                .ok()
-                .and_then(Result::ok);
-            self.record(key, index, tcp.is_some(), &mut order[pos + 1..]);
-            if let Some(tcp) = tcp {
-                return Ok(tcp);
+            let result = limit.run(dial(index, limit)).await;
+            self.record(
+                key,
+                index,
+                matches!(result, Ok(Ok(_))),
+                &mut order[pos + 1..],
+            );
+            match result {
+                Ok(Ok(tcp)) => return Ok(tcp),
+                Ok(Err(error)) if pos + 1 == count || budget.remaining().is_zero() => {
+                    return Err(error);
+                }
+                _ => {}
             }
         }
-        Err("backend unavailable".into())
+        Err(ops::Failure::Timeout.into())
     }
 }
 
@@ -259,7 +331,7 @@ async fn connect_address(dst: SocketAddr, stop: &Stop, limit: Deadline, app: &Ap
     if !app.backend_pacer.wait(app.cfg.backend_rate, limit).await {
         app.metrics.backend_pacing_timeouts.fetch_add(1, Relaxed);
         app.metrics.backend_timeouts.fetch_add(1, Relaxed);
-        return Err("backend start exceeds dial deadline".into());
+        return Err(ops::Failure::Timeout.into());
     }
     // Pacing can use the whole address budget. Cap only the TCP handshake,
     // preserving any shorter deadline reserved for fallback addresses.
@@ -278,9 +350,18 @@ async fn connect_address(dst: SocketAddr, stop: &Stop, limit: Deadline, app: &Ap
         })?)
 }
 
-// Keep resolver order, reserving the last slot for a late second family.
+// Keep distinct resolver answers in order, reserving the last slot for
+// a late second family.
 fn select_addresses(mut resolved: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
-    let mut addrs: Vec<_> = resolved.by_ref().take(8).collect();
+    let mut addrs = Vec::with_capacity(8);
+    for addr in resolved.by_ref() {
+        if !addrs.contains(&addr) {
+            addrs.push(addr);
+            if addrs.len() == 8 {
+                break;
+            }
+        }
+    }
     if addrs.len() == 8 {
         let v4 = addrs[0].is_ipv4();
         if addrs.iter().all(|a| a.is_ipv4() == v4)
@@ -300,11 +381,12 @@ async fn dial_hostname(entry: &str, stop: &Stop, budget: Deadline, app: &App) ->
             app.metrics.backend_dns_timeouts.fetch_add(1, Relaxed);
             app.metrics.backend_timeouts.fetch_add(1, Relaxed);
         })?
-        .inspect_err(|_| {
+        .map_err(|_| {
             app.metrics.dns_failures.fetch_add(1, Relaxed);
+            ops::Failure::Dns
         })?;
     let addrs = select_addresses(resolved);
-    let ipv4 = addrs.first().ok_or("no backend addresses")?.is_ipv4();
+    let ipv4 = addrs.first().ok_or(ops::Failure::Dns)?.is_ipv4();
     let primary = dial_family(&addrs, ipv4, stop, budget, app);
     if addrs.iter().all(|addr| addr.is_ipv4() == ipv4) {
         return primary.await;
@@ -347,16 +429,18 @@ async fn dial_family(
 ) -> Result<Tcp> {
     let choices = addrs.iter().filter(|addr| addr.is_ipv4() == ipv4);
     let count = choices.clone().count();
+    let mut failure = ops::Failure::Timeout.into();
     for (pos, &dst) in choices.enumerate() {
         let share = attempt(budget.remaining(), count - pos);
         if share.is_zero() || stop.requested() {
             break;
         }
-        if let Ok(tcp) = connect_address(dst, stop, budget.capped(share), app).await {
-            return Ok(tcp);
+        match connect_address(dst, stop, budget.capped(share), app).await {
+            Ok(tcp) => return Ok(tcp),
+            Err(error) => failure = error,
         }
     }
-    Err("backend unavailable".into())
+    Err(failure)
 }
 fn proxy(src: SocketAddr, dst: SocketAddr) -> Result<Vec<u8>> {
     let mut out = b"\r\n\r\n\0\r\nQUIT\n\x21".to_vec();
@@ -837,17 +921,34 @@ pub(super) async fn bridge(
             }
         }
     });
-    let rest: &mut (dyn Future<Output = Result<()>> + Send + Unpin) =
-        match either(&mut up, &mut down).await {
-            Side::First(a) => {
-                a?;
-                &mut down
-            }
-            Side::Second(b) => {
-                b?;
-                &mut up
+    let first = either(&mut up, &mut down).await;
+    // After mux EOF there is no reader left to observe a later reset.
+    // Wake even when the TCP source is idle and half expiry is disabled.
+    let mut send_rest = pin!(async {
+        let abort = async {
+            if let Some(side) = extra_tx {
+                match either(stream.aborted(), side.aborted()).await {
+                    Side::First(e) | Side::Second(e) => e,
+                }
+            } else {
+                stream.aborted().await
             }
         };
+        match either(up, abort).await {
+            Side::First(done) => done,
+            Side::Second(e) => Err(e.into()),
+        }
+    });
+    let rest: &mut (dyn Future<Output = Result<()>> + Send + Unpin) = match first {
+        Side::First(a) => {
+            a?;
+            &mut down
+        }
+        Side::Second(b) => {
+            b?;
+            &mut send_rest
+        }
+    };
     struct HalfClosed<'a>(&'a std::sync::atomic::AtomicUsize);
     impl Drop for HalfClosed<'_> {
         fn drop(&mut self) {
@@ -873,18 +974,84 @@ pub(super) async fn bridge(
 }
 #[cfg(test)]
 mod tests {
+    fn order<const N: usize>(pool: &super::Backends, key: &str) -> ([usize; N], u8) {
+        let mut plan = [0; N];
+        let ticket = pool.order(key, &mut plan);
+        (plan, ticket)
+    }
+
+    #[test]
+    fn busy_backend_dials_leave_shared_capacity_for_other_targets() {
+        use super::*;
+        runtime(RuntimeConfig::new(1, 2).unwrap())
+            .unwrap()
+            .block_on(async {
+                let targets = ["slow", "ready", "third", "fourth"].map(str::to_owned);
+                let pool = BackendDials::new(64, Some(&targets));
+                let mut slow = Vec::new();
+                for _ in 0..16 {
+                    slow.push(pool.acquire("slow").await.unwrap());
+                }
+                let mut waiting = pin!(pool.acquire("slow"));
+                assert!(timeout(Duration::ZERO, &mut waiting).await.is_err());
+                assert_eq!(pool.global.available_permits(), 48);
+
+                let ready = timeout(Duration::from_secs(1), pool.acquire("ready"))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(pool.global.available_permits(), 47);
+                drop(slow.pop());
+                let _next = timeout(Duration::from_secs(1), waiting)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                drop(ready);
+                assert_eq!(pool.global.available_permits(), 48);
+            });
+    }
+
+    #[test]
+    fn one_backend_keeps_the_whole_dial_pool() {
+        use super::*;
+        runtime(RuntimeConfig::new(1, 2).unwrap())
+            .unwrap()
+            .block_on(async {
+                let targets = ["only".to_owned(), "only".to_owned()];
+                let pool = BackendDials::new(2, Some(&targets));
+                let _first = pool.acquire("only").await.unwrap();
+                let _second = timeout(Duration::from_secs(1), pool.acquire("only"))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(pool.global.available_permits(), 0);
+            });
+    }
+
     #[test]
     fn late_dns_family_survives_address_cap() {
         use super::{SocketAddr, select_addresses};
         let v4: SocketAddr = "127.0.0.1:80".parse().unwrap();
         let v6: SocketAddr = "[::1]:80".parse().unwrap();
         for (first, last) in [(v4, v6), (v6, v4)] {
-            let answers = std::iter::repeat_n(first, 9);
-            assert_eq!(select_addresses(answers.clone()), vec![first; 8]);
+            let same_family: Vec<_> = (80..89)
+                .map(|port| SocketAddr::new(first.ip(), port))
+                .collect();
+            let answers = same_family.iter().copied();
+            assert_eq!(select_addresses(answers.clone()), same_family[..8]);
             let picked = select_addresses(answers.chain([last]));
-            assert_eq!(&picked[..7], &[first; 7]);
+            assert_eq!(&picked[..7], &same_family[..7]);
             assert_eq!(picked[7], last);
         }
+    }
+
+    #[test]
+    fn duplicate_dns_answers_leave_room_for_same_family_fallback() {
+        use super::{SocketAddr, select_addresses};
+        let first = SocketAddr::from(([127, 0, 0, 1], 80));
+        let next = SocketAddr::from(([127, 0, 0, 2], 80));
+        let answers = std::iter::repeat_n(first, 12).chain([next, first, next]);
+        assert_eq!(select_addresses(answers), [first, next]);
     }
 
     #[cfg(any(target_os = "linux", windows))]
@@ -1037,7 +1204,7 @@ mod tests {
                 // The rotation wraps around after the next success. A timed-out
                 // member must still sort behind the responsive one.
                 for _ in 0..3 {
-                    assert_eq!(pool.order(key, 2).0, [1, 0]);
+                    assert_eq!(order::<2>(&pool, key).0, [1, 0]);
                 }
                 assert!(
                     pool.connect(key, 2, Deadline::after(Duration::ZERO).unwrap(), |_, _| {
@@ -1054,13 +1221,13 @@ mod tests {
         use super::*;
         let pool = Backends::default();
         for n in 0..=u8::MAX {
-            let (order, ticket) = pool.order("a|b", 2);
-            assert_eq!(order[0], usize::from(n % 2));
+            let (plan, ticket) = order::<2>(&pool, "a|b");
+            assert_eq!(plan[0], usize::from(n % 2));
             assert_eq!(ticket, n);
             let d = first_share(Duration::from_millis(250), ticket);
             assert!((Duration::from_millis(200)..=Duration::from_millis(250)).contains(&d));
         }
-        assert_eq!(pool.order("a|b", 2).1, 0);
+        assert_eq!(order::<2>(&pool, "a|b").1, 0);
         assert_eq!(
             first_share(Duration::from_secs(3), 7),
             Duration::from_millis(2950)
@@ -1068,29 +1235,61 @@ mod tests {
     }
 
     #[test]
+    fn backend_fallback_preserves_the_last_failure_reason() {
+        use super::*;
+        runtime(RuntimeConfig::new(1, 2).unwrap())
+            .unwrap()
+            .block_on(async {
+                let backends = Backends::default();
+                let budget = Deadline::after(Duration::from_secs(2)).unwrap();
+                let result = backends
+                    .connect("a|b", 2, budget, |index, _| async move {
+                        if index == 0 {
+                            Err::<(), _>(ops::Failure::Dns.into())
+                        } else {
+                            Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into())
+                        }
+                    })
+                    .await;
+                assert_eq!(ops::failure_reason(result.unwrap_err().as_ref()), "refused");
+            });
+    }
+
+    #[test]
     fn backend_retry_uses_concurrent_success_without_replaying() {
         let pool = super::Backends::default();
         let key = "a|b|c|d";
-        let mut plan = pool.order(key, 4).0;
+        let mut plan = order::<4>(&pool, key).0;
         pool.record(key, 3, true, &mut []);
         pool.record(key, 0, false, &mut plan[1..]);
         assert_eq!(plan, [0, 3, 1, 2]);
         pool.record(key, 3, false, &mut plan[2..]);
         assert_eq!(plan, [0, 3, 1, 2]);
-        assert_eq!(pool.order(key, 4).0, [1, 2, 3, 0]);
+        assert_eq!(order::<4>(&pool, key).0, [1, 2, 3, 0]);
     }
 
     #[test]
     fn backend_rotation_and_recovery() {
         let pool = super::Backends::default();
         let key = "a|b|c";
-        assert_eq!(pool.order(key, 3).0, [0, 1, 2]);
-        assert_eq!(pool.order(key, 3).0, [1, 2, 0]);
+        assert_eq!(order::<3>(&pool, key).0, [0, 1, 2]);
+        assert_eq!(order::<3>(&pool, key).0, [1, 2, 0]);
         pool.record(key, 2, false, &mut []);
-        assert_eq!(pool.order(key, 3).0, [0, 1, 2]);
-        assert_eq!(pool.order(key, 3).0, [1, 0, 2]);
+        assert_eq!(order::<3>(&pool, key).0, [0, 1, 2]);
+        assert_eq!(order::<3>(&pool, key).0, [1, 0, 2]);
         pool.record(key, 2, true, &mut []);
-        assert_eq!(pool.order(key, 3).0, [2, 0, 1]);
+        assert_eq!(order::<3>(&pool, key).0, [2, 0, 1]);
+    }
+
+    #[test]
+    fn cooldown_partition_keeps_rotated_order_within_both_groups() {
+        let pool = super::Backends::default();
+        let key = "a|b|c|d";
+        assert_eq!(order::<4>(&pool, key).0, [0, 1, 2, 3]);
+        pool.record(key, 0, false, &mut []);
+        pool.record(key, 2, false, &mut []);
+        assert_eq!(order::<4>(&pool, key).0, [1, 3, 2, 0]);
+        assert_eq!(order::<4>(&pool, key).0, [3, 1, 2, 0]);
     }
     #[test]
     fn proxy_addresses() {
