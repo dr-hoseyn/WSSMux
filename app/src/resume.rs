@@ -381,14 +381,18 @@ async fn sync(app: &App, r: &mut ws::Reader, w: &mut ws::Writer, rx: u64) -> Res
 
 // The peer's acknowledgement is independent of our local delivery.
 // Keep the advertised receive offset pinned until the mux owns the record.
-fn publish_ack(progress: &watch::Sender<(u64, u64)>, ack: u64) {
-    progress.send_if_modified(|old| {
-        if old.0 == ack {
-            return false;
-        }
-        old.0 = ack;
-        true
-    });
+fn publish_ack(progress: &watch::Sender<(u64, u64)>, ack: u64) -> Result<()> {
+    // The receive loop is the only publisher. Repeated credits need no
+    // exclusive watch lock while the opposite direction is busy.
+    let previous = progress.borrow().0;
+    if ack < previous {
+        return Err("invalid record offset".into());
+    }
+    if ack == previous {
+        return Ok(());
+    }
+    progress.send_modify(|old| old.0 = ack);
+    Ok(())
 }
 
 #[derive(Default)]
@@ -496,7 +500,7 @@ async fn receive(
         }
         let offset = u64::from_be_bytes(buf[..8].try_into()?);
         let ack = u64::from_be_bytes(buf[8..16].try_into()?);
-        if offset != *rx || ack < progress.borrow().0 {
+        if offset != *rx {
             return Err("invalid record offset".into());
         }
         // No cancellation point between queue insertion and offset commit.
@@ -504,7 +508,7 @@ async fn receive(
             let next = rx
                 .checked_add((n - HEADER) as u64)
                 .ok_or("receive overflow")?;
-            publish_ack(&progress, ack);
+            publish_ack(&progress, ack)?;
             let mut commit = pin!(output.commit(&mut buf, HEADER..n));
             loop {
                 if let Ok(result) = timeout(PROBE_AFTER, &mut commit).await {
@@ -516,15 +520,10 @@ async fn receive(
                 heartbeats.request(|pending| pending.pulse = true);
             }
             *rx = next;
+            progress.send_replace((ack, next));
+        } else {
+            publish_ack(&progress, ack)?;
         }
-        progress.send_if_modified(|old| {
-            let next = (ack, *rx);
-            if *old == next {
-                return false;
-            }
-            *old = next;
-            true
-        });
     }
 }
 
@@ -811,10 +810,13 @@ token_file={}"#,
     #[test]
     fn blocked_delivery_releases_reverse_credit_without_advancing_rx() {
         let (progress, mut changed) = watch::channel((0, 100));
-        publish_ack(&progress, 500);
+        publish_ack(&progress, 500).unwrap();
         assert_eq!(*changed.borrow_and_update(), (500, 100));
-        publish_ack(&progress, 500);
+        publish_ack(&progress, 500).unwrap();
         assert!(!changed.has_changed().unwrap());
+        assert!(publish_ack(&progress, 499).is_err());
+        assert!(!changed.has_changed().unwrap());
+        assert_eq!(*changed.borrow(), (500, 100));
         let tx = Replay {
             base: 500,
             ..Default::default()
