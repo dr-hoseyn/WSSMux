@@ -1232,7 +1232,7 @@ fn admit(
     limit: Option<usize>,
 ) -> Option<Admission> {
     let slot = slots.clone().try_acquire_owned().ok()?;
-    let ip = peer.to_canonical();
+    let ip = source(peer);
     let lease = if let Some(max) = limit {
         let mut table = counts.lock().unwrap();
         let count = table.entry(ip).or_default();
@@ -1309,6 +1309,25 @@ fn admission_releases_rejected_and_completed_slots() {
     drop((first, second));
     assert!(counts.lock().unwrap().is_empty());
     assert_eq!(slots.available_permits(), 2);
+}
+
+#[test]
+fn user_admission_shares_ipv6_prefixes_and_mapped_ipv4_addresses() {
+    let counts = IpCounts::default();
+    let first_map = Arc::new(Semaphore::new(4));
+    let other_map = Arc::new(Semaphore::new(4));
+    let admit_to = |slots, ip: &str| admit(slots, &counts, ip.parse().unwrap(), Some(1));
+
+    let first = admit_to(&first_map, "2001:db8:1::1").unwrap();
+    assert!(admit_to(&other_map, "2001:db8:1::2").is_none());
+    assert_eq!(other_map.available_permits(), 4);
+    let _separate_prefix = admit_to(&other_map, "2001:db8:1:1::2").unwrap();
+    drop(first);
+    let _next = admit_to(&other_map, "2001:db8:1::2").unwrap();
+
+    let _ipv4 = admit_to(&first_map, "192.0.2.1").unwrap();
+    assert!(admit_to(&other_map, "::ffff:192.0.2.1").is_none());
+    assert!(admit_to(&other_map, "192.0.2.2").is_some());
 }
 
 struct Mapping {
@@ -1420,14 +1439,18 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
                 )
             }
             None => {
-                let source = source(peer.ip());
-                let lease = admit(&handshakes, &peers, source, Some((public / 2).clamp(1, 16)))
-                    .or_else(|| {
-                        pool.verified
-                            .contains(peer.ip())
-                            .then(|| admit(&returning, &peers, source, None))
-                            .flatten()
-                    });
+                let lease = admit(
+                    &handshakes,
+                    &peers,
+                    peer.ip(),
+                    Some((public / 2).clamp(1, 16)),
+                )
+                .or_else(|| {
+                    pool.verified
+                        .contains(peer.ip())
+                        .then(|| admit(&returning, &peers, peer.ip(), None))
+                        .flatten()
+                });
                 let Some(lease) = lease else {
                     continue;
                 };
