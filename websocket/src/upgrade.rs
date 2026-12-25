@@ -458,16 +458,15 @@ fn carrier(
     } else {
         (rx, tx, None)
     };
-    let input = Input::new(rx, tail);
     let limits = if info.route == Route::Control {
         Limits::CONTROL
     } else {
         opts.limits
     };
     let carrier = if raw {
-        Carrier::Raw(input, tx)
+        Carrier::Raw(Input::raw(rx, tail), tx)
     } else {
-        let socket = Socket::open(input, tx, server, limits);
+        let socket = Socket::open(Input::new(rx, tail), tx, server, limits);
         #[cfg(target_os = "linux")]
         let socket = Socket {
             congestion: congestion.map(String::into_boxed_str),
