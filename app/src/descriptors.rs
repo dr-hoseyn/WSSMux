@@ -214,7 +214,7 @@ impl Budget {
         let soft = current_limit();
         let Some(limit) = soft else {
             if cfg!(target_os = "linux") {
-                eprintln!("cannot read numeric NOFILE limit, using configured admission limit");
+                log_event!("cannot read numeric NOFILE limit, using configured admission limit");
             }
             return Ok(Self {
                 soft,

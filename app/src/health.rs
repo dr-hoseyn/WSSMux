@@ -242,7 +242,7 @@ pub fn prefer(app: &App, index: usize, reason: &str) {
     if old != index {
         app.metrics.switches.fetch_add(1, Relaxed);
         if app.cfg.log {
-            eprintln!(
+            log_event!(
                 "{}",
                 json!({"event":"preference","reason":reason,
             "from":app.cfg.hubs[old],"to":app.cfg.hubs[index]})

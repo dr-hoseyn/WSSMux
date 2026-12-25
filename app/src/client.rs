@@ -85,7 +85,7 @@ pub(super) async fn dial_with(
                         let count = counts.failed;
                         drop(routes);
                         if app.cfg.log && count.is_power_of_two() {
-                            eprintln!(
+                            log_event!(
                                 "{}",
                                 serde_json::json!({"event":"route_failure","addr":addr,
                             "stage":stage,"reason":reason,"elapsed_ms":started.elapsed().as_millis(),"count":count})
@@ -120,7 +120,7 @@ pub(super) async fn dial_with(
                     .data_fallbacks
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if app.cfg.log {
-                    eprintln!(
+                    log_event!(
                         "{}",
                         serde_json::json!({"event":"data_fallback","addr":hubs[index]})
                     );
@@ -216,7 +216,7 @@ pub(super) async fn dial_peer(
     };
     #[cfg(feature = "diagnostics")]
     if app.trace {
-        println!(
+        trace_line!(
             "HANDSHAKE {} {} {} {}",
             u8::from(path == "/channel"),
             connected.as_nanos(),
@@ -343,7 +343,7 @@ async fn data(
         .get_or_insert(established + Duration::from_secs(2));
     #[cfg(feature = "diagnostics")]
     if app.trace {
-        println!("SESSION {}", init.elapsed().as_nanos());
+        trace_line!("SESSION {}", init.elapsed().as_nanos());
     }
     let mut tasks = JoinSet::new();
     let group = owner();
@@ -354,7 +354,7 @@ async fn data(
             match stop.until(either(tasks.join_next(), sess.accept())).await {
                 Ok(Side::First(done)) => {
                     if let Some(Err(e)) = done {
-                        eprintln!("relay panic {e}")
+                        log_event!("relay panic {e}")
                     };
                     continue;
                 }
@@ -411,7 +411,7 @@ async fn data(
         let drain = async {
             while let Some(done) = tasks.join_next().await {
                 if let Err(e) = done {
-                    eprintln!("relay panic {e}");
+                    log_event!("relay panic {e}");
                 }
             }
             // A companion lane can be owned by the other carrier's relay
@@ -440,7 +440,7 @@ impl Carriers {
         let id = match self.tasks.join_next_with_id().await {
             Some(Ok((id, ()))) => id,
             Some(Err(e)) => {
-                eprintln!("carrier panic {e}");
+                log_event!("carrier panic {e}");
                 e.id()
             }
             None => return std::future::pending().await,
@@ -515,7 +515,7 @@ async fn generation(
                     let when = tokio::time::Instant::now();
                     if let Err(_e) = data(app, epoch, &retry, pairs).await {
                         #[cfg(feature = "diagnostics")]
-                        eprintln!("carrier ended {_e}");
+                        log_event!("carrier ended {_e}");
                     }
                     let _ = stop
                         .until(tokio::time::sleep_until(when + Duration::from_millis(250)))
@@ -594,7 +594,7 @@ pub async fn connect(app: Arc<App>) -> Result<()> {
             && !stop.requested()
             && app.cfg.log
         {
-            eprintln!(r#"{{"event":"control_retry"}}"#);
+            log_event!(r#"{{"event":"control_retry"}}"#);
         }
         let _ = carriers
             .during(stop.until(sleep(Duration::from_millis(jitter(delay)))))
