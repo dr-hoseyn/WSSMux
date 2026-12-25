@@ -14,7 +14,7 @@ from pathlib import Path
 
 BIN = os.getenv("WSSMUX_BIN", "target/release/wssmux")
 BASE = os.getenv("BASELINE")
-ROOT = Path("fixtures/pki")
+ROOT = Path("fixtures/lab-pki")
 NOW = time.monotonic
 HOST = "127.0.0.1"
 # Avoid collisions with sockets left in TIME_WAIT by the Rust tests.
