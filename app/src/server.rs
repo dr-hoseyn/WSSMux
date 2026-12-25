@@ -82,6 +82,8 @@ impl Drop for Waiting<'_> {
     }
 }
 
+type ControlReplacement = (ws::Socket, Option<std::net::SocketAddr>);
+
 #[derive(Default)]
 struct State {
     current: Option<Arc<Epoch>>,
@@ -89,7 +91,7 @@ struct State {
     demand: Demand,
     warm_retry: Option<Instant>,
     turn: usize,
-    recovery: Option<(ws::Ticket, mpsc::Sender<ws::Socket>)>,
+    recovery: Option<(ws::Ticket, mpsc::Sender<ControlReplacement>)>,
     waiters: BTreeMap<u64, Arc<Notify>>,
 }
 // Keep the incumbent until the new upgrade succeeds. A cancelled upgrade
@@ -866,7 +868,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
         Route::Probe => Ok(()),
         Route::Control if pending.info().rejoining => {
             let socket = pending.admit(true, &mut ctx).await?.framed()?;
-            replacement.ok_or("expired control")?.send(socket);
+            replacement.ok_or("expired control")?.send((socket, peer));
             Ok(())
         }
         Route::Control => {
@@ -935,8 +937,21 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                         }
                     }
                 };
-                let Some(next) = next else { break Ok(()) };
+                let Some((next, peer)) = next else {
+                    break Ok(());
+                };
+                // A newer generation can take ownership while a replacement
+                // is in flight. Only the current owner may publish its peer.
+                let state = pool.state.lock().unwrap();
+                if !state
+                    .current
+                    .as_ref()
+                    .is_some_and(|e| Arc::ptr_eq(e, &epoch))
+                {
+                    break Ok(());
+                }
                 control.heard();
+                app.report_peer(peer);
                 socket = next;
             };
             let mut state = pool.state.lock().unwrap();
