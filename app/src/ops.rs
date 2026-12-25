@@ -552,6 +552,57 @@ pub fn reload_service(cfg: &Config) -> Result<()> {
     Err("reload acknowledgment timed out".into())
 }
 
+#[cfg(unix)]
+async fn reload_credentials(
+    app: &App,
+    path: &str,
+    file: &settings::File,
+    automatic: bool,
+) -> Result<bool> {
+    let file = file.clone();
+    let path = path.to_owned();
+    let next = tokio::task::spawn_blocking(move || file.reload(&path)).await?;
+    let (accepted, reason) = match next {
+        Ok((policy, mut credentials)) => {
+            credentials.warn_if_expiring();
+            if automatic {
+                let mut active = app.cfg.credentials.write().unwrap();
+                // Only rotate TLS on a file-triggered reload. Pending token
+                // and policy edits retain their explicit SIGHUP boundary.
+                let next = Arc::get_mut(&mut credentials).expect("new credentials");
+                next.token.clone_from(&active.token);
+                next.pin = active.pin;
+                next.restart_id.clone_from(&active.restart_id);
+                *active = credentials;
+            } else {
+                credentials.warn_if_short();
+                *app.cfg.credentials.write().unwrap() = credentials;
+                app.cfg.policy.send_if_modified(|old| {
+                    let changed = *old != policy;
+                    *old = policy;
+                    changed
+                });
+            }
+            (true, "applied")
+        }
+        Err(error) => (false, error.reason()),
+    };
+    if !automatic {
+        // Only a SIGHUP may acknowledge a verified systemd reload.
+        let counter = if accepted {
+            &app.metrics.reload_ok
+        } else {
+            &app.metrics.reload_rejected
+        };
+        counter.fetch_add(1, Relaxed);
+    }
+    log_event!(
+        "{}",
+        json!({"event": if automatic {"certificate_reload"} else {"reload"}, "accepted":accepted,"reason":reason})
+    );
+    Ok(accepted)
+}
+
 async fn signal(_app: &App, _path: &str, _file: &settings::File) -> Result<()> {
     #[cfg(unix)]
     {
@@ -560,9 +611,29 @@ async fn signal(_app: &App, _path: &str, _file: &settings::File) -> Result<()> {
         let mut hup = signal(SignalKind::hangup())?;
         let mut pause = signal(SignalKind::user_defined1())?;
         let mut resume = signal(SignalKind::user_defined2())?;
+        let mut stamp = _app.cfg.certificate_stamp;
+        let period = Duration::from_secs(30);
+        let mut check = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let control = either(term.recv(), either(tokio::signal::ctrl_c(), hup.recv()));
-            let event = match either(control, either(pause.recv(), resume.recv())).await {
+            let events = either(control, either(pause.recv(), resume.recv()));
+            let event = match either(events, check.tick()).await {
+                Side::First(event) => event,
+                Side::Second(_) => {
+                    let file = _file.clone();
+                    let observed =
+                        tokio::task::spawn_blocking(move || file.certificate_stamp()).await?;
+                    if let Some(Ok(observed)) = observed
+                        && stamp != Some(observed)
+                        && reload_credentials(_app, _path, _file, true).await?
+                    {
+                        stamp = Some(observed);
+                    }
+                    continue;
+                }
+            };
+            let event = match event {
                 Side::First(event) => event,
                 Side::Second(Side::First(None) | Side::Second(None)) => break,
                 Side::Second(change) => {
@@ -582,32 +653,11 @@ async fn signal(_app: &App, _path: &str, _file: &settings::File) -> Result<()> {
                 Side::Second(Side::Second(None)) => break,
                 Side::Second(Side::Second(Some(_))) => {
                     let file = _file.clone();
-                    let path = _path.to_owned();
-                    let next = tokio::task::spawn_blocking(move || file.reload(&path)).await?;
-                    let (accepted, reason) = match next {
-                        Ok((policy, credentials)) => {
-                            credentials.warn_if_short();
-                            credentials.warn_if_expiring();
-                            *_app.cfg.credentials.write().unwrap() = credentials;
-                            _app.cfg.policy.send_if_modified(|old| {
-                                let changed = *old != policy;
-                                *old = policy;
-                                changed
-                            });
-                            (true, "applied")
-                        }
-                        Err(error) => (false, error.reason()),
-                    };
-                    let counter = if accepted {
-                        &_app.metrics.reload_ok
-                    } else {
-                        &_app.metrics.reload_rejected
-                    };
-                    counter.fetch_add(1, Relaxed);
-                    log_event!(
-                        "{}",
-                        json!({"event":"reload","accepted":accepted,"reason":reason})
-                    );
+                    let observed =
+                        tokio::task::spawn_blocking(move || file.certificate_stamp()).await?;
+                    if reload_credentials(_app, _path, _file, false).await? {
+                        stamp = observed.and_then(std::result::Result::ok);
+                    }
                 }
             }
         }

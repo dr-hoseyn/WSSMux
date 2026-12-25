@@ -144,6 +144,9 @@ fn backend_limits(rate: Option<u32>, parallel: Option<usize>, workers: usize) ->
     )
 }
 
+#[cfg(unix)]
+pub(super) type CertificateStamp = [(u64, u64, u64, i64, i64, i64, i64); 2];
+
 impl File {
     // Policy is compared independently because it can change without a restart.
     // Hash parsed settings, never secret file contents or the original TOML.
@@ -151,6 +154,31 @@ impl File {
         use ring::digest::{SHA256, digest};
         let sum = digest(&SHA256, &serde_json::to_vec(self)?);
         Ok(sum.as_ref().iter().map(|v| format!("{v:02x}")).collect())
+    }
+
+    /// Follow symlinks used by certificate renewal tools. Include inode and
+    /// change time so atomic replacement and permission repairs are detected.
+    #[cfg(unix)]
+    pub(super) fn certificate_stamp(&self) -> Option<std::io::Result<CertificateStamp>> {
+        use std::os::unix::fs::MetadataExt;
+        if self.role != "server" {
+            return None;
+        }
+        let stamp = |path: &str| {
+            let m = fs::metadata(path)?;
+            Ok((
+                m.dev(),
+                m.ino(),
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            ))
+        };
+        let cert = self.cert.as_deref()?;
+        let key = self.key.as_deref()?;
+        Some(stamp(cert).and_then(|cert| stamp(key).map(|key| [cert, key])))
     }
 
     // A coordinated opt-in. Honor explicit resource caps and policy overrides.
@@ -502,6 +530,8 @@ impl Credentials {
 }
 
 pub struct Config {
+    #[cfg(unix)]
+    pub(super) certificate_stamp: Option<CertificateStamp>,
     pub hub: SocketAddr,
     pub role: String,
     pub health: bool,
@@ -554,6 +584,8 @@ impl Config {
         self.credentials.read().unwrap().clone()
     }
     pub fn parse(mut f: File) -> Result<Self> {
+        #[cfg(unix)]
+        let certificate_stamp = f.certificate_stamp().and_then(std::result::Result::ok);
         let restart_id = f.restart_id()?;
         f.apply_wan()?;
         let policy = tokio::sync::watch::Sender::new(f.policy()?);
@@ -835,6 +867,8 @@ impl Config {
             );
         }
         Ok(Self {
+            #[cfg(unix)]
+            certificate_stamp,
             role,
             hub,
             name,
@@ -1013,6 +1047,32 @@ mod tests {
             assert!(carrier_congestion(Some(name)).is_err());
         }
     }
+    #[cfg(unix)]
+    #[test]
+    fn certificate_stamp_detects_atomic_replacement_and_permission_repair() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("wssmux-cert-stamp-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let cert = dir.join("cert");
+        let key = dir.join("key");
+        fs::write(&cert, b"cert").unwrap();
+        fs::write(&key, b"key").unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+        let mut file: File =
+            toml::from_str("role='server'\nhub='127.0.0.1:8443'\ntoken_file='token'").unwrap();
+        file.cert = Some(cert.to_str().unwrap().to_owned());
+        file.key = Some(key.to_str().unwrap().to_owned());
+        let before = file.certificate_stamp().unwrap().unwrap();
+        let replacement = dir.join("replacement");
+        fs::write(&replacement, b"cert").unwrap();
+        fs::rename(&replacement, &cert).unwrap();
+        let replaced = file.certificate_stamp().unwrap().unwrap();
+        assert_ne!(before, replaced);
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_ne!(replaced, file.certificate_stamp().unwrap().unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn private_key_read_errors_have_safe_categories() {
         let missing = read_private_key("").unwrap_err();
