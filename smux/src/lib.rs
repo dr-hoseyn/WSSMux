@@ -193,6 +193,7 @@ const MEDIUM_MAX: usize = 16384;
 
 struct Slot {
     sig: Arc<Signal>,
+    accept_links: Option<AcceptLinks>,
     rx: VecDeque<u8>,
     send: SendWindow,
     grant: ReceiveWindow,
@@ -216,6 +217,7 @@ impl Slot {
     fn new(cfg: Config, local: bool) -> Self {
         Self {
             sig: Arc::default(),
+            accept_links: None,
             rx: VecDeque::new(),
             send: SendWindow::new(cfg.version),
             grant: ReceiveWindow::ordinary(cfg.version, cfg.stream, cfg.receive)
@@ -266,14 +268,28 @@ impl Slot {
             && self.packet.as_ref().is_some_and(|p| p.len() > MEDIUM_MAX)
     }
 }
+// Pending accepts are linked through their registered slots. A peer reset
+// can unlink its own entry without walking or allocating a separate queue node.
+struct AcceptLinks {
+    prev: Option<u32>,
+    next: Option<u32>,
+}
+
+#[derive(Default)]
+struct PendingAccepts {
+    head: Option<u32>,
+    tail: Option<u32>,
+    len: usize,
+}
+
 struct Hub {
     slots: HashMap<u32, Slot>,
     next: u32,
-    accept: VecDeque<u32>,
     ready: VecDeque<u32>,
     bulk_ready: VecDeque<u32>,
     refusal: Option<u32>,
     budget: Bucket,
+    accept: PendingAccepts,
     payloads: usize,
     progress: u64,
     output_bytes: usize,
@@ -319,6 +335,58 @@ impl Hub {
             self.stats.opened += 1;
         }
         Ok(sig)
+    }
+    fn queue_accept(&mut self, id: u32, cfg: Config) -> Result<()> {
+        self.register(id, cfg, false)?;
+        let prev = self.accept.tail;
+        if let Some(prev) = prev {
+            self.slots
+                .get_mut(&prev)
+                .unwrap()
+                .accept_links
+                .as_mut()
+                .unwrap()
+                .next = Some(id);
+        } else {
+            self.accept.head = Some(id);
+        }
+        self.slots.get_mut(&id).unwrap().accept_links = Some(AcceptLinks { prev, next: None });
+        self.accept.tail = Some(id);
+        self.accept.len += 1;
+        Ok(())
+    }
+    fn unlink_accept(&mut self, links: AcceptLinks) {
+        if let Some(prev) = links.prev {
+            self.slots
+                .get_mut(&prev)
+                .unwrap()
+                .accept_links
+                .as_mut()
+                .unwrap()
+                .next = links.next;
+        } else {
+            self.accept.head = links.next;
+        }
+        if let Some(next) = links.next {
+            self.slots
+                .get_mut(&next)
+                .unwrap()
+                .accept_links
+                .as_mut()
+                .unwrap()
+                .prev = links.prev;
+        } else {
+            self.accept.tail = links.prev;
+        }
+        self.accept.len -= 1;
+    }
+    fn pop_accept(&mut self) -> Option<(u32, Arc<Signal>)> {
+        let id = self.accept.head?;
+        let slot = self.slots.get_mut(&id).unwrap();
+        let sig = slot.sig.clone();
+        let links = slot.accept_links.take().unwrap();
+        self.unlink_accept(links);
+        Some((id, sig))
     }
     fn ready_count(&self) -> usize {
         self.ready.len() + self.bulk_ready.len()
@@ -396,8 +464,8 @@ impl Hub {
             s.reset_pending = core.stream_reset && !from_peer;
         }
         s.sig.wake();
-        if from_peer {
-            self.accept.retain(|&pending| pending != id);
+        if from_peer && let Some(links) = s.accept_links.take() {
+            self.unlink_accept(links);
         }
         self.release(n, core);
         self.enqueue(id, core);
@@ -490,12 +558,12 @@ impl Core {
         // Publish terminal state and detach all slots atomically. Woken
         // readers can observe failure without queuing behind the whole map.
         let retired = std::mem::take(&mut h.slots);
-        h.accept.clear();
         h.ready.clear();
         h.bulk_ready.clear();
         h.refusal = None;
         h.pool.clear();
         h.rx_pool.clear();
+        h.accept = PendingAccepts::default();
         h.payloads = 0;
         h.output_bytes = 0;
         self.backlog.store(0, Ordering::Relaxed);
@@ -592,11 +660,11 @@ impl Session {
         let h = Hub {
             slots: HashMap::new(),
             next: u32::from(role == Role::Client),
-            accept: VecDeque::new(),
             ready: VecDeque::new(),
             bulk_ready: VecDeque::new(),
             refusal: None,
             budget: Bucket::new(cfg.receive).unwrap(),
+            accept: PendingAccepts::default(),
             payloads: 0,
             progress: 0,
             output_bytes: 0,
@@ -745,7 +813,7 @@ impl Session {
             active: h.slots.len(),
             ready: h.ready_count(),
             payloads: h.payloads,
-            pending_accept: h.accept.len(),
+            pending_accept: h.accept.len,
             buffered: h.budget.used(),
             blocked: h.pressured,
             error: h.failure,
@@ -791,11 +859,11 @@ impl Session {
             {
                 let mut h = self.core.lock();
                 h.check()?;
-                if let Some(id) = h.accept.pop_front() {
+                if let Some((id, sig)) = h.pop_accept() {
                     self.core.capacity.notify_one();
                     return Ok(Stream {
                         id,
-                        sig: h.slots[&id].sig.clone(),
+                        sig,
                         core: self.core.clone(),
                     });
                 }
@@ -1239,11 +1307,11 @@ mod tests {
         Hub {
             slots: HashMap::new(),
             next,
-            accept: VecDeque::new(),
             ready: VecDeque::new(),
             bulk_ready: VecDeque::new(),
             refusal: None,
             budget: Bucket::new(1 << 20).unwrap(),
+            accept: PendingAccepts::default(),
             payloads: 0,
             progress: 0,
             output_bytes: 0,
