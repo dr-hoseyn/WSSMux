@@ -442,24 +442,29 @@ async fn dial_family(
     }
     Err(failure)
 }
-fn proxy(src: SocketAddr, dst: SocketAddr) -> Result<Vec<u8>> {
-    let mut out = b"\r\n\r\n\0\r\nQUIT\n\x21".to_vec();
-    match (src.ip(), dst.ip()) {
+const MAX_PROXY_HEADER: usize = 52;
+const COMPACT_PRELUDE: usize = 512;
+
+fn proxy(src: SocketAddr, dst: SocketAddr, out: &mut [u8]) -> Result<usize> {
+    out[..13].copy_from_slice(b"\r\n\r\n\0\r\nQUIT\n\x21");
+    let ports = match (src.ip(), dst.ip()) {
         (IpAddr::V4(a), IpAddr::V4(b)) => {
-            out.extend([0x11, 0, 12]);
-            out.extend(a.octets());
-            out.extend(b.octets())
+            out[13..16].copy_from_slice(&[0x11, 0, 12]);
+            out[16..20].copy_from_slice(&a.octets());
+            out[20..24].copy_from_slice(&b.octets());
+            24
         }
         (IpAddr::V6(a), IpAddr::V6(b)) => {
-            out.extend([0x21, 0, 36]);
-            out.extend(a.octets());
-            out.extend(b.octets())
+            out[13..16].copy_from_slice(&[0x21, 0, 36]);
+            out[16..32].copy_from_slice(&a.octets());
+            out[32..48].copy_from_slice(&b.octets());
+            48
         }
         _ => return Err("address families differ".into()),
-    }
-    out.extend(src.port().to_be_bytes());
-    out.extend(dst.port().to_be_bytes());
-    Ok(out)
+    };
+    out[ports..ports + 2].copy_from_slice(&src.port().to_be_bytes());
+    out[ports + 2..ports + 4].copy_from_slice(&dst.port().to_be_bytes());
+    Ok(ports + 4)
 }
 pub async fn prelude(
     st: &Stream,
@@ -469,29 +474,45 @@ pub async fn prelude(
     compact: bool,
 ) -> Result<(usize, usize)> {
     let len = u16::try_from(target.len())?;
-    let capacity = 2 + target.len() + if with_proxy { 52 } else { 0 };
-    let mut bytes = Vec::with_capacity(if compact { capacity.max(512) } else { capacity });
-    bytes.extend_from_slice(&len.to_be_bytes());
-    bytes.extend_from_slice(target.as_bytes());
+    let target_end = 2 + target.len();
+    let capacity = target_end + if with_proxy { MAX_PROXY_HEADER } else { 0 };
+    let mut inline = [0; COMPACT_PRELUDE];
+    let mut large;
+    let bytes = if capacity <= inline.len() {
+        &mut inline[..]
+    } else {
+        large = vec![0; capacity];
+        &mut large[..]
+    };
+    bytes[..2].copy_from_slice(&len.to_be_bytes());
+    bytes[2..target_end].copy_from_slice(target.as_bytes());
+    let mut header = target_end;
     if with_proxy {
-        bytes.extend(proxy(tcp.peer_addr()?, tcp.local_addr()?)?)
+        header += proxy(
+            tcp.peer_addr()?,
+            tcp.local_addr()?,
+            &mut bytes[target_end..],
+        )?;
     }
     // A compact PSH fits beside SYN in the existing short-frame batch.
     // Never wait on a server-first protocol or read before committing to
     // this carrier. The peer consumes the exact target length before relay.
-    let header = bytes.len();
-    if compact && bytes.len() < 512 {
-        let start = bytes.len();
-        bytes.resize(512, 0);
-        let n = match tcp.relay_halves().0.try_read(&mut bytes[start..]) {
+    let early = if compact && header < COMPACT_PRELUDE {
+        match tcp
+            .relay_halves()
+            .0
+            .try_read(&mut bytes[header..COMPACT_PRELUDE])
+        {
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
             Err(e) => return Err(e.into()),
-        };
-        bytes.truncate(start + n);
-    }
-    st.write_relay(&bytes).await?;
-    Ok((bytes.len() - header, bytes.len() - 2 - target.len()))
+        }
+    } else {
+        0
+    };
+    let end = header + early;
+    st.write_relay(&bytes[..end]).await?;
+    Ok((early, end - target_end))
 }
 // No parked stream owns a scratch buffer. Cache only one per worker
 // and size tier. A blocked socket may keep its own bounded lease.
@@ -1416,18 +1437,23 @@ mod tests {
     }
     #[test]
     fn proxy_addresses() {
-        let p = super::proxy(
-            "127.0.0.1:42".parse().unwrap(),
-            "127.0.0.1:443".parse().unwrap(),
-        )
-        .unwrap();
-        assert_eq!(&p[12..16], &[33, 17, 0, 12]);
-        assert_eq!(&p[24..], &[0, 42, 1, 187]);
+        let mut bytes = [0; super::MAX_PROXY_HEADER];
+        let src4 = "127.0.0.1:42".parse().unwrap();
+        let dst4 = "127.0.0.2:443".parse().unwrap();
+        let src6 = "[::1]:42".parse().unwrap();
+        let dst6 = "[::2]:443".parse().unwrap();
+        let len = super::proxy(src4, dst4, &mut bytes).unwrap();
+        assert_eq!(&bytes[..12], b"\r\n\r\n\0\r\nQUIT\n");
         assert_eq!(
-            super::proxy("[::1]:42".parse().unwrap(), "[::1]:443".parse().unwrap())
-                .unwrap()
-                .len(),
-            52
-        )
+            &bytes[12..len],
+            &[33, 17, 0, 12, 127, 0, 0, 1, 127, 0, 0, 2, 0, 42, 1, 187]
+        );
+        let len = super::proxy(src6, dst6, &mut bytes).unwrap();
+        assert_eq!(len, 52);
+        assert_eq!(&bytes[12..16], &[33, 33, 0, 36]);
+        assert_eq!(bytes[31], 1);
+        assert_eq!(bytes[47], 2);
+        assert_eq!(&bytes[48..len], &[0, 42, 1, 187]);
+        assert!(super::proxy(src4, dst6, &mut bytes).is_err());
     }
 }
