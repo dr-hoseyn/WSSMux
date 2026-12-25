@@ -146,13 +146,16 @@ async def recover_control():
         old = await a.open_connection(lab.HOST, lab.USER)
         stack.callback(old[1].close)
         assert await echo(old, b"before")
-        data, = [w for w in route.links if w is not route.control]
+        control = route.control
+        data, = [w for w in route.links if w is not control]
         for i in range(1, 4):
-            route.cut_control()
+            control.close()
             await lab.wait_for(lambda: status("client")["reconnects"] >= i)
             assert await echo(old, b"retained")
             await lab.transfer(32768)
             assert data in route.links and len(route.links) == 2
+            # Reattachment keeps the server's original generation peer.
+            control, = [w for w in route.links if w is not data]
             assert status("client")["carrier_slots_peak"] == 1
         print("three control replacements reused a single live data socket")
 
