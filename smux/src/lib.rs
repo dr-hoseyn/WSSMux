@@ -191,6 +191,27 @@ const MIN_POOLED_RX: usize = 4096;
 const SHORT_MAX: usize = 1032;
 const MEDIUM_MAX: usize = 16384;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadyLane {
+    Priority,
+    Bulk,
+}
+
+// Keep links in the existing slots so promotion and cancellation can unlink
+// a turn without walking the queue or allocating another node.
+struct ReadyLinks {
+    lane: ReadyLane,
+    prev: Option<u32>,
+    next: Option<u32>,
+}
+
+#[derive(Default)]
+struct ReadyQueue {
+    head: Option<u32>,
+    tail: Option<u32>,
+    len: usize,
+}
+
 struct Slot {
     sig: Arc<Signal>,
     rx: VecDeque<u8>,
@@ -205,7 +226,7 @@ struct Slot {
     sealed: bool,
     fin_pending: bool,
     reset_pending: bool,
-    queued: bool,
+    ready_links: Option<ReadyLinks>,
     packet: Option<Vec<u8>>,
     busy: bool,
     serial: u64,
@@ -229,7 +250,7 @@ impl Slot {
             sealed: false,
             fin_pending: false,
             reset_pending: false,
-            queued: false,
+            ready_links: None,
             packet: None,
             busy: false,
             serial: 0,
@@ -237,12 +258,15 @@ impl Slot {
             queued_at: None,
         }
     }
-    fn credit(&mut self, cfg: Config, n: u32, free: i64) -> Option<Update> {
+    fn credit(&mut self, cfg: Config, streams: usize, n: u32, free: i64) -> Option<Update> {
         if self.remote || cfg.version == Version::V1 {
             return None;
         }
         if cfg.secure {
-            return self.grant.consume(n, free).expect("bounded charge");
+            return self
+                .grant
+                .consume_shared(n, free, streams)
+                .expect("bounded charge");
         }
         let first = self.plain_consumed == 0;
         self.plain_consumed = self.plain_consumed.wrapping_add(n);
@@ -270,8 +294,8 @@ struct Hub {
     slots: HashMap<u32, Slot>,
     next: u32,
     accept: VecDeque<u32>,
-    ready: VecDeque<u32>,
-    bulk_ready: VecDeque<u32>,
+    ready: ReadyQueue,
+    bulk_ready: ReadyQueue,
     refusal: Option<u32>,
     budget: Bucket,
     payloads: usize,
@@ -284,6 +308,7 @@ struct Hub {
     empty_since_ping: bool,
     failure: Option<Error>,
     pressured: bool,
+    pressure_epoch: u64,
     active: bool,
     last_nop: Option<Instant>,
     promoted: bool,
@@ -321,30 +346,83 @@ impl Hub {
         Ok(sig)
     }
     fn ready_count(&self) -> usize {
-        self.ready.len() + self.bulk_ready.len()
+        self.ready.len + self.bulk_ready.len
     }
-    fn schedule(&mut self, id: u32, policy: Policy) {
-        if policy == Policy::Short && self.slots[&id].large() {
-            self.bulk_ready.push_back(id);
+    fn schedule(&mut self, id: u32, lane: ReadyLane) {
+        let queue = match lane {
+            ReadyLane::Priority => &mut self.ready,
+            ReadyLane::Bulk => &mut self.bulk_ready,
+        };
+        let prev = queue.tail;
+        if let Some(prev) = prev {
+            self.slots
+                .get_mut(&prev)
+                .unwrap()
+                .ready_links
+                .as_mut()
+                .unwrap()
+                .next = Some(id);
         } else {
-            self.ready.push_back(id);
+            queue.head = Some(id);
         }
+        queue.tail = Some(id);
+        queue.len += 1;
+        let slot = self.slots.get_mut(&id).unwrap();
+        debug_assert!(slot.ready_links.is_none());
+        slot.ready_links = Some(ReadyLinks {
+            lane,
+            prev,
+            next: None,
+        });
+    }
+    fn unschedule(&mut self, id: u32) {
+        let links = self.slots.get_mut(&id).unwrap().ready_links.take().unwrap();
+        let queue = match links.lane {
+            ReadyLane::Priority => &mut self.ready,
+            ReadyLane::Bulk => &mut self.bulk_ready,
+        };
+        if let Some(prev) = links.prev {
+            self.slots
+                .get_mut(&prev)
+                .unwrap()
+                .ready_links
+                .as_mut()
+                .unwrap()
+                .next = links.next;
+        } else {
+            queue.head = links.next;
+        }
+        if let Some(next) = links.next {
+            self.slots
+                .get_mut(&next)
+                .unwrap()
+                .ready_links
+                .as_mut()
+                .unwrap()
+                .prev = links.prev;
+        } else {
+            queue.tail = links.prev;
+        }
+        queue.len -= 1;
     }
     fn enqueue(&mut self, id: u32, core: &Core) {
-        let st = self.slots.get_mut(&id).unwrap();
+        let st = &self.slots[&id];
         // An UPDATE can arrive while a bulk payload is already queued.
         // Promote the existing turn only once and preserve per-stream order.
-        if st.queued
-            && st.update.is_some()
-            && !st.credit_last
-            && let Some(i) = self.bulk_ready.iter().position(|&sid| sid == id)
-        {
-            self.bulk_ready.remove(i);
-            self.ready.push_back(id);
+        if let Some(links) = &st.ready_links {
+            if links.lane == ReadyLane::Bulk && st.update.is_some() && !st.credit_last {
+                self.unschedule(id);
+                self.schedule(id, ReadyLane::Priority);
+            }
+            return;
         }
-        if st.has_turn() && !st.queued {
-            st.queued = true;
-            self.schedule(id, core.cfg.policy);
+        if st.has_turn() {
+            let lane = if core.cfg.policy == Policy::Short && st.large() {
+                ReadyLane::Bulk
+            } else {
+                ReadyLane::Priority
+            };
+            self.schedule(id, lane);
             #[cfg(feature = "diagnostics")]
             {
                 self.stats.peak_ready = self.stats.peak_ready.max(self.ready_count());
@@ -355,19 +433,20 @@ impl Hub {
         }
     }
     fn reap(&mut self, id: u32) {
-        let Some(st) = self.slots.get_mut(&id) else {
+        let Some(mut st) = self.slots.get(&id) else {
             return;
         };
-        if st.queued && !st.has_turn() {
-            st.queued = false;
-            self.ready.retain(|&sid| sid != id);
-            self.bulk_ready.retain(|&sid| sid != id);
+        if st.ready_links.is_some() && !st.has_turn() {
+            self.unschedule(id);
+            st = &self.slots[&id];
         }
 
         if st.sig.fin.load(Ordering::Acquire)
+            // A previous FIN may have completed before the reset write.
+            && !st.reset_pending
             && (st.remote || st.sig.reset.load(Ordering::Acquire))
             && st.rx.is_empty()
-            && !st.queued
+            && st.ready_links.is_none()
         {
             let s = self.slots.remove(&id).unwrap();
             s.sig.eof.store(true, Ordering::Release);
@@ -388,12 +467,14 @@ impl Hub {
         let n = s.rx.len();
         s.rx = VecDeque::new();
         s.update = None;
-        if !s.sealed {
+        // FIN seals only our writes. A later local abort must still stop
+        // the peer's response. Upgrade a queued FIN or follow a sent one.
+        // Never reflect a reset or send a second FIN to a legacy peer.
+        let send_reset = core.stream_reset && !from_peer;
+        if !s.sealed || (send_reset && !s.remote) {
             s.sealed = true;
             s.fin_pending = true;
-            // Do not reflect a reset. An ordinary FIN lets the writer
-            // complete any in-flight turn before the slot is reaped.
-            s.reset_pending = core.stream_reset && !from_peer;
+            s.reset_pending = send_reset;
         }
         s.sig.wake();
         if from_peer {
@@ -491,8 +572,8 @@ impl Core {
         // readers can observe failure without queuing behind the whole map.
         let retired = std::mem::take(&mut h.slots);
         h.accept.clear();
-        h.ready.clear();
-        h.bulk_ready.clear();
+        h.ready = ReadyQueue::default();
+        h.bulk_ready = ReadyQueue::default();
         h.refusal = None;
         h.pool.clear();
         h.rx_pool.clear();
@@ -593,8 +674,8 @@ impl Session {
             slots: HashMap::new(),
             next: u32::from(role == Role::Client),
             accept: VecDeque::new(),
-            ready: VecDeque::new(),
-            bulk_ready: VecDeque::new(),
+            ready: ReadyQueue::default(),
+            bulk_ready: ReadyQueue::default(),
             refusal: None,
             budget: Bucket::new(cfg.receive).unwrap(),
             payloads: 0,
@@ -607,6 +688,7 @@ impl Session {
             empty_since_ping: false,
             failure: None,
             pressured: false,
+            pressure_epoch: 0,
             active: false,
             last_nop: None,
             promoted: false,
@@ -861,8 +943,14 @@ pub struct Stream {
 impl Stream {
     /// The shared receive budget is blocking the carrier reader.
     pub fn receive_blocked(&self) -> bool {
+        self.receive_pressure_epoch().is_some()
+    }
+
+    /// Identify the current period of receive backpressure while this stream has queued data.
+    pub fn receive_pressure_epoch(&self) -> Option<u64> {
         let hub = self.core.lock();
-        hub.pressured && hub.slots.get(&self.id).is_some_and(|s| !s.rx.is_empty())
+        (hub.pressured && hub.slots.get(&self.id).is_some_and(|s| !s.rx.is_empty()))
+            .then_some(hub.pressure_epoch)
     }
 
     /// A paired relay made progress on one of its two streams.
@@ -939,6 +1027,7 @@ impl Stream {
                     return Ok(None);
                 }
                 let free = h.budget.remaining();
+                let streams = h.slots.len();
                 let st = self.slot(&mut h)?;
                 if !st.rx.is_empty() {
                     let mut buf = buffer(st.rx.len());
@@ -970,7 +1059,7 @@ impl Stream {
                     // Reading can only create a new writer turn via credit.
                     // Only the last read after remote FIN can finish a live slot.
                     let drained = st.remote && st.rx.is_empty();
-                    let update = st.credit(self.core.cfg, n as u32, free);
+                    let update = st.credit(self.core.cfg, streams, n as u32, free);
                     if let Some(u) = update {
                         st.update = Some(u)
                     }
@@ -1216,6 +1305,31 @@ impl Stream {
         .await
         .map_err(|_| Error::Timeout)?
     }
+    /// Wait for a reset or carrier failure even after read EOF. Clean FINs
+    /// do not resolve this future. Race it against the remaining send work.
+    pub async fn aborted(&self) -> Error {
+        // Session failure only wakes stream signals still registered in the hub.
+        let _ = self
+            .core
+            .stop
+            .token()
+            .until(async {
+                loop {
+                    let wake = self.sig.read.notified();
+                    if self.sig.reset.load(Ordering::Acquire) {
+                        break;
+                    }
+                    wake.await;
+                }
+            })
+            .await;
+        if self.sig.reset.load(Ordering::Acquire) {
+            Error::Reset
+        } else {
+            self.core.lock().failure.unwrap_or(Error::Driver)
+        }
+    }
+
     /// Full close. Negotiated peers distinguish an abort from a clean FIN.
     pub fn reset(&self) {
         let mut h = self.core.lock();
@@ -1240,8 +1354,8 @@ mod tests {
             slots: HashMap::new(),
             next,
             accept: VecDeque::new(),
-            ready: VecDeque::new(),
-            bulk_ready: VecDeque::new(),
+            ready: ReadyQueue::default(),
+            bulk_ready: ReadyQueue::default(),
             refusal: None,
             budget: Bucket::new(1 << 20).unwrap(),
             payloads: 0,
@@ -1254,6 +1368,7 @@ mod tests {
             empty_since_ping: false,
             failure: None,
             pressured: false,
+            pressure_epoch: 0,
             active: false,
             last_nop: None,
             promoted: false,
@@ -1282,27 +1397,27 @@ mod tests {
         cfg.receive = 1 << 20;
         cfg.stream = cfg.receive;
         let mut s = Slot::new(cfg, false);
-        assert_eq!(s.credit(cfg, 256, 1 << 19), None);
+        assert_eq!(s.credit(cfg, 1, 256, 1 << 19), None);
         assert_eq!(
-            s.credit(cfg, 1, (1 << 19) - 1),
+            s.credit(cfg, 1, 1, (1 << 19) - 1),
             Some(Update {
                 consumed: 257,
                 window: 262144
             })
         );
-        assert_eq!(s.credit(cfg, 131071, 1 << 19), None);
+        assert_eq!(s.credit(cfg, 1, 131071, 1 << 19), None);
         assert_eq!(
-            s.credit(cfg, 1, 1 << 19),
+            s.credit(cfg, 1, 1, 1 << 19),
             Some(Update {
                 consumed: 131329,
                 window: 524288
             })
         );
-        assert_eq!(s.credit(cfg, 262144, 0).unwrap().window, 524288);
+        assert_eq!(s.credit(cfg, 1, 262144, 0).unwrap().window, 524288);
         cfg.secure = false;
         let mut s = Slot::new(cfg, false);
         assert_eq!(
-            s.credit(cfg, 1, 0),
+            s.credit(cfg, 1, 1, 0),
             Some(Update {
                 consumed: 1,
                 window: 1 << 20

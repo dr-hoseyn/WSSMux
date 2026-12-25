@@ -11,9 +11,9 @@ grep -qx 'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK' "$tmp/wss
 systemd-analyze verify "$tmp/wssmux@.service"
 umask 077
 openssl rand -hex 32 > "$tmp/token"
-cp fixtures/pki/valid-key.der "$tmp/private.key"
-cp fixtures/pki/valid.der "$tmp/fullchain.pem"
-cp fixtures/pki/root.der "$tmp/ca.pem"
+cp fixtures/lab-pki/valid-key.der "$tmp/private.key"
+cp fixtures/lab-pki/valid.der "$tmp/fullchain.pem"
+cp fixtures/lab-pki/root.der "$tmp/ca.pem"
 for role in client server; do
   sed "s|/etc/wssmux|$tmp|g" "configs/$role.toml" > "$tmp/$role.toml"
   target/debug/wssmux check --config "$tmp/$role.toml"

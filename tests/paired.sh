@@ -12,7 +12,7 @@ run() {
     local name="$tag-$i"
     mkdir -p "trials/$name/fixtures"
     cp -r tests "trials/$name/"
-    cp -r fixtures/pki "trials/$name/fixtures/"
+    cp -r fixtures/lab-pki "trials/$name/fixtures/"
     (
         cd "trials/$name" || exit 1
         local stripe=0 pool=1
