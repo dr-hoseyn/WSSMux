@@ -8,6 +8,32 @@ Standalone reverse TCP over authenticated WebSocket and smux with TLS by default
 
 [Experimental striped transfers](docs/STRIPE.md) require a build from this branch on both ends. The v0.2.0 packages do not recognize the new configuration key.
 
+## Quick start
+
+1. [Install WSSMux](#linux-setup) on both hosts. Put the TLS certificate and key on the server, the issuing CA on the client and the same random token on both.
+2. Edit the [server](configs/server.toml) and [client](configs/client.toml) templates under `/etc/wssmux`. Set the client's `hub` to the server address and `name` to the certificate's DNS name. For a single backend on the client's loopback port 9000, use `map = ["127.0.0.1:8080=127.0.0.1:9000"]` on the server and `allow = ["127.0.0.1:9000"]` on the client.
+3. Run these commands on the server first, then on the client. Set `role` to the local role.
+
+   ```sh
+   role=server
+   sudo -u wssmux wssmux check --config "/etc/wssmux/$role.toml" &&
+     sudo systemctl enable --now "wssmux@$role"
+   ```
+
+4. On the client, run `sudo -u wssmux wssmux ready --config /etc/wssmux/client.toml`. From the server, connect to `127.0.0.1:8080` with the backend's usual client and check its response.
+
+### Starting profiles
+
+Edit existing keys in place. Start with one profile on both peers.
+
+| Use case | Both peers | Client only |
+|---|---|---|
+| General traffic | Keep the template defaults. | Keep automatic pool sizing. |
+| Small host, modest load | Set `workers = 1`, `sessions = 2` and `limit = 512`. | Set `pool = 1` to keep one carrier warm. |
+| Lossy WAN, experimental | Set `lossy_wan = true` on both upgraded peers. | Leave `pool` unset. The preset requests up to four warm carriers in v0.6.0 and eight on this branch, subject to session limits. |
+
+The small-host profile caps concurrent users at 512 before descriptor and memory limits. The WAN profile can use more sockets and memory. See [WAN tradeoffs](docs/WAN.md) before enabling it.
+
 ## Linux setup
 
 Install [the latest published WSSMux release](https://github.com/dr-hoseyn/WSSMux/releases/latest) from Bash on Linux with systemd (x86_64 or ARM64).
