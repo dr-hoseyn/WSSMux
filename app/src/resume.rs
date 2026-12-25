@@ -148,6 +148,14 @@ impl Replay {
         self.base = ack;
         Ok(())
     }
+    // Small records can fill a large replay window before credits arrive.
+    // Re-arm trimming once per burst, even if no record reaches 16 KiB.
+    fn observe_backlog(&self, last_bulk: &mut Option<Instant>) {
+        if last_bulk.is_none() && self.bytes.capacity() > 16384 {
+            *last_bulk = Some(Instant::now());
+        }
+    }
+
     fn trim_cold(&mut self) {
         if self.bytes.len() <= 4096 && self.bytes.capacity() > 16384 {
             self.bytes.shrink_to(4096);
@@ -610,6 +618,7 @@ async fn send(
             for data in input.payloads() {
                 tx.append(data)?;
             }
+            tx.observe_backlog(&mut last_bulk);
         }
         if pulse || cursor < tx.end() || received - reported >= CREDIT_STEP {
             pulse = false;
@@ -852,6 +861,26 @@ token_file={}"#,
         }
         assert_eq!(tx.bytes.len(), CHUNK);
     }
+    #[test]
+    fn small_records_rearm_cold_replay_trimming_after_idle() {
+        let mut tx = Replay::default();
+        let mut last_bulk = None;
+        for _ in 0..4 {
+            tx.append(&[1; 4096]).unwrap();
+            tx.observe_backlog(&mut last_bulk);
+        }
+        assert!(last_bulk.is_none());
+        tx.append(&[2; 4096]).unwrap();
+        tx.observe_backlog(&mut last_bulk);
+        let armed = last_bulk.unwrap();
+        tx.observe_backlog(&mut last_bulk);
+        assert_eq!(last_bulk, Some(armed));
+        tx.accept(16384).unwrap();
+        tx.trim_cold();
+        assert_eq!(tx.bytes.capacity(), 4096);
+        assert!(tx.bytes.iter().all(|&b| b == 2));
+    }
+
     #[test]
     fn cold_replay_preserves_the_unacknowledged_tail() {
         let mut tx = Replay::default();
