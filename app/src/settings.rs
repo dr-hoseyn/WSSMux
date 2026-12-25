@@ -351,10 +351,32 @@ fn root_store(bytes: Vec<u8>) -> Result<RootCertStore> {
     }
     Ok(store)
 }
-fn listeners_overlap(a: SocketAddr, b: SocketAddr) -> bool {
-    a.port() == b.port()
-        && a.is_ipv4() == b.is_ipv4()
-        && (a == b || a.ip().is_unspecified() || b.ip().is_unspecified())
+fn listeners_overlap(a: SocketAddr, b: SocketAddr, dual_stack: bool) -> bool {
+    if a.port() != b.port() {
+        return false;
+    }
+    if a.is_ipv4() == b.is_ipv4() {
+        return a == b || a.ip().is_unspecified() || b.ip().is_unspecified();
+    }
+    let (v6, v4) = if a.is_ipv6() { (a, b) } else { (b, a) };
+    dual_stack
+        && (v6.ip().is_unspecified()
+            || (v6.ip().to_canonical().is_ipv4()
+                && (v4.ip().is_unspecified() || v6.ip().to_canonical() == v4.ip())))
+}
+
+fn dual_stack_default() -> bool {
+    // Match Listener::bind without claiming a port or assuming a sysctl
+    // value. Linux permits separate wildcard listeners with bindv6only=1.
+    #[cfg(target_os = "linux")]
+    {
+        use socket2::{Domain, Socket, Type};
+        Socket::new(Domain::IPV6, Type::STREAM, None)
+            .and_then(|socket| socket.only_v6())
+            .is_ok_and(|only_v6| !only_v6)
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
 }
 
 fn normalize_target(target: &str) -> Result<String> {
@@ -636,6 +658,9 @@ impl Config {
             return Err("backend_parallel must be in 1..=65536".into());
         }
         let mut maps = Vec::new();
+        let dual_stack = server
+            && (hub.is_ipv6() || f.map.iter().any(|rule| rule.starts_with('[')))
+            && dual_stack_default();
         if server {
             if !(1..=256).contains(&f.map.len()) {
                 return Err("require 1 to 256 mappings".into());
@@ -645,8 +670,10 @@ impl Config {
                 let addr: SocketAddr = addr.parse()?;
                 let target = normalize_target(target)?;
                 if addr.port() == 0
-                    || listeners_overlap(addr, hub)
-                    || maps.iter().any(|(a, _)| listeners_overlap(addr, *a))
+                    || listeners_overlap(addr, hub, dual_stack)
+                    || maps
+                        .iter()
+                        .any(|(a, _)| listeners_overlap(addr, *a, dual_stack))
                 {
                     return Err(format!("invalid or overlapping listener: {addr}").into());
                 }
@@ -742,10 +769,10 @@ impl Config {
             && (!addr.ip().is_loopback()
                 || addr.port() == 0
                 || (server
-                    && (listeners_overlap(addr, hub)
+                    && (listeners_overlap(addr, hub, dual_stack)
                         || maps
                             .iter()
-                            .any(|(listener, _)| listeners_overlap(addr, *listener)))))
+                            .any(|(listener, _)| listeners_overlap(addr, *listener, dual_stack)))))
         {
             return Err(
                 "metrics_bind requires a separate loopback address and nonzero port".into(),
@@ -865,6 +892,58 @@ mod tests {
             (0, 10)
         );
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_listener_check_matches_wildcard_bind_behavior() {
+        let Ok(listener) = std::net::TcpListener::bind("[::]:0") else {
+            // Some test hosts disable IPv6 entirely.
+            return;
+        };
+        let addr = listener.local_addr().unwrap();
+        let other = SocketAddr::from(([0, 0, 0, 0], addr.port()));
+        let overlap = listeners_overlap(addr, other, dual_stack_default());
+        match std::net::TcpListener::bind(other) {
+            Ok(_) => assert!(!overlap),
+            Err(err) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+                assert!(overlap);
+            }
+        }
+    }
+
+    #[test]
+    fn cross_family_listener_conflicts_follow_the_socket_mode() {
+        let any6 = "[::]:8443".parse().unwrap();
+        let any4 = "0.0.0.0:8443".parse().unwrap();
+        let local = "127.0.0.1:8443".parse().unwrap();
+        let mapped = "[::ffff:127.0.0.1]:8443".parse().unwrap();
+        for (a, b) in [(any6, any4), (local, any6), (mapped, local), (any4, mapped)] {
+            assert!(listeners_overlap(a, b, true));
+            assert!(listeners_overlap(b, a, true));
+            assert!(!listeners_overlap(a, b, false));
+        }
+        assert!(!listeners_overlap(
+            "[::1]:8443".parse().unwrap(),
+            any4,
+            true
+        ));
+        assert!(!listeners_overlap(
+            any6,
+            "127.0.0.1:8444".parse().unwrap(),
+            true
+        ));
+        assert!(!listeners_overlap(
+            mapped,
+            "127.0.0.2:8443".parse().unwrap(),
+            true
+        ));
+        assert!(listeners_overlap(
+            any6,
+            "[::1]:8443".parse().unwrap(),
+            false
+        ));
+    }
+
     #[test]
     fn carrier_congestion_policy() {
         use wssmux_transport::CarrierCongestion::*;
