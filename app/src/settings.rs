@@ -3,7 +3,11 @@ use rustls::{
     RootCertStore,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
-use std::{fs, io::Read, net::SocketAddr};
+use std::{
+    fs,
+    io::Read,
+    net::{IpAddr, SocketAddr},
+};
 use wssmux_transport::tls::{Client, Server, Versions};
 
 #[cfg(any(unix, test))]
@@ -76,6 +80,12 @@ pub struct File {
     max_workers: Option<usize>,
     #[serde(default)]
     map: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    map_sources: Vec<IpAddr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allow_unrestricted_maps: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revoke_on_token_reload: Option<bool>,
     #[serde(default)]
     allow: Vec<String>,
     frame: Option<u32>,
@@ -541,6 +551,7 @@ pub struct Credentials {
     pub pin: Option<[u8; 32]>,
     pub token: String,
     pub security: Security,
+    pub authorization: Arc<Supervisor>,
 }
 
 impl Credentials {
@@ -593,6 +604,9 @@ pub struct Config {
     pub lossy_wan: bool,
     pub load_aware: bool,
     pub maps: Vec<(SocketAddr, String)>,
+    pub map_sources: Vec<IpAddr>,
+    #[cfg(unix)]
+    pub revoke_on_token_reload: bool,
     pub allowed: Option<Vec<String>>,
     pub frame: u16,
     pub resume_record_bytes: usize,
@@ -637,6 +651,13 @@ impl Config {
             return Err("expected server or client role".into());
         }
         let server = role == "server";
+        if !server
+            && (!f.map_sources.is_empty()
+                || f.allow_unrestricted_maps.is_some()
+                || f.revoke_on_token_reload.is_some())
+        {
+            return Err("map_sources, allow_unrestricted_maps and revoke_on_token_reload require server role".into());
+        }
         if server && f.primary_first.is_some() {
             return Err("primary_first is a client option".into());
         }
@@ -813,6 +834,14 @@ impl Config {
             return Err("backend_parallel must be in 1..=65536".into());
         }
         let mut maps = Vec::new();
+        let map_sources: Vec<_> = f.map_sources.iter().map(|ip| ip.to_canonical()).collect();
+        if map_sources.len() > 1024 || map_sources.iter().any(|ip| ip.is_unspecified()) {
+            return Err("map_sources must contain at most 1024 concrete IP addresses".into());
+        }
+        let unrestricted = f.allow_unrestricted_maps.unwrap_or(false);
+        if unrestricted && !map_sources.is_empty() {
+            return Err("map_sources and allow_unrestricted_maps = true conflict".into());
+        }
         let dual_stack = server
             && (hub.is_ipv6() || f.map.iter().any(|rule| rule.starts_with('[')))
             && dual_stack_default();
@@ -823,6 +852,12 @@ impl Config {
             for rule in f.map {
                 let (addr, target) = rule.split_once('=').ok_or("map must be listener=target")?;
                 let addr: SocketAddr = addr.parse()?;
+                if !addr.ip().to_canonical().is_loopback()
+                    && map_sources.is_empty()
+                    && !unrestricted
+                {
+                    return Err(format!("non-loopback map {addr} requires map_sources or allow_unrestricted_maps = true").into());
+                }
                 let target = normalize_target(target)?;
                 if addr.port() == 0
                     || listeners_overlap(addr, hub, dual_stack)
@@ -904,7 +939,13 @@ impl Config {
         {
             return Err("user limits must be positive and prelude_timeout 1..300".into());
         }
-        let queue_per_map = f.queue_per_map.unwrap_or(queue_limit);
+        let queue_per_map = f.queue_per_map.unwrap_or_else(|| {
+            if maps.len() > 1 {
+                queue_limit.div_ceil(2)
+            } else {
+                queue_limit
+            }
+        });
         if !(1..=queue_limit).contains(&queue_per_map) {
             return Err("queue_per_map must be positive and at most queue_limit".into());
         }
@@ -950,6 +991,7 @@ impl Config {
                 leaf_expires_at,
                 pin,
                 restart_id,
+                authorization: Arc::new(owner()),
             })),
             hubs,
             primary_first: f.primary_first.unwrap_or(false),
@@ -961,6 +1003,9 @@ impl Config {
             lossy_wan: f.lossy_wan.unwrap_or(false),
             load_aware: f.load_aware.unwrap_or(false),
             maps,
+            map_sources,
+            #[cfg(unix)]
+            revoke_on_token_reload: f.revoke_on_token_reload.unwrap_or(true),
             allowed,
             resume_record_bytes,
             resume_read_timeout,

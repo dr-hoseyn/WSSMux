@@ -59,7 +59,7 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
           spread_routes=None, control_resume=None, control_silence=None, dial=3, probe_timeout=1, drain_seconds=None,
           drain_idle_seconds=None, queue_per_map=None, target=None, protocol="wssmux",
           users_per_ip=None, users_per_map=None, backend_rate=None, instance=None, half=None,
-          listen=None):
+          listen=None, map_sources=None, extra_maps=()):
     binary = binary or BIN
     target = target or TARGET_ADDR
     cfg = ROOT / ((instance or role) + ".toml")
@@ -106,7 +106,9 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
         listen = listen or f"{HOST}:{USER}"
         rule = f"{listen}={target}"
         env.update(W7_CERT=str(ROOT/"valid.der"), W7_KEY=str(ROOT/"valid-key.der"), W7_MAP=rule)
-        opts.update(cert=env["W7_CERT"], key=env["W7_KEY"], map=[rule])
+        opts.update(cert=env["W7_CERT"], key=env["W7_KEY"], map=[rule, *extra_maps])
+        if map_sources is not None:
+            opts["map_sources"] = map_sources
     else:
         env.update(W7_CA=str(ROOT/"root.der"), W7_ALLOW=target)
         opts.update(pool=pool, ca=env["W7_CA"], allow=[target], backups=backups,

@@ -196,8 +196,21 @@ dial = 3
             rules = json.dumps([f"{addr}={backend}" for addr in mappings])
             (root / "listeners").write_text(
                 config + f'role = "server"\nmap = {rules}\nallow_plaintext_remote = true\n'
+                'allow_unrestricted_maps = true\n'
             )
             run("check", "listeners", valid)
+
+        for listen in ("0.0.0.0", "[::]"):
+            config = server.replace(f"127.0.0.1:{port}=", f"{listen}:{port}=")
+            for policy, valid in (
+                ("", False),
+                ('map_sources = ["192.0.2.1", "2001:db8::1"]\n', True),
+                ('map_sources = ["::ffff:0.0.0.0"]\n', False),
+                ("allow_unrestricted_maps = true\n", True),
+                ('allow_unrestricted_maps = true\nmap_sources = ["192.0.2.1"]\n', False),
+            ):
+                (root / "public-map").write_text(config + policy)
+                run("check", "public-map", valid)
 
         for addr in ("0.0.0.0:9090", "127.0.0.1:0", f"127.0.0.1:{hub}", f"127.0.0.1:{port}"):
             (root / "invalid").write_text(server + f'metrics_bind = "{addr}"\n')
