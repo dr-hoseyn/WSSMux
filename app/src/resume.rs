@@ -817,7 +817,13 @@ token_file={}"#,
                     .start(server, Role::Client, &generation, None, TcpPath::new(None))
                     .unwrap();
                 let receiver = app
-                    .start(client, Role::Server, &generation, Some(0), TcpPath::new(None))
+                    .start(
+                        client,
+                        Role::Server,
+                        &generation,
+                        Some(0),
+                        TcpPath::new(None),
+                    )
                     .unwrap();
                 let out = sender.open().await.unwrap();
                 let input = timeout(Duration::from_secs(3), receiver.accept())
