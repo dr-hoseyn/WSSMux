@@ -210,14 +210,7 @@ pub(super) async fn dial_peer(
     *stage = "upgrade_queue";
     let mut guard = gate.lock().await;
     *stage = "websocket";
-    let upgrade = ws::connect(
-        link,
-        &host,
-        path,
-        &credentials.token,
-        opts,
-        &mut ctx,
-    );
+    let upgrade = ws::connect(link, &host, path, &credentials.token, opts, &mut ctx);
     // A peer can finish TLS yet stall on the HTTP response. Reserve the
     // last third of the remaining upgrade time for its waiting sibling.
     let upgraded = if let Some(end) = guard.take() {
