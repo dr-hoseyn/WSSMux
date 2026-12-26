@@ -466,7 +466,9 @@ fn candidate(
                 link.session.queue_delay_band(),
                 // Prefer a quiet connection even when its assignment count
                 // is slightly higher. Cap the penalty for long-lived streams.
-                assigned + bulk_cost(link.downloads.load(Relaxed)) + link.path.penalty.load(Relaxed),
+                assigned
+                    + bulk_cost(link.downloads.load(Relaxed))
+                    + link.path.penalty.load(Relaxed),
                 link.session.backlog_band(),
             )
         })
@@ -954,7 +956,8 @@ impl Pool {
                     return Ok(Some(self.assign(entry)));
                 }
                 let now = Instant::now();
-                if self.lossy_wan
+                if matches!(placement, Placement::Ordinary)
+                    && self.lossy_wan
                     && ready == 1
                     && active == 0
                     && entry.can_expand
@@ -969,7 +972,9 @@ impl Pool {
                 if let Placement::ColdBurst(deadline) = placement
                     && load != 0
                     && ready < COLD_BURST_WIDTH
-                    && epoch.agreed.is_none_or(|capacity| ready < capacity.sessions)
+                    && epoch
+                        .agreed
+                        .is_none_or(|capacity| ready < capacity.sessions)
                     && now < deadline
                     && !epoch.ask.is_closed()
                 {
