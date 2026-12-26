@@ -2252,36 +2252,37 @@ mod tests {
                     lossy_wan: true,
                     ..Pool::default()
                 };
-                let mut state = pool.state.lock().unwrap();
-                state.current = Some(epoch);
-                state.entries.push(busy);
-                let _first = pool.assign(&mut state.entries[0]);
-                let now = Instant::now();
-                let mut wait_until = None;
-                let mut retry = Duration::from_secs(1);
-                let deadline = now + Duration::from_secs(5);
-                assert!(
-                    pool.try_assign(&mut state, 8, deadline, &mut wait_until, &mut retry)
-                        .unwrap()
-                        .is_none()
-                );
-                assert!(requests.try_recv().is_ok());
-                assert!(wait_until.unwrap() >= now + Duration::from_millis(750));
+                {
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(epoch);
+                    state.entries.push(busy);
+                    let _first = pool.assign(&mut state.entries[0]);
+                    let now = Instant::now();
+                    let mut wait_until = None;
+                    let mut retry = Duration::from_secs(1);
+                    let deadline = now + Duration::from_secs(5);
+                    assert!(
+                        pool.try_assign(&mut state, 8, deadline, &mut wait_until, &mut retry)
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert!(requests.try_recv().is_ok());
+                    assert!(wait_until.unwrap() >= now + Duration::from_millis(750));
 
-                // Once the shared wait expires, using the busy carrier is allowed.
-                let mut expired = Some(now);
-                let fallback = pool
-                    .try_assign(&mut state, 8, deadline, &mut expired, &mut retry)
-                    .unwrap()
-                    .unwrap();
-                assert!(Arc::ptr_eq(&fallback.link, &busy_link));
-                state.entries.push(fresh);
-                let next = pool
-                    .try_assign(&mut state, 8, deadline, &mut wait_until, &mut retry)
-                    .unwrap()
-                    .unwrap();
-                assert!(Arc::ptr_eq(&next.link, &fresh_link));
-                drop(state);
+                    // Once the shared wait expires, using the busy carrier is allowed.
+                    let mut expired = Some(now);
+                    let fallback = pool
+                        .try_assign(&mut state, 8, deadline, &mut expired, &mut retry)
+                        .unwrap()
+                        .unwrap();
+                    assert!(Arc::ptr_eq(&fallback.link, &busy_link));
+                    state.entries.push(fresh);
+                    let next = pool
+                        .try_assign(&mut state, 8, deadline, &mut wait_until, &mut retry)
+                        .unwrap()
+                        .unwrap();
+                    assert!(Arc::ptr_eq(&next.link, &fresh_link));
+                }
                 busy_link.session.shutdown().await.unwrap();
                 fresh_link.session.shutdown().await.unwrap();
             });
