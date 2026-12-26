@@ -59,10 +59,10 @@ struct Entry {
 struct Demand(VecDeque<Instant>);
 
 impl Demand {
-    // A one-second request lease includes a single shared 250 ms wait.
-    // Later arrivals use only its remainder, then fall back immediately.
-    fn wait_until(&self, now: Instant, route: Instant) -> Option<Instant> {
-        let until = *self.0.front()? - Duration::from_millis(750);
+    // Measure the shared wait from the original one-second request lease.
+    fn wait_until(&self, now: Instant, route: Instant, lossy_wan: bool) -> Option<Instant> {
+        let unused = if lossy_wan { 250 } else { 750 };
+        let until = *self.0.front()? - Duration::from_millis(unused);
         Some(until.min(now + route.saturating_duration_since(now) / 2))
     }
     fn request(&mut self, now: Instant, waiting: usize, per: usize, epoch: &Epoch) {
@@ -219,6 +219,7 @@ struct Pool {
     control: Control,
     verified: Verified,
     load_aware: bool,
+    lossy_wan: bool,
     state: Mutex<State>,
     changed: Arc<Notify>,
     waiting: AtomicUsize,
@@ -795,7 +796,15 @@ impl Pool {
                     .filter(|e| Arc::ptr_eq(&e.link.epoch, epoch))
                     .map(|e| e.link.assigned.load(Relaxed))
                     .sum();
-                (users + 1).min(4).saturating_sub(entries.len())
+                let queued = if self.lossy_wan {
+                    self.waiting.load(Relaxed).max(1)
+                } else {
+                    1
+                };
+                users
+                    .saturating_add(queued)
+                    .min(4)
+                    .saturating_sub(entries.len())
             } else {
                 0
             };
@@ -834,42 +843,37 @@ impl Pool {
                 best
             };
             if let Some((load, entry)) = choice {
-                // Only negotiated Rust peers can report stalls and retire
-                // the spare. Coalesce requests and bound the wait even if
-                // other assignments repeatedly wake us. No stream is open yet.
-                if entry.can_expand
-                    && (entry.slow_samples >= 3 || entry.link.session.deprioritized())
-                {
-                    let now = Instant::now();
+                let stalled = entry.can_expand
+                    && (entry.slow_samples >= 3 || entry.link.session.deprioritized());
+                let shared = entry.can_expand && can_spread && load != 0;
+                if !stalled && !shared {
+                    return Ok(Some(self.assign(entry)));
+                }
+                let now = Instant::now();
+                if stalled {
                     if spare_deadline.is_none() && epoch.capacity.available_permits() > 0 {
                         demand.request(now, 1, per, epoch);
-                        *spare_deadline = demand.wait_until(now, route_deadline);
-                    }
-                    if let Some(deadline) = spare_deadline.filter(|d| *d > now) {
-                        *retry = (*retry).min(deadline - now);
-                    } else {
-                        return Ok(Some(self.assign(entry)));
                     }
                 } else {
-                    // A lost TCP segment holds up every stream on the
-                    // carrier. When all healthy carriers are occupied,
-                    // warm another for subsequent users without making
-                    // this one wait for a handshake. Only peers with
-                    // idle retirement may grow speculatively.
-                    if can_spread && load != 0 && entry.can_expand {
-                        let now = Instant::now();
-                        if warm_retry.is_none_or(|due| now >= due)
-                            && epoch.capacity.available_permits() != 0
-                        {
-                            demand.request(now, burst.max(1), 1, epoch);
-                            // The client may have a lower session cap.
-                            *warm_retry = Some(now + Duration::from_secs(2));
-                        } else if burst > 1 && demand.0.front().is_some_and(|due| now < *due) {
-                            // Grow only a still-outstanding burst. The cooldown
-                            // remains anchored to the first request.
-                            demand.request(now, burst, 1, epoch);
-                        }
+                    if warm_retry.is_none_or(|due| now >= due)
+                        && epoch.capacity.available_permits() != 0
+                    {
+                        demand.request(now, burst.max(1), 1, epoch);
+                        // The client may have a lower session cap.
+                        *warm_retry = Some(now + Duration::from_secs(2));
+                    } else if burst > 1 && demand.0.front().is_some_and(|due| now < *due) {
+                        demand.request(now, burst, 1, epoch);
                     }
+                }
+                // On lossy links, wait briefly for a requested independent TCP
+                // queue before sharing. An idle carrier can still win immediately.
+                let wait = stalled || (self.lossy_wan && shared);
+                if wait && spare_deadline.is_none() {
+                    *spare_deadline = demand.wait_until(now, route_deadline, self.lossy_wan);
+                }
+                if let Some(deadline) = spare_deadline.filter(|d| wait && *d > now) {
+                    *retry = (*retry).min(deadline - now);
+                } else {
                     return Ok(Some(self.assign(entry)));
                 }
             }
@@ -1211,11 +1215,16 @@ async fn forward(
         {
             // Once the prelude starts, never replay a target or user bytes.
             let adaptive = endpoint.history.is_some();
+            let first_trial = endpoint
+                .history
+                .as_ref()
+                .filter(|h| app.cfg.stripe_first && h.first_trial_pending());
             let side = endpoint
                 .history
                 .as_ref()
                 .is_none_or(|h| {
-                    h.should_pair(app.cfg.stripe_first)
+                    first_trial.is_some()
+                        || h.expects_bulk()
                         || (assignment.link.stripe_upload
                             && endpoint
                                 .upload_history
@@ -1225,6 +1234,9 @@ async fn forward(
                 .then(|| pool.companion(&assignment.link, adaptive))
                 .flatten()
                 .and_then(|other| {
+                    if first_trial.is_some_and(|h| !h.claim_first_trial()) {
+                        return None;
+                    }
                     let opened = other.link.session.open_for_write();
                     other.check_open(&opened);
                     let lane = opened.ok()?;
@@ -1646,6 +1658,7 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
     let pool = Arc::new(Pool {
         live_lanes: app.metrics.live_lanes.clone(),
         load_aware: app.cfg.load_aware,
+        lossy_wan: app.cfg.lossy_wan,
         changed: app.carrier_changed.clone(),
         ..Pool::default()
     });
@@ -2217,23 +2230,81 @@ mod tests {
     }
 
     #[test]
+    fn wan_admission_waits_for_an_independent_carrier_and_falls_back() {
+        runtime(RuntimeConfig::new(2, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (ask, mut requests) = mpsc::channel(4);
+                let epoch = Arc::new(Epoch {
+                    agreed: None,
+                    assigned: AtomicUsize::new(0),
+                    growth_target: None,
+                    ask,
+                    generation: Generation::new(),
+                    capacity: Arc::new(Semaphore::new(1)),
+                });
+                let (mut busy, _busy_peer) = quiet_link(&epoch, false).await;
+                busy.can_expand = true;
+                let (fresh, _fresh_peer) = quiet_link(&epoch, false).await;
+                let busy_link = busy.link.clone();
+                let fresh_link = fresh.link.clone();
+                let pool = Pool {
+                    lossy_wan: true,
+                    ..Pool::default()
+                };
+                let mut state = pool.state.lock().unwrap();
+                state.current = Some(epoch);
+                state.entries.push(busy);
+                let _first = pool.assign(&mut state.entries[0]);
+                let now = Instant::now();
+                let mut wait_until = None;
+                let mut retry = Duration::from_secs(1);
+                let deadline = now + Duration::from_secs(5);
+                assert!(
+                    pool.try_assign(&mut state, 8, deadline, &mut wait_until, &mut retry)
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(requests.try_recv().is_ok());
+                assert!(wait_until.unwrap() >= now + Duration::from_millis(750));
+
+                // Once the shared wait expires, using the busy carrier is allowed.
+                let mut expired = Some(now);
+                let fallback = pool
+                    .try_assign(&mut state, 8, deadline, &mut expired, &mut retry)
+                    .unwrap()
+                    .unwrap();
+                assert!(Arc::ptr_eq(&fallback.link, &busy_link));
+                state.entries.push(fresh);
+                let next = pool
+                    .try_assign(&mut state, 8, deadline, &mut wait_until, &mut retry)
+                    .unwrap()
+                    .unwrap();
+                assert!(Arc::ptr_eq(&next.link, &fresh_link));
+                drop(state);
+                busy_link.session.shutdown().await.unwrap();
+                fresh_link.session.shutdown().await.unwrap();
+            });
+    }
+
+    #[test]
     fn spare_wait_is_shared_by_late_arrivals() {
         let start = Instant::now();
         let route = start + Duration::from_secs(12);
         let d = Demand(VecDeque::from([start + Duration::from_secs(1)]));
         let end = start + Duration::from_millis(250);
-        assert_eq!(d.wait_until(start, route), Some(end));
+        assert_eq!(d.wait_until(start, route, false), Some(end));
         assert_eq!(
-            d.wait_until(start + Duration::from_millis(240), route),
+            d.wait_until(start + Duration::from_millis(240), route, false),
             Some(end)
         );
         assert!(
-            d.wait_until(start + Duration::from_millis(300), route)
+            d.wait_until(start + Duration::from_millis(300), route, false)
                 .unwrap()
                 <= end
         );
         assert_eq!(
-            d.wait_until(start, start + Duration::from_millis(100)),
+            d.wait_until(start, start + Duration::from_millis(100), false),
             Some(start + Duration::from_millis(50))
         );
     }

@@ -14,9 +14,11 @@ carrier_congestion = "bbr"
 
 The setting is local to the Rust implementation and applies to new and rejoined WSSMux and WSMux data carriers. It leaves control connections, probes, application sockets and system defaults alone. No wire negotiation is required. Run `wssmux check --config <file>` as the service user and restart each changed peer. On Linux use `ss -tin` to inspect the active data sockets.
 
-## Coordinated preset for 0.3.0
+## Coordinated WAN preset
 
-Enable `lossy_wan = true` on both peers and restart together. The preset selects version 2 (including when set to auto), enables striped download negotiation, and requests eight warm client carriers subject to explicit session limits and peer capacity. The server enables load-aware scheduling and adaptive pairing. Resumable carriers default to 16,400-byte sends including room for smux headers and a 10 second read timeout in this profile. Smaller records add framing overhead and longer timeouts delay silent-path detection. Explicit pool, load_aware, stripe and stripe_adaptive settings take priority. Version 1 conflicts with the preset. Set stripe to false on both peers to keep one lane per download. Adaptive pairing needs a spare after the pair, so allow at least three carriers for trials.
+Enable `lossy_wan = true` on both peers and restart together. The preset selects version 2 (including when set to auto), enables striped download negotiation, and requests eight warm client carriers subject to explicit session limits and peer capacity. The server enables load-aware scheduling, adaptive pairing and an initial pairing trial. Resumable carriers default to 16,400-byte sends including room for smux headers and a 10 second read timeout in this profile. Smaller records add framing overhead and longer timeouts delay silent-path detection. Explicit pool, load_aware, stripe, stripe_adaptive and stripe_first settings take priority. Version 1 conflicts with the preset. Set stripe to false on both peers to keep one lane per download. Adaptive pairing needs a spare after the pair, so allow at least three carriers for trials.
+
+When a small pool needs to share a busy carrier, the server can wait for a requested spare. The wait is limited to 750 ms from the original carrier request and to half the remaining route budget. An idle carrier can be used as soon as it is ready. If the wait expires, the server can share the original carrier.
 
 Budget additional sockets and memory. Test with your workload. TCP retransmissions can still delay ordered delivery. No WAN gain is guaranteed. Remove the new keys on both peers before downgrading.
 

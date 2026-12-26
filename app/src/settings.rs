@@ -193,7 +193,8 @@ impl File {
         let stripe = *self.stripe.get_or_insert(true);
         if self.role == "server" {
             self.load_aware.get_or_insert(true);
-            self.stripe_adaptive.get_or_insert(stripe);
+            let adaptive = *self.stripe_adaptive.get_or_insert(stripe);
+            self.stripe_first.get_or_insert(adaptive);
         } else {
             self.pool.get_or_insert(self.sessions.unwrap_or(8).min(8));
         }
@@ -548,6 +549,7 @@ pub struct Config {
     pub opts: ws::Options,
     pub stripe_adaptive: bool,
     pub stripe_first: bool,
+    pub lossy_wan: bool,
     pub load_aware: bool,
     pub maps: Vec<(SocketAddr, String)>,
     pub allowed: Option<Vec<String>>,
@@ -891,6 +893,7 @@ impl Config {
             opts,
             stripe_adaptive,
             stripe_first,
+            lossy_wan: f.lossy_wan.unwrap_or(false),
             load_aware: f.load_aware.unwrap_or(false),
             maps,
             allowed,
@@ -1128,8 +1131,19 @@ mod tests {
         let server = parse("server", "version='auto'").unwrap();
         assert_eq!(server.load_aware, Some(true));
         assert_eq!(server.stripe_adaptive, Some(true));
+        assert_eq!(server.stripe_first, Some(true));
+        assert_eq!(
+            parse("server", "stripe_first=false").unwrap().stripe_first,
+            Some(false)
+        );
         assert_eq!(
             parse("server", "stripe=false").unwrap().stripe_adaptive,
+            Some(false)
+        );
+        assert_eq!(
+            parse("server", "stripe_adaptive=false")
+                .unwrap()
+                .stripe_first,
             Some(false)
         );
         assert!(parse("client", "version='1'").is_err());

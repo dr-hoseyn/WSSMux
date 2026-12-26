@@ -39,15 +39,14 @@ pub(super) struct History {
 }
 
 impl History {
-    pub fn should_pair(&self, first: bool) -> bool {
-        if first
-            && !self
-                .first_used
-                .swap(true, std::sync::atomic::Ordering::Relaxed)
-        {
-            return true;
-        }
-        self.expects_bulk()
+    pub fn first_trial_pending(&self) -> bool {
+        !self.first_used.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn claim_first_trial(&self) -> bool {
+        !self
+            .first_used
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
     }
     pub fn expects_bulk(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
@@ -66,20 +65,20 @@ impl History {
 
     pub fn record(&self, bytes: u64, elapsed: Duration, paired: bool) {
         use std::sync::atomic::Ordering::Relaxed;
-        let bulk = bytes >= 2 * 1024 * 1024 && elapsed >= Duration::from_millis(300);
-        // One early trial for a long, slow single-lane transfer. Keep the
-        // normal comparison gate once we have measured a paired response.
+        let measurable = bytes >= 512 * 1024;
+        let slow = measurable
+            && elapsed >= Duration::from_secs(8)
+            && u128::from(bytes) * 1000 < (1 << 20) * elapsed.as_millis();
+        let bulk = slow || (bytes >= 2 * 1024 * 1024 && elapsed >= Duration::from_millis(300));
+        // Smaller responses can still occupy a lossy carrier for seconds.
         self.slow_trial.store(
-            bulk && !paired
-                && elapsed >= Duration::from_secs(8)
-                && bytes / elapsed.as_secs() < (1 << 20)
-                && self.paired_rate.load(Relaxed) == 0,
+            slow && !paired && self.paired_rate.load(Relaxed) == 0,
             Relaxed,
         );
         let _ = self
             .recent
             .try_update(Relaxed, Relaxed, |v| Some((v << 1 | u8::from(bulk)) & 7));
-        if bytes >= 2 * 1024 * 1024 && !elapsed.is_zero() {
+        if measurable && !elapsed.is_zero() {
             let rate = (u128::from(bytes) * 1000 / elapsed.as_millis().max(1))
                 .min(u128::from(u32::MAX)) as u32;
             let sample = if paired {
@@ -241,19 +240,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_trial_is_opt_in_and_consumed_once() {
+    fn first_trial_stays_pending_until_claimed() {
         let h = History::default();
-        assert!(!h.should_pair(false));
-        assert!(h.should_pair(true));
-        assert!(!h.should_pair(true));
+        assert!(h.first_trial_pending());
+        assert!(h.first_trial_pending());
+        assert!(h.claim_first_trial());
+        assert!(!h.first_trial_pending());
+        assert!(!h.claim_first_trial());
     }
     #[test]
     fn slow_download_allows_one_early_trial() {
         let history = History::default();
-        history.record(2 << 20, Duration::from_secs(9), false);
+        history.record(1 << 20, Duration::from_secs(9), false);
         assert!(history.expects_bulk());
         assert!(!history.expects_bulk());
-        history.record(2 << 20, Duration::from_secs(10), true);
+        history.record(1 << 20, Duration::from_secs(10), true);
         assert!(!history.expects_bulk());
     }
     #[test]

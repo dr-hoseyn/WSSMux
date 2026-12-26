@@ -398,6 +398,7 @@ async fn capacity(c: &Core, target: Option<u32>) -> Result<bool> {
     // For a nonempty secure push, mark activity on the first budget
     // check. A wakeup on the same blocked frame is not new activity.
     let mut arrived = target.is_some();
+    let mut deadline = None;
     loop {
         let wake = c.capacity.notified();
         {
@@ -424,8 +425,30 @@ async fn capacity(c: &Core, target: Option<u32>) -> Result<bool> {
                 h.pressure_epoch = h.pressure_epoch.wrapping_add(1);
                 h.pressured = true;
             }
+            if target.is_some() && c.stream_reset {
+                let now = Instant::now();
+                let expires = *deadline.get_or_insert_with(|| now + Duration::from_secs(15));
+                if now >= expires {
+                    // The ordered reader cannot reach other streams until
+                    // space is freed. Give the sink time to make room, then
+                    // release the biggest unread queue through a stream reset.
+                    let largest = h
+                        .slots
+                        .iter()
+                        .filter(|(_, s)| !s.rx.is_empty())
+                        .max_by_key(|&(id, s)| (s.rx.len(), std::cmp::Reverse(*id)))
+                        .map(|(&id, _)| id)
+                        .expect("full receive bucket has queued payload");
+                    h.reset(largest, c, false);
+                    continue;
+                }
+            }
         }
-        wake.await
+        if let Some(expires) = deadline {
+            let _ = timeout_at(expires, wake).await;
+        } else {
+            wake.await;
+        }
     }
 }
 async fn incoming(c: &Core, id: u32) -> Result<()> {
@@ -1267,6 +1290,50 @@ mod tests {
                 }
                 assert!(capacity(&core, None).await.unwrap());
                 assert!(!core.lock().pressured);
+            });
+    }
+
+    #[test]
+    fn persistent_receive_pressure_resets_only_the_largest_queue() {
+        use tokio::io::{AsyncWriteExt, duplex};
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let version = Version::V2;
+                let cfg = Config::new(version, true);
+                let core = test_core(cfg, true);
+                let (slow, healthy) = {
+                    let mut h = core.lock();
+                    h.budget = Bucket::new(8).unwrap();
+                    let slow = h.register(3, cfg, false).unwrap();
+                    let healthy = h.register(5, cfg, false).unwrap();
+                    deliver(&core, &mut h, 3, &[0; 7]).unwrap();
+                    deliver(&core, &mut h, 5, &[1]).unwrap();
+                    (slow, healthy)
+                };
+                let (mut input, reader) = duplex(64);
+                let header = |id, op, len| {
+                    Header::new(version, op, StreamId(id), len)
+                        .unwrap()
+                        .encode()
+                };
+                input.write_all(&header(5, Command::Push, 1)).await.unwrap();
+                input.write_all(&[2]).await.unwrap();
+                input.write_all(&header(5, Command::Fin, 0)).await.unwrap();
+                let mut parser = std::pin::pin!(receive(core.clone(), Reader::Pipe(reader)));
+                assert!(timeout(Duration::from_secs(14), &mut parser).await.is_err());
+                assert!(!slow.reset.load(Ordering::Acquire));
+                assert!(timeout(Duration::from_secs(2), &mut parser).await.is_err());
+                let h = core.lock();
+                assert!(slow.reset.load(Ordering::Acquire));
+                assert!(h.slots[&3].reset_pending);
+                assert!(!healthy.reset.load(Ordering::Acquire));
+                assert!(h.slots[&5].remote);
+                assert_eq!(h.slots[&5].rx, [1, 2]);
+                assert_eq!(h.budget.used(), 2);
             });
     }
 
