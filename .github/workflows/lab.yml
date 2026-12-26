@@ -60,9 +60,18 @@ jobs:
         with:
           persist-credentials: false
       - run: sh fixtures/generate.sh
-      - run: cargo build --locked --release -p wssmux
+      - name: Build with the Linux release allocator
+        env:
+          CC: musl-gcc
+          RUSTFLAGS: -C linker=musl-gcc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --locked --release -p wssmux --target x86_64-unknown-linux-musl
       - env:
           ROTATION_USERS: ${{ inputs.rotation_users }}
+          WSSMUX_BIN: target/x86_64-unknown-linux-musl/release/wssmux
         run: |
           [[ "$ROTATION_USERS" =~ ^[1-9][0-9]{4}$ ]] &&
             (( ROTATION_USERS >= 10000 && ROTATION_USERS <= 25000 )) || exit 2
