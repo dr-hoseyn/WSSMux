@@ -626,18 +626,28 @@ async fn reload_credentials(
     let (accepted, reason) = match next {
         Ok((policy, mut credentials)) => {
             credentials.warn_if_expiring();
+            let mut active = app.cfg.credentials.write().unwrap();
+            let next = Arc::get_mut(&mut credentials).expect("new credentials");
             if automatic {
-                let mut active = app.cfg.credentials.write().unwrap();
                 // Only rotate TLS on a file-triggered reload. Pending token
                 // and policy edits retain their explicit SIGHUP boundary.
-                let next = Arc::get_mut(&mut credentials).expect("new credentials");
                 next.token.clone_from(&active.token);
                 next.pin = active.pin;
                 next.restart_id.clone_from(&active.restart_id);
-                *active = credentials;
             } else {
-                credentials.warn_if_short();
-                *app.cfg.credentials.write().unwrap() = credentials;
+                next.warn_if_short();
+            }
+            if app.cfg.role == "server"
+                && app.cfg.revoke_on_token_reload
+                && next.token != active.token
+            {
+                active.authorization.request_stop();
+            } else {
+                next.authorization.clone_from(&active.authorization);
+            }
+            *active = credentials;
+            drop(active);
+            if !automatic {
                 app.cfg.policy.send_if_modified(|old| {
                     let changed = *old != policy;
                     *old = policy;
