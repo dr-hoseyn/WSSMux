@@ -51,6 +51,8 @@ jobs:
       - run: cargo test --workspace --locked -- --test-threads=1
       - run: cargo build --locked
       - run: sh fixtures/generate.sh
+      - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/admission_reload.py
+      - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/rotation_load.py 128
       - uses: actions/checkout@v7
         with:
           # Previous published v0.2.0, used as each role in a mixed pair.
@@ -70,7 +72,6 @@ jobs:
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/routes.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/readiness.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/patience.py
-      - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/admission_reload.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/recovery.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/reliability.py
       - run: WSSMUX_STRIPE=1 WSSMUX_BIN=target/debug/wssmux python3 -u tests/reliability.py

@@ -1100,20 +1100,31 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
     let endpoints = tcp.local_addr().ok().zip(peer);
     let started = Instant::now();
     let credentials = app.cfg.credentials();
+    let mut authorization = credentials.authorization.token();
     let link = match &credentials.security {
         Security::WsMux => ws::Link::wsmux(tcp),
-        Security::Listen(tls) => ws::Link::secure(tls.accept(tcp, &mut ctx).await?, true)?,
+        Security::Listen(tls) => {
+            let tls = authorization.until(tls.accept(tcp, &mut ctx)).await??;
+            ws::Link::secure(tls, true)?
+        }
         _ => unreachable!(),
     };
     let mut candidate = None;
     let mut control = None;
     let mut replacement = None;
-    let pending = ws::accept_if(link, &credentials.token, app.cfg.opts, &mut ctx, |info| {
+    let upgrade = ws::accept_if(link, &credentials.token, app.cfg.opts, &mut ctx, |info| {
         // The callback runs after authentication and before the upgrade reply.
         if info.route == Route::Control && info.rejoining {
             let state = pool.state.lock().unwrap();
-            let Some((id, tx)) = &state.recovery else {return false;};
-            if Some(*id) != info.ticket || state.current.as_ref().is_none_or(|e| e.agreed != info.capacity) {
+            let Some((id, tx)) = &state.recovery else {
+                return false;
+            };
+            if Some(*id) != info.ticket
+                || state
+                    .current
+                    .as_ref()
+                    .is_none_or(|e| e.agreed != info.capacity)
+            {
                 return false;
             }
             replacement = tx.clone().try_reserve_owned().ok();
@@ -1123,7 +1134,10 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
             control = pool.control.reserve();
             if control.is_none() {
                 if app.cfg.log {
-                    log_event!("{}", serde_json::json!({"event":"control_rejected","reason":"control_already_active","peer":peer}));
+                    log_event!(
+                        "{}",
+                        serde_json::json!({"event":"control_rejected","reason":"control_already_active","peer":peer})
+                    );
                 }
                 return false;
             }
@@ -1133,8 +1147,8 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
         }
         candidate = pool.state.lock().unwrap().current.clone();
         candidate.is_some()
-    })
-    .await?;
+    });
+    let pending = authorization.until(upgrade).await??;
     if let Some(peer) = peer {
         pool.verified.remember(peer.ip());
     }
@@ -1143,12 +1157,19 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
     let mut ctx = scope(app.halt.token(), 15);
     match pending.info().route {
         Route::Probe if pending.info().probe_payload => {
-            let up = pending.admit(true, &mut ctx).await?;
-            health::send_sample(up, &mut ctx).await
+            authorization
+                .until(async {
+                    let up = pending.admit(true, &mut ctx).await?;
+                    health::send_sample(up, &mut ctx).await
+                })
+                .await?
         }
         Route::Probe => Ok(()),
         Route::Control if pending.info().rejoining => {
-            let socket = pending.admit(true, &mut ctx).await?.framed()?;
+            let socket = authorization
+                .until(pending.admit(true, &mut ctx))
+                .await??
+                .framed()?;
             replacement.ok_or("expired control")?.send((socket, peer));
             Ok(())
         }
@@ -1159,7 +1180,10 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
             let heartbeat_3s = pending.info().heartbeat_3s;
             let agreed = pending.info().capacity;
             let sessions = agreed.map_or(app.cfg.sessions, |c| c.sessions);
-            let socket = pending.admit(true, &mut ctx).await?.framed()?;
+            let socket = authorization
+                .until(pending.admit(true, &mut ctx))
+                .await??
+                .framed()?;
             let (ask, mut rx) = mpsc::channel(sessions.min(32));
             let epoch = Arc::new(Epoch {
                 generation: Generation::new(),
@@ -1192,50 +1216,55 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
             }
             pool.changed.notify_waiters();
             let mut socket = socket;
-            let result = loop {
-                let work = control::channel(
-                    app,
-                    socket,
-                    &epoch.generation.end,
-                    control::Peer::Client { heartbeat_3s },
-                    &mut rx,
-                    mpsc::channel(1).0,
-                    || control.heard(),
-                );
-                if ticket.is_none() {
-                    break work.await;
-                }
-                let next = match either(work, replacements.recv()).await {
-                    Side::Second(next) => next,
-                    Side::First(done) => {
-                        if done.is_ok() || app.halt.token().requested() {
-                            break done;
+            let result = authorization
+                .until(async {
+                    loop {
+                        let work = control::channel(
+                            app,
+                            socket,
+                            &epoch.generation.end,
+                            control::Peer::Client { heartbeat_3s },
+                            &mut rx,
+                            mpsc::channel(1).0,
+                            || control.heard(),
+                        );
+                        if ticket.is_none() {
+                            break work.await;
                         }
-                        // Keep this generation usable while the authenticated
-                        // owner reconnects. A newer control can still retire it.
-                        match timeout(Duration::from_secs(4), replacements.recv()).await {
-                            Ok(next) => next,
-                            Err(_) => break done,
+                        let next = match either(work, replacements.recv()).await {
+                            Side::Second(next) => next,
+                            Side::First(done) => {
+                                if done.is_ok() || app.halt.token().requested() {
+                                    break done;
+                                }
+                                // Keep this generation usable while the authenticated
+                                // owner reconnects. A newer control can still retire it.
+                                match timeout(Duration::from_secs(4), replacements.recv()).await {
+                                    Ok(next) => next,
+                                    Err(_) => break done,
+                                }
+                            }
+                        };
+                        let Some((next, peer)) = next else {
+                            break Ok(());
+                        };
+                        // A newer generation can take ownership while a replacement
+                        // is in flight. Only the current owner may publish its peer.
+                        let state = pool.state.lock().unwrap();
+                        if !state
+                            .current
+                            .as_ref()
+                            .is_some_and(|e| Arc::ptr_eq(e, &epoch))
+                        {
+                            break Ok(());
                         }
+                        control.heard();
+                        app.report_peer(peer);
+                        socket = next;
                     }
-                };
-                let Some((next, peer)) = next else {
-                    break Ok(());
-                };
-                // A newer generation can take ownership while a replacement
-                // is in flight. Only the current owner may publish its peer.
-                let state = pool.state.lock().unwrap();
-                if !state
-                    .current
-                    .as_ref()
-                    .is_some_and(|e| Arc::ptr_eq(e, &epoch))
-                {
-                    break Ok(());
-                }
-                control.heard();
-                app.report_peer(peer);
-                socket = next;
-            };
+                })
+                .await
+                .unwrap_or(Ok(()));
             let mut state = pool.state.lock().unwrap();
             epoch.generation.retire(app.cfg.drain);
             if state
@@ -1252,7 +1281,9 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
             result
         }
         Route::Data if pending.info().rejoining => {
-            resume::replace(app, pending, endpoints, &mut ctx).await
+            authorization
+                .until(resume::replace(app, pending, endpoints, &mut ctx))
+                .await?
         }
         Route::Data => {
             let epoch = candidate.ok_or("no control")?;
@@ -1266,7 +1297,10 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
             // Allow a closing carrier to return its slot. Never evict a live
             // carrier to refill the new generation.
             let slot = timeout(SLOT_GRACE, app.carriers.acquire());
-            let Ok(acquired) = epoch.generation.end.token().until(slot).await? else {
+            let Ok(acquired) = authorization
+                .until(epoch.generation.end.token().until(slot))
+                .await??
+            else {
                 let _ = pending.admit(false, &mut ctx).await;
                 return Err("carrier overlap limit".into());
             };
@@ -1275,7 +1309,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
             if !pool.owns(&epoch) {
                 return Err("stale admission".into());
             }
-            let ready = pending.admit(true, &mut ctx).await?;
+            let ready = authorization.until(pending.admit(true, &mut ctx)).await??;
             let floor = ready
                 .info
                 .floor
@@ -1318,13 +1352,15 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
             }
             pool.changed.notify_waiters();
             // The physical server opens every stream. A reverse SYN retires this carrier.
-            let ended = app
-                .halt
-                .token()
-                .until(epoch.generation.end.token().until(either(
-                    carrier.session.accept(),
-                    carrier.retire_after_exhaustion(),
-                )))
+            let ended = authorization
+                .until(
+                    app.halt
+                        .token()
+                        .until(epoch.generation.end.token().until(either(
+                            carrier.session.accept(),
+                            carrier.retire_after_exhaustion(),
+                        ))),
+                )
                 .await;
             pool.state
                 .lock()
@@ -1332,13 +1368,19 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                 .entries
                 .retain(|e| !Arc::ptr_eq(&e.link, &carrier));
             pool.changed.notify_waiters();
-            if matches!(ended, Ok(Err(_))) {
+            if matches!(ended, Ok(Ok(Err(_)))) {
                 // Control loss removes admission immediately. Let assigned
                 // relays finish while the data socket is still healthy.
-                epoch
-                    .generation
-                    .drain(app, &carrier.session, carrier.wait_idle())
+                let _ = authorization
+                    .until(
+                        epoch
+                            .generation
+                            .drain(app, &carrier.session, carrier.wait_idle()),
+                    )
                     .await;
+            }
+            if authorization.requested() {
+                carrier.session.evict();
             }
             if let Some(error @ wssmux_smux::Error::ReceiveAccounting) =
                 carrier.session.status().error
@@ -1691,12 +1733,25 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
     let handshakes = Arc::new(Semaphore::new(public));
     let returning = Arc::new(Semaphore::new(reserve));
     let peers = IpCounts::default();
+    let default_map_limit = if app.cfg.maps.len() > 1 {
+        app.budget.users.div_ceil(2)
+    } else {
+        app.budget.users
+    };
     let mapping = Arc::new(Semaphore::new(
         app.cfg
             .users_per_map
-            .unwrap_or(app.budget.users)
+            .unwrap_or(default_map_limit)
             .min(app.budget.users),
     ));
+    let remote_mapping = target.is_some()
+        && listener
+            .local_addr()
+            .is_ok_and(|addr| !addr.ip().to_canonical().is_loopback());
+    let users_per_ip = app
+        .cfg
+        .users_per_ip
+        .or_else(|| remote_mapping.then_some(app.budget.users.div_ceil(2)));
     let halt = app.halt.token();
     let mut pressure = app.pressure.subscribe();
     loop {
@@ -1757,9 +1812,14 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
         let Ok(peer) = tcp.peer_addr() else { continue };
         let (resource, mut connection, user) = match target.clone() {
             Some(addr) => {
+                if !app.cfg.map_sources.is_empty()
+                    && !app.cfg.map_sources.contains(&peer.ip().to_canonical())
+                {
+                    app.metrics.rejected_users.fetch_add(1, Relaxed);
+                    continue;
+                }
                 let endpoint = relay::Endpoint::new(tcp, true);
-                let Some(user) = admit(&mapping, &app.user_ips, peer.ip(), app.cfg.users_per_ip)
-                else {
+                let Some(user) = admit(&mapping, &app.user_ips, peer.ip(), users_per_ip) else {
                     app.metrics.rejected_users.fetch_add(1, Relaxed);
                     continue;
                 };
