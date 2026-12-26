@@ -807,7 +807,12 @@ pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<(
                     sleep(Duration::from_millis(25)).await;
                 }
             };
-            let r = match either(&mut service, timeout(Duration::from_secs(5), drain)).await {
+            let grace = if matches!(&event, Side::First(Side::First(Ok(())))) {
+                app.cfg.shutdown_drain
+            } else {
+                Duration::from_secs(5)
+            };
+            let r = match either(&mut service, timeout(grace, drain)).await {
                 Side::First(r) => r,
                 Side::Second(_) => {
                     app.halt.request_stop();

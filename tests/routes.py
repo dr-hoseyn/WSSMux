@@ -70,13 +70,37 @@ async def maintenance(role, process):
     print("drained", role, "with original stream intact", flush=True)
 
 
+async def shutdown_drain(server):
+    path = lab.ROOT / "server.json"
+    r, w = await a.open_connection(lab.HOST, lab.USER)
+    try:
+        w.write(b"first")
+        assert await a.wait_for(r.readexactly(5), 3) == b"first"
+        server.terminate()
+        await lab.wait_for(lambda: json.loads(path.read_text())["state"] == "stopping")
+        snapshot = json.loads(path.read_text())
+        assert snapshot["pid"] == server.pid and snapshot["connections"] == 1, snapshot
+
+        # The same connection must still work after the old five-second grace.
+        await a.sleep(5.2)
+        w.write(b"last")
+        assert await a.wait_for(r.readexactly(4), 3) == b"last"
+        w.write_eof()
+        assert await a.wait_for(r.read(1), 3) == b""
+    finally:
+        w.close()
+        await w.wait_closed()
+    assert await a.to_thread(server.wait, 4) == 0
+
+
 async def routes():
     primary, backup = lab.Route(), lab.Route()
     async with await a.start_server(lab.echo, lab.HOST, lab.TARGET), \
                await a.start_server(primary.accept, lab.HOST, lab.FIRST), \
                await a.start_server(backup.accept, lab.HOST, lab.SECOND):
         def start():
-            return lab.start("server", sessions=2, control_silence=8, load_aware=True)
+            return lab.start("server", sessions=2, control_silence=8, load_aware=True,
+                             shutdown_drain_seconds=15)
 
         server = start()
         try:
@@ -99,10 +123,12 @@ async def routes():
                 client.send_signal(signal.SIGUSR2)
                 await lab.wait_for(lambda: not lab.status()["maintenance"])
                 await lab.ready("cancelled maintenance")
+                await shutdown_drain(server)
             finally:
                 await lab.stop(client)
         finally:
-            await lab.stop(server)
+            if server.poll() is None:
+                await lab.stop(server)
 
 
 async def probe():
