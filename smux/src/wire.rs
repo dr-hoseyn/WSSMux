@@ -16,6 +16,14 @@ pub struct Inbound {
     spare: mpsc::Receiver<Box<[u8]>>,
 }
 impl Inbound {
+    fn channel() -> (Self, Reader) {
+        let (queue, reader) = mpsc::channel(1);
+        // A burst can need a third record buffer while the parser still
+        // owns one. Keep only one spare once the queue drains.
+        let (recycle, spare) = mpsc::channel(1);
+        (Self { queue, spare }, Reader::Managed(reader, recycle))
+    }
+
     pub async fn commit(
         &mut self,
         buf: &mut Box<[u8]>,
@@ -142,10 +150,8 @@ pub(super) fn managed<F: Future<Output = ()> + Send + 'static>(
     c: &Arc<Core>,
     driver: impl FnOnce(Port) -> F,
 ) -> JoinSet<()> {
-    let (queue, reader) = mpsc::channel(1);
-    let (recycle, spare) = mpsc::channel(2);
-    let inbound = Inbound { queue, spare };
-    let mut jobs = drivers(c, Reader::Managed(reader, recycle), None);
+    let (inbound, reader) = Inbound::channel();
+    let mut jobs = drivers(c, reader, None);
     let outbound = Outbound {
         core: c.clone(),
         batch: Vec::with_capacity(16),
@@ -325,6 +331,7 @@ impl Input {
                     // record, so the producer can reuse it for that record.
                     let old = std::mem::take(&mut self.buf);
                     if !old.is_empty() {
+                        // A full spare slot drops the surplus allocation.
                         let _ = recycle.try_send(old);
                     }
                     self.lo = 0;
@@ -1051,6 +1058,48 @@ async fn send(c: Arc<Core>, mut writer: Writer) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_input_retains_only_one_spare_after_a_burst() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (mut inbound, reader) = Inbound::channel();
+                let core = test_core(Config::new(Version::V2, true), false);
+                let mut raw = Input {
+                    reader,
+                    buf: Box::default(),
+                    lo: 0,
+                    hi: 0,
+                };
+                let mut record = vec![0; 65536].into_boxed_slice();
+                let first = record.as_ptr();
+                let mut scope = core.scope(Duration::from_secs(5));
+                let mut out = [0];
+                for byte in [1, 2] {
+                    // The second commit can run before the parser returns the
+                    // first buffer, just as it can on a multi-worker runtime.
+                    record[0] = byte;
+                    inbound.commit(&mut record, 0..1).await.unwrap();
+                    raw.exact(&core, &mut out, &mut scope).await.unwrap();
+                    assert_eq!(out, [byte]);
+                }
+                {
+                    let mut read = std::pin::pin!(raw.exact(&core, &mut out, &mut scope));
+                    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                    assert!(read.as_mut().poll(&mut cx).is_pending());
+                }
+                assert_eq!(inbound.spare.len(), 1);
+                record[0] = 3;
+                inbound.commit(&mut record, 0..1).await.unwrap();
+                assert_eq!(record.as_ptr(), first);
+                raw.exact(&core, &mut out, &mut scope).await.unwrap();
+                assert_eq!(out, [3]);
+            });
+    }
+
     #[test]
     fn managed_input_recycles_before_waiting_for_the_next_record() {
         tokio::runtime::Builder::new_current_thread()
