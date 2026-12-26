@@ -143,7 +143,24 @@ pub(super) async fn serve(listener: TcpListener, cache: &Cache) -> Result<()> {
                 Side::Second(result) => result,
             }
         };
-        let (socket, _) = accepted?;
+        let (socket, _) = match accepted {
+            Ok(connection) => connection,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                continue;
+            }
+            #[cfg(unix)]
+            Err(error) if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
+                // Scrapes can resume as soon as the process has room again.
+                sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
         let snapshot = cache.subscribe();
         tasks.spawn(async move {
             let _ = timeout(Duration::from_secs(2), scrape(socket, snapshot)).await;

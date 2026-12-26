@@ -7,11 +7,45 @@ use std::{
     sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
 };
 
+fn proc_fields(stat: &str) -> Option<impl Iterator<Item = &str>> {
+    Some(stat.rsplit_once(')')?.1.split_whitespace())
+}
+
 pub(super) fn cpu_ticks() -> Option<u64> {
-    let proc = fs::read_to_string("/proc/self/stat").ok()?;
-    let mut fields = proc.rsplit_once(')')?.1.split_whitespace();
+    let stat = fs::read_to_string("/proc/self/stat").ok()?;
+    let mut fields = proc_fields(&stat)?;
     let user = fields.nth(11)?.parse::<u64>().ok()?;
     user.checked_add(fields.next()?.parse().ok()?)
+}
+
+#[cfg(target_os = "linux")]
+fn live_start_ticks(stat: &str) -> Option<u64> {
+    let mut fields = proc_fields(stat)?;
+    if matches!(fields.next()?, "Z" | "X" | "x") {
+        return None;
+    }
+    // Field 22, after consuming the process state (field 3).
+    fields.nth(18)?.parse().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn process_start_ticks(pid: u32) -> Option<u64> {
+    live_start_ticks(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+#[cfg(target_os = "linux")]
+fn check_snapshot_process(v: &Value) -> Result<()> {
+    let pid = v["pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .ok_or("missing or invalid pid")?;
+    let live_start = process_start_ticks(pid).ok_or("tunnel process no longer running")?;
+    if let Some(recorded) = v.get("process_start_ticks")
+        && recorded.as_u64() != Some(live_start)
+    {
+        return Err("status belongs to a previous process".into());
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -268,6 +302,10 @@ impl Metrics {
           "received":self.received.load(Relaxed),"reconnects":self.established.load(Relaxed).saturating_sub(1),
           "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),
           "switches":self.switches.load(Relaxed),"health":*self.health.lock().unwrap()});
+        #[cfg(target_os = "linux")]
+        if let Some(ticks) = process_start_ticks(std::process::id()) {
+            status["process_start_ticks"] = json!(ticks);
+        }
         status["carrier_congestion"] = json!(congestion);
         let credentials = app.cfg.credentials();
         if let Some(left) = credentials.leaf_seconds_left() {
@@ -405,18 +443,32 @@ fn open_private(path: &str, exclusive: bool) -> std::io::Result<fs::File> {
     options.open(path)
 }
 
-pub fn check_status_path(path: &str, role: &str) -> Result<()> {
+fn status_extension(path: &str) -> Result<()> {
     if !path.ends_with(".json") {
         return Err("status_file must end in .json".into());
     }
+    Ok(())
+}
+
+pub(super) fn read_status(path: &str) -> Result<Vec<u8>> {
+    status_extension(path)?;
+    settings::read_input(
+        path,
+        "status_file must be a regular WSSMux snapshot",
+        "status snapshot too large",
+    )
+}
+
+pub fn check_status_path(path: &str, role: &str) -> Result<()> {
+    status_extension(path)?;
     match fs::symlink_metadata(path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err.into()),
         Ok(meta) => {
-            if !meta.is_file() || meta.len() > 1024 * 1024 {
+            if !meta.is_file() {
                 return Err("status_file must be a regular WSSMux snapshot".into());
             }
-            let old = serde_json::from_slice::<Value>(&fs::read(path)?).ok();
+            let old = serde_json::from_slice::<Value>(&read_status(path)?).ok();
             if !old.is_some_and(|v| v["wssmux"] == true && v["role"] == role) {
                 return Err("refusing to overwrite an unrelated status_file".into());
             }
@@ -501,12 +553,7 @@ pub fn ready(v: &Value) -> Result<()> {
         return Err("no fresh connected tunnel".into());
     }
     #[cfg(target_os = "linux")]
-    {
-        let pid = v["pid"].as_u64().ok_or("missing pid")?;
-        if !std::path::Path::new(&format!("/proc/{pid}")).is_dir() {
-            return Err("tunnel process no longer present".into());
-        }
-    }
+    check_snapshot_process(v)?;
     Ok(())
 }
 
@@ -517,10 +564,16 @@ pub fn reload_service(cfg: &Config) -> Result<()> {
         return Err("invalid service pid".into());
     }
     let read = |path: &str| -> Result<Value> {
-        let v: Value = serde_json::from_slice(&fs::read(path)?)?;
-        if v["pid"] != pid || v["role"] != cfg.role || v["state"] != "running" {
+        let v: Value = serde_json::from_slice(&read_status(path)?)?;
+        if v["wssmux"] != true
+            || v["pid"] != pid
+            || v["role"] != cfg.role
+            || v["state"] != "running"
+        {
             return Err("wrong service snapshot".into());
         }
+        #[cfg(target_os = "linux")]
+        check_snapshot_process(&v)?;
         Ok(v)
     };
     let path = cfg
@@ -544,6 +597,9 @@ pub fn reload_service(cfg: &Config) -> Result<()> {
     while std::time::Instant::now() < until {
         std::thread::sleep(Duration::from_millis(100));
         let v = read(path)?;
+        if v["process_start_ticks"] != before["process_start_ticks"] {
+            return Err("service changed during reload".into());
+        }
         if v["reload_rejected"] != before["reload_rejected"] {
             return Err("live reload rejected, check for changes requiring restart".into());
         }
@@ -796,6 +852,17 @@ mod tests {
         assert!(ready(&v).is_ok());
         v["fd_paused"] = true.into();
         assert!(ready(&v).is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn zombie_process_stat_has_no_live_identity() -> Result<()> {
+        let stat = fs::read_to_string("/proc/self/stat")?;
+        assert!(live_start_ticks(&stat).is_some());
+        let (prefix, fields) = stat.rsplit_once(')').unwrap();
+        let (_, tail) = fields.trim_start().split_once(' ').unwrap();
+        assert_eq!(live_start_ticks(&format!("{prefix}) Z {tail}")), None);
+        Ok(())
     }
 
     #[test]

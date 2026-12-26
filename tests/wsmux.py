@@ -8,6 +8,7 @@ import secrets
 import socket
 import socketserver
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -26,6 +27,27 @@ def scrape(port, method="GET", path="/metrics", expected=200):
         return response.read().decode()
     finally:
         conn.close()
+
+
+def scrape_after_fd_pressure(port, process):
+    import resource
+
+    limit = resource.prlimit(process.pid, resource.RLIMIT_NOFILE)
+    resource.prlimit(process.pid, resource.RLIMIT_NOFILE, (3, limit[1]))
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+            sock.sendall(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            time.sleep(0.35)
+            assert process.poll() is None, "metrics accept stopped the WSMux client"
+            resource.prlimit(process.pid, resource.RLIMIT_NOFILE, limit)
+            response = http.client.HTTPResponse(sock)
+            with response:
+                response.begin()
+                assert response.status == 200
+                assert b"wssmux_connections" in response.read()
+    finally:
+        if process.poll() is None:
+            resource.prlimit(process.pid, resource.RLIMIT_NOFILE, limit)
 
 
 class Echo(socketserver.BaseRequestHandler):
@@ -154,6 +176,14 @@ dial = 3
             assert b"configuration must be a regular file" in run("check", "fifo", False).stderr
             (root / "fifo-token").write_text(client.replace('"token"', '"fifo"'))
             assert b"invalid secret file" in run("check", "fifo-token", False).stderr
+            os.mkfifo(root / "fifo.json", 0o600)
+            (root / "fifo-status").write_text(server.replace('"server.json"', '"fifo.json"'))
+            result = run("status", "fifo-status", False)
+            assert b"status_file must be a regular WSSMux snapshot" in result.stderr
+
+        (root / "large.json").write_bytes(b" " * (1024 * 1024 + 1))
+        (root / "large-status").write_text(server.replace('"server.json"', '"large.json"'))
+        assert b"status snapshot too large" in run("status", "large-status", False).stderr
 
         for listen, mappings, valid in (
             ("0.0.0.0:8443", ["127.0.0.1:8443"], False),
@@ -190,6 +220,14 @@ dial = 3
             assert json.loads((root / "server.json").read_text())["protocol"] == "wsmux"
             assert scrape(metrics, path="/", expected=404) == ""
             assert scrape(metrics, method="POST", expected=405) == ""
+            if sys.platform == "linux":
+                run("tunnel-ready", "server")
+                stale = json.loads((root / "server.json").read_text())
+                stale["process_start_ticks"] += 1
+                (root / "stale.json").write_text(json.dumps(stale))
+                (root / "stale").write_text(server.replace('"server.json"', '"stale.json"'))
+                assert b"previous process" in run("tunnel-ready", "stale", False).stderr
+                scrape_after_fd_pressure(metrics, peers[1])
             run("probe", "client")
             run("probe", "wrong", False)
             # A valid default TLS client must never retry the plaintext transport.

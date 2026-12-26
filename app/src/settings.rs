@@ -262,11 +262,11 @@ impl File {
     }
 }
 pub fn read(path: &str) -> Result<File> {
-    let (file, metadata) = open_input(path, "configuration must be a regular file")?;
-    if metadata.len() > MAX_INPUT_BYTES {
-        return Err("configuration too large".into());
-    }
-    let bytes = read_bounded(file, "configuration too large")?;
+    let bytes = read_input(
+        path,
+        "configuration must be a regular file",
+        "configuration too large",
+    )?;
     let source = String::from_utf8(bytes)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     toml::from_str(&source).map_err(|e| {
@@ -353,6 +353,18 @@ fn read_bounded(file: fs::File, too_large: &'static str) -> Result<Vec<u8>> {
         return Err(too_large.into());
     }
     Ok(bytes)
+}
+
+pub(super) fn read_input(
+    path: &str,
+    invalid: &'static str,
+    too_large: &'static str,
+) -> Result<Vec<u8>> {
+    let (file, meta) = open_input(path, invalid)?;
+    if meta.len() > MAX_INPUT_BYTES {
+        return Err(too_large.into());
+    }
+    read_bounded(file, too_large)
 }
 
 fn secret(path: &str) -> Result<Vec<u8>> {
