@@ -198,9 +198,9 @@ pub(super) async fn prefix(first: &Stream, second: &Stream, duplex: bool) -> Res
         .fill(&mut header[3..])
         .map_err(|_| "stripe ID unavailable")?;
     header[2] = if duplex { 2 } else { 0 };
-    first.write_relay(&header).await?;
-    header[2] |= 1;
-    second.write_relay(&header).await?;
+    let mut companion = header;
+    companion[2] |= 1;
+    tokio::try_join!(first.write_relay(&header), second.write_relay(&companion))?;
     if !duplex {
         second.close_write().await?;
     }

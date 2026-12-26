@@ -19,6 +19,9 @@ const CHUNK: usize = 65536;
 // without waiting for a second record on a one-chunk window.
 const CREDIT_STEP: u64 = SEND_CHUNK as u64;
 const PROBE_AFTER: Duration = Duration::from_secs(2);
+const DATA_WRITE_TIMEOUT: u64 = 13;
+// A probe queued behind a data frame needs time to go out after that write.
+pub(super) const WAN_READ_TIMEOUT: u64 = DATA_WRITE_TIMEOUT + PROBE_AFTER.as_secs();
 // Fit two smux pushes, both offset fields and a masked WebSocket
 // header in four 16 KiB TLS records. Still accept full-size peer records.
 const SEND_CHUNK: usize = CHUNK - 32;
@@ -646,7 +649,7 @@ async fn send(
             }
             let started = std::time::Instant::now();
             writer
-                .send_parts(parts, &mut scope(app.halt.token(), 13))
+                .send_parts(parts, &mut scope(app.halt.token(), DATA_WRITE_TIMEOUT))
                 .await?;
             let elapsed = started.elapsed();
             cursor += (size - HEADER) as u64;
