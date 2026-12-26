@@ -325,18 +325,19 @@ impl State {
             let due = *deadline.get_or_insert_with(|| Instant::now() + GRACE);
             self.path.replace(None);
             self.port.outbound.reset_tcp_hints();
-            let (next, endpoints) = if let Some(ref route) = route {
-                self.port
-                    .stop
-                    .until(timeout_at(due, Box::pin(redial(app, info, route))))
-                    .await???
-            } else if let Some(new) = incoming {
-                new
-            } else {
-                timeout_at(due, replacements.recv())
-                    .await?
-                    .ok_or("registry closed")?
+            let wait = async {
+                if let Some(ref route) = route {
+                    Box::pin(redial(app, info, route)).await
+                } else if let Some(new) = incoming {
+                    Ok(new)
+                } else {
+                    replacements.recv().await.ok_or_else(|| "registry closed".into())
+                }
             };
+            let Ok(result) = self.port.stop.until(timeout_at(due, wait)).await else {
+                return Ok(());
+            };
+            let (next, endpoints) = result??;
             *self.path.congestion.lock().unwrap() = next.congestion.clone();
             socket = next;
             replacement = Some(endpoints);
@@ -866,6 +867,46 @@ token_file={}"#,
                 .unwrap();
                 receiver.shutdown().await.unwrap();
                 sender.shutdown().await.unwrap();
+            });
+    }
+
+    #[test]
+    fn stopping_a_recovering_carrier_is_not_a_resume_failure() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (app, server, client) = wsmux_pair("resume-cancellation").await;
+                let generation = Generation::new();
+                let server = app
+                    .start(server, Role::Client, &generation, None, TcpPath::new(None))
+                    .unwrap();
+                let client = app
+                    .start(
+                        client,
+                        Role::Server,
+                        &generation,
+                        Some(0),
+                        TcpPath::new(None),
+                    )
+                    .unwrap();
+                timeout(Duration::from_secs(3), async {
+                    while server.recovering() || client.recovering() {
+                        sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                app.resume_retry.lock().unwrap().failed(Instant::now());
+                server.shutdown().await.unwrap();
+                timeout(Duration::from_secs(3), async {
+                    while !client.recovering() {
+                        sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("client did not start recovery");
+                client.shutdown().await.unwrap();
+                assert_eq!(app.metrics.resume_failed.load(Relaxed), 0);
             });
     }
 

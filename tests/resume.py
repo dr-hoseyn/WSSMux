@@ -1,5 +1,6 @@
 """Exercise logical carrier replacement through real WSSMux and WSMux loopback relays."""
 import asyncio as a
+from contextlib import AsyncExitStack
 import json
 import os
 import sys
@@ -132,6 +133,59 @@ async def silence():
             await lab.stop(server)
 
 
+async def alternate_rejects_while_owner_is_unreachable():
+    primary = lab.Route()
+    accepted = 0
+
+    async def backend(reader, writer):
+        nonlocal accepted
+        accepted += 1
+        await lab.echo(reader, writer)
+
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(await a.start_server(backend, lab.HOST, lab.TARGET))
+        await stack.enter_async_context(await a.start_server(primary.accept, lab.HOST, lab.FIRST))
+        owner = lab.start("server", protocol="wsmux", sessions=1)
+        stack.push_async_callback(lab.stop, owner)
+        alternate_addr = f"{lab.HOST}:{lab.SECOND}"
+        alternate = lab.start("server", protocol="wsmux", sessions=1, hub=alternate_addr,
+                              instance="alternate", listen=f"{lab.HOST}:{lab.DEAD}")
+        stack.push_async_callback(lab.stop, alternate)
+        await lab.wait_for(lambda: (lab.ROOT / "server.json").exists()
+                           and (lab.ROOT / "alternate.json").exists())
+        primary_addr = f"{lab.HOST}:{lab.FIRST}"
+        client = lab.start("client", protocol="wsmux", sessions=1, hub=primary_addr,
+                           backups=[alternate_addr])
+        stack.push_async_callback(lab.stop, client)
+        await lab.wait_for(lambda: len(primary.links) == 2)
+        reader, writer = await a.open_connection(lab.HOST, lab.USER)
+        stack.callback(writer.close)
+        writer.write(b"before")
+        await writer.drain()
+        assert await reader.readexactly(6) == b"before"
+
+        # Leave the control channel healthy and make the owning data route
+        # unavailable for one complete replacement dial round.
+        primary.open = False
+        primary.links[-1].transport.abort()
+
+        def attempted_both_routes():
+            routes = lab.status()["attempts"]
+            return all(routes.get(route, {}).get("failed", 0) > 0
+                       for route in (primary_addr, alternate_addr))
+
+        await a.wait_for(lab.wait_for(attempted_both_routes), 8)
+        assert lab.status()["recovering_carriers"] == 1
+        assert lab.status()["resume_failures"] == 0
+        primary.open = True
+        writer.write(b"after")
+        await writer.drain()
+        assert await a.wait_for(reader.readexactly(5), 10) == b"after"
+        assert accepted == 1
+        await lab.wait_for(lambda: lab.status()["carrier_resumes"] == 1)
+        print("resume survived a rejection from a backup without its ticket", flush=True)
+
+
 async def mixed(old):
     # Exercise both application roles with the released binary. Legacy
     # peers use the original WebSocket payload immediately after admission.
@@ -173,6 +227,7 @@ async def slow_progress():
 
 
 async def main():
+    await a.wait_for(alternate_rejects_while_owner_is_unreachable(), 30)
     await slow_progress()
     for old in sys.argv[1:]:
         await mixed(old)

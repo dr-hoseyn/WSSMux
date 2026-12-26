@@ -58,7 +58,8 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
           load_aware=False, stripe_upload=False, probe_payload=None, stripe_first=False,
           spread_routes=None, control_resume=None, control_silence=None, dial=3, probe_timeout=1, drain_seconds=None,
           drain_idle_seconds=None, queue_per_map=None, target=None, protocol="wssmux",
-          users_per_ip=None, users_per_map=None, backend_rate=None, instance=None, half=None):
+          users_per_ip=None, users_per_map=None, backend_rate=None, instance=None, half=None,
+          listen=None):
     binary = binary or BIN
     target = target or TARGET_ADDR
     cfg = ROOT / ((instance or role) + ".toml")
@@ -102,7 +103,8 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
     if stripe_adaptive:
         opts["stripe_adaptive"] = True
     if role == "server":
-        rule = f"{HOST}:{USER}={target}"
+        listen = listen or f"{HOST}:{USER}"
+        rule = f"{listen}={target}"
         env.update(W7_CERT=str(ROOT/"valid.der"), W7_KEY=str(ROOT/"valid-key.der"), W7_MAP=rule)
         opts.update(cert=env["W7_CERT"], key=env["W7_KEY"], map=[rule])
     else:
