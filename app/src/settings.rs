@@ -49,6 +49,8 @@ pub struct File {
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     protocol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allow_plaintext_remote: Option<bool>,
     token_file: String,
     cert: Option<String>,
     key: Option<String>,
@@ -647,6 +649,18 @@ impl Config {
                 "wsmux is plaintext and cannot use cert, key, ca, tls or leaf_sha256".into(),
             );
         }
+        if plain && f.control_resume == Some(true) {
+            return Err("control_resume requires wssmux with TLS".into());
+        }
+        if !plain && f.allow_plaintext_remote.is_some() {
+            return Err("allow_plaintext_remote requires protocol = wsmux".into());
+        }
+        if plain
+            && hubs.iter().any(|addr| !addr.ip().is_loopback())
+            && f.allow_plaintext_remote != Some(true)
+        {
+            return Err("non-loopback wsmux hubs require allow_plaintext_remote = true".into());
+        }
         let name = f.name.unwrap_or_else(|| hub.ip().to_string());
         rustls::pki_types::ServerName::try_from(name.clone())?;
         let pin = f.leaf_sha256.as_deref().map(parse_pin).transpose()?;
@@ -658,6 +672,11 @@ impl Config {
         }
         if token.len() > 4096 || !token.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("invalid token".into());
+        }
+        if plain && (token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Err(
+                "wsmux requires a 64-digit hexadecimal token; use openssl rand -hex 32".into(),
+            );
         }
         let version = match f.version.as_deref().unwrap_or("auto") {
             "1" => Some(Version::V1),
@@ -805,7 +824,7 @@ impl Config {
             idle: true,
             admission: true,
             resume: true,
-            control_resume: f.control_resume.unwrap_or(f.lossy_wan == Some(true)),
+            control_resume: !plain && f.control_resume.unwrap_or(f.lossy_wan == Some(true)),
             heartbeat_3s: true,
             data_heartbeat_4s: true,
             stream_reset: true,

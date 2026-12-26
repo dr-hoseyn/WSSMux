@@ -709,7 +709,9 @@ mod tests {
                 file.write(true).create_new(true);
                 #[cfg(unix)]
                 std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
-                std::io::Write::write_all(&mut file.open(&token).unwrap(), b"fixture").unwrap();
+                let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+                std::io::Write::write_all(&mut file.open(&token).unwrap(), secret.as_bytes())
+                    .unwrap();
                 let config = format!(
                     r#"role='server'
 protocol='wsmux'
@@ -744,14 +746,14 @@ token_file={}"#,
                         ws::Link::wsmux(tcp),
                         "test.local",
                         "/tunnel/sync",
-                        "fixture",
+                        secret,
                         opts,
                         &mut peer_ctx,
                     )
                     .await
                     .unwrap()
                 });
-                let up = ws::accept(ws::Link::wsmux(other), "fixture", opts, &mut ctx)
+                let up = ws::accept(ws::Link::wsmux(other), secret, opts, &mut ctx)
                     .await
                     .unwrap()
                     .admit(true, &mut ctx)

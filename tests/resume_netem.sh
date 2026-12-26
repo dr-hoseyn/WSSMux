@@ -3,13 +3,15 @@
 set -euo pipefail
 rtt=${1:?round trip milliseconds}
 [[ "$rtt" =~ ^(50|100|200)$ ]]
+protocol=${2:-wssmux}
+[[ "$protocol" =~ ^(wssmux|wsmux)$ ]]
 sudo unshare --net bash -euc '
     ip link set lo up mtu 1500
     ethtool -K lo tso off gso off gro off
     failed=0
     for loss in {0..10}; do
-        echo "PROFILE rtt=$1 loss=$loss"
-        coproc PEERS { runuser -u "$2" -- python3 -B -u tests/resume_stress.py wan "$loss"; }
+        echo "PROFILE protocol=$3 rtt=$1 loss=$loss"
+        coproc PEERS { runuser -u "$2" -- python3 -B -u tests/resume_stress.py wan "$loss" "$3"; }
         pid=$PEERS_PID
         exec 3<&"${PEERS[0]}" 4>&"${PEERS[1]}"
         while read -r line <&3; do
@@ -29,4 +31,4 @@ sudo unshare --net bash -euc '
         exec 3<&- 4>&-
     done
     exit "$failed"
-' bash "$rtt" "$(id -un)"
+' bash "$rtt" "$(id -un)" "$protocol"

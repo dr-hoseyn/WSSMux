@@ -18,11 +18,13 @@ async def echo(pair, payload):
 
 
 @asynccontextmanager
-async def peers(hub, backups=(), pool=1):
-    server = lab.start("server", hub=f"{lab.HOST}:{lab.HUB}", sessions=pool, version="2")
+async def peers(hub, backups=(), pool=1, protocol="wssmux"):
+    server = lab.start("server", hub=f"{lab.HOST}:{lab.HUB}", sessions=pool, version="2",
+                       protocol=protocol)
     try:
         await lab.wait_for(lambda: (lab.ROOT / "server.json").exists())
-        client = lab.start("client", hub=hub, backups=backups, sessions=pool, pool=pool, version="2")
+        client = lab.start("client", hub=hub, backups=backups, sessions=pool, pool=pool, version="2",
+                           protocol=protocol)
         try:
             await lab.wait_for(lambda: (lab.ROOT / "client.json").exists()
                                and lab.status()["carriers"] == pool)
@@ -33,7 +35,7 @@ async def peers(hub, backups=(), pool=1):
         await lab.stop(server)
 
 
-async def wan():
+async def wan(protocol):
     lab.HUB = 18443
     routes = lab.Route(), lab.Route()
     opened = 0
@@ -46,7 +48,7 @@ async def wan():
     async with await a.start_server(backend, lab.HOST, lab.TARGET), \
                await a.start_server(routes[0].accept, lab.HOST, lab.FIRST), \
                await a.start_server(routes[1].accept, lab.HOST, lab.SECOND), \
-               peers(f"{lab.HOST}:{lab.FIRST}", [f"{lab.HOST}:{lab.SECOND}"]):
+               peers(f"{lab.HOST}:{lab.FIRST}", [f"{lab.HOST}:{lab.SECOND}"], protocol=protocol):
         control = routes[0].links[0]
         pair = await a.open_connection(lab.HOST, lab.USER)
         try:
@@ -153,7 +155,7 @@ async def load(users):
 
 async def main():
     if len(sys.argv) > 1 and sys.argv[1] == "wan":
-        await a.wait_for(wan(), 180)
+        await a.wait_for(wan(sys.argv[3] if len(sys.argv) > 3 else "wssmux"), 180)
     else:
         for users in (100, 500, 1000):
             await a.wait_for(load(users), 240)
