@@ -60,3 +60,5 @@ peer or exhausting the recovery window can still end those streams.
 Recovery requires the same server process. Loss of the control socket
 retires its generation and drains healthy carriers. `control_resume = true`
 requires WSSMux with TLS and fails configuration validation in WSMux.
+A full receive bucket applies backpressure in WSMux. The 15-second
+receive-stall stream reset is only enabled on WSSMux with TLS.

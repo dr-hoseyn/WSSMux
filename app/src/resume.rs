@@ -698,68 +698,75 @@ mod tests {
         let empty = heartbeats.take();
         assert!(!empty.ping && !empty.pulse && empty.pong.is_none());
     }
+    async fn wsmux_pair(label: &str) -> (Arc<App>, ws::Upgraded, ws::Upgraded) {
+        let token = std::env::temp_dir().join(format!("wssmux-{label}-{}", std::process::id()));
+        let mut file = std::fs::OpenOptions::new();
+        file.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
+        let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        std::io::Write::write_all(&mut file.open(&token).unwrap(), secret.as_bytes()).unwrap();
+        let config = format!(
+            r#"role='server'
+protocol='wsmux'
+hub='127.0.0.1:8443'
+map=['127.0.0.1:8080=9000']
+receive=8
+stream=8
+resume_read_timeout=20
+token_file={}"#,
+            serde_json::to_string(&token).unwrap()
+        );
+        let cfg = Config::parse(toml::from_str(&config).unwrap());
+        std::fs::remove_file(token).unwrap();
+        let cfg = cfg.unwrap();
+        let opts = cfg.opts;
+        let app = App::new(
+            cfg,
+            descriptors::Budget {
+                soft: None,
+                users: 8,
+                pending: 1,
+            },
+        );
+        let listener = Listener::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let mut ctx = scope(app.halt.token(), 5);
+        let tcp = Tcp::connect(listener.local_addr().unwrap(), &mut ctx)
+            .await
+            .unwrap();
+        let other = listener.accept(&mut ctx).await.unwrap();
+        let mut peer_ctx = scope(app.halt.token(), 5);
+        let peer = tokio::spawn(async move {
+            ws::connect(
+                ws::Link::wsmux(tcp),
+                "test.local",
+                "/tunnel/sync",
+                secret,
+                opts,
+                &mut peer_ctx,
+            )
+            .await
+            .unwrap()
+        });
+        let up = ws::accept(ws::Link::wsmux(other), secret, opts, &mut ctx)
+            .await
+            .unwrap()
+            .admit(true, &mut ctx)
+            .await
+            .unwrap();
+        assert!(up.info.ticket.is_some());
+        (app, up, peer.await.unwrap())
+    }
+
     #[test]
     fn negotiated_sync_releases_carrier_and_wakes_server_waiters() {
         runtime(RuntimeConfig::new(1, 8).unwrap())
             .unwrap()
             .block_on(async {
-                let token =
-                    std::env::temp_dir().join(format!("wssmux-sync-{}", std::process::id()));
-                let mut file = std::fs::OpenOptions::new();
-                file.write(true).create_new(true);
-                #[cfg(unix)]
-                std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
-                let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-                std::io::Write::write_all(&mut file.open(&token).unwrap(), secret.as_bytes())
-                    .unwrap();
-                let config = format!(
-                    r#"role='server'
-protocol='wsmux'
-hub='127.0.0.1:8443'
-map=['127.0.0.1:8080=9000']
-token_file={}"#,
-                    serde_json::to_string(&token).unwrap()
-                );
-                let cfg = Config::parse(toml::from_str(&config).unwrap());
-                std::fs::remove_file(token).unwrap();
-                let cfg = cfg.unwrap();
-                let opts = cfg.opts;
-                let app = App::new(
-                    cfg,
-                    descriptors::Budget {
-                        soft: None,
-                        users: 8,
-                        pending: 1,
-                    },
-                );
-                let listener = Listener::bind("127.0.0.1:0".parse().unwrap())
-                    .await
-                    .unwrap();
+                let (app, up, peer) = wsmux_pair("sync").await;
                 let mut ctx = scope(app.halt.token(), 5);
-                let tcp = Tcp::connect(listener.local_addr().unwrap(), &mut ctx)
-                    .await
-                    .unwrap();
-                let other = listener.accept(&mut ctx).await.unwrap();
-                let mut peer_ctx = scope(app.halt.token(), 5);
-                let peer = tokio::spawn(async move {
-                    ws::connect(
-                        ws::Link::wsmux(tcp),
-                        "test.local",
-                        "/tunnel/sync",
-                        secret,
-                        opts,
-                        &mut peer_ctx,
-                    )
-                    .await
-                    .unwrap()
-                });
-                let up = ws::accept(ws::Link::wsmux(other), secret, opts, &mut ctx)
-                    .await
-                    .unwrap()
-                    .admit(true, &mut ctx)
-                    .await
-                    .unwrap();
-                assert!(up.info.ticket.is_some());
                 let session = app
                     .start(
                         up,
@@ -769,7 +776,7 @@ token_file={}"#,
                         TcpPath::new(None),
                     )
                     .unwrap();
-                let (mut reader, mut writer) = peer.await.unwrap().framed().unwrap().split();
+                let (mut reader, mut writer) = peer.framed().unwrap().split();
                 // The real driver has sent its offset but cannot finish until the peer replies.
                 let mut buf = [0; 125];
                 let mut read = 0;
@@ -796,6 +803,64 @@ token_file={}"#,
                 assert!(!session.recovering());
                 session.shutdown().await.unwrap();
             })
+    }
+
+    #[test]
+    fn wsmux_keeps_streams_open_during_receive_stalls() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (app, server, client) = wsmux_pair("receive-stall").await;
+                assert!(server.info.stream_reset && client.info.stream_reset);
+                let generation = Generation::new();
+                let sender = app
+                    .start(server, Role::Client, &generation, None, TcpPath::new(None))
+                    .unwrap();
+                let receiver = app
+                    .start(client, Role::Server, &generation, Some(0), TcpPath::new(None))
+                    .unwrap();
+                let out = sender.open().await.unwrap();
+                let input = timeout(Duration::from_secs(3), receiver.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                out.write_all(b"12345678").await.unwrap();
+                out.flush().await.unwrap();
+                out.write_all(b"9").await.unwrap();
+                out.flush().await.unwrap();
+                timeout(Duration::from_secs(3), async {
+                    while !receiver.status().blocked {
+                        sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("receive bucket never blocked");
+                assert_eq!(receiver.status().buffered, 8);
+
+                tokio::time::pause();
+                sleep(Duration::from_secs(16)).await;
+                tokio::time::resume();
+                assert!(receiver.status().blocked);
+                assert_eq!(receiver.status().buffered, 8);
+                assert_eq!(receiver.status().error, None);
+
+                timeout(Duration::from_secs(3), async {
+                    let mut data = [0; 9];
+                    let mut read = 0;
+                    while read < data.len() {
+                        let n = input.read(&mut data[read..]).await.unwrap();
+                        assert_ne!(n, 0, "unexpected EOF");
+                        read += n;
+                    }
+                    assert_eq!(&data, b"123456789");
+                    out.close_write().await.unwrap();
+                    assert_eq!(input.read(&mut [0]).await.unwrap(), 0);
+                })
+                .await
+                .unwrap();
+                receiver.shutdown().await.unwrap();
+                sender.shutdown().await.unwrap();
+            });
     }
 
     #[test]

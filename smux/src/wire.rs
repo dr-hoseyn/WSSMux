@@ -425,7 +425,7 @@ async fn capacity(c: &Core, target: Option<u32>) -> Result<bool> {
                 h.pressure_epoch = h.pressure_epoch.wrapping_add(1);
                 h.pressured = true;
             }
-            if target.is_some() && c.stream_reset {
+            if target.is_some() && c.stream_reset && c.cfg.reset_on_receive_stall {
                 let now = Instant::now();
                 let expires = *deadline.get_or_insert_with(|| now + Duration::from_secs(15));
                 if now >= expires {
@@ -1307,7 +1307,8 @@ mod tests {
             .unwrap()
             .block_on(async {
                 let version = Version::V2;
-                let cfg = Config::new(version, true);
+                let mut cfg = Config::new(version, true);
+                cfg.reset_on_receive_stall = true;
                 let core = test_core(cfg, true);
                 let (slow, healthy) = {
                     let mut h = core.lock();
@@ -1364,7 +1365,8 @@ mod tests {
             .build()
             .unwrap()
             .block_on(async {
-                let cfg = Config::new(Version::V2, true);
+                let mut cfg = Config::new(Version::V2, true);
+                cfg.reset_on_receive_stall = true;
                 let core = test_core(cfg, true);
                 let (small, medium) = {
                     let mut h = core.lock();
@@ -1429,7 +1431,8 @@ mod tests {
             .build()
             .unwrap()
             .block_on(async {
-                let cfg = Config::new(Version::V2, true);
+                let mut cfg = Config::new(Version::V2, true);
+                cfg.reset_on_receive_stall = true;
                 let core = test_core(cfg, true);
                 {
                     let mut h = core.lock();

@@ -294,6 +294,7 @@ impl App {
             *path.congestion.lock().unwrap() = socket.congestion.clone();
         }
         let mut cfg = MuxConfig::new(up.info.version, true);
+        cfg.reset_on_receive_stall = !matches!(self.cfg.credentials().security, Security::WsMux);
         cfg.max_streams = self.cfg.max.max(self.cfg.per);
         if up.info.data_heartbeat_4s {
             cfg.keepalive = Some((Duration::from_secs(4), Duration::from_secs(12)));
