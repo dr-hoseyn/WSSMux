@@ -62,6 +62,7 @@ async def handshake_during_rotation(server, cfg, context, expected_reload):
             await a.gather(*(process.wait() for process in racing))
             results = await a.gather(*(probe_exit(old_cfg) for _ in range(4)))
             assert all(result != 0 for result in results), results
+            assert await probe_exit(cfg) == 0
         finally:
             wire.close()
 
@@ -274,7 +275,7 @@ async def proxy_sources():
             "server", limit=4, sessions=2, per=4, listen=f"0.0.0.0:{lab.USER}",
             extra_maps=[f"0.0.0.0:{lab.FIRST}={lab.TARGET_ADDR}",
                         f"[::1]:{lab.SECOND}={lab.TARGET_ADDR}"],
-            map_sources=["127.0.0.2", "::1"],
+            map_sources=["::ffff:127.0.0.2", "::1"],
         )
         try:
             client = lab.start("client", limit=4, sessions=2, per=4)
