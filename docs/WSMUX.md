@@ -7,16 +7,25 @@ Use it only on a trusted network or inside an independently encrypted tunnel.
 ## Setup
 
 1. Build this revision on both endpoints. Start with the [server](../configs/wsmux-server.toml)
-   and [client](../configs/wsmux-client.toml) examples. They bind to loopback
-   and forward server port 8080 to client port 9000. For separate hosts set
-   both hub addresses to the server's private address and restrict access to the client.
-2. Generate a unique token once with `openssl rand -hex 32`. Copy the same
-   secret securely into each token file, readable only by the service user
-   (mode 0600). A captured handshake permits offline guesses of weak tokens.
+   and [client](../configs/wsmux-client.toml) examples. They forward server
+   loopback port 8080 to client loopback port 9000. For separate hosts, use
+   the server's private hub address, set `allow_plaintext_remote = true` on
+   both peers and restrict hub ingress to the client. A non-loopback hub
+   or backup requires this setting.
+2. Generate a unique token with `openssl rand -hex 32` and securely install
+   the same 64 hexadecimal digits in both token files (mode 0600 or 0400).
+   Rotate older tokens that do not meet this format on both peers before
+   restarting into the new configuration.
 3. Set `protocol = "wsmux"` on both ends. Remove `ca`, `cert`, `key`, `tls`
-   and `leaf_sha256`. The client may supply `name` for the HTTP Host header.
-   The examples enable two-way striping. Omit both stripe options for ordinary smux.
-4. Validate and restart both peers. Run the server first, then probe and start the client.
+   and `leaf_sha256`. The HTTP Host header uses the IP and port of the
+   selected hub or backup. The client can set `name` to replace the host
+   part while keeping the selected route's port.
+   The examples use ordinary smux. Enable [experimental striping](STRIPE.md)
+   explicitly on both peers if the workload benefits from it.
+4. Validate and restart both peers. Run the server first, then probe and start
+   the client. The examples use the packaged systemd runtime directories
+   for status. For a foreground run, set each `status_file` to a distinct
+   JSON path in an existing private directory writable by that process.
 
 ```sh
 wssmux check --config configs/wsmux-server.toml
@@ -27,8 +36,9 @@ wssmux probe --config configs/wsmux-client.toml
 wssmux client --config configs/wsmux-client.toml
 ```
 
-Check the `protocol` field in status JSON. To restore TLS, restore the TLS
-settings on both endpoints and omit `protocol` or set it to `"wssmux"`.
+Run `wssmux status --config configs/wsmux-client.toml` and check the
+`protocol` field. To restore TLS, restore the TLS settings on both endpoints,
+remove `allow_plaintext_remote` and omit `protocol` or set it to `"wssmux"`.
 There is no automatic downgrade.
 
 ## Compatibility and recovery
@@ -47,3 +57,6 @@ visible on the wire. The client must authenticate each new connection.
 After detecting a broken data carrier, it has up to 30 seconds to reconnect
 to the same running server. Streams pause during recovery. Restarting a
 peer or exhausting the recovery window can still end those streams.
+Recovery requires the same server process. Loss of the control socket
+retires its generation and drains healthy carriers. `control_resume = true`
+requires WSSMux with TLS and fails configuration validation in WSMux.

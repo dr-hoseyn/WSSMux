@@ -118,6 +118,7 @@ done
 |role, hub, token_file|Required role, literal IP:port and shared secret file|
 |metrics_bind|Optional loopback address and port for Prometheus. Disabled by default.|
 |protocol|Default `"wssmux"` (TLS). Explicit `"wsmux"` on both peers selects plaintext. No automatic fallback.|
+|allow_plaintext_remote|Required on WSMux peers with a non-loopback hub or backup. Default false. Use a trusted or independently encrypted path.|
 |cert, key, map|Server chain and key for WSSMux, 1 to 256 reverse TCP rules for both protocols|
 |ca, name, allow|Client trust roots, TLS name (defaults to primary IP) and required exact targets|
 |leaf_sha256|Optional client leaf DER SHA-256, 64 hex digits, in addition to CA and name|
