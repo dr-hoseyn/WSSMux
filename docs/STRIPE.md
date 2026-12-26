@@ -9,7 +9,7 @@ Target selection and proxy headers stay on the primary stream. Uploads use one l
 
 Enable `stripe_upload = true` on both peers with v2 and striping enabled. This works with `lossy_wan = true` or manual configuration. A missing upload capability on either carrier preserves download-only operation. The server counts negotiated bidirectional setups in `duplex`, a subset of `striped`. With adaptive striping, uploads have their own bounded per-source history and can trigger a trial without a large download. A clean upload half-close records the sample. An upload below 1 MiB/s qualifies only if the sender sees TCP queue pressure on the carrier and spends at least half the measured time waiting to write to it. Larger, faster uploads can still qualify through the regular bulk rule.
 
-`stripe_first = true` on an adaptive v2 server permits an initial trial per cached source IP on the first request with companion capacity available. The server cannot know response size in advance. Even a small request can use two slots. The adaptive WAN preset enables the initial trial. Other profiles leave it off unless configured. Upload pairing remains opt-in.
+`stripe_first = true` on an adaptive v2 server permits an initial trial per cached source IP on the first request with companion capacity available. The server cannot know response size in advance. Even a small request can use two slots. The initial trial and upload pairing are opt-in, including with the adaptive WAN preset.
 
 ## Setup
 
@@ -73,9 +73,9 @@ two idle carriers including the companion).
 The per-pool pair cap is one per four live carriers (rounded down, minimum
 one). When negotiated user capacity is available the check reserves one
 user slot after allocating the second lane. The assignment guard releases
-the budget on completion, cancellation or failed setup. The policy rejects a
-fourfold difference between two substantive receive-rate samples; idle or
-unknown rates are inconclusive. The hub probe measures endpoint health,
+the budget on completion, cancellation or failed setup. Pairing skips carriers with current TCP queue pressure. The policy rejects a
+ratio of 2:1 or worse between two substantive receive-rate samples, and also checks
+send rates for duplex pairing. Idle or unknown rates are inconclusive. The hub probe measures endpoint health,
 not per-data-socket RTT. No new RTT probe is sent.
 
 ### Scheduling and ordering

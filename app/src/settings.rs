@@ -195,8 +195,7 @@ impl File {
         let stripe = *self.stripe.get_or_insert(true);
         if self.role == "server" {
             self.load_aware.get_or_insert(true);
-            let adaptive = *self.stripe_adaptive.get_or_insert(stripe);
-            self.stripe_first.get_or_insert(adaptive);
+            self.stripe_adaptive.get_or_insert(stripe);
         } else {
             self.pool.get_or_insert(self.sessions.unwrap_or(8).min(8));
         }
@@ -777,7 +776,11 @@ impl Config {
             });
         let resume_read_timeout = f
             .resume_read_timeout
-            .unwrap_or(if f.lossy_wan == Some(true) { 10 } else { 5 });
+            .unwrap_or(if f.lossy_wan == Some(true) {
+                crate::resume::WAN_READ_TIMEOUT
+            } else {
+                5
+            });
         if !(16384..=65504).contains(&resume_record_bytes)
             || !(5..=20).contains(&resume_read_timeout)
         {
@@ -1193,10 +1196,10 @@ mod tests {
         let server = parse("server", "version='auto'").unwrap();
         assert_eq!(server.load_aware, Some(true));
         assert_eq!(server.stripe_adaptive, Some(true));
-        assert_eq!(server.stripe_first, Some(true));
+        assert_eq!(server.stripe_first, None);
         assert_eq!(
-            parse("server", "stripe_first=false").unwrap().stripe_first,
-            Some(false)
+            parse("server", "stripe_first=true").unwrap().stripe_first,
+            Some(true)
         );
         assert_eq!(
             parse("server", "stripe=false").unwrap().stripe_adaptive,
@@ -1206,7 +1209,7 @@ mod tests {
             parse("server", "stripe_adaptive=false")
                 .unwrap()
                 .stripe_first,
-            Some(false)
+            None
         );
         assert!(parse("client", "version='1'").is_err());
     }

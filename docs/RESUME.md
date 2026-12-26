@@ -69,9 +69,9 @@ traffic carries cumulative acknowledgements. With no reverse traffic, a
 smallest replay window. Heartbeats also carry smaller advances.
 
 After two seconds without a record the reader requests a WebSocket ping.
-A pong confirms liveness. The read deadline (`resume_read_timeout`) defaults to five seconds (ten with `lossy_wan`), including the
+A pong confirms liveness. The read deadline (`resume_read_timeout`) defaults to five seconds (15 with `lossy_wan`), including the
 probe wait. Each nonempty binary fragment renews this deadline. Time blocked on the local mux queue is excluded. A slow or
-congested link can therefore trigger a replacement earlier. Data writes
+congested link can trigger a replacement. The WAN default gives a probe queued behind a data frame extra time within the read budget. Data writes
 retain their 13-second deadline. The client
 tries the next configured address first, then rotates through the same
 logical server's routes. Failed replacement rounds share a jittered retry delay of 250 ms to two seconds, cleared by a successful replacement. Recovery gets up to 30 seconds after detection.
