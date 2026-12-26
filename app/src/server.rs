@@ -2412,8 +2412,7 @@ mod tests {
                 let mut waiters = JoinSet::new();
                 for _ in 0..100 {
                     let pool = pool.clone();
-                    waiters
-                        .spawn(async move { pool.acquire(1, 128).await.unwrap().link.clone() });
+                    waiters.spawn(async move { pool.acquire(1, 128).await.unwrap().link.clone() });
                 }
                 wait_for_queued(&pool, 100).await;
                 assert_eq!(requests.try_recv(), Ok(()));
