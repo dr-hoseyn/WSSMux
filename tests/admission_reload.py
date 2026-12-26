@@ -28,6 +28,12 @@ async def expect_closed(reader, seconds=4):
         pass
 
 
+async def wait_users(count):
+    await lab.wait_for(lambda: status()["connections"] == count
+                       and status()["live_lanes"] == count
+                       and lab.status()["connections"] == count)
+
+
 async def probe_exit(path):
     process = await a.create_subprocess_exec(lab.BIN, "probe", "--config", path)
     return await a.wait_for(process.wait(), 10)
@@ -224,8 +230,9 @@ async def mapping_isolation():
                     await connect(ports[2], accepted=False)
                     await connect(ports[3], accepted=False)
                     for writer, port in zip(first, ports[2:]):
+                        await wait_users(4)
                         writer.close()
-                        await lab.wait_for(lambda: status()["connections"] == 3)
+                        await wait_users(3)
                         await connect(port)
                 finally:
                     for writer in held:
@@ -294,8 +301,9 @@ async def proxy_sources():
                     # NAT does. The budget counts that IP across both maps.
                     await connect(lab.HOST, lab.DEAD, "127.0.0.5", accepted=False)
                     await connect("::1", lab.SECOND)
+                    await wait_users(3)
                     first.close()
-                    await lab.wait_for(lambda: status()["connections"] == 2)
+                    await wait_users(2)
                     await connect(lab.HOST, lab.DEAD, "127.0.0.5")
                 finally:
                     for writer in held:
