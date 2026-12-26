@@ -63,6 +63,8 @@ pub struct File {
     #[serde(skip_serializing_if = "Option::is_none")]
     carrier_congestion: Option<String>,
     lossy_wan: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wan_cold_burst: Option<bool>,
     stripe: Option<bool>,
     stripe_upload: Option<bool>,
     probe_payload: Option<bool>,
@@ -89,6 +91,8 @@ pub struct File {
     dial: Option<u64>,
     drain_seconds: Option<u64>,
     drain_idle_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shutdown_drain_seconds: Option<u64>,
     queue_limit: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     users_per_ip: Option<usize>,
@@ -185,6 +189,10 @@ impl File {
 
     // A coordinated opt-in. Honor explicit resource caps and policy overrides.
     fn apply_wan(&mut self) -> Result<()> {
+        if self.wan_cold_burst.is_some() && (self.role != "server" || self.lossy_wan != Some(true))
+        {
+            return Err("wan_cold_burst requires lossy_wan on the server".into());
+        }
         if self.lossy_wan != Some(true) {
             return Ok(());
         }
@@ -591,6 +599,7 @@ pub struct Config {
     pub stripe_adaptive: bool,
     pub stripe_first: bool,
     pub lossy_wan: bool,
+    pub wan_cold_burst: bool,
     pub load_aware: bool,
     pub maps: Vec<(SocketAddr, String)>,
     pub allowed: Option<Vec<String>>,
@@ -610,6 +619,7 @@ pub struct Config {
     pub floor: usize,
     pub drain: Duration,
     pub drain_idle: Duration,
+    pub shutdown_drain: Duration,
     pub queue_limit: usize,
     pub users_per_ip: Option<usize>,
     pub users_per_map: Option<usize>,
@@ -880,6 +890,10 @@ impl Config {
             allow_raw: false,
             ..Default::default()
         };
+        let shutdown_drain = f.shutdown_drain_seconds.unwrap_or(5);
+        if shutdown_drain > 300 {
+            return Err("shutdown_drain_seconds must be 0..300".into());
+        }
         let drain_idle = f.drain_idle_seconds.unwrap_or(300);
         if drain_idle > 86400 {
             return Err("drain_idle_seconds must be 0..86400".into());
@@ -959,6 +973,7 @@ impl Config {
             stripe_adaptive,
             stripe_first,
             lossy_wan: f.lossy_wan.unwrap_or(false),
+            wan_cold_burst: f.wan_cold_burst.unwrap_or(false),
             load_aware: f.load_aware.unwrap_or(false),
             maps,
             allowed,
@@ -978,6 +993,7 @@ impl Config {
             floor,
             drain: Duration::from_secs(drain),
             drain_idle: Duration::from_secs(drain_idle),
+            shutdown_drain: Duration::from_secs(shutdown_drain),
             queue_limit,
             prelude_timeout: Duration::from_secs(prelude_timeout),
             users_per_ip: f.users_per_ip,
@@ -1212,6 +1228,9 @@ mod tests {
             None
         );
         assert!(parse("client", "version='1'").is_err());
+        assert_eq!(parse("server", "").unwrap().wan_cold_burst, None);
+        assert!(parse("server", "wan_cold_burst=true").is_ok());
+        assert!(parse("client", "wan_cold_burst=true").is_err());
     }
     #[test]
     fn workers_support_auto_and_explicit_counts() {

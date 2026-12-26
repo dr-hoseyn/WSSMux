@@ -290,6 +290,7 @@ struct Pool {
     verified: Verified,
     load_aware: bool,
     lossy_wan: bool,
+    wan_cold_burst: bool,
     state: Mutex<State>,
     changed: Arc<Notify>,
     waiting: AtomicUsize,
@@ -1023,7 +1024,7 @@ impl Pool {
                     return Ok(Some(self.assign(entry)));
                 }
                 if matches!(placement, Placement::Ordinary)
-                    && self.lossy_wan
+                    && self.wan_cold_burst
                     && waiters.is_empty()
                     && ready == 1
                     && active == 0
@@ -1891,6 +1892,7 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
         live_lanes: app.metrics.live_lanes.clone(),
         load_aware: app.cfg.load_aware,
         lossy_wan: app.cfg.lossy_wan,
+        wan_cold_burst: app.cfg.wan_cold_burst,
         changed: app.carrier_changed.clone(),
         ..Pool::default()
     });
@@ -2586,6 +2588,43 @@ mod tests {
     }
 
     #[test]
+    fn wan_admits_on_a_slow_first_carrier_without_waiting_by_default() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (epoch, _requests) = wan_epoch();
+                let (mut original, _peer) = quiet_link(&epoch, false).await;
+                original.can_expand = true;
+                original.slow_setup = true;
+                let link = original.link.clone();
+                let pool = Pool {
+                    lossy_wan: true,
+                    load_aware: true,
+                    ..Pool::default()
+                };
+                {
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(epoch);
+                    state.entries.push(original);
+                }
+                tokio::time::pause();
+                let first = timeout(Duration::ZERO, pool.acquire(8, 8))
+                    .await
+                    .expect("an eligible first carrier must be used immediately")
+                    .unwrap();
+                let next = timeout(Duration::ZERO, pool.acquire(8, 8))
+                    .await
+                    .expect("an available slot must not wait for a spare")
+                    .unwrap();
+                assert!(Arc::ptr_eq(&first.link, &link));
+                assert!(Arc::ptr_eq(&next.link, &link));
+                assert_eq!(pool.waiting.load(Relaxed), 0);
+            });
+    }
+
+    #[test]
     fn wan_cold_burst_reserves_the_original_carrier_for_later_arrivals() {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2601,6 +2640,7 @@ mod tests {
                 let spare_link = spare.link.clone();
                 let pool = Pool {
                     lossy_wan: true,
+                    wan_cold_burst: true,
                     load_aware: true,
                     ..Pool::default()
                 };
