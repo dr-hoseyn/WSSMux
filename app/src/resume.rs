@@ -331,7 +331,10 @@ impl State {
                 } else if let Some(new) = incoming {
                     Ok(new)
                 } else {
-                    replacements.recv().await.ok_or_else(|| "registry closed".into())
+                    replacements
+                        .recv()
+                        .await
+                        .ok_or_else(|| "registry closed".into())
                 }
             };
             let Ok(result) = self.port.stop.until(timeout_at(due, wait)).await else {
