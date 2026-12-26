@@ -280,7 +280,8 @@ async def proxy_sources():
         try:
             client = lab.start("client", limit=4, sessions=2, per=4)
             try:
-                await lab.wait_for(lambda: status()["carriers"] > 0)
+                await lab.wait_for(lambda: (lab.ROOT / "server.json").exists()
+                                   and status()["carriers"] > 0)
                 held = []
 
                 async def connect(host, port, source=None, accepted=True):
