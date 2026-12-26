@@ -430,6 +430,9 @@ async fn data(
         epoch.drain(&app, &sess, drain).await;
     }
     group.request_stop();
+    if let Some(error @ wssmux_smux::Error::ReceiveAccounting) = sess.status().error {
+        app.metrics.connection_error("carrier", &error, app.cfg.log);
+    }
     sess.shutdown().await?;
     finish(&mut tasks).await;
     Ok(())

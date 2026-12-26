@@ -7,9 +7,9 @@ Target selection and proxy headers stay on the primary stream. Uploads use one l
 
 ### Optional upload and first-transfer trials
 
-Enable `stripe_upload = true` on both peers with v2 and striping enabled. This works with `lossy_wan = true` or manual configuration. A missing upload capability on either carrier preserves download-only operation. The server counts negotiated bidirectional setups in `duplex`, a subset of `striped`. With adaptive striping, uploads have their own bounded per-source history and can trigger a trial without a large download. A clean upload half-close records the sample. The upload measurement includes time waiting for the sender.
+Enable `stripe_upload = true` on both peers with v2 and striping enabled. This works with `lossy_wan = true` or manual configuration. A missing upload capability on either carrier preserves download-only operation. The server counts negotiated bidirectional setups in `duplex`, a subset of `striped`. With adaptive striping, uploads have their own bounded per-source history and can trigger a trial without a large download. A clean upload half-close records the sample. An upload below 1 MiB/s qualifies only if the sender sees TCP queue pressure on the carrier and spends at least half the measured time waiting to write to it. Larger, faster uploads can still qualify through the regular bulk rule.
 
-For bulk-only mappings, `stripe_first = true` on an adaptive v2 server permits a trial on the first request per cached source IP. The server cannot know response size in advance. Even a small request can use two slots. A failed capacity check consumes the trial. Keep the default for mixed traffic. Both options default to false.
+`stripe_first = true` on an adaptive v2 server permits an initial trial per cached source IP on the first request with companion capacity available. The server cannot know response size in advance. Even a small request can use two slots. The adaptive WAN preset enables the initial trial. Other profiles leave it off unless configured. Upload pairing remains opt-in.
 
 ## Setup
 
@@ -53,18 +53,19 @@ rollback. A current server can apply this policy to an older stripe-capable
 client.
 
 The server cannot see the response size before sending the target. Each mapped
-listener remembers the last three clean download outcomes per source IP in a 256-entry least-recently-used cache. Clients sharing a proxy or NAT can share history. A single-lane response of at least 2 MiB lasting at least eight seconds below 1 MiB/s permits one early trial before a paired rate is known. Three consecutive sustained downloads
-(at least 2 MiB and 300 ms from first data to EOF)
+listener remembers the last three clean download outcomes per source IP in a 256-entry least-recently-used cache. Clients sharing a proxy or NAT can share history. A single-lane response of at least 512 KiB lasting at least eight seconds below 1 MiB/s can trigger an early trial when the sending carrier reports TCP queue pressure. The receiver must have spent at least half the transfer waiting for carrier data and at most a quarter waiting to write to the destination. If peer feedback is unavailable, the early slow trial is unavailable.
+Three consecutive sustained downloads (at least 2 MiB and 300 ms from first data to EOF, or meeting that slow-response threshold)
 qualify a subsequent request for a trial. A short response can therefore pair
-after a bulk streak. Large first responses use one lane. Histories use constant
+after a bulk streak. Histories use constant
 space per listener, are local to the process, and reset on restart. The server
 smooths single and paired delivery rates for completed downloads of at least
-2 MiB. With unknown rates or less than 25% observed improvement, only one
+512 KiB when the destination did not spend more than a quarter of the transfer blocked on writes. With unknown rates or less than 25% observed improvement, only one
 of eight eligible decisions may try a pair. With sufficient improvement up
 to four of eight may pair, keeping fresh single-lane samples. Different payload sizes, application pacing and destination read
 speed can bias this comparison. For future validation, compare single and
 paired samples within response-size bands on the same backend, controlling
 backend pacing and client read rate before changing the online policy.
+The paced loopback check in `tests/stripe.py` times a 1 MiB response from a throttled backend, an 8 MiB burst to a reader that pauses, and a 1 MiB upload from a throttled sender. Each case then checks whether the next request was paired.
 
 Pair setup requires zero ordinary waiters, a healthy primary without measured
 queue delay and at least half the live generation idle and healthy (minimum

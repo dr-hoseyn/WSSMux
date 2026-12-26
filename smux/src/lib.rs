@@ -34,6 +34,8 @@ pub enum Policy {
 pub struct Config {
     pub version: Version,
     pub secure: bool,
+    /// Allow a stalled receive bucket to reset a stream on a TLS carrier.
+    pub reset_on_receive_stall: bool,
     pub frame: u16,
     pub receive: u32,
     pub stream: u32,
@@ -52,6 +54,7 @@ impl Config {
         Self {
             version,
             secure,
+            reset_on_receive_stall: false,
             frame: if secure { 32752 } else { 32768 },
             receive: 32 << 20,
             stream: 16 << 20,
@@ -106,6 +109,7 @@ pub enum Error {
     Reset,
     Carrier,
     Protocol,
+    ReceiveAccounting,
     Exhausted,
     Capacity,
     Timeout,

@@ -31,30 +31,54 @@ impl Histories {
 #[derive(Default)]
 pub(super) struct History {
     recent: std::sync::atomic::AtomicU8,
-    first_used: std::sync::atomic::AtomicBool,
+    first_trial: std::sync::atomic::AtomicU8,
     trials: std::sync::atomic::AtomicU8,
     slow_trial: std::sync::atomic::AtomicBool,
     single_rate: std::sync::atomic::AtomicU32,
     paired_rate: std::sync::atomic::AtomicU32,
 }
 
+#[derive(Default)]
+pub(super) struct DownloadTiming {
+    pub read_wait: Duration,
+    pub write_wait: Duration,
+    pub carrier_congested: bool,
+}
+
+fn below_trial_rate(bytes: u64, elapsed: Duration) -> bool {
+    u128::from(bytes) * 1000 < (1 << 20) * elapsed.as_millis()
+}
+
 impl History {
-    pub fn should_pair(&self, first: bool) -> bool {
-        if first
-            && !self
-                .first_used
-                .swap(true, std::sync::atomic::Ordering::Relaxed)
-        {
-            return true;
-        }
-        self.expects_bulk()
+    const FIRST_AVAILABLE: u8 = 0;
+    const FIRST_OPENING: u8 = 1;
+    const FIRST_USED: u8 = 2;
+
+    pub fn first_trial_pending(&self) -> bool {
+        self.first_trial.load(std::sync::atomic::Ordering::Relaxed) == Self::FIRST_AVAILABLE
+    }
+
+    pub fn open_first_trial<T>(&self, open: impl FnOnce() -> Option<T>) -> Option<T> {
+        use std::sync::atomic::Ordering::Relaxed;
+        // Reserve the trial during the synchronous open, then commit it
+        // only if the companion stream was opened.
+        self.first_trial
+            .compare_exchange(Self::FIRST_AVAILABLE, Self::FIRST_OPENING, Relaxed, Relaxed)
+            .ok()?;
+        let opened = open();
+        let state = if opened.is_some() {
+            Self::FIRST_USED
+        } else {
+            Self::FIRST_AVAILABLE
+        };
+        self.first_trial.store(state, Relaxed);
+        opened
     }
     pub fn expects_bulk(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let recent = self.recent.load(Relaxed);
-        let trial = self.slow_trial.swap(false, Relaxed);
         if recent != 7 {
-            return trial;
+            return false;
         }
         let ticket = self.trials.fetch_add(1, Relaxed) % 8;
         let single = u64::from(self.single_rate.load(Relaxed));
@@ -64,22 +88,75 @@ impl History {
         ticket == 0 || (ticket < 4 && single > 0 && paired * 4 >= single * 5)
     }
 
-    pub fn record(&self, bytes: u64, elapsed: Duration, paired: bool) {
+    pub fn slow_trial_pending(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        let bulk = bytes >= 2 * 1024 * 1024 && elapsed >= Duration::from_millis(300);
-        // One early trial for a long, slow single-lane transfer. Keep the
-        // normal comparison gate once we have measured a paired response.
-        self.slow_trial.store(
-            bulk && !paired
-                && elapsed >= Duration::from_secs(8)
-                && bytes / elapsed.as_secs() < (1 << 20)
-                && self.paired_rate.load(Relaxed) == 0,
-            Relaxed,
-        );
+        self.slow_trial.load(Relaxed) && self.paired_rate.load(Relaxed) == 0
+    }
+
+    pub fn open_slow_trial<T>(&self, open: impl FnOnce() -> Option<T>) -> Option<T> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.slow_trial.swap(false, Relaxed) || self.paired_rate.load(Relaxed) != 0 {
+            return None;
+        }
+        let opened = open();
+        if opened.is_none() {
+            self.slow_trial.store(true, Relaxed);
+        }
+        opened
+    }
+
+    pub fn record_upload(
+        &self,
+        bytes: u64,
+        elapsed: Duration,
+        paired: bool,
+        carrier_write_wait: Duration,
+        send_congested: bool,
+    ) {
+        let carrier_limited = send_congested && carrier_write_wait >= elapsed / 2;
+        // A slow source should neither schedule an early trial nor build a
+        // streak that pairs later uploads through the ordinary bulk rule.
+        let application_limited = !carrier_limited && below_trial_rate(bytes, elapsed);
+        self.record_sample(bytes, elapsed, paired, carrier_limited, application_limited);
+    }
+
+    pub fn record_download(
+        &self,
+        bytes: u64,
+        elapsed: Duration,
+        paired: bool,
+        timing: DownloadTiming,
+    ) {
+        let sink_limited = timing.write_wait > elapsed / 4;
+        let carrier_limited = timing.carrier_congested && timing.read_wait >= elapsed / 2;
+        self.record_sample(bytes, elapsed, paired, carrier_limited, sink_limited);
+    }
+
+    fn record_sample(
+        &self,
+        bytes: u64,
+        elapsed: Duration,
+        paired: bool,
+        carrier_limited: bool,
+        application_limited: bool,
+    ) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let measurable = bytes >= 512 * 1024;
+        let slow = carrier_limited
+            && !application_limited
+            && measurable
+            && elapsed >= Duration::from_secs(8)
+            && below_trial_rate(bytes, elapsed);
+        let bulk = !application_limited
+            && (slow || (bytes >= 2 * 1024 * 1024 && elapsed >= Duration::from_millis(300)));
+        // Smaller responses can still occupy a lossy carrier for seconds.
+        if slow && !paired && self.paired_rate.load(Relaxed) == 0 {
+            self.slow_trial.store(true, Relaxed);
+        }
         let _ = self
             .recent
             .try_update(Relaxed, Relaxed, |v| Some((v << 1 | u8::from(bulk)) & 7));
-        if bytes >= 2 * 1024 * 1024 && !elapsed.is_zero() {
+        if measurable && !elapsed.is_zero() && !application_limited {
             let rate = (u128::from(bytes) * 1000 / elapsed.as_millis().max(1))
                 .min(u128::from(u32::MAX)) as u32;
             let sample = if paired {
@@ -240,28 +317,132 @@ impl<'a> Cursor<'a> {
 mod tests {
     use super::*;
 
+    fn record(history: &History, bytes: u64, elapsed: Duration, paired: bool) {
+        history.record_download(bytes, elapsed, paired, DownloadTiming::default());
+    }
+
     #[test]
-    fn first_trial_is_opt_in_and_consumed_once() {
+    fn first_trial_is_retried_only_after_a_failed_open() {
         let h = History::default();
-        assert!(!h.should_pair(false));
-        assert!(h.should_pair(true));
-        assert!(!h.should_pair(true));
+        assert!(h.first_trial_pending());
+        assert_eq!(
+            h.open_first_trial(|| {
+                assert!(!h.first_trial_pending());
+                assert_eq!(
+                    h.open_first_trial::<()>(|| panic!("another open owns the trial")),
+                    None
+                );
+                None::<u8>
+            }),
+            None
+        );
+        assert!(h.first_trial_pending());
+        assert_eq!(h.open_first_trial(|| Some(7)), Some(7));
+        assert!(!h.first_trial_pending());
+        assert_eq!(h.open_first_trial(|| Some(8)), None);
     }
     #[test]
-    fn slow_download_allows_one_early_trial() {
+    fn slow_signal_survives_other_completions_and_failed_opens() {
         let history = History::default();
-        history.record(2 << 20, Duration::from_secs(9), false);
+        let record_slow = || {
+            history.record_download(
+                1 << 20,
+                Duration::from_secs(9),
+                false,
+                DownloadTiming {
+                    read_wait: Duration::from_secs(8),
+                    carrier_congested: true,
+                    ..DownloadTiming::default()
+                },
+            );
+        };
+        record_slow();
+        record(&history, 1024, Duration::from_millis(5), false);
+        assert!(history.slow_trial_pending());
+        assert_eq!(history.open_slow_trial(|| None::<()>), None);
+        assert!(history.slow_trial_pending());
+        assert_eq!(history.open_slow_trial(|| Some(7)), Some(7));
+        assert!(!history.slow_trial_pending());
+        record_slow();
+        record(&history, 1 << 20, Duration::from_secs(2), true);
+        assert!(!history.slow_trial_pending());
+        assert_eq!(history.open_slow_trial(|| Some(8)), None);
+    }
+
+    #[test]
+    fn slow_download_needs_carrier_evidence_and_a_responsive_sink() {
+        let history = History::default();
+        for timing in [
+            DownloadTiming {
+                read_wait: Duration::from_secs(9),
+                ..DownloadTiming::default()
+            },
+            DownloadTiming {
+                read_wait: Duration::from_secs(6),
+                write_wait: Duration::from_secs(3),
+                carrier_congested: true,
+            },
+        ] {
+            history.record_download(1 << 20, Duration::from_secs(10), false, timing);
+            assert!(!history.slow_trial_pending());
+        }
+    }
+
+    #[test]
+    fn slow_upload_needs_blocked_carrier_writes_and_send_congestion() {
+        for (write_wait, congested) in [
+            (Duration::ZERO, false),
+            (Duration::from_secs(1), true),
+            (Duration::from_secs(8), false),
+        ] {
+            let history = History::default();
+            for _ in 0..3 {
+                history.record_upload(
+                    2 << 20,
+                    Duration::from_secs(10),
+                    false,
+                    write_wait,
+                    congested,
+                );
+                assert!(!history.slow_trial_pending());
+            }
+            assert!(!history.expects_bulk());
+        }
+
+        let history = History::default();
+        history.record_upload(
+            1 << 20,
+            Duration::from_secs(10),
+            false,
+            Duration::from_secs(8),
+            true,
+        );
+        assert!(history.slow_trial_pending());
+        assert_eq!(history.open_slow_trial(|| Some(())), Some(()));
+        assert!(!history.slow_trial_pending());
+    }
+
+    #[test]
+    fn fast_bulk_uploads_still_qualify_for_the_regular_trial() {
+        let history = History::default();
+        for _ in 0..3 {
+            assert!(!history.expects_bulk());
+            history.record_upload(
+                2 << 20,
+                Duration::from_secs(1),
+                false,
+                Duration::ZERO,
+                false,
+            );
+        }
         assert!(history.expects_bulk());
-        assert!(!history.expects_bulk());
-        history.record(2 << 20, Duration::from_secs(10), true);
-        assert!(!history.expects_bulk());
     }
     #[test]
     fn isolate_sources_and_bound_history() {
         let mut cache = Histories::default();
         let first = cache.get([10, 0, 0, 1].into());
         for _ in 0..3 {
-            first.record(2 << 20, Duration::from_secs(1), false);
+            record(&first, 2 << 20, Duration::from_secs(1), false);
         }
         assert!(!cache.get([10, 0, 0, 2].into()).expects_bulk());
         assert!(cache.get([10, 0, 0, 1].into()).expects_bulk());
@@ -295,12 +476,12 @@ mod tests {
         let history = History::default();
         for _ in 0..3 {
             assert!(!history.expects_bulk());
-            history.record(2 << 20, Duration::from_secs(1), false);
+            record(&history, 2 << 20, Duration::from_secs(1), false);
         }
         assert_eq!((0..8).filter(|_| history.expects_bulk()).count(), 1);
-        history.record(2 << 20, Duration::from_millis(500), true);
+        record(&history, 2 << 20, Duration::from_millis(500), true);
         assert_eq!((0..8).filter(|_| history.expects_bulk()).count(), 4);
-        history.record(1 << 20, Duration::from_secs(2), false);
+        record(&history, 1 << 20, Duration::from_secs(2), false);
         assert!(!history.expects_bulk());
     }
 
@@ -308,11 +489,11 @@ mod tests {
     fn slow_pairs_get_only_probe_traffic() {
         let history = History::default();
         for _ in 0..2 {
-            history.record(2 << 20, Duration::from_secs(1), false);
+            record(&history, 2 << 20, Duration::from_secs(1), false);
         }
-        history.record(2 << 20, Duration::from_secs(2), true);
+        record(&history, 2 << 20, Duration::from_secs(2), true);
         assert_eq!((0..16).filter(|_| history.expects_bulk()).count(), 2);
-        history.record(200, Duration::from_secs(1), false);
+        record(&history, 200, Duration::from_secs(1), false);
         assert!(!history.expects_bulk());
     }
 }

@@ -130,7 +130,7 @@ done
 |queue_limit, queue_per_map|Server only. Shared waiting limit 1–65536 (default 2048). Optional cap per listener from 1 to queue_limit, default queue_limit.|
 |route_timeout|Server only. Route setup budget in seconds, 1–300, default 12.|
 |stripe_upload|Off by default. Enable on both peers with stripe and v2 for bidirectional pairing.|
-|stripe_first|Off by default. On an adaptive v2 server, try pairing the first transfer per source IP and mapping when capacity allows.|
+|stripe_first|On an adaptive v2 server, allow an initial pairing trial per source IP and mapping. Defaults to on with adaptive `lossy_wan` and off otherwise.|
 |probe_payload|Enabled on both peers by default. Health monitoring samples 16 KiB on the first round and every 12 rounds thereafter. See [probe costs](docs/FAILOVER.md).|
 |carrier_congestion|Local data sockets on either peer. Default `auto` retains conditional Linux BBR. Use `system` to inherit the OS policy or explicitly request `bbr` or `cubic` on Linux. See [carrier congestion control](docs/WAN.md#carrier-congestion-control).|
 |resume_record_bytes|Maximum outbound replay payload, 16384–65504 bytes. Defaults to 65504 or 16400 with lossy_wan.|
@@ -189,9 +189,9 @@ Both endpoints size themselves on startup. Omit `workers`, `sessions`, `pool`, `
 
 For example, with `sessions = 512`, `per = 512` and 128 healthy warm carriers, proactive growth starts on the 8193rd concurrent assignment. A floor of 256 moves that threshold to 16385. Smaller workloads can measure transfer speed, but cannot demonstrate this growth by themselves.
 
-On v2 carriers above 25% receive occupancy, new credit is limited to a share of 75% of the bucket per open stream, subject to initial credit and previously authorized bytes. A blocked TCP sink under persistent carrier pressure may be dropped after 15 seconds of cumulative write time below 1 KiB/s. Four seconds without download progress at the TCP sink clears the placement penalty. Both stripe modes avoid pairing known download rates at least 2:1 apart. An established pair still uses ordered 64 KiB runs.
+On v2 carriers above 25% receive occupancy, new credit is limited to a share of 75% of the bucket per open stream, subject to initial credit and previously authorized bytes. A blocked TCP sink under persistent carrier pressure may be dropped after 15 seconds of cumulative write time below 1 KiB/s. If a WSS carrier with negotiated stream reset spends 15 seconds unable to read the next data frame because the receive bucket is full, it resets the stream with the largest unread queue to free space. Four seconds without download progress at the TCP sink clears the placement penalty. Both stripe modes avoid pairing known download rates at least 2:1 apart. An established pair still uses ordered 64 KiB runs.
 
-The short-packet scheduler alternates control or data up to 16 KiB with bulk turns when both queues have work. A competing ready stream limits new bulk admissions to 32 KiB. Existing batches remain ordered. A request for a spare shares a 250 ms wait across arrivals, capped at half the remaining routing budget. Small pools can grow toward eight during a burst, within negotiated limits.
+The short-packet scheduler alternates control or data up to 16 KiB with bulk turns when both queues have work. A competing ready stream limits new bulk admissions to 32 KiB. Existing batches remain ordered. A request for a spare shares a 250 ms wait across arrivals, capped at half the remaining routing budget. With `lossy_wan`, this becomes up to 750 ms and also applies before sharing a busy carrier in a pool of fewer than eight. Small pools can grow toward eight during a burst, within negotiated limits.
 
 Every five seconds the server compares carriers with active bulk downloads. Three consecutive samples below one quarter of the fastest busy carrier (at least 64 KiB/s) lower assignment priority and request a replacement if capacity permits. Healthy carriers take precedence. Existing streams stay attached and an idle slow carrier above the warm floor can retire early.
 

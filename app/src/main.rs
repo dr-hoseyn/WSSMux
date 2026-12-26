@@ -160,6 +160,8 @@ struct TcpPath {
     congestion: Mutex<Option<Box<str>>>,
     socket: Mutex<(Endpoints, u64)>,
     penalty: std::sync::atomic::AtomicUsize,
+    send_congested: std::sync::atomic::AtomicBool,
+    peer_penalty: std::sync::atomic::AtomicU8,
 }
 
 impl TcpPath {
@@ -175,6 +177,10 @@ impl TcpPath {
         current.0 = pair;
         current.1 = current.1.wrapping_add(1);
         self.penalty.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.send_congested
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.peer_penalty
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -288,6 +294,7 @@ impl App {
             *path.congestion.lock().unwrap() = socket.congestion.clone();
         }
         let mut cfg = MuxConfig::new(up.info.version, true);
+        cfg.reset_on_receive_stall = !matches!(self.cfg.credentials().security, Security::WsMux);
         cfg.max_streams = self.cfg.max.max(self.cfg.per);
         if up.info.data_heartbeat_4s {
             cfg.keepalive = Some((Duration::from_secs(4), Duration::from_secs(12)));

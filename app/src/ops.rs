@@ -44,6 +44,11 @@ pub(super) fn failure_reason(mut error: &(dyn Error + 'static)) -> &'static str 
         if let Some(failure) = error.downcast_ref::<Failure>() {
             return failure.reason();
         }
+        if error.downcast_ref::<wssmux_smux::Error>()
+            == Some(&wssmux_smux::Error::ReceiveAccounting)
+        {
+            return "receive_accounting";
+        }
         if let Some(ws) = error.downcast_ref::<ws::Error>() {
             match ws {
                 ws::Error::Authentication => return "auth_failed",
@@ -770,6 +775,10 @@ mod tests {
         assert_eq!(failure_reason(&auth), "auth_failed");
         assert_eq!(failure_reason(&refused), "refused");
         assert_eq!(failure_reason(&Failure::Dns), "dns");
+        assert_eq!(
+            failure_reason(&wssmux_smux::Error::ReceiveAccounting),
+            "receive_accounting"
+        );
         assert_eq!(
             failure_reason(&Failure::TargetNotAllowed),
             "target_not_allowed"
