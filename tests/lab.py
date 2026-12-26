@@ -59,7 +59,7 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
           spread_routes=None, control_resume=None, control_silence=None, dial=3, probe_timeout=1, drain_seconds=None,
           drain_idle_seconds=None, queue_per_map=None, target=None, protocol="wssmux",
           users_per_ip=None, users_per_map=None, backend_rate=None, instance=None, half=None,
-          listen=None):
+          listen=None, lossy_wan=False, carrier_congestion=None):
     binary = binary or BIN
     target = target or TARGET_ADDR
     cfg = ROOT / ((instance or role) + ".toml")
@@ -70,6 +70,10 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
     env["W7_WORKERS"]=str(workers)
     opts = dict(role=role, version=version, workers=workers, hub=hub, token_file=str(KEY), limit=limit,
                 per=per, sessions=sessions, dial=dial, status_file=str(status))
+    if lossy_wan:
+        opts["lossy_wan"] = True
+    if carrier_congestion is not None:
+        opts["carrier_congestion"] = carrier_congestion
     if backend_rate is not None:
         opts["backend_rate"] = backend_rate
     if half is not None:

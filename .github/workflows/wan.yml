@@ -1,33 +1,16 @@
 name: WAN builds
+
 on:
   workflow_dispatch:
     inputs:
       baseline:
-        description: Full baseline commit SHA
+        description: Exact main commit
         required: true
         type: string
-      first_seed:
-        description: First of twelve consecutive netem seeds
-        type: string
-        default: "81"
-      stripe:
-        description: Compare striping with equal warm pools, including four users under loss
-        type: boolean
-        default: false
-      require_identical:
-        description: Require byte-identical releases for a timing control
-        type: boolean
-        default: false
-      scheduler:
-        description: Compare mixed short requests and bulk downloads on loopback
-        type: boolean
-        default: false
-      retest:
-        description: Run paired 20 ms and lossy download tests
-        type: boolean
-        default: false
+
 permissions:
   contents: read
+
 jobs:
   builds:
     runs-on: ubuntu-latest
@@ -38,85 +21,68 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - env:
-          IDENTICAL: ${{ inputs.require_identical }}
           BASE: ${{ inputs.baseline }}
+          CANDIDATE: 02b135a046a2ab174f31f1999ce84880ea06be6a
         run: |
-          [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] || exit 1
-          git merge-base --is-ancestor "$BASE" HEAD
-          git worktree add --detach ../baseline "$BASE"
-          cargo build --manifest-path ../baseline/Cargo.toml --release --locked -p wssmux
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$BASE" "$CANDIDATE"
           mkdir pair
-          cp ../baseline/target/release/wssmux pair/before
-          cargo build --release --locked -p wssmux
-          cp target/release/wssmux pair/after
+          for arm in main pr99; do
+            ref="$BASE"
+            if [[ "$arm" == pr99 ]]; then ref="$CANDIDATE"; fi
+            git worktree add --detach "../$arm" "$ref"
+            cargo build --manifest-path "../$arm/Cargo.toml" --release --locked -p wssmux
+            cp "../$arm/target/release/wssmux" "pair/$arm"
+            echo "$arm $(git -C "../$arm" rev-parse HEAD)"
+          done
           sha256sum pair/*
-          if [[ "$IDENTICAL" == true ]]; then
-            cmp pair/before pair/after
-            echo "Identical release binaries. Timing differences measure noise." >> "$GITHUB_STEP_SUMMARY"
-          elif cmp -s pair/before pair/after; then
-            echo "Unexpected identical builds" >&2
-            exit 1
-          fi
-      - if: inputs.scheduler
-        run: |
-          cargo build --release --locked -p wssmux --features scheduler-profile
-          cp target/release/wssmux pair/profiled
+          if cmp -s pair/main pair/pr99; then exit 1; fi
       - uses: actions/upload-artifact@v7
         with:
-          name: wan-pair
+          name: wan-pr99-pair
           path: pair/
-  retest:
-    if: inputs.retest || inputs.stripe
+
+  paired:
     needs: builds
     runs-on: ubuntu-latest
-    timeout-minutes: 22
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {loss: 0, users: 4}
-          - {loss: 3, users: 1}
-          - {loss: 5, users: 1}
-          - {loss: 3, users: 4}
-          - {loss: 5, users: 4}
+        loss: [3, 5]
+        pool: [1, 8]
+        first_seed: [3101, 3107]
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/download-artifact@v7
         with:
-          name: wan-pair
-          path: pair
+          name: wan-pr99-pair
+          path: pair/
       - env:
-          FIRST_SEED: ${{ inputs.first_seed }}
+          LOSS: ${{ matrix.loss }}
+          POOL: ${{ matrix.pool }}
+          FIRST_SEED: ${{ matrix.first_seed }}
         run: |
           chmod +x pair/*
           sh fixtures/generate.sh
-          STRIPE_TEST=${{ inputs.stripe }} bash tests/paired.sh ${{ matrix.loss }} ${{ matrix.users }}
+          mkdir results-pr99
+          for ((seed=FIRST_SEED; seed<FIRST_SEED+6; seed++)); do
+            order="main pr99"
+            if ((seed % 2 == 0)); then order="pr99 main"; fi
+            for arm in $order; do
+              log="results-pr99/$seed-$arm.log"
+              sudo bash tests/pr99_wan.sh "$PWD/pair/$arm" "$POOL" "$LOSS" "$seed" "$arm" > "$log" 2>&1 || {
+                tail -n 40 "$log"
+                exit 1
+              }
+              grep -E '^PR99 |^qdisc netem' "$log"
+              grep -Eq "^qdisc netem .* delay 80ms loss ${LOSS}% seed ${seed}([[:space:]]|$)" "$log"
+            done
+          done
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: trials-${{ matrix.loss }}-${{ matrix.users }}
-          path: trials/*.log
-
-  scheduler:
-    if: inputs.scheduler
-    needs: builds
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        users: [16, 48, 128]
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v7
-        with:
-          name: wan-pair
-          path: pair
-      - run: |
-          chmod +x pair/*
-          sh fixtures/generate.sh
-          python3 -Bu tests/carrier_bench.py pair/before pair/after pair/profiled ${{ matrix.users }}
+          name: pr99-wan-${{ matrix.loss }}-${{ matrix.pool }}-${{ matrix.first_seed }}
+          path: results-pr99/*.log
