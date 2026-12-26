@@ -108,6 +108,10 @@ async def run(binary, baseline, pki, tmp):
         if role == "server":
             if not baseline:
                 cfg["queue_limit"] = 136
+                # This scenario deliberately saturates the shared budgets
+                # through one listener, then checks the other listener.
+                cfg["queue_per_map"] = 136
+                cfg["users_per_map"] = limit
             cfg.update(cert=str(pem), key=str(pki / "valid.key"),
                        map=[f"{HOST}:8443={HOST}:{tls_port}", f"{HOST}:{plain_bind}={HOST}:{plain}"])
         else:
