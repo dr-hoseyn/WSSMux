@@ -28,6 +28,21 @@ async def expect_closed(reader, seconds=4):
         pass
 
 
+async def expect_rejected(host, port, local_addr=None):
+    rejected = status()["rejected_users"]
+    try:
+        reader, writer = await a.open_connection(host, port, local_addr=local_addr)
+    except ConnectionResetError:
+        # A fast refusal can reset the socket before connect() is polled.
+        pass
+    else:
+        try:
+            await expect_closed(reader)
+        finally:
+            writer.close()
+    await lab.wait_for(lambda: status()["rejected_users"] > rejected)
+
+
 async def wait_users(count):
     await lab.wait_for(lambda: status()["connections"] == count
                        and status()["live_lanes"] == count
@@ -156,26 +171,12 @@ async def main():
                 await lab.ready("admission")
                 await lab.wait_for(lambda: status()["peer"] and not status()["connections"])
                 if os.name == "posix":
-                    rejected_count = status()["rejected_users"]
-                    denied, sock = await a.open_connection(
+                    await expect_rejected(
                         lab.HOST, lab.USER, local_addr=("127.0.0.2", 0))
-                    try:
-                        assert not await a.wait_for(denied.read(1), 2)
-                    except ConnectionResetError:
-                        pass
-                    finally:
-                        sock.close()
-                    await lab.wait_for(lambda: status()["rejected_users"] > rejected_count)
                 reader, writer = await a.open_connection(lab.HOST, lab.USER)
                 try:
                     await exchange(reader, writer)
-                    other, rejected = await a.open_connection(lab.HOST, lab.USER)
-                    try:
-                        assert not await a.wait_for(other.read(1), 2)
-                    except ConnectionResetError:
-                        pass
-                    finally:
-                        rejected.close()
+                    await expect_rejected(lab.HOST, lab.USER)
                     cfg = lab.ROOT / "other.toml"
                     cfg.write_text((lab.ROOT / "client.toml").read_text().replace(
                         "client.json", "other.json"))
@@ -212,13 +213,12 @@ async def mapping_isolation():
                 held = []
 
                 async def connect(port, accepted=True):
+                    if not accepted:
+                        await expect_rejected(lab.HOST, port)
+                        return
                     reader, writer = await a.open_connection(lab.HOST, port)
                     held.append(writer)
-                    if accepted:
-                        await exchange(reader, writer)
-                    else:
-                        await expect_closed(reader)
-                        writer.close()
+                    await exchange(reader, writer)
                     return writer
 
                 try:
@@ -286,13 +286,12 @@ async def proxy_sources():
 
                 async def connect(host, port, source=None, accepted=True):
                     local = None if source is None else (source, 0)
+                    if not accepted:
+                        await expect_rejected(host, port, local_addr=local)
+                        return
                     reader, writer = await a.open_connection(host, port, local_addr=local)
                     held.append(writer)
-                    if accepted:
-                        await exchange(reader, writer)
-                    else:
-                        await expect_closed(reader)
-                        writer.close()
+                    await exchange(reader, writer)
                     return writer
 
                 try:
