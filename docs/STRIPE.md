@@ -7,7 +7,7 @@ Target selection and proxy headers stay on the primary stream. Uploads use one l
 
 ### Optional upload and first-transfer trials
 
-Enable `stripe_upload = true` on both peers with v2 and striping enabled. This works with `lossy_wan = true` or manual configuration. A missing upload capability on either carrier preserves download-only operation. The server counts negotiated bidirectional setups in `duplex`, a subset of `striped`. With adaptive striping, uploads have their own bounded per-source history and can trigger a trial without a large download. A clean upload half-close records the sample. The upload measurement includes time waiting for the sender.
+Enable `stripe_upload = true` on both peers with v2 and striping enabled. This works with `lossy_wan = true` or manual configuration. A missing upload capability on either carrier preserves download-only operation. The server counts negotiated bidirectional setups in `duplex`, a subset of `striped`. With adaptive striping, uploads have their own bounded per-source history and can trigger a trial without a large download. A clean upload half-close records the sample. An upload below 1 MiB/s qualifies only if the sender sees TCP queue pressure on the carrier and spends at least half the measured time waiting to write to it. Larger, faster uploads can still qualify through the regular bulk rule.
 
 `stripe_first = true` on an adaptive v2 server permits an initial trial per cached source IP on the first request with companion capacity available. The server cannot know response size in advance. Even a small request can use two slots. The adaptive WAN preset enables the initial trial. Other profiles leave it off unless configured. Upload pairing remains opt-in.
 
@@ -65,7 +65,7 @@ to four of eight may pair, keeping fresh single-lane samples. Different payload 
 speed can bias this comparison. For future validation, compare single and
 paired samples within response-size bands on the same backend, controlling
 backend pacing and client read rate before changing the online policy.
-The paced loopback check in `tests/stripe.py` times a 1 MiB response from a throttled backend and an 8 MiB burst to a reader that pauses. Each case then checks whether the next request was paired.
+The paced loopback check in `tests/stripe.py` times a 1 MiB response from a throttled backend, an 8 MiB burst to a reader that pauses, and a 1 MiB upload from a throttled sender. Each case then checks whether the next request was paired.
 
 Pair setup requires zero ordinary waiters, a healthy primary without measured
 queue delay and at least half the live generation idle and healthy (minimum

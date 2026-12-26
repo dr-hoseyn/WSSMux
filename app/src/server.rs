@@ -1292,7 +1292,7 @@ async fn forward(
             app.metrics.sent.fetch_add(early as u64, Relaxed);
             endpoint.early_bytes = early;
             if adaptive {
-                endpoint.download_path = Some(assignment.link.path.clone());
+                endpoint.carrier_path = Some(assignment.link.path.clone());
             }
             if duplex {
                 endpoint.upload_prefix = body;

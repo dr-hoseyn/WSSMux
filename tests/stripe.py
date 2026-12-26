@@ -172,11 +172,16 @@ async def adaptive_paced():
     """Measure slower application endpoints over an unshaped carrier."""
     os.environ["WSSMUX_STRIPE"] = "1"
     block = b"b" * (64 * 1024)
-    sizes = {b"source": 16, b"sink": 128}
+    sizes = {b"source": 16, b"sink": 128, b"upload": 16}
 
     async def download(reader, writer):
         try:
             mode = (await reader.readline()).strip()
+            if mode == b"upload":
+                assert await reader.read() == block * sizes[mode]
+                writer.write(b"ok")
+                await writer.drain()
+                return
             for index in range(sizes.get(mode, 0)):
                 if mode == b"source" and index:
                     await a.sleep(.55)
@@ -190,11 +195,19 @@ async def adaptive_paced():
         try:
             started = lab.NOW()
             writer.write(mode + b"\n")
+            if mode == b"upload":
+                for index in range(sizes[mode]):
+                    if index:
+                        await a.sleep(.55)
+                    writer.write(block)
+                    await writer.drain()
             writer.write_eof()
             if mode == b"sink":
                 assert await reader.readexactly(1) == block[:1]
                 await a.sleep(9.5)
                 expected = (block * sizes[mode])[1:]
+            elif mode == b"upload":
+                expected = b"ok"
             else:
                 expected = block * sizes.get(mode, 0)
             assert await a.wait_for(reader.read(), 20) == expected
@@ -204,17 +217,18 @@ async def adaptive_paced():
             await writer.wait_closed()
 
     async with await a.start_server(download, lab.HOST, lab.TARGET):
-        server = lab.start("server", version="2", sessions=4, stripe_adaptive=True)
+        server = lab.start("server", version="2", sessions=4, stripe_adaptive=True,
+                           stripe_upload=True)
         try:
             await a.sleep(.2)
-            client = lab.start("client", version="2", sessions=4, pool=4)
+            client = lab.start("client", version="2", sessions=4, pool=4, stripe_upload=True)
             try:
                 status = lab.ROOT / "server.json"
                 await lab.wait_for(lambda: status.exists() and
                                    json.loads(status.read_text())["carriers"] == 4)
                 counts = []
                 previous = 0
-                for mode in (b"source", b"sink"):
+                for mode in (b"source", b"sink", b"upload"):
                     elapsed = await transfer(mode)
                     await transfer(b"probe")
                     await a.sleep(1.3)
@@ -286,7 +300,7 @@ async def main():
     for pool in (2, 4):
         await adaptive(pool)
     await adaptive(4, load_aware=True)
-    assert await adaptive_paced() == [0, 0]
+    assert await adaptive_paced() == [0, 0, 0]
     await uploads(True)
     await uploads(False)
 

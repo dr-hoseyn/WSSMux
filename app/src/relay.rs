@@ -694,7 +694,7 @@ pub(super) struct Endpoint {
     pub(super) upload_history: Option<Arc<stripe::History>>,
     pub(super) early_bytes: usize,
     pub(super) history: Option<Arc<stripe::History>>,
-    pub(super) download_path: Option<Arc<TcpPath>>,
+    pub(super) carrier_path: Option<Arc<TcpPath>>,
 }
 impl Endpoint {
     pub(super) fn new(tcp: Tcp, managed: bool) -> Self {
@@ -713,7 +713,7 @@ impl Endpoint {
             tcp,
             incomplete: managed,
             history: None,
-            download_path: None,
+            carrier_path: None,
             upload_prefix: 0,
             upload_history: None,
             early_bytes: 0,
@@ -1023,6 +1023,8 @@ pub(super) async fn bridge(
         tx.advance(endpoint.upload_prefix);
         let mut uploaded = endpoint.early_bytes as u64;
         let mut upload_start = (uploaded > 0).then(Instant::now);
+        let mut carrier_write_wait = Duration::ZERO;
+        let mut send_congested = false;
         let mut bulk = false;
         loop {
             check()?;
@@ -1035,15 +1037,18 @@ pub(super) async fn bridge(
             };
             if n == 0 {
                 drop(b);
+                let elapsed = upload_start.map_or(Duration::ZERO, |t| t.elapsed());
                 stream.close_write().await?;
                 if let Some(side) = extra_tx {
                     side.close_write().await?;
                 }
                 if let Some(history) = &endpoint.upload_history {
-                    history.record(
+                    history.record_upload(
                         uploaded,
-                        upload_start.map_or(Duration::ZERO, |t| t.elapsed()),
+                        elapsed,
                         extra_tx.is_some(),
+                        carrier_write_wait,
+                        send_congested,
                     );
                 }
                 return Result::Ok(());
@@ -1054,9 +1059,20 @@ pub(super) async fn bridge(
                 upload_start.get_or_insert_with(Instant::now);
                 uploaded = uploaded.saturating_add(n as u64);
             }
-            tx.current()
-                .write_buffer_with_progress(b, payload_progress)
-                .await?;
+            measure_pending(
+                tx.current().write_buffer_with_progress(b, payload_progress),
+                endpoint
+                    .upload_history
+                    .is_some()
+                    .then_some(&mut carrier_write_wait),
+                || {
+                    send_congested |= endpoint
+                        .carrier_path
+                        .as_ref()
+                        .is_some_and(|path| path.send_congested.load(Relaxed));
+                },
+            )
+            .await?;
             tx.advance(n);
             app.metrics.sent.fetch_add(n as u64, Relaxed);
             progress()
@@ -1096,7 +1112,7 @@ pub(super) async fn bridge(
                     first_byte.is_some().then_some(&mut timing.read_wait),
                     || {
                         saw_congestion |= endpoint
-                            .download_path
+                            .carrier_path
                             .as_ref()
                             .is_some_and(|path| path.peer_penalty.load(Relaxed) > 0);
                     },
