@@ -400,11 +400,8 @@ fn main() -> Result<()> {
             .status_file
             .as_deref()
             .ok_or("no status_file configured")?;
-        if !path.ends_with(".json") {
-            return Err("invalid status path".into());
-        }
-        let data = std::fs::read_to_string(path)?;
-        let v: serde_json::Value = serde_json::from_str(&data)?;
+        let data = ops::read_status(path)?;
+        let v: serde_json::Value = serde_json::from_slice(&data)?;
         if v["wssmux"] != true || v["role"] != f.role {
             return Err("invalid status".into());
         }
@@ -415,10 +412,10 @@ fn main() -> Result<()> {
             ops::admitting(&v, &f)?;
         }
         if cmd != "ready" || f.role != "client" {
-            println!("{data}");
+            println!("{}", std::str::from_utf8(&data)?);
             return Ok(());
         }
-        snapshot = Some(v["pid"].clone());
+        snapshot = Some((v["pid"].clone(), v["process_start_ticks"].clone()));
     }
     let mut cfg = Config::parse(f.clone())?;
     cfg.credentials().warn_if_short();
@@ -473,17 +470,21 @@ fn main() -> Result<()> {
     }
     let app = App::new(cfg, budget);
     run_command(rt, probing, async {
-        if let Some(pid) = snapshot {
+        if let Some((pid, start_ticks)) = snapshot {
             relay::check_backends(&app).await?;
             let path = f.status_file.as_ref().ok_or("no status_file configured")?;
-            let data = std::fs::read_to_string(path)?;
-            let v: serde_json::Value = serde_json::from_str(&data)?;
-            if v["pid"] != pid || v["role"] != f.role || v["wssmux"] != true {
+            let data = ops::read_status(path)?;
+            let v: serde_json::Value = serde_json::from_slice(&data)?;
+            if v["pid"] != pid
+                || v["process_start_ticks"] != start_ticks
+                || v["role"] != f.role
+                || v["wssmux"] != true
+            {
                 return Err("service changed during readiness check".into());
             }
             ops::ready(&v)?;
             ops::admitting(&v, &f)?;
-            println!("{data}");
+            println!("{}", std::str::from_utf8(&data)?);
             return Ok(());
         }
         if cmd == "probe" {
