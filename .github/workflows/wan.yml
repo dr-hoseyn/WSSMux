@@ -7,6 +7,10 @@ on:
         description: Exact main commit
         required: true
         type: string
+      candidate:
+        description: Exact PR commit
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -22,9 +26,10 @@ jobs:
           persist-credentials: false
       - env:
           BASE: ${{ inputs.baseline }}
-          CANDIDATE: 02b135a046a2ab174f31f1999ce84880ea06be6a
+          CANDIDATE: ${{ inputs.candidate }}
         run: |
           [[ "$BASE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
           git merge-base --is-ancestor "$BASE" "$CANDIDATE"
           mkdir pair
           for arm in main pr99; do
