@@ -123,11 +123,12 @@ type ControlReplacement = (ws::Socket, Option<std::net::SocketAddr>);
 
 const COLD_BURST_WIDTH: usize = 4;
 const COLD_BURST_JOIN: Duration = Duration::from_millis(20);
-const COLD_BURST_WAIT: Duration = Duration::from_millis(1500);
+const COLD_BURST_WAIT: Duration = Duration::from_millis(2500);
 
 struct ColdBurst {
     started: Instant,
     remaining: usize,
+    original: Weak<Carrier>,
 }
 
 impl ColdBurst {
@@ -149,7 +150,26 @@ struct WaitTurn {
 enum Placement {
     Ordinary,
     ColdBurst(Instant),
-    BusyOnly,
+    BypassBurst,
+}
+
+#[derive(Clone, Copy)]
+enum LaneChoice<'a> {
+    Any,
+    Original(&'a Carrier),
+    Spare { original: &'a Carrier, idle: bool },
+}
+
+impl LaneChoice<'_> {
+    fn allows(self, link: &Carrier, assigned: usize) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Original(original) => std::ptr::eq(original, link),
+            Self::Spare { original, idle } => {
+                !std::ptr::eq(original, link) && (!idle || assigned == 0)
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -449,7 +469,7 @@ fn candidate(
     epoch: &Arc<Epoch>,
     per: usize,
     turn: usize,
-    occupied_only: bool,
+    lanes: LaneChoice<'_>,
 ) -> Option<usize> {
     #[cfg(feature = "scheduler-profile")]
     let started = std::time::Instant::now();
@@ -458,7 +478,7 @@ fn candidate(
         let assigned = link.assigned.load(Relaxed);
         (Arc::ptr_eq(&link.epoch, epoch)
             && assigned < per
-            && (!occupied_only || assigned > 0)
+            && lanes.allows(link, assigned)
             && !link.session.recovering())
         .then(|| {
             (
@@ -754,7 +774,7 @@ impl Pool {
                         Some(started) == current_burst && Instant::now() < cold_deadline(started)
                     });
                 let placement = if bypass {
-                    Placement::BusyOnly
+                    Placement::BypassBurst
                 } else if let Some(started) = cold.filter(|started| Some(*started) == current_burst)
                 {
                     let route_budget = route_deadline.saturating_duration_since(arrived);
@@ -776,6 +796,13 @@ impl Pool {
                 }
 
                 if joined {
+                    let cold = cold.or_else(|| {
+                        state
+                            .cold
+                            .as_ref()
+                            .map(|burst| burst.started)
+                            .filter(|started| Some(*started) != current_burst)
+                    });
                     if self.waiting.load(Relaxed) >= queue_limit {
                         let reason = if state.current.is_some() {
                             "data_queue_full"
@@ -810,8 +837,19 @@ impl Pool {
                         turn,
                         cold,
                     });
+                    if cold.is_some() && !head {
+                        self.changed.notify_waiters();
+                    }
                 }
+                let waiting_for_burst = waiting
+                    .as_ref()
+                    .and_then(|waiter| waiter.cold)
+                    .is_some_and(|started| {
+                        state.cold.as_ref().map(|burst| burst.started) == Some(started)
+                            && Instant::now() < cold_deadline(started)
+                    });
                 if (head || joined)
+                    && !waiting_for_burst
                     && let Some(epoch) = state.current.clone()
                 {
                     state
@@ -914,10 +952,36 @@ impl Pool {
             } else {
                 0
             };
-            let occupied_only = matches!(placement, Placement::BusyOnly);
+            let now = Instant::now();
+            let original = cold.as_ref().and_then(|burst| burst.original.upgrade());
+            let mut spread_until = None;
+            let lanes = match (placement, cold.as_ref(), original.as_deref()) {
+                (Placement::BypassBurst, _, Some(original)) => LaneChoice::Original(original),
+                (Placement::ColdBurst(deadline), Some(burst), Some(original)) if now < deadline => {
+                    let size = COLD_BURST_WIDTH - burst.remaining;
+                    if size == 1 && now < burst.started + COLD_BURST_JOIN {
+                        *retry = (*retry).min(burst.started + COLD_BURST_JOIN - now);
+                        return Ok(None);
+                    }
+                    let target = epoch.agreed.map_or(size + 1, |c| (size + 1).min(c.sessions));
+                    if size > 1 && target > 1 && !epoch.ask.is_closed() {
+                        if ready < target && now < burst.started + Duration::from_secs(1) {
+                            demand.request(now, target - ready, 1, epoch);
+                        }
+                        spread_until = Some(deadline);
+                        LaneChoice::Spare {
+                            original,
+                            idle: ready < target,
+                        }
+                    } else {
+                        LaneChoice::Any
+                    }
+                }
+                _ => LaneChoice::Any,
+            };
             let choice = if self.load_aware {
                 *turn = turn.wrapping_add(1);
-                candidate(entries, epoch, per, *turn, occupied_only).map(|i| {
+                candidate(entries, epoch, per, *turn, lanes).map(|i| {
                     let entry = &mut entries[i];
                     (entry.link.assigned.load(Relaxed), entry)
                 })
@@ -931,7 +995,10 @@ impl Pool {
                         continue;
                     }
                     let load = e.link.assigned.load(Relaxed);
-                    if load >= per || (occupied_only && load == 0) || e.link.session.recovering() {
+                    if load >= per
+                        || !lanes.allows(&e.link, load)
+                        || e.link.session.recovering()
+                    {
                         continue;
                     }
                     let key = (
@@ -950,12 +1017,9 @@ impl Pool {
                 best
             };
             if let Some((load, entry)) = choice {
-                if occupied_only {
-                    // Someone is already waiting for independent capacity. Use
-                    // existing shared space without taking their next idle slot.
+                if matches!(lanes, LaneChoice::Original(_)) {
                     return Ok(Some(self.assign(entry)));
                 }
-                let now = Instant::now();
                 if matches!(placement, Placement::Ordinary)
                     && self.lossy_wan
                     && ready == 1
@@ -963,25 +1027,16 @@ impl Pool {
                     && entry.can_expand
                     && entry.slow_setup
                     && epoch.capacity.available_permits() > 0
+                    && cold
+                        .as_ref()
+                        .is_none_or(|burst| now >= burst.started + COLD_BURST_WAIT)
                 {
                     *cold = Some(ColdBurst {
                         started: now,
                         remaining: COLD_BURST_WIDTH - 1,
+                        original: Arc::downgrade(&entry.link),
                     });
-                }
-                if let Placement::ColdBurst(deadline) = placement
-                    && load != 0
-                    && ready < COLD_BURST_WIDTH
-                    && epoch
-                        .agreed
-                        .is_none_or(|capacity| ready < capacity.sessions)
-                    && now < deadline
-                    && !epoch.ask.is_closed()
-                {
-                    // Only the first small burst waits for independent queues.
-                    // These handshakes run concurrently within the session cap.
-                    demand.request(now, COLD_BURST_WIDTH - ready, 1, epoch);
-                    *retry = (*retry).min(deadline - now);
+                    *retry = (*retry).min(COLD_BURST_JOIN);
                     return Ok(None);
                 }
                 let stalled = entry.can_expand
@@ -1029,6 +1084,8 @@ impl Pool {
                 } else {
                     return Ok(Some(self.assign(entry)));
                 }
+            } else if let Some(deadline) = spread_until {
+                *retry = (*retry).min(deadline - now);
             }
         }
         Ok(None)
@@ -2152,7 +2209,13 @@ mod tests {
                     state.entries.extend([busy, quiet]);
                     busy_link.path.penalty.store(3, Relaxed);
                     assert_eq!(
-                        candidate(&state.entries, state.current.as_ref().unwrap(), 4, 0, false),
+                        candidate(
+                            &state.entries,
+                            state.current.as_ref().unwrap(),
+                            4,
+                            0,
+                            LaneChoice::Any,
+                        ),
                         Some(1)
                     );
                     busy_link.path.penalty.store(0, Relaxed);
@@ -2520,7 +2583,7 @@ mod tests {
     }
 
     #[test]
-    fn wan_cold_burst_waits_for_a_spare_while_later_arrivals_use_shared_capacity() {
+    fn wan_cold_burst_reserves_the_original_carrier_for_later_arrivals() {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -2544,12 +2607,14 @@ mod tests {
                     state.entries.push(original);
                 }
                 tokio::time::pause();
-                let _first = pool.acquire(8, 8).await.unwrap();
+                let mut first = pin!(pool.acquire(8, 8));
+                assert!(timeout(Duration::ZERO, &mut first).await.is_err());
                 assert!(requests.try_recv().is_err());
                 let mut next = pin!(pool.acquire(8, 8));
                 assert!(timeout(Duration::ZERO, &mut next).await.is_err());
+                assert!(timeout(Duration::ZERO, &mut first).await.is_err());
                 assert_eq!(requests.try_recv(), Ok(()));
-                assert_eq!(pool.waiting.load(Relaxed), 1);
+                assert_eq!(pool.waiting.load(Relaxed), 2);
                 tokio::time::advance(COLD_BURST_JOIN).await;
                 let later = timeout(Duration::ZERO, pool.acquire(8, 8))
                     .await
@@ -2562,8 +2627,12 @@ mod tests {
                     state.entries.push(spare);
                 }
                 pool.changed.notify_waiters();
-                let earlier = timeout(Duration::ZERO, &mut next).await.unwrap().unwrap();
+                let earlier = timeout(Duration::ZERO, &mut first).await.unwrap().unwrap();
                 assert!(Arc::ptr_eq(&earlier.link, &spare_link));
+                assert!(timeout(Duration::ZERO, &mut next).await.is_err());
+                tokio::time::advance(COLD_BURST_WAIT).await;
+                let fallback = timeout(Duration::ZERO, &mut next).await.unwrap().unwrap();
+                assert!(Arc::ptr_eq(&fallback.link, &original_link));
                 assert_eq!(pool.waiting.load(Relaxed), 0);
             });
     }
