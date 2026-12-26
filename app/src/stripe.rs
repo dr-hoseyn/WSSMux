@@ -198,9 +198,20 @@ pub(super) async fn prefix(first: &Stream, second: &Stream, duplex: bool) -> Res
         .fill(&mut header[3..])
         .map_err(|_| "stripe ID unavailable")?;
     header[2] = if duplex { 2 } else { 0 };
-    first.write_relay(&header).await?;
-    header[2] |= 1;
-    second.write_relay(&header).await?;
+    let mut companion = header;
+    companion[2] |= 1;
+    let mut primary_write = std::pin::pin!(first.write_relay(&header));
+    let mut companion_write = std::pin::pin!(second.write_relay(&companion));
+    match either(&mut primary_write, &mut companion_write).await {
+        Side::First(result) => {
+            result?;
+            companion_write.await?;
+        }
+        Side::Second(result) => {
+            result?;
+            primary_write.await?;
+        }
+    }
     if !duplex {
         second.close_write().await?;
     }

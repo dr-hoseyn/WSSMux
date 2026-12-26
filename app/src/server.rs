@@ -25,6 +25,24 @@ struct Carrier {
     exhausted: Notify,
 }
 impl Carrier {
+    fn ready_to_stripe(&self) -> bool {
+        self.stripe
+            && !self.session.deprioritized()
+            && self.session.queue_delay_band() == 0
+            && self.path.penalty.load(Relaxed) == 0
+    }
+
+    fn compatible_stripe_partner(&self, other: &Self) -> bool {
+        compatible_rates(
+            self.session.recent_receive_rate(),
+            other.session.recent_receive_rate(),
+        ) && (!(self.stripe_upload && other.stripe_upload)
+            || compatible_rates(
+                self.session.recent_send_rate(),
+                other.session.recent_send_rate(),
+            ))
+    }
+
     async fn wait_idle(&self) {
         loop {
             let changed = self.idle.notified();
@@ -60,9 +78,8 @@ struct Demand(VecDeque<Instant>);
 
 impl Demand {
     // Measure the shared wait from the original one-second request lease.
-    fn wait_until(&self, now: Instant, route: Instant, lossy_wan: bool) -> Option<Instant> {
-        let unused = if lossy_wan { 250 } else { 750 };
-        let until = *self.0.front()? - Duration::from_millis(unused);
+    fn wait_until(&self, now: Instant, route: Instant) -> Option<Instant> {
+        let until = *self.0.front()? - Duration::from_millis(750);
         Some(until.min(now + route.saturating_duration_since(now) / 2))
     }
     fn request(&mut self, now: Instant, waiting: usize, per: usize, epoch: &Epoch) {
@@ -83,6 +100,7 @@ struct Waiting<'a> {
     local: &'a AtomicUsize,
     ticket: u64,
     turn: Arc<Notify>,
+    cold: Option<Instant>,
 }
 
 impl Drop for Waiting<'_> {
@@ -96,12 +114,63 @@ impl Drop for Waiting<'_> {
         self.pool.waiting.fetch_sub(1, Relaxed);
         self.local.fetch_sub(1, Relaxed);
         if first && let Some((_, turn)) = state.waiters.first_key_value() {
-            turn.notify_one();
+            turn.notify.notify_one();
         }
     }
 }
 
 type ControlReplacement = (ws::Socket, Option<std::net::SocketAddr>);
+
+const COLD_BURST_WIDTH: usize = 4;
+const COLD_BURST_JOIN: Duration = Duration::from_millis(20);
+const COLD_BURST_WAIT: Duration = Duration::from_secs(4);
+
+struct ColdBurst {
+    started: Instant,
+    remaining: usize,
+    original: Weak<Carrier>,
+}
+
+impl ColdBurst {
+    fn join(&mut self, arrived: Instant) -> Option<Instant> {
+        if self.remaining == 0 || arrived >= self.started + COLD_BURST_JOIN {
+            return None;
+        }
+        self.remaining -= 1;
+        Some(self.started)
+    }
+}
+
+struct WaitTurn {
+    notify: Arc<Notify>,
+    cold: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+enum Placement {
+    Ordinary,
+    ColdBurst(Instant),
+    BypassBurst,
+}
+
+#[derive(Clone, Copy)]
+enum LaneChoice<'a> {
+    Any,
+    Original(&'a Carrier),
+    Spare { original: &'a Carrier, idle: bool },
+}
+
+impl LaneChoice<'_> {
+    fn allows(self, link: &Carrier, assigned: usize) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Original(original) => std::ptr::eq(original, link),
+            Self::Spare { original, idle } => {
+                !std::ptr::eq(original, link) && (!idle || assigned == 0)
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct State {
@@ -111,7 +180,8 @@ struct State {
     warm_retry: Option<Instant>,
     turn: usize,
     recovery: Option<(ws::Ticket, mpsc::Sender<ControlReplacement>)>,
-    waiters: BTreeMap<u64, Arc<Notify>>,
+    waiters: BTreeMap<u64, WaitTurn>,
+    cold: Option<ColdBurst>,
 }
 // Keep the incumbent until the new upgrade succeeds. A cancelled upgrade
 // only releases the pending reservation, even if the old peer wakes up.
@@ -394,26 +464,34 @@ fn best_exact(ranks: impl Iterator<Item = (PlacementRank, usize)>) -> Option<usi
 
 // Small pools benefit from an exact choice. In larger pools rotate four
 // probes so every entry gets sampled. Fall back before waiting or growing.
-fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> Option<usize> {
+fn candidate(
+    entries: &[Entry],
+    epoch: &Arc<Epoch>,
+    per: usize,
+    turn: usize,
+    lanes: LaneChoice<'_>,
+) -> Option<usize> {
     #[cfg(feature = "scheduler-profile")]
     let started = std::time::Instant::now();
     let rank = |i: usize| {
         let link = &entries[i].link;
         let assigned = link.assigned.load(Relaxed);
-        (Arc::ptr_eq(&link.epoch, epoch) && assigned < per && !link.session.recovering()).then(
-            || {
-                (
-                    entries[i].slow_samples >= 3 || link.session.deprioritized(),
-                    link.session.queue_delay_band(),
-                    // Prefer a quiet connection even when its assignment count
-                    // is slightly higher. Cap the penalty for long-lived streams.
-                    assigned
-                        + bulk_cost(link.downloads.load(Relaxed))
-                        + link.path.penalty.load(Relaxed),
-                    link.session.backlog_band(),
-                )
-            },
-        )
+        (Arc::ptr_eq(&link.epoch, epoch)
+            && assigned < per
+            && lanes.allows(link, assigned)
+            && !link.session.recovering())
+        .then(|| {
+            (
+                entries[i].slow_samples >= 3 || link.session.deprioritized(),
+                link.session.queue_delay_band(),
+                // Prefer a quiet connection even when its assignment count
+                // is slightly higher. Cap the penalty for long-lived streams.
+                assigned
+                    + bulk_cost(link.downloads.load(Relaxed))
+                    + link.path.penalty.load(Relaxed),
+                link.session.backlog_band(),
+            )
+        })
     };
     // At low occupancy an exact tie-break reuses a compact working set.
     // Rotating idle winners warms buffers on otherwise unused sessions.
@@ -457,7 +535,7 @@ impl Pool {
             .is_some_and(|v| Arc::ptr_eq(v, epoch))
     }
     fn companion(&self, first: &Carrier, adaptive: bool) -> Option<Assignment<'_>> {
-        if !first.stripe {
+        if !first.ready_to_stripe() {
             return None;
         }
         let mut state = self.state.lock().unwrap();
@@ -471,19 +549,13 @@ impl Pool {
         {
             return None;
         }
-        let primary_rate = first.session.recent_receive_rate();
-        if first.session.deprioritized() || first.session.queue_delay_band() != 0 {
-            return None;
-        }
         if !adaptive {
             let other = state.entries.iter_mut().find(|e| {
-                e.link.stripe
+                e.link.ready_to_stripe()
                     && Arc::ptr_eq(&e.link.epoch, &first.epoch)
                     && e.link.assigned.load(Relaxed) == 0
                     && e.slow_samples < 3
-                    && !e.link.session.deprioritized()
-                    && e.link.session.queue_delay_band() == 0
-                    && compatible_rates(primary_rate, e.link.session.recent_receive_rate())
+                    && first.compatible_stripe_partner(&e.link)
             })?;
             return Some(self.assign(other));
         }
@@ -506,6 +578,7 @@ impl Pool {
             if entry.slow_samples >= 3
                 || link.assigned.load(Relaxed) != 0
                 || link.session.deprioritized()
+                || link.path.penalty.load(Relaxed) != 0
             {
                 continue;
             }
@@ -519,7 +592,7 @@ impl Pool {
             }
             let rate = link.session.recent_receive_rate();
             // Idle throughput is unknown. Only compare two substantive samples.
-            if !compatible_rates(rate, primary_rate) {
+            if !first.compatible_stripe_partner(link) {
                 continue;
             }
             let key = (delay, std::cmp::Reverse(rate), i);
@@ -669,6 +742,7 @@ impl Pool {
         local_limit: usize,
         route_deadline: Instant,
     ) -> std::result::Result<Assignment<'_>, Refusal> {
+        let arrived = Instant::now();
         let mut waiting: Option<Waiting<'_>> = None;
         let mut spare_deadline = None;
         loop {
@@ -678,24 +752,57 @@ impl Pool {
             let mut retry = Duration::from_millis(250);
             let head = {
                 let mut state = self.state.lock().unwrap();
-                let head = match state.waiters.first_key_value() {
-                    None => true,
-                    Some((&ticket, _)) => waiting.as_ref().is_some_and(|w| w.ticket == ticket),
+                let (head, head_cold) = match state.waiters.first_key_value() {
+                    None => (true, None),
+                    Some((&ticket, turn)) => (
+                        waiting.as_ref().is_some_and(|w| w.ticket == ticket),
+                        turn.cold,
+                    ),
                 };
-                if head
+                let joined = waiting.is_none();
+                let cold = if let Some(waiter) = &waiting {
+                    waiter.cold
+                } else {
+                    state.cold.as_mut().and_then(|burst| burst.join(arrived))
+                };
+                let current_burst = state.cold.as_ref().map(|burst| burst.started);
+                let cold_deadline = |started: Instant| started + COLD_BURST_WAIT;
+                let bypass = !head
+                    && joined
+                    && cold.is_none()
+                    && head_cold.is_some_and(|started| {
+                        Some(started) == current_burst && Instant::now() < cold_deadline(started)
+                    });
+                let placement = if bypass {
+                    Placement::BypassBurst
+                } else if let Some(started) = cold.filter(|started| Some(*started) == current_burst)
+                {
+                    let route_budget = route_deadline.saturating_duration_since(arrived);
+                    Placement::ColdBurst(cold_deadline(started).min(arrived + route_budget / 2))
+                } else {
+                    Placement::Ordinary
+                };
+                if (head || bypass)
                     && let Some(assignment) = self.try_assign(
                         &mut state,
                         per,
                         route_deadline,
                         &mut spare_deadline,
                         &mut retry,
+                        placement,
                     )?
                 {
                     return Ok(assignment);
                 }
 
-                let joined = waiting.is_none();
                 if joined {
+                    let cold = cold.or_else(|| {
+                        state
+                            .cold
+                            .as_ref()
+                            .map(|burst| burst.started)
+                            .filter(|started| Some(*started) != current_burst)
+                    });
                     if self.waiting.load(Relaxed) >= queue_limit {
                         let reason = if state.current.is_some() {
                             "data_queue_full"
@@ -714,7 +821,13 @@ impl Pool {
                         None => 0,
                     };
                     let turn = Arc::new(Notify::new());
-                    state.waiters.insert(ticket, turn.clone());
+                    state.waiters.insert(
+                        ticket,
+                        WaitTurn {
+                            notify: turn.clone(),
+                            cold,
+                        },
+                    );
                     self.waiting.fetch_add(1, Relaxed);
                     local.fetch_add(1, Relaxed);
                     waiting = Some(Waiting {
@@ -722,9 +835,21 @@ impl Pool {
                         local,
                         ticket,
                         turn,
+                        cold,
                     });
+                    if cold.is_some() && !head {
+                        self.changed.notify_waiters();
+                    }
                 }
+                let waiting_for_burst = waiting
+                    .as_ref()
+                    .and_then(|waiter| waiter.cold)
+                    .is_some_and(|started| {
+                        state.cold.as_ref().map(|burst| burst.started) == Some(started)
+                            && Instant::now() < cold_deadline(started)
+                    });
                 if (head || joined)
+                    && !waiting_for_burst
                     && let Some(epoch) = state.current.clone()
                 {
                     state
@@ -748,6 +873,7 @@ impl Pool {
         route_deadline: Instant,
         spare_deadline: &mut Option<(Weak<Epoch>, Instant)>,
         retry: &mut Duration,
+        placement: Placement,
     ) -> std::result::Result<Option<Assignment<'_>>, Refusal> {
         let State {
             current,
@@ -755,6 +881,8 @@ impl Pool {
             demand,
             warm_retry,
             turn,
+            cold,
+            waiters,
             ..
         } = state;
         if let Some(epoch) = current {
@@ -773,14 +901,19 @@ impl Pool {
             {
                 return Err(Refusal::Capacity);
             }
-            let ready = if self.lossy_wan {
+            let (ready, healthy_idle) = if self.lossy_wan {
                 entries
                     .iter()
                     .filter(|entry| Arc::ptr_eq(&entry.link.epoch, epoch))
                     .take(8)
-                    .count()
+                    .fold((0, 0), |(ready, idle), entry| {
+                        let available = entry.link.assigned.load(Relaxed) == 0
+                            && entry.slow_samples < 3
+                            && !entry.link.session.deprioritized();
+                        (ready + 1, idle + usize::from(available))
+                    })
             } else {
-                entries.len()
+                (entries.len(), 0)
             };
             let can_spread = ready < 8;
             if let Some(target) = epoch.growth_target
@@ -820,9 +953,40 @@ impl Pool {
             } else {
                 0
             };
+            let now = Instant::now();
+            let original = cold.as_ref().and_then(|burst| burst.original.upgrade());
+            let mut spread_until = None;
+            let lanes = match (placement, cold.as_ref(), original.as_deref()) {
+                (Placement::BypassBurst, _, Some(original)) => LaneChoice::Original(original),
+                (Placement::ColdBurst(deadline), Some(burst), Some(original)) if now < deadline => {
+                    let size = COLD_BURST_WIDTH - burst.remaining;
+                    if size == 1 && now < burst.started + COLD_BURST_JOIN {
+                        *retry = (*retry).min(burst.started + COLD_BURST_JOIN - now);
+                        return Ok(None);
+                    }
+                    let target = epoch
+                        .agreed
+                        .map_or(size + 1, |c| (size + 1).min(c.sessions));
+                    if size > 1 && target > 1 && !epoch.ask.is_closed() {
+                        if ready < target {
+                            // Renew expiring demand while the burst waits. A lost
+                            // or failed first wave of dials should not strand it.
+                            demand.request(now, target - ready, 1, epoch);
+                        }
+                        spread_until = Some(deadline);
+                        LaneChoice::Spare {
+                            original,
+                            idle: ready < target,
+                        }
+                    } else {
+                        LaneChoice::Any
+                    }
+                }
+                _ => LaneChoice::Any,
+            };
             let choice = if self.load_aware {
                 *turn = turn.wrapping_add(1);
-                candidate(entries, epoch, per, *turn).map(|i| {
+                candidate(entries, epoch, per, *turn, lanes).map(|i| {
                     let entry = &mut entries[i];
                     (entry.link.assigned.load(Relaxed), entry)
                 })
@@ -836,7 +1000,7 @@ impl Pool {
                         continue;
                     }
                     let load = e.link.assigned.load(Relaxed);
-                    if load >= per || e.link.session.recovering() {
+                    if load >= per || !lanes.allows(&e.link, load) || e.link.session.recovering() {
                         continue;
                     }
                     let key = (
@@ -855,13 +1019,43 @@ impl Pool {
                 best
             };
             if let Some((load, entry)) = choice {
+                if matches!(lanes, LaneChoice::Original(_)) {
+                    return Ok(Some(self.assign(entry)));
+                }
+                if matches!(placement, Placement::Ordinary)
+                    && self.lossy_wan
+                    && waiters.is_empty()
+                    && ready == 1
+                    && active == 0
+                    && entry.can_expand
+                    && entry.slow_setup
+                    && epoch.capacity.available_permits() > 0
+                    && cold
+                        .as_ref()
+                        .is_none_or(|burst| now >= burst.started + COLD_BURST_WAIT)
+                {
+                    *cold = Some(ColdBurst {
+                        started: now,
+                        remaining: COLD_BURST_WIDTH - 1,
+                        original: Arc::downgrade(&entry.link),
+                    });
+                    *retry = (*retry).min(COLD_BURST_JOIN);
+                    return Ok(None);
+                }
                 let stalled = entry.can_expand
                     && (entry.slow_samples >= 3 || entry.link.session.deprioritized());
                 let shared = entry.can_expand && can_spread && load != 0;
-                if !stalled && !shared {
+                // Ask before the next request has to share a TCP queue.
+                // Skip speculative growth for a lone flow on a one-carrier pool.
+                let last_idle = self.lossy_wan
+                    && entry.can_expand
+                    && can_spread
+                    && ready > 1
+                    && load == 0
+                    && healthy_idle == 1;
+                if !stalled && !shared && !last_idle {
                     return Ok(Some(self.assign(entry)));
                 }
-                let now = Instant::now();
                 if stalled {
                     if spare_deadline.is_none() && epoch.capacity.available_permits() > 0 {
                         demand.request(now, 1, per, epoch);
@@ -877,12 +1071,12 @@ impl Pool {
                         demand.request(now, burst, 1, epoch);
                     }
                 }
-                // On lossy links, wait briefly for a requested independent TCP
-                // queue before sharing. An idle carrier can still win immediately.
-                let wait = stalled || (self.lossy_wan && shared);
+                // On lossy WANs, warm spares in the background. The FIFO head
+                // can use an eligible carrier immediately and unblock followers.
+                let wait = stalled && !self.lossy_wan;
                 if wait && spare_deadline.is_none() {
                     *spare_deadline = demand
-                        .wait_until(now, route_deadline, self.lossy_wan)
+                        .wait_until(now, route_deadline)
                         .map(|deadline| (Arc::downgrade(epoch), deadline));
                 }
                 if let Some((_, deadline)) = spare_deadline
@@ -893,6 +1087,8 @@ impl Pool {
                 } else {
                     return Ok(Some(self.assign(entry)));
                 }
+            } else if let Some(deadline) = spread_until {
+                *retry = (*retry).min(deadline - now);
             }
         }
         Ok(None)
@@ -983,6 +1179,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                 state.recovery = ticket.map(|id| (id, handoff));
                 state.demand.0.clear();
                 state.warm_retry = None;
+                state.cold = None;
                 // Serialize reports with replacement so a retiring control
                 // cannot clear its successor's live peer.
                 let old = state.current.replace(epoch.clone());
@@ -1874,6 +2071,39 @@ mod tests {
     }
 
     #[test]
+    fn stripe_skips_carriers_with_tcp_queue_pressure() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (epoch, _requests) = wan_epoch();
+                let (mut first, _first_peer) = quiet_link(&epoch, false).await;
+                let (mut second, _second_peer) = quiet_link(&epoch, false).await;
+                let (spare, _spare_peer) = quiet_link(&epoch, false).await;
+                Arc::get_mut(&mut first.link).unwrap().stripe = true;
+                Arc::get_mut(&mut second.link).unwrap().stripe = true;
+                let pool = Pool::default();
+                let (primary, partner) = {
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(epoch);
+                    state.entries.extend([first, second, spare]);
+                    (
+                        pool.assign(&mut state.entries[0]),
+                        state.entries[1].link.clone(),
+                    )
+                };
+                for adaptive in [false, true] {
+                    assert!(pool.companion(&primary.link, adaptive).is_some());
+                    partner.path.penalty.store(1, Relaxed);
+                    assert!(pool.companion(&primary.link, adaptive).is_none());
+                    partner.path.penalty.store(0, Relaxed);
+                    primary.link.path.penalty.store(1, Relaxed);
+                    assert!(pool.companion(&primary.link, adaptive).is_none());
+                    primary.link.path.penalty.store(0, Relaxed);
+                }
+            });
+    }
+
+    #[test]
     fn slow_idle_carriers_retry_at_the_floor_and_retire_above_it() {
         runtime(RuntimeConfig::new(1, 8).unwrap())
             .unwrap()
@@ -1982,7 +2212,13 @@ mod tests {
                     state.entries.extend([busy, quiet]);
                     busy_link.path.penalty.store(3, Relaxed);
                     assert_eq!(
-                        candidate(&state.entries, state.current.as_ref().unwrap(), 4, 0),
+                        candidate(
+                            &state.entries,
+                            state.current.as_ref().unwrap(),
+                            4,
+                            0,
+                            LaneChoice::Any,
+                        ),
                         Some(1)
                     );
                     busy_link.path.penalty.store(0, Relaxed);
@@ -2265,7 +2501,7 @@ mod tests {
     }
 
     #[test]
-    fn wan_admission_waits_for_an_independent_carrier_and_falls_back() {
+    fn wan_admission_warms_a_spare_without_delaying_a_burst() {
         runtime(RuntimeConfig::new(2, 8).unwrap())
             .unwrap()
             .block_on(async {
@@ -2280,8 +2516,11 @@ mod tests {
                 });
                 let (mut busy, _busy_peer) = quiet_link(&epoch, false).await;
                 busy.can_expand = true;
+                let (mut second, _second_peer) = quiet_link(&epoch, false).await;
+                second.can_expand = true;
                 let (fresh, _fresh_peer) = quiet_link(&epoch, false).await;
                 let busy_link = busy.link.clone();
+                let second_link = second.link.clone();
                 let fresh_link = fresh.link.clone();
                 let pool = Pool {
                     lossy_wan: true,
@@ -2291,40 +2530,121 @@ mod tests {
                     let mut state = pool.state.lock().unwrap();
                     state.current = Some(epoch.clone());
                     state.entries.push(busy);
+                    state.entries.push(second);
                     let _first = pool.assign(&mut state.entries[0]);
                     let now = Instant::now();
                     let mut wait_until = None;
                     let mut retry = Duration::from_secs(1);
                     let deadline = now + Duration::from_secs(5);
-                    assert!(
-                        pool.try_assign(&mut state, 8, deadline, &mut wait_until, &mut retry)
-                            .unwrap()
-                            .is_none()
-                    );
+                    let last_idle = pool
+                        .try_assign(
+                            &mut state,
+                            8,
+                            deadline,
+                            &mut wait_until,
+                            &mut retry,
+                            Placement::Ordinary,
+                        )
+                        .unwrap()
+                        .unwrap();
+                    assert!(Arc::ptr_eq(&last_idle.link, &second_link));
                     assert!(requests.try_recv().is_ok());
-                    assert!(wait_until.as_ref().unwrap().1 >= now + Duration::from_millis(750));
 
-                    // Once the shared wait expires, using the busy carrier is allowed.
-                    let mut expired = Some((Arc::downgrade(&epoch), now));
+                    // The warm request is outstanding, but both busy links have room.
                     let fallback = pool
-                        .try_assign(&mut state, 8, deadline, &mut expired, &mut retry)
+                        .try_assign(
+                            &mut state,
+                            8,
+                            deadline,
+                            &mut wait_until,
+                            &mut retry,
+                            Placement::Ordinary,
+                        )
                         .unwrap()
                         .unwrap();
                     assert!(Arc::ptr_eq(&fallback.link, &busy_link));
+                    assert!(wait_until.is_none());
+                    assert!(requests.try_recv().is_err());
                     state.entries.push(fresh);
                     let next = pool
-                        .try_assign(&mut state, 8, deadline, &mut wait_until, &mut retry)
+                        .try_assign(
+                            &mut state,
+                            8,
+                            deadline,
+                            &mut wait_until,
+                            &mut retry,
+                            Placement::Ordinary,
+                        )
                         .unwrap()
                         .unwrap();
                     assert!(Arc::ptr_eq(&next.link, &fresh_link));
                 }
                 busy_link.session.shutdown().await.unwrap();
+                second_link.session.shutdown().await.unwrap();
                 fresh_link.session.shutdown().await.unwrap();
             });
     }
 
     #[test]
-    fn wan_burst_shares_one_request_and_uses_a_spare_just_before_expiry() {
+    fn wan_cold_burst_reserves_the_original_carrier_for_later_arrivals() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (epoch, mut requests) = wan_epoch();
+                let (mut original, _original_peer) = quiet_link(&epoch, false).await;
+                let (spare, _spare_peer) = quiet_link(&epoch, false).await;
+                original.can_expand = true;
+                original.slow_setup = true;
+                let original_link = original.link.clone();
+                let spare_link = spare.link.clone();
+                let pool = Pool {
+                    lossy_wan: true,
+                    load_aware: true,
+                    ..Pool::default()
+                };
+                {
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(epoch);
+                    state.entries.push(original);
+                }
+                tokio::time::pause();
+                let mut first = pin!(pool.acquire(8, 8));
+                assert!(timeout(Duration::ZERO, &mut first).await.is_err());
+                assert!(requests.try_recv().is_err());
+                let mut next = pin!(pool.acquire(8, 8));
+                assert!(timeout(Duration::ZERO, &mut next).await.is_err());
+                assert!(timeout(Duration::ZERO, &mut first).await.is_err());
+                assert_eq!(requests.try_recv(), Ok(()));
+                assert_eq!(pool.waiting.load(Relaxed), 2);
+                tokio::time::advance(COLD_BURST_JOIN).await;
+                let later = timeout(Duration::ZERO, pool.acquire(8, 8))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(Arc::ptr_eq(&later.link, &original_link));
+                tokio::time::advance(Duration::from_secs(1)).await;
+                assert!(timeout(Duration::ZERO, &mut first).await.is_err());
+                assert_eq!(requests.try_recv(), Ok(()));
+                {
+                    let mut state = pool.state.lock().unwrap();
+                    state.demand.0.pop_front();
+                    state.entries.push(spare);
+                }
+                pool.changed.notify_waiters();
+                let earlier = timeout(Duration::ZERO, &mut first).await.unwrap().unwrap();
+                assert!(Arc::ptr_eq(&earlier.link, &spare_link));
+                assert!(timeout(Duration::ZERO, &mut next).await.is_err());
+                tokio::time::advance(COLD_BURST_WAIT).await;
+                let fallback = timeout(Duration::ZERO, &mut next).await.unwrap().unwrap();
+                assert!(Arc::ptr_eq(&fallback.link, &original_link));
+                assert_eq!(pool.waiting.load(Relaxed), 0);
+            });
+    }
+
+    #[test]
+    fn saturated_wan_burst_shares_one_request_and_uses_a_spare() {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -2349,8 +2669,7 @@ mod tests {
                 let mut waiters = JoinSet::new();
                 for _ in 0..100 {
                     let pool = pool.clone();
-                    waiters
-                        .spawn(async move { pool.acquire(128, 128).await.unwrap().link.clone() });
+                    waiters.spawn(async move { pool.acquire(1, 128).await.unwrap().link.clone() });
                 }
                 wait_for_queued(&pool, 100).await;
                 assert_eq!(requests.try_recv(), Ok(()));
@@ -2378,7 +2697,7 @@ mod tests {
     }
 
     #[test]
-    fn wan_wait_survives_epoch_replacement_and_head_cancellation() {
+    fn saturated_wan_wait_survives_epoch_replacement_and_head_cancellation() {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -2408,7 +2727,7 @@ mod tests {
                     let local = local.clone();
                     tokio::spawn(async move {
                         pool.acquire_for(
-                            128,
+                            1,
                             128,
                             &local,
                             128,
@@ -2428,7 +2747,7 @@ mod tests {
                 assert!(old_requests.try_recv().is_err());
 
                 tokio::time::advance(Duration::from_millis(500)).await;
-                let _new_active = {
+                let new_active = {
                     let mut state = pool.state.lock().unwrap();
                     state.current = Some(new.clone());
                     state.demand.0.clear();
@@ -2447,7 +2766,7 @@ mod tests {
                 tokio::time::advance(Duration::from_millis(251)).await;
                 assert!(
                     !head.is_finished(),
-                    "the old epoch deadline must not force fallback"
+                    "the new epoch still has no eligible slot"
                 );
                 assert!(!follower.is_finished());
                 head.abort();
@@ -2456,8 +2775,7 @@ mod tests {
                 assert!(new_requests.try_recv().is_err());
                 assert_eq!(pool.live_lanes.load(Relaxed), 2);
 
-                // Capacity is still exhausted at the new epoch's deadline.
-                tokio::time::advance(Duration::from_millis(500)).await;
+                drop(new_active);
                 let assigned = timeout(Duration::from_millis(1), follower)
                     .await
                     .unwrap()
@@ -2500,18 +2818,18 @@ mod tests {
         let route = start + Duration::from_secs(12);
         let d = Demand(VecDeque::from([start + Duration::from_secs(1)]));
         let end = start + Duration::from_millis(250);
-        assert_eq!(d.wait_until(start, route, false), Some(end));
+        assert_eq!(d.wait_until(start, route), Some(end));
         assert_eq!(
-            d.wait_until(start + Duration::from_millis(240), route, false),
+            d.wait_until(start + Duration::from_millis(240), route),
             Some(end)
         );
         assert!(
-            d.wait_until(start + Duration::from_millis(300), route, false)
+            d.wait_until(start + Duration::from_millis(300), route)
                 .unwrap()
                 <= end
         );
         assert_eq!(
-            d.wait_until(start, start + Duration::from_millis(100), false),
+            d.wait_until(start, start + Duration::from_millis(100)),
             Some(start + Duration::from_millis(50))
         );
     }
