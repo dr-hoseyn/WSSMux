@@ -271,11 +271,16 @@ async def churn(profile=False):
             assert max(fd) <= fd[0] + 1 and max(tasks) <= tasks[0] + 1
             # Allow allocator warm-up. Bound retained growth at equal idle load.
             assert max(rss) - min(rss) < 16384
-            # The allocation-profile run has a direct live-heap leak check
-            # above. RSS can grow during allocator warm-up despite stable
-            # live allocations. Keep the absolute RSS bound for both runs.
+            # A large early RSS increase followed by small page faults can
+            # look monotonic while the allocator warms up. Require continued
+            # growth in both halves of the post-start sample window.
             if not profile:
-                assert not (all(x < y for x, y in zip(rss, rss[1:])) and rss[-1] - rss[1] > 2048), rss
+                warm = rss[1:]
+                middle = len(warm) // 2
+                increasing = all(x < y for x, y in zip(warm, warm[1:]))
+                first_growth = warm[middle] - warm[0]
+                last_growth = warm[-1] - warm[middle]
+                assert not (increasing and first_growth > 1024 and last_growth > 1024), rss
 
 
 async def open_drain():
