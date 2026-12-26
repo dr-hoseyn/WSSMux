@@ -746,7 +746,7 @@ impl Pool {
         state: &mut State,
         per: usize,
         route_deadline: Instant,
-        spare_deadline: &mut Option<Instant>,
+        spare_deadline: &mut Option<(Weak<Epoch>, Instant)>,
         retry: &mut Duration,
     ) -> std::result::Result<Option<Assignment<'_>>, Refusal> {
         let State {
@@ -758,6 +758,12 @@ impl Pool {
             ..
         } = state;
         if let Some(epoch) = current {
+            if spare_deadline
+                .as_ref()
+                .is_some_and(|(owner, _)| owner.as_ptr() != Arc::as_ptr(epoch))
+            {
+                *spare_deadline = None;
+            }
             let active = epoch.assigned.load(Relaxed);
             // Retired lanes still hold client permits. Growth and placement
             // below continue to use only this generation's load.
@@ -767,7 +773,16 @@ impl Pool {
             {
                 return Err(Refusal::Capacity);
             }
-            let can_spread = entries.len() < 8;
+            let ready = if self.lossy_wan {
+                entries
+                    .iter()
+                    .filter(|entry| Arc::ptr_eq(&entry.link.epoch, epoch))
+                    .take(8)
+                    .count()
+            } else {
+                entries.len()
+            };
+            let can_spread = ready < 8;
             if let Some(target) = epoch.growth_target
                 && active >= target
                 && epoch.capacity.available_permits() > 0
@@ -786,11 +801,11 @@ impl Pool {
             // Match a burst to at most four independent TCP queues.
             // Only scan small pools and never count an older epoch.
             let slow = |e: &Entry| e.slow_setup && Arc::ptr_eq(&e.link.epoch, epoch);
-            let burst = if (2..8).contains(&entries.len()) && active >= 2 * entries.len() {
+            let burst = if (2..8).contains(&ready) && active >= 2 * ready {
                 // A sustained wave can outgrow sequential setup even
                 // on low-RTT hosts. Bound speculative growth to eight.
-                (8 - entries.len()).min(4)
-            } else if entries.len() < 4 && entries.iter().any(slow) {
+                (8 - ready).min(4)
+            } else if ready < 4 && entries.iter().any(slow) {
                 let users: usize = entries
                     .iter()
                     .filter(|e| Arc::ptr_eq(&e.link.epoch, epoch))
@@ -801,10 +816,7 @@ impl Pool {
                 } else {
                     1
                 };
-                users
-                    .saturating_add(queued)
-                    .min(4)
-                    .saturating_sub(entries.len())
+                users.saturating_add(queued).min(4).saturating_sub(ready)
             } else {
                 0
             };
@@ -869,10 +881,15 @@ impl Pool {
                 // queue before sharing. An idle carrier can still win immediately.
                 let wait = stalled || (self.lossy_wan && shared);
                 if wait && spare_deadline.is_none() {
-                    *spare_deadline = demand.wait_until(now, route_deadline, self.lossy_wan);
+                    *spare_deadline = demand
+                        .wait_until(now, route_deadline, self.lossy_wan)
+                        .map(|deadline| (Arc::downgrade(epoch), deadline));
                 }
-                if let Some(deadline) = spare_deadline.filter(|d| wait && *d > now) {
-                    *retry = (*retry).min(deadline - now);
+                if let Some((_, deadline)) = spare_deadline
+                    .as_ref()
+                    .filter(|(_, deadline)| wait && *deadline > now)
+                {
+                    *retry = (*retry).min(*deadline - now);
                 } else {
                     return Ok(Some(self.assign(entry)));
                 }
@@ -1082,7 +1099,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
             });
             {
                 #[cfg(target_os = "linux")]
-                if pool.load_aware {
+                if pool.load_aware || app.cfg.stripe_adaptive {
                     carrier.session.request_tcp_score();
                 }
                 let mut s = pool.state.lock().unwrap();
@@ -1125,6 +1142,11 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                     .generation
                     .drain(app, &carrier.session, carrier.wait_idle())
                     .await;
+            }
+            if let Some(error @ wssmux_smux::Error::ReceiveAccounting) =
+                carrier.session.status().error
+            {
+                app.metrics.connection_error("carrier", &error, app.cfg.log);
             }
             carrier.session.shutdown().await?;
             Ok(())
@@ -1219,27 +1241,37 @@ async fn forward(
                 .history
                 .as_ref()
                 .filter(|h| app.cfg.stripe_first && h.first_trial_pending());
+            let upload_history = endpoint
+                .upload_history
+                .as_ref()
+                .filter(|_| assignment.link.stripe_upload);
+            let slow_trial = endpoint
+                .history
+                .as_ref()
+                .filter(|h| h.slow_trial_pending())
+                .or_else(|| upload_history.filter(|h| h.slow_trial_pending()));
             let side = endpoint
                 .history
                 .as_ref()
                 .is_none_or(|h| {
                     first_trial.is_some()
+                        || slow_trial.is_some()
                         || h.expects_bulk()
-                        || (assignment.link.stripe_upload
-                            && endpoint
-                                .upload_history
-                                .as_ref()
-                                .is_some_and(|up| up.expects_bulk()))
+                        || upload_history.is_some_and(|up| up.expects_bulk())
                 })
                 .then(|| pool.companion(&assignment.link, adaptive))
                 .flatten()
                 .and_then(|other| {
-                    if first_trial.is_some_and(|h| !h.claim_first_trial()) {
-                        return None;
-                    }
-                    let opened = other.link.session.open_for_write();
-                    other.check_open(&opened);
-                    let lane = opened.ok()?;
+                    let open = || {
+                        let opened = other.link.session.open_for_write();
+                        other.check_open(&opened);
+                        opened.ok()
+                    };
+                    let lane = match (first_trial, slow_trial) {
+                        (Some(history), _) => history.open_first_trial(open),
+                        (None, Some(history)) => history.open_slow_trial(open),
+                        (None, None) => open(),
+                    }?;
                     Some((other, lane))
                 });
             let duplex = assignment.link.stripe_upload
@@ -1259,6 +1291,9 @@ async fn forward(
             .await??;
             app.metrics.sent.fetch_add(early as u64, Relaxed);
             endpoint.early_bytes = early;
+            if adaptive {
+                endpoint.download_path = Some(assignment.link.path.clone());
+            }
             if duplex {
                 endpoint.upload_prefix = body;
             }
@@ -1664,7 +1699,7 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
     });
     let mut tasks = JoinSet::new();
     #[cfg(target_os = "linux")]
-    if pool.load_aware {
+    if pool.load_aware || app.cfg.stripe_adaptive {
         tasks.spawn(feedback::run(app.clone(), pool.clone()));
     }
     for (socket, target) in sockets {
@@ -2254,7 +2289,7 @@ mod tests {
                 };
                 {
                     let mut state = pool.state.lock().unwrap();
-                    state.current = Some(epoch);
+                    state.current = Some(epoch.clone());
                     state.entries.push(busy);
                     let _first = pool.assign(&mut state.entries[0]);
                     let now = Instant::now();
@@ -2267,10 +2302,10 @@ mod tests {
                             .is_none()
                     );
                     assert!(requests.try_recv().is_ok());
-                    assert!(wait_until.unwrap() >= now + Duration::from_millis(750));
+                    assert!(wait_until.as_ref().unwrap().1 >= now + Duration::from_millis(750));
 
                     // Once the shared wait expires, using the busy carrier is allowed.
-                    let mut expired = Some(now);
+                    let mut expired = Some((Arc::downgrade(&epoch), now));
                     let fallback = pool
                         .try_assign(&mut state, 8, deadline, &mut expired, &mut retry)
                         .unwrap()
@@ -2286,6 +2321,177 @@ mod tests {
                 busy_link.session.shutdown().await.unwrap();
                 fresh_link.session.shutdown().await.unwrap();
             });
+    }
+
+    #[test]
+    fn wan_burst_shares_one_request_and_uses_a_spare_just_before_expiry() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (epoch, mut requests) = wan_epoch();
+                let (mut busy, _busy_peer) = quiet_link(&epoch, false).await;
+                let (fresh, _fresh_peer) = quiet_link(&epoch, false).await;
+                busy.can_expand = true;
+                let fresh_link = fresh.link.clone();
+                let pool = Arc::new(Pool {
+                    lossy_wan: true,
+                    ..Pool::default()
+                });
+                let _active = {
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(epoch.clone());
+                    state.entries.push(busy);
+                    pool.assign(&mut state.entries[0])
+                };
+                tokio::time::pause();
+                let mut waiters = JoinSet::new();
+                for _ in 0..100 {
+                    let pool = pool.clone();
+                    waiters
+                        .spawn(async move { pool.acquire(128, 128).await.unwrap().link.clone() });
+                }
+                wait_for_queued(&pool, 100).await;
+                assert_eq!(requests.try_recv(), Ok(()));
+                assert!(requests.try_recv().is_err());
+                // In-flight admission holds the last permit for the spare.
+                let _in_flight = epoch.capacity.try_acquire().unwrap();
+                tokio::time::advance(Duration::from_millis(749)).await;
+                assert!(waiters.try_join_next().is_none());
+                assert!(requests.try_recv().is_err());
+                {
+                    let mut state = pool.state.lock().unwrap();
+                    state.demand.0.pop_front();
+                    state.entries.push(fresh);
+                }
+                pool.changed.notify_waiters();
+                for _ in 0..100 {
+                    let assigned = waiters.join_next().await.unwrap().unwrap();
+                    assert!(Arc::ptr_eq(&assigned, &fresh_link));
+                }
+                assert!(requests.try_recv().is_err());
+                assert_eq!(pool.waiting.load(Relaxed), 0);
+                assert!(pool.state.lock().unwrap().waiters.is_empty());
+                assert_eq!(pool.live_lanes.load(Relaxed), 1);
+            });
+    }
+
+    #[test]
+    fn wan_wait_survives_epoch_replacement_and_head_cancellation() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (old, mut old_requests) = wan_epoch();
+                let (new, mut new_requests) = wan_epoch();
+                let (mut old_entry, _old_peer) = quiet_link(&old, false).await;
+                let (mut new_entry, _new_peer) = quiet_link(&new, false).await;
+                old_entry.can_expand = true;
+                new_entry.can_expand = true;
+                let new_link = new_entry.link.clone();
+                let pool = Arc::new(Pool {
+                    lossy_wan: true,
+                    ..Pool::default()
+                });
+                let local = Arc::new(AtomicUsize::new(0));
+                let _old_active = {
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(old);
+                    state.entries.push(old_entry);
+                    pool.assign(&mut state.entries[0])
+                };
+                tokio::time::pause();
+                let start = || {
+                    let pool = pool.clone();
+                    let local = local.clone();
+                    tokio::spawn(async move {
+                        pool.acquire_for(
+                            128,
+                            128,
+                            &local,
+                            128,
+                            Instant::now() + Duration::from_secs(5),
+                        )
+                        .await
+                        .unwrap()
+                        .link
+                        .clone()
+                    })
+                };
+                let head = start();
+                wait_for_queued(&pool, 1).await;
+                assert_eq!(old_requests.try_recv(), Ok(()));
+                let follower = start();
+                wait_for_queued(&pool, 2).await;
+                assert!(old_requests.try_recv().is_err());
+
+                tokio::time::advance(Duration::from_millis(500)).await;
+                let _new_active = {
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(new.clone());
+                    state.demand.0.clear();
+                    state.warm_retry = None;
+                    state.entries.push(new_entry);
+                    pool.assign(&mut state.entries[1])
+                };
+                pool.changed.notify_waiters();
+                assert_eq!(
+                    timeout(Duration::from_millis(1), new_requests.recv())
+                        .await
+                        .unwrap(),
+                    Some(())
+                );
+                let _in_flight = new.capacity.try_acquire().unwrap();
+                tokio::time::advance(Duration::from_millis(251)).await;
+                assert!(
+                    !head.is_finished(),
+                    "the old epoch deadline must not force fallback"
+                );
+                assert!(!follower.is_finished());
+                head.abort();
+                assert!(matches!(head.await, Err(error) if error.is_cancelled()));
+                assert_eq!(local.load(Relaxed), 1);
+                assert!(new_requests.try_recv().is_err());
+                assert_eq!(pool.live_lanes.load(Relaxed), 2);
+
+                // Capacity is still exhausted at the new epoch's deadline.
+                tokio::time::advance(Duration::from_millis(500)).await;
+                let assigned = timeout(Duration::from_millis(1), follower)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(Arc::ptr_eq(&assigned, &new_link));
+                assert!(old_requests.try_recv().is_err());
+                assert!(new_requests.try_recv().is_err());
+                assert_eq!(local.load(Relaxed), 0);
+                assert_eq!(pool.waiting.load(Relaxed), 0);
+                assert!(pool.state.lock().unwrap().waiters.is_empty());
+            });
+    }
+
+    fn wan_epoch() -> (Arc<Epoch>, mpsc::Receiver<()>) {
+        let (ask, requests) = mpsc::channel(4);
+        let epoch = Arc::new(Epoch {
+            agreed: None,
+            assigned: AtomicUsize::new(0),
+            growth_target: None,
+            ask,
+            generation: Generation::new(),
+            capacity: Arc::new(Semaphore::new(1)),
+        });
+        (epoch, requests)
+    }
+
+    async fn wait_for_queued(pool: &Pool, expected: usize) {
+        for _ in 0..1000 {
+            if pool.waiting.load(Relaxed) == expected {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(pool.waiting.load(Relaxed), expected);
     }
 
     #[test]

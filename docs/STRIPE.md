@@ -53,18 +53,19 @@ rollback. A current server can apply this policy to an older stripe-capable
 client.
 
 The server cannot see the response size before sending the target. Each mapped
-listener remembers the last three clean download outcomes per source IP in a 256-entry least-recently-used cache. Clients sharing a proxy or NAT can share history. A single-lane response of at least 512 KiB lasting at least eight seconds below 1 MiB/s permits one early trial before a paired rate is known. Three consecutive sustained downloads
-(at least 2 MiB and 300 ms from first data to EOF, or meeting that slow-response threshold)
+listener remembers the last three clean download outcomes per source IP in a 256-entry least-recently-used cache. Clients sharing a proxy or NAT can share history. A single-lane response of at least 512 KiB lasting at least eight seconds below 1 MiB/s can trigger an early trial when the sending carrier reports TCP queue pressure. The receiver must have spent at least half the transfer waiting for carrier data and at most a quarter waiting to write to the destination. If peer feedback is unavailable, the early slow trial is unavailable.
+Three consecutive sustained downloads (at least 2 MiB and 300 ms from first data to EOF, or meeting that slow-response threshold)
 qualify a subsequent request for a trial. A short response can therefore pair
 after a bulk streak. Histories use constant
 space per listener, are local to the process, and reset on restart. The server
 smooths single and paired delivery rates for completed downloads of at least
-512 KiB. With unknown rates or less than 25% observed improvement, only one
+512 KiB when the destination did not spend more than a quarter of the transfer blocked on writes. With unknown rates or less than 25% observed improvement, only one
 of eight eligible decisions may try a pair. With sufficient improvement up
 to four of eight may pair, keeping fresh single-lane samples. Different payload sizes, application pacing and destination read
 speed can bias this comparison. For future validation, compare single and
 paired samples within response-size bands on the same backend, controlling
 backend pacing and client read rate before changing the online policy.
+The paced loopback check in `tests/stripe.py` times a 1 MiB response from a throttled backend and an 8 MiB burst to a reader that pauses. Each case then checks whether the next request was paired.
 
 Pair setup requires zero ordinary waiters, a healthy primary without measured
 queue delay and at least half the live generation idle and healthy (minimum

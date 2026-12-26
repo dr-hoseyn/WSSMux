@@ -106,6 +106,7 @@ pub enum Error {
     Reset,
     Carrier,
     Protocol,
+    ReceiveAccounting,
     Exhausted,
     Capacity,
     Timeout,

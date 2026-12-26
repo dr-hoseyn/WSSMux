@@ -432,13 +432,17 @@ async fn capacity(c: &Core, target: Option<u32>) -> Result<bool> {
                     // The ordered reader cannot reach other streams until
                     // space is freed. Give the sink time to make room, then
                     // release the biggest unread queue through a stream reset.
+                    let queued = h.slots.values().map(|s| s.rx.len() as u64).sum::<u64>();
+                    if queued != u64::from(h.budget.used()) {
+                        return Err(Error::ReceiveAccounting);
+                    }
                     let largest = h
                         .slots
                         .iter()
                         .filter(|(_, s)| !s.rx.is_empty())
                         .max_by_key(|&(id, s)| (s.rx.len(), std::cmp::Reverse(*id)))
                         .map(|(&id, _)| id)
-                        .expect("full receive bucket has queued payload");
+                        .ok_or(Error::ReceiveAccounting)?;
                     h.reset(largest, c, false);
                     continue;
                 }
@@ -1310,8 +1314,11 @@ mod tests {
                     h.budget = Bucket::new(8).unwrap();
                     let slow = h.register(3, cfg, false).unwrap();
                     let healthy = h.register(5, cfg, false).unwrap();
-                    deliver(&core, &mut h, 3, &[0; 7]).unwrap();
+                    h.register(7, cfg, false).unwrap();
+                    h.register(11, cfg, false).unwrap();
+                    deliver(&core, &mut h, 3, &[0; 6]).unwrap();
                     deliver(&core, &mut h, 5, &[1]).unwrap();
+                    deliver(&core, &mut h, 11, &[9]).unwrap();
                     (slow, healthy)
                 };
                 let (mut input, reader) = duplex(64);
@@ -1322,18 +1329,126 @@ mod tests {
                 };
                 input.write_all(&header(5, Command::Push, 1)).await.unwrap();
                 input.write_all(&[2]).await.unwrap();
+                input.write_all(&header(7, Command::Push, 5)).await.unwrap();
+                input.write_all(&[0; 5]).await.unwrap();
+                input.write_all(&header(5, Command::Push, 1)).await.unwrap();
+                input.write_all(&[3]).await.unwrap();
                 input.write_all(&header(5, Command::Fin, 0)).await.unwrap();
                 let mut parser = std::pin::pin!(receive(core.clone(), Reader::Pipe(reader)));
                 assert!(timeout(Duration::from_secs(14), &mut parser).await.is_err());
                 assert!(!slow.reset.load(Ordering::Acquire));
                 assert!(timeout(Duration::from_secs(2), &mut parser).await.is_err());
+                {
+                    let h = core.lock();
+                    assert!(slow.reset.load(Ordering::Acquire));
+                    assert!(h.slots[&3].reset_pending);
+                    assert!(!h.slots[&7].reset_pending);
+                    assert_eq!(h.slots[&5].rx, [1, 2]);
+                }
+                assert!(timeout(Duration::from_secs(15), &mut parser).await.is_err());
                 let h = core.lock();
-                assert!(slow.reset.load(Ordering::Acquire));
-                assert!(h.slots[&3].reset_pending);
+                assert!(h.slots[&7].reset_pending);
                 assert!(!healthy.reset.load(Ordering::Acquire));
                 assert!(h.slots[&5].remote);
-                assert_eq!(h.slots[&5].rx, [1, 2]);
-                assert_eq!(h.budget.used(), 2);
+                assert_eq!(h.slots[&5].rx, [1, 2, 3]);
+                assert_eq!(h.slots[&11].rx, [9]);
+                assert_eq!(h.budget.used(), 4);
+            });
+    }
+
+    #[test]
+    fn reads_and_peer_resets_relieve_pressure_before_recovery() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cfg = Config::new(Version::V2, true);
+                let core = test_core(cfg, true);
+                let (small, medium) = {
+                    let mut h = core.lock();
+                    h.budget = Bucket::new(8).unwrap();
+                    h.register(3, cfg, false).unwrap();
+                    h.register(9, cfg, false).unwrap();
+                    let mut stream = |id, bytes: &[u8]| {
+                        let sig = h.register(id, cfg, false).unwrap();
+                        deliver(&core, &mut h, id, bytes).unwrap();
+                        Stream {
+                            id,
+                            sig,
+                            core: core.clone(),
+                        }
+                    };
+                    let readers = (stream(5, &[5]), stream(7, &[7; 2]));
+                    deliver(&core, &mut h, 3, &[3; 5]).unwrap();
+                    readers
+                };
+                let mut waiting = std::pin::pin!(capacity(&core, Some(9)));
+                assert!(
+                    timeout(Duration::from_secs(14), &mut waiting)
+                        .await
+                        .is_err()
+                );
+                let output = tokio::spawn(async move {
+                    let mut out = [0; 1];
+                    assert_eq!(small.read(&mut out).await.unwrap(), 1);
+                    assert_eq!(out, [5]);
+                    small
+                });
+                let mut out = [0; 2];
+                assert_eq!(medium.read(&mut out).await.unwrap(), 2);
+                assert_eq!(out, [7; 2]);
+                let _small = output.await.unwrap();
+                assert!(waiting.await.unwrap());
+                {
+                    let mut h = core.lock();
+                    assert!(!h.slots[&3].reset_pending);
+                    deliver(&core, &mut h, 9, &[9; 3]).unwrap();
+                }
+                let mut waiting = std::pin::pin!(capacity(&core, Some(9)));
+                assert!(
+                    timeout(Duration::from_secs(14), &mut waiting)
+                        .await
+                        .is_err()
+                );
+                core.lock().reset(3, &core, true);
+                assert!(waiting.await.unwrap());
+                let h = core.lock();
+                assert!(h.slots[&3].sig.reset.load(Ordering::Acquire));
+                assert!(!h.slots[&9].reset_pending);
+                assert_eq!(h.budget.used(), 3);
+            });
+    }
+
+    #[test]
+    fn inconsistent_receive_accounting_fails_only_the_carrier() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cfg = Config::new(Version::V2, true);
+                let core = test_core(cfg, true);
+                {
+                    let mut h = core.lock();
+                    h.register(3, cfg, false).unwrap();
+                    h.budget = Bucket::new(1).unwrap();
+                    h.budget.admit(1).unwrap();
+                }
+                timeout(
+                    Duration::from_secs(16),
+                    drive(core.clone(), async {
+                        capacity(&core, Some(3)).await.map(|_| ())
+                    }),
+                )
+                .await
+                .unwrap();
+                let h = core.lock();
+                assert_eq!(h.failure, Some(Error::ReceiveAccounting));
+                assert!(h.slots.is_empty());
+                assert_eq!(h.budget.used(), 0);
             });
     }
 

@@ -694,6 +694,7 @@ pub(super) struct Endpoint {
     pub(super) upload_history: Option<Arc<stripe::History>>,
     pub(super) early_bytes: usize,
     pub(super) history: Option<Arc<stripe::History>>,
+    pub(super) download_path: Option<Arc<TcpPath>>,
 }
 impl Endpoint {
     pub(super) fn new(tcp: Tcp, managed: bool) -> Self {
@@ -712,6 +713,7 @@ impl Endpoint {
             tcp,
             incomplete: managed,
             history: None,
+            download_path: None,
             upload_prefix: 0,
             upload_history: None,
             early_bytes: 0,
@@ -952,6 +954,32 @@ fn bulk_mark_expires_without_cancelling_a_pending_write() {
 
 /// Poll both directions independently. EOF seals only that half.
 /// Drop on error cancels the opposite future and the owner resets this stream.
+async fn measure_pending<F: Future>(
+    io: F,
+    elapsed: Option<&mut Duration>,
+    mut on_wait: impl FnMut(),
+) -> F::Output {
+    let Some(elapsed) = elapsed else {
+        return io.await;
+    };
+    let mut io = pin!(io);
+    let mut started = None;
+    let result = poll_fn(|cx| {
+        let result = io.as_mut().poll(cx);
+        if result.is_pending() {
+            started.get_or_insert_with(Instant::now);
+            on_wait();
+        }
+        result
+    })
+    .await;
+    if let Some(started) = started {
+        *elapsed += started.elapsed();
+        on_wait();
+    }
+    result
+}
+
 pub(super) async fn bridge(
     mut endpoint: Endpoint,
     stream: &Stream,
@@ -1045,6 +1073,8 @@ pub(super) async fn bridge(
             ]
         };
         let mut first_byte = None;
+        let mut timing = stripe::DownloadTiming::default();
+        let mut saw_congestion = false;
         let mut rx = stripe::Cursor::new(stream, extra_rx);
         loop {
             let next = {
@@ -1061,7 +1091,17 @@ pub(super) async fn bridge(
                     }
                     result
                 });
-                expire_bulk(read, &mut bulk_guard).await?
+                measure_pending(
+                    expire_bulk(read, &mut bulk_guard),
+                    first_byte.is_some().then_some(&mut timing.read_wait),
+                    || {
+                        saw_congestion |= endpoint
+                            .download_path
+                            .as_ref()
+                            .is_some_and(|path| path.peer_penalty.load(Relaxed) > 0);
+                    },
+                )
+                .await?
             };
             let Some((b, n)) = next else {
                 rx.finish().await?;
@@ -1069,10 +1109,12 @@ pub(super) async fn bridge(
                 writer.shutdown().await?;
                 endpoint.incomplete = false;
                 if let Some(history) = &endpoint.history {
-                    history.record(
+                    timing.carrier_congested = saw_congestion;
+                    history.record_download(
                         download_bytes,
                         first_byte.map_or(Duration::ZERO, |t: Instant| t.elapsed()),
                         extra_rx.is_some(),
+                        timing,
                     );
                 }
                 return Result::Ok(());
@@ -1099,7 +1141,12 @@ pub(super) async fn bridge(
                     &mut slow,
                     pressure,
                 );
-                let sent = expire_bulk(sent, &mut bulk_guard).await?;
+                let sent = measure_pending(
+                    expire_bulk(sent, &mut bulk_guard),
+                    first_byte.is_some().then_some(&mut timing.write_wait),
+                    || {},
+                )
+                .await?;
                 if sent == 0 {
                     return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
                 }

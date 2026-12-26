@@ -227,6 +227,7 @@ mod linux {
                             owner.metrics.tcp_penalized.fetch_add(1, Relaxed);
                         }
                         path.penalty.store(penalty, Relaxed);
+                        path.peer_penalty.store(remote, Relaxed);
                     } else if local > 0 {
                         session.report_tcp_score(local);
                     }

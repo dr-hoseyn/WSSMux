@@ -31,29 +31,50 @@ impl Histories {
 #[derive(Default)]
 pub(super) struct History {
     recent: std::sync::atomic::AtomicU8,
-    first_used: std::sync::atomic::AtomicBool,
+    first_trial: std::sync::atomic::AtomicU8,
     trials: std::sync::atomic::AtomicU8,
     slow_trial: std::sync::atomic::AtomicBool,
     single_rate: std::sync::atomic::AtomicU32,
     paired_rate: std::sync::atomic::AtomicU32,
 }
 
+#[derive(Default)]
+pub(super) struct DownloadTiming {
+    pub read_wait: Duration,
+    pub write_wait: Duration,
+    pub carrier_congested: bool,
+}
+
 impl History {
+    const FIRST_AVAILABLE: u8 = 0;
+    const FIRST_OPENING: u8 = 1;
+    const FIRST_USED: u8 = 2;
+
     pub fn first_trial_pending(&self) -> bool {
-        !self.first_used.load(std::sync::atomic::Ordering::Relaxed)
+        self.first_trial.load(std::sync::atomic::Ordering::Relaxed) == Self::FIRST_AVAILABLE
     }
 
-    pub fn claim_first_trial(&self) -> bool {
-        !self
-            .first_used
-            .swap(true, std::sync::atomic::Ordering::Relaxed)
+    pub fn open_first_trial<T>(&self, open: impl FnOnce() -> Option<T>) -> Option<T> {
+        use std::sync::atomic::Ordering::Relaxed;
+        // Reserve the trial during the synchronous open, then commit it
+        // only if the companion stream was opened.
+        self.first_trial
+            .compare_exchange(Self::FIRST_AVAILABLE, Self::FIRST_OPENING, Relaxed, Relaxed)
+            .ok()?;
+        let opened = open();
+        let state = if opened.is_some() {
+            Self::FIRST_USED
+        } else {
+            Self::FIRST_AVAILABLE
+        };
+        self.first_trial.store(state, Relaxed);
+        opened
     }
     pub fn expects_bulk(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let recent = self.recent.load(Relaxed);
-        let trial = self.slow_trial.swap(false, Relaxed);
         if recent != 7 {
-            return trial;
+            return false;
         }
         let ticket = self.trials.fetch_add(1, Relaxed) % 8;
         let single = u64::from(self.single_rate.load(Relaxed));
@@ -63,22 +84,64 @@ impl History {
         ticket == 0 || (ticket < 4 && single > 0 && paired * 4 >= single * 5)
     }
 
+    pub fn slow_trial_pending(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.slow_trial.load(Relaxed) && self.paired_rate.load(Relaxed) == 0
+    }
+
+    pub fn open_slow_trial<T>(&self, open: impl FnOnce() -> Option<T>) -> Option<T> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.slow_trial.swap(false, Relaxed) || self.paired_rate.load(Relaxed) != 0 {
+            return None;
+        }
+        let opened = open();
+        if opened.is_none() {
+            self.slow_trial.store(true, Relaxed);
+        }
+        opened
+    }
+
     pub fn record(&self, bytes: u64, elapsed: Duration, paired: bool) {
+        self.record_sample(bytes, elapsed, paired, true, false);
+    }
+
+    pub fn record_download(
+        &self,
+        bytes: u64,
+        elapsed: Duration,
+        paired: bool,
+        timing: DownloadTiming,
+    ) {
+        let sink_limited = timing.write_wait > elapsed / 4;
+        let carrier_limited = timing.carrier_congested && timing.read_wait >= elapsed / 2;
+        self.record_sample(bytes, elapsed, paired, carrier_limited, sink_limited);
+    }
+
+    fn record_sample(
+        &self,
+        bytes: u64,
+        elapsed: Duration,
+        paired: bool,
+        carrier_limited: bool,
+        sink_limited: bool,
+    ) {
         use std::sync::atomic::Ordering::Relaxed;
         let measurable = bytes >= 512 * 1024;
-        let slow = measurable
+        let slow = carrier_limited
+            && !sink_limited
+            && measurable
             && elapsed >= Duration::from_secs(8)
             && u128::from(bytes) * 1000 < (1 << 20) * elapsed.as_millis();
-        let bulk = slow || (bytes >= 2 * 1024 * 1024 && elapsed >= Duration::from_millis(300));
+        let bulk = !sink_limited
+            && (slow || (bytes >= 2 * 1024 * 1024 && elapsed >= Duration::from_millis(300)));
         // Smaller responses can still occupy a lossy carrier for seconds.
-        self.slow_trial.store(
-            slow && !paired && self.paired_rate.load(Relaxed) == 0,
-            Relaxed,
-        );
+        if slow && !paired && self.paired_rate.load(Relaxed) == 0 {
+            self.slow_trial.store(true, Relaxed);
+        }
         let _ = self
             .recent
             .try_update(Relaxed, Relaxed, |v| Some((v << 1 | u8::from(bulk)) & 7));
-        if measurable && !elapsed.is_zero() {
+        if measurable && !elapsed.is_zero() && !sink_limited {
             let rate = (u128::from(bytes) * 1000 / elapsed.as_millis().max(1))
                 .min(u128::from(u32::MAX)) as u32;
             let sample = if paired {
@@ -240,22 +303,70 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_trial_stays_pending_until_claimed() {
+    fn first_trial_is_retried_only_after_a_failed_open() {
         let h = History::default();
         assert!(h.first_trial_pending());
+        assert_eq!(
+            h.open_first_trial(|| {
+                assert!(!h.first_trial_pending());
+                assert_eq!(
+                    h.open_first_trial::<()>(|| panic!("another open owns the trial")),
+                    None
+                );
+                None::<u8>
+            }),
+            None
+        );
         assert!(h.first_trial_pending());
-        assert!(h.claim_first_trial());
+        assert_eq!(h.open_first_trial(|| Some(7)), Some(7));
         assert!(!h.first_trial_pending());
-        assert!(!h.claim_first_trial());
+        assert_eq!(h.open_first_trial(|| Some(8)), None);
     }
     #[test]
-    fn slow_download_allows_one_early_trial() {
+    fn slow_signal_survives_other_completions_and_failed_opens() {
         let history = History::default();
-        history.record(1 << 20, Duration::from_secs(9), false);
-        assert!(history.expects_bulk());
-        assert!(!history.expects_bulk());
-        history.record(1 << 20, Duration::from_secs(10), true);
-        assert!(!history.expects_bulk());
+        let record_slow = || {
+            history.record_download(
+                1 << 20,
+                Duration::from_secs(9),
+                false,
+                DownloadTiming {
+                    read_wait: Duration::from_secs(8),
+                    carrier_congested: true,
+                    ..DownloadTiming::default()
+                },
+            );
+        };
+        record_slow();
+        history.record(1024, Duration::from_millis(5), false);
+        assert!(history.slow_trial_pending());
+        assert_eq!(history.open_slow_trial(|| None::<()>), None);
+        assert!(history.slow_trial_pending());
+        assert_eq!(history.open_slow_trial(|| Some(7)), Some(7));
+        assert!(!history.slow_trial_pending());
+        record_slow();
+        history.record(1 << 20, Duration::from_secs(2), true);
+        assert!(!history.slow_trial_pending());
+        assert_eq!(history.open_slow_trial(|| Some(8)), None);
+    }
+
+    #[test]
+    fn slow_download_needs_carrier_evidence_and_a_responsive_sink() {
+        let history = History::default();
+        for timing in [
+            DownloadTiming {
+                read_wait: Duration::from_secs(9),
+                ..DownloadTiming::default()
+            },
+            DownloadTiming {
+                read_wait: Duration::from_secs(6),
+                write_wait: Duration::from_secs(3),
+                carrier_congested: true,
+            },
+        ] {
+            history.record_download(1 << 20, Duration::from_secs(10), false, timing);
+            assert!(!history.slow_trial_pending());
+        }
     }
     #[test]
     fn isolate_sources_and_bound_history() {
