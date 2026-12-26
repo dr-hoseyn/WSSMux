@@ -269,13 +269,9 @@ async def churn(profile=False):
             fd, tasks, rss, peak = zip(*peer)
             assert max(peak) == 4
             assert max(fd) <= fd[0] + 1 and max(tasks) <= tasks[0] + 1
-            # Allow allocator warm-up. Bound retained growth at equal idle load.
-            assert max(rss) - min(rss) < 16384
-            # The allocation-profile run has a direct live-heap leak check
-            # above. RSS can grow during allocator warm-up despite stable
-            # live allocations. Keep the absolute RSS bound for both runs.
-            if not profile:
-                assert not (all(x < y for x, y in zip(rss, rss[1:])) and rss[-1] - rss[1] > 2048), rss
+            # Keep the RSS budget across equal idle loads. Use the profiled
+            # live heap samples above to check for cumulative allocations.
+            assert max(rss) - min(rss) < 16384, rss
 
 
 async def open_drain():

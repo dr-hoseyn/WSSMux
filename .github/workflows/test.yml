@@ -52,6 +52,7 @@ jobs:
       - run: cargo build --locked
       - run: sh fixtures/generate.sh
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/admission_reload.py
+      - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/rotation_load.py 128 --cycles 2 --idle-seconds 1
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/rotation_load.py 128
       - uses: actions/checkout@v7
         with:

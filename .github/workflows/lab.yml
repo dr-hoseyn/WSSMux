@@ -68,7 +68,10 @@ jobs:
             (( ROTATION_USERS >= 10000 && ROTATION_USERS <= 25000 )) || exit 2
           # The harness holds both TCP endpoints for each test connection.
           ulimit -Sn 65536
-          python3 -B -u tests/rotation_load.py "$ROTATION_USERS" --report rotation-resources.json
+          cycles=1
+          if (( ROTATION_USERS == 10000 )); then cycles=3; fi
+          python3 -B -u tests/rotation_load.py "$ROTATION_USERS" --cycles "$cycles" \
+            --idle-seconds 75 --report rotation-resources.json
       - uses: actions/upload-artifact@v7
         if: always()
         with:
