@@ -17,7 +17,9 @@ Use it only on a trusted network or inside an independently encrypted tunnel.
    Rotate older tokens that do not meet this format on both peers before
    restarting into the new configuration.
 3. Set `protocol = "wsmux"` on both ends. Remove `ca`, `cert`, `key`, `tls`
-   and `leaf_sha256`. The client may supply `name` for the HTTP Host header.
+   and `leaf_sha256`. The HTTP Host header uses the IP and port of the
+   selected hub or backup. The client can set `name` to replace the host
+   part while keeping the selected route's port.
    The examples use ordinary smux. Enable [experimental striping](STRIPE.md)
    explicitly on both peers if the workload benefits from it.
 4. Validate and restart both peers. Run the server first, then probe and start

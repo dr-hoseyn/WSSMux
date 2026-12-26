@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
-def config(root, label, role, hub, token, remote=False):
+def config(root, label, role, hub, token, remote=False, **settings):
     path = root / f"{label}-{role}.toml"
     opts = {
         "role": role,
@@ -32,6 +32,7 @@ def config(root, label, role, hub, token, remote=False):
         opts["status_file"] = str(path.with_suffix(".json"))
     else:
         opts["allow"] = ["127.0.0.1:9"]
+    opts.update(settings)
     path.write_text("".join(f"{key} = {json.dumps(value)}\n" for key, value in opts.items()))
     return path
 
@@ -109,13 +110,21 @@ async def ipv6(root, current, token):
     with server(current, origin):
         async with await asyncio.start_server(relay, "::1", 0) as proxy:
             proxy_port = proxy.sockets[0].getsockname()[1]
-            client = config(root, "ipv6", "client", f"[::1]:{proxy_port}", token)
-            await asyncio.to_thread(command, current, "probe", client)
-    assert len(requests) == 2, len(requests)
-    assert requests[0].startswith(b"OPTIONS * HTTP/1.1\r\n")
-    assert requests[1].startswith(b"GET /probe HTTP/1.1\r\n")
-    assert all(b"\r\nHost: [::1]\r\n" in head for head in requests)
-    print("IPv6 challenge, authenticated upgrade and probe payload passed")
+            backup = f"[::1]:{proxy_port}"
+            unavailable = f"127.0.0.1:{free_port('127.0.0.1')}"
+            for label, hub, authority, settings in (
+                ("ipv6", backup, backup, {}),
+                ("backup", unavailable, backup, {"backups": [backup]}),
+                ("named", backup, f"tunnel.test:{proxy_port}", {"name": "tunnel.test"}),
+            ):
+                requests.clear()
+                client = config(root, label, "client", hub, token, **settings)
+                await asyncio.to_thread(command, current, "probe", client)
+                assert len(requests) == 2, (label, len(requests))
+                assert requests[0].startswith(b"OPTIONS * HTTP/1.1\r\n")
+                assert requests[1].startswith(b"GET /probe HTTP/1.1\r\n")
+                assert all(f"\r\nHost: {authority}\r\n".encode() in head for head in requests), label
+    print("IPv6, backup and named routes sent the expected HTTP authority and passed the probe")
 
 
 def remote(root, current, token, client_ns):

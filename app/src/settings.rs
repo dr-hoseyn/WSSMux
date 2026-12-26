@@ -3,7 +3,7 @@ use rustls::{
     RootCertStore,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
-use std::{fs, net::SocketAddr};
+use std::{fs, io::Read, net::SocketAddr};
 use wssmux_transport::tls::{Client, Server, Versions};
 
 #[cfg(any(unix, test))]
@@ -261,10 +261,13 @@ impl File {
     }
 }
 pub fn read(path: &str) -> Result<File> {
-    let source = fs::read_to_string(path)?;
-    if source.len() > 1048576 {
+    let (file, metadata) = open_input(path, "configuration must be a regular file")?;
+    if metadata.len() > MAX_INPUT_BYTES {
         return Err("configuration too large".into());
     }
+    let bytes = read_bounded(file, "configuration too large")?;
+    let source = String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     toml::from_str(&source).map_err(|e| {
         format!(
             "invalid TOML at byte {}: {}",
@@ -323,10 +326,37 @@ impl std::fmt::Display for SecretPermissions {
 #[cfg(unix)]
 impl std::error::Error for SecretPermissions {}
 
-fn secret(path: &str) -> Result<Vec<u8>> {
-    let file = fs::File::open(path)?;
+const MAX_INPUT_BYTES: u64 = 1024 * 1024;
+
+fn open_input(path: &str, invalid: &'static str) -> Result<(fs::File, fs::Metadata)> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    // Let metadata reject FIFOs without waiting for a writer on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > 1048576 {
+    if !meta.is_file() {
+        return Err(invalid.into());
+    }
+    Ok((file, meta))
+}
+
+fn read_bounded(file: fs::File, too_large: &'static str) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(MAX_INPUT_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_INPUT_BYTES {
+        return Err(too_large.into());
+    }
+    Ok(bytes)
+}
+
+fn secret(path: &str) -> Result<Vec<u8>> {
+    let (file, meta) = open_input(path, "invalid secret file")?;
+    if meta.len() > MAX_INPUT_BYTES {
         return Err("invalid secret file".into());
     }
     #[cfg(unix)]
@@ -336,9 +366,7 @@ fn secret(path: &str) -> Result<Vec<u8>> {
             return Err(SecretPermissions.into());
         }
     }
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut &file, &mut bytes)?;
-    Ok(bytes)
+    read_bounded(file, "invalid secret file")
 }
 fn is_pem(bytes: &[u8]) -> bool {
     bytes
@@ -541,7 +569,7 @@ pub struct Config {
     pub status_file: Option<String>,
     pub metrics_bind: Option<SocketAddr>,
     pub log: bool,
-    pub name: String,
+    pub name: Option<String>,
     pub credentials: std::sync::RwLock<Arc<Credentials>>,
     pub hubs: Vec<SocketAddr>,
     pub primary_first: bool,
@@ -607,7 +635,7 @@ impl Config {
             return Err("control_silence must be 7..12 seconds".into());
         }
         let hub = f.hub;
-        if !server && hub.ip().is_unspecified() {
+        if !server && hub.ip().to_canonical().is_unspecified() {
             return Err("client requires a specific hub IP".into());
         }
         if f.backups
@@ -656,13 +684,16 @@ impl Config {
             return Err("allow_plaintext_remote requires protocol = wsmux".into());
         }
         if plain
-            && hubs.iter().any(|addr| !addr.ip().is_loopback())
+            && hubs
+                .iter()
+                .any(|addr| !addr.ip().to_canonical().is_loopback())
             && f.allow_plaintext_remote != Some(true)
         {
             return Err("non-loopback wsmux hubs require allow_plaintext_remote = true".into());
         }
-        let name = f.name.unwrap_or_else(|| hub.ip().to_string());
-        rustls::pki_types::ServerName::try_from(name.clone())?;
+        if let Some(name) = f.name.as_deref() {
+            rustls::pki_types::ServerName::try_from(name)?;
+        }
         let pin = f.leaf_sha256.as_deref().map(parse_pin).transpose()?;
         let token =
             String::from_utf8(secret(&f.token_file)?).map_err(|_| "invalid token encoding")?;
@@ -890,7 +921,7 @@ impl Config {
             certificate_stamp,
             role,
             hub,
-            name,
+            name: f.name,
             health,
             policy,
             status_file: f.status_file,
@@ -966,7 +997,7 @@ fn addresses(primary: SocketAddr, backups: &str) -> Result<Vec<SocketAddr>> {
                 Ok(ip) => SocketAddr::new(ip, primary.port()),
                 Err(_) => raw.parse::<SocketAddr>()?,
             };
-            if addr.port() == 0 || addr.ip().is_unspecified() {
+            if addr.port() == 0 || addr.ip().to_canonical().is_unspecified() {
                 return Err("invalid backup address".into());
             }
             if !hubs.contains(&addr) {

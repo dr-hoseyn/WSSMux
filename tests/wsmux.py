@@ -135,6 +135,26 @@ dial = 3
             (root / "remote").write_text(config + "allow_plaintext_remote = true\n")
             run("check", "remote")
 
+        (root / "mapped").write_text(client.replace('"127.0.0.1:', '"[::ffff:127.0.0.1]:', 1))
+        run("check", "mapped")
+        for config in (
+            client.replace('"127.0.0.1:', '"[::ffff:0.0.0.0]:', 1),
+            client + 'backups = ["[::ffff:0.0.0.0]:8443"]\n',
+        ):
+            (root / "mapped").write_text(config + "allow_plaintext_remote = true\n")
+            run("check", "mapped", False)
+
+        (root / "large").write_text(client + "#" + "x" * (1024 * 1024))
+        assert b"configuration too large" in run("check", "large", False).stderr
+        (root / "large").chmod(0o600)
+        (root / "large-token").write_text(client.replace('"token"', '"large"'))
+        assert b"invalid secret file" in run("check", "large-token", False).stderr
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(root / "fifo", 0o600)
+            assert b"configuration must be a regular file" in run("check", "fifo", False).stderr
+            (root / "fifo-token").write_text(client.replace('"token"', '"fifo"'))
+            assert b"invalid secret file" in run("check", "fifo-token", False).stderr
+
         for listen, mappings, valid in (
             ("0.0.0.0:8443", ["127.0.0.1:8443"], False),
             ("127.0.0.1:8443", ["0.0.0.0:8443"], False),
