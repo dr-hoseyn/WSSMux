@@ -18,7 +18,9 @@ pub struct Inbound {
 impl Inbound {
     fn channel() -> (Self, Reader) {
         let (queue, reader) = mpsc::channel(1);
-        let (recycle, spare) = mpsc::channel(2);
+        // A burst can need a third record buffer while the parser still
+        // owns one. Keep only one spare once the queue drains.
+        let (recycle, spare) = mpsc::channel(1);
         (Self { queue, spare }, Reader::Managed(reader, recycle))
     }
 
@@ -329,6 +331,7 @@ impl Input {
                     // record, so the producer can reuse it for that record.
                     let old = std::mem::take(&mut self.buf);
                     if !old.is_empty() {
+                        // A full spare slot drops the surplus allocation.
                         let _ = recycle.try_send(old);
                     }
                     self.lo = 0;
