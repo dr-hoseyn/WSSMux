@@ -76,18 +76,19 @@ async def last_permit():
         await lab.stop(server)
 
 
-async def cut_carrier(spread=False):
+async def cut_carrier(spread=False, protocol="wssmux"):
     os.environ["WSSMUX_STRIPE"] = "1"
     route, alternate = lab.Route(), lab.Route()
     async with await a.start_server(route.accept, lab.HOST, 0) as proxy, \
                await a.start_server(alternate.accept, lab.HOST, 0) as backup:
         address = f"{lab.HOST}:{proxy.sockets[0].getsockname()[1]}"
-        server = lab.start("server", version="2", sessions=2)
+        server = lab.start("server", version="2", sessions=2, protocol=protocol)
         try:
             await a.sleep(.2)
             other = f"{lab.HOST}:{backup.sockets[0].getsockname()[1]}"
             client = lab.start("client", hub=address, version="2", sessions=2, pool=2,
-                               backups=[other] if spread else [], spread_routes=spread)
+                               backups=[other] if spread else [], spread_routes=spread,
+                               protocol=protocol)
             try:
                 status = lab.ROOT / "server.json"
                 await lab.wait_for(lambda: status.exists() and
@@ -114,7 +115,7 @@ async def cut_carrier(spread=False):
                     await lab.wait_for(lambda: lab.status()["carrier_resumes"] >= 1)
                 finally:
                     writer.close()
-                await lab.ready("striped carrier loss")
+                await lab.ready(f"{protocol} striped carrier loss")
             finally:
                 await lab.stop(client)
         finally:
@@ -297,6 +298,7 @@ async def main():
         await last_permit()
         await cut_carrier()
         await cut_carrier(spread=True)
+        await cut_carrier(spread=True, protocol="wsmux")
     for pool in (2, 4):
         await adaptive(pool)
     await adaptive(4, load_aware=True)

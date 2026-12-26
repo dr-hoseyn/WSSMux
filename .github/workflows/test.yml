@@ -12,6 +12,36 @@ jobs:
           persist-credentials: false
       - run: cargo install cargo-audit --locked
       - run: cargo audit
+  wsmux-interop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          # WSMux before the remote opt-in and token format checks.
+          ref: eb41692c6a541b391bbfd84b1674553c69ef7b21
+          path: previous-wsmux
+          persist-credentials: false
+      - run: cargo build --locked -p wssmux
+      - run: cargo build --locked --manifest-path previous-wsmux/Cargo.toml -p wssmux
+      - name: Test IPv6, remote WSMux and token migration
+        run: |
+          sudo unshare --mount --net --propagation private bash -euc '
+            ip link set lo up
+            ip netns add wsmux-peer
+            trap "ip netns del wsmux-peer" EXIT
+            ip link add test-server type veth peer name test-client netns wsmux-peer
+            ip addr add 192.0.2.1/30 dev test-server
+            ip link set test-server up
+            ip -n wsmux-peer link set lo up
+            ip -n wsmux-peer addr add 192.0.2.2/30 dev test-client
+            ip -n wsmux-peer link set test-client up
+            python3 -B -u tests/wsmux_interop.py target/debug/wssmux \
+              previous-wsmux/target/debug/wssmux wsmux-peer
+          '
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 15

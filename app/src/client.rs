@@ -168,12 +168,26 @@ pub(super) async fn dial_peer(
     #[cfg(feature = "diagnostics")]
     let connected = started.elapsed();
     let credentials = app.cfg.credentials();
-    let link = match &credentials.security {
-        Security::WsMux => ws::Link::wsmux(tcp),
+    let (link, host) = match &credentials.security {
+        Security::WsMux => {
+            let port = hub.port();
+            let host = match app.cfg.name.as_deref() {
+                Some(name) => name.parse().map_or_else(
+                    |_| format!("{name}:{port}"),
+                    |ip| std::net::SocketAddr::new(ip, port).to_string(),
+                ),
+                None => std::net::SocketAddr::new(hub.ip(), port).to_string(),
+            };
+            (ws::Link::wsmux(tcp), host)
+        }
         Security::Dial(tls) => {
             *stage = "tls";
-            let name = app.cfg.name.clone().try_into()?;
-            let tls = tls.connect(tcp, name, &mut ctx).await?;
+            let host = app
+                .cfg
+                .name
+                .clone()
+                .unwrap_or_else(|| app.cfg.hub.ip().to_string());
+            let tls = tls.connect(tcp, host.clone().try_into()?, &mut ctx).await?;
             // Optional pin is additive to full chain and identity validation.
             if let Some(pin) = credentials.pin {
                 *stage = "pin";
@@ -186,7 +200,7 @@ pub(super) async fn dial_peer(
                     return Err("server certificate pin mismatch".into());
                 }
             }
-            ws::Link::secure(tls, true)?
+            (ws::Link::secure(tls, true)?, host)
         }
         _ => unreachable!(),
     };
@@ -196,14 +210,7 @@ pub(super) async fn dial_peer(
     *stage = "upgrade_queue";
     let mut guard = gate.lock().await;
     *stage = "websocket";
-    let upgrade = ws::connect(
-        link,
-        &app.cfg.name,
-        path,
-        &credentials.token,
-        opts,
-        &mut ctx,
-    );
+    let upgrade = ws::connect(link, &host, path, &credentials.token, opts, &mut ctx);
     // A peer can finish TLS yet stall on the HTTP response. Reserve the
     // last third of the remaining upgrade time for its waiting sibling.
     let upgraded = if let Some(end) = guard.take() {

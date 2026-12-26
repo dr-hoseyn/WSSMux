@@ -6,6 +6,11 @@ on:
         description: Run isolated resume load and netem tests
         type: boolean
         default: false
+      netem_protocol:
+        description: Transport for resume netem tests
+        type: choice
+        options: [wssmux, wsmux]
+        default: wssmux
       soak:
         description: Soak seconds (1 to 18000 for comparison, 1 to 900 for resume)
         default: "120"
@@ -31,6 +36,7 @@ jobs:
       - env:
           PROFILE: ${{ matrix.profile }}
           SOAK: ${{ inputs.soak }}
+          NETEM_PROTOCOL: ${{ inputs.netem_protocol }}
         run: |
           if [[ "$PROFILE" == load ]]; then
             ulimit -n 65536
@@ -39,7 +45,7 @@ jobs:
             python3 -m pip install psutil==7.2.2
             python3 -B -u tests/resume_soak.py "$SOAK"
           else
-            bash tests/resume_netem.sh "$PROFILE"
+            bash tests/resume_netem.sh "$PROFILE" "$NETEM_PROTOCOL"
           fi
   compare:
     if: ${{ !inputs.resume }}

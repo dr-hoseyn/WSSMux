@@ -128,7 +128,7 @@ timeout applies. This release adapts future admissions only.
 
 ## Wire behavior
 
-Both authenticated endpoints must negotiate framed WSS, smux v2,
+Both authenticated endpoints must negotiate framed WebSocket, smux v2,
 stream resets and `X-Backpack-Mux-Stripe: 1`. Each stream begins with
 two zero bytes (an otherwise invalid empty target), a lane byte
 and the same random 16-byte identifier. The low bit identifies the lane. Download-only pairs use values 0 and 1, send the target and upload on lane 0 and immediately half-close the lane 1 upload. Both carriers must agree on `X-Backpack-Mux-Stripe-Upload: 1` before using values 2 and 3. In this mode the target length and target precede the first upload run on lane 0. PROXY bytes and any early application bytes count toward its 65,536 bytes. Each direction alternates lanes independently and requires both FINs. Mixed modes are rejected.
@@ -138,8 +138,9 @@ deadline includes pairing.
 
 The download alternates 65,536-byte runs, starting on lane 0. Each read is
 bounded by the remaining run length. Short responses can flow immediately.
-Both download halves must close cleanly. Losing a carrier during a paired
-transfer terminates the connection. The tunnel does not replay user data.
+Both download halves must close cleanly. With [negotiated carrier recovery](RESUME.md),
+either lane can resume independently on the same logical carrier. If recovery is
+unavailable or fails, losing either carrier ends the paired transfer.
 
 ## Results
 

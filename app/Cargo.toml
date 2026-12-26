@@ -30,6 +30,9 @@ tokio = { workspace = true, features = ["test-util"] }
 [lints]
 workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
 mimalloc = { version = "=0.1.52", default-features = false }
 [target.'cfg(target_os = "linux")'.dependencies]

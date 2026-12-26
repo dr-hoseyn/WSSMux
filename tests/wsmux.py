@@ -104,19 +104,56 @@ dial = 3
                 config.replace('protocol = "wsmux"', ""),
                 config.replace("wsmux", "typo"),
                 config + 'tls = "both"\n',
+                config + "control_resume = true\n",
                 config
                 + ('ca = "missing"\n' if role == "client" else 'cert = "missing"\n'),
             ):
                 (root / "invalid").write_text(value)
                 run("check", "invalid", False)
-        (root / "short").write_text(client.replace('"token"', '"short-token"'))
-        for length in (31, 32):
-            token = secrets.token_hex(16)[:length]
-            (root / "short-token").write_bytes(token.encode() + b"\r\n")
-            (root / "short-token").chmod(0o600)
-            result = run("check", "short")
-            assert (b"token is shorter than 32 characters" in result.stderr) == (length < 32)
+        (root / "token-check").write_text(client.replace('"token"', '"candidate-token"'))
+        for token, valid in (
+            (secrets.token_hex(16), False),
+            ("g" * 64, False),
+            (secrets.token_hex(32) + "0", False),
+            (secrets.token_hex(32), True),
+        ):
+            (root / "candidate-token").write_bytes(token.encode() + b"\r\n")
+            (root / "candidate-token").chmod(0o600)
+            result = run("check", "token-check", valid)
+            if not valid:
+                assert b"64-digit hexadecimal token" in result.stderr
             assert token.encode() not in result.stderr + result.stdout
+
+        for config in (
+            server.replace("127.0.0.1:", "0.0.0.0:", 1),
+            client.replace("127.0.0.1:", "192.0.2.1:", 1),
+            client + 'backups = ["[2001:db8::1]:8443"]\n',
+        ):
+            (root / "remote").write_text(config)
+            result = run("check", "remote", False)
+            assert b"allow_plaintext_remote = true" in result.stderr
+            (root / "remote").write_text(config + "allow_plaintext_remote = true\n")
+            run("check", "remote")
+
+        (root / "mapped").write_text(client.replace('"127.0.0.1:', '"[::ffff:127.0.0.1]:', 1))
+        run("check", "mapped")
+        for config in (
+            client.replace('"127.0.0.1:', '"[::ffff:0.0.0.0]:', 1),
+            client + 'backups = ["[::ffff:0.0.0.0]:8443"]\n',
+        ):
+            (root / "mapped").write_text(config + "allow_plaintext_remote = true\n")
+            run("check", "mapped", False)
+
+        (root / "large").write_text(client + "#" + "x" * (1024 * 1024))
+        assert b"configuration too large" in run("check", "large", False).stderr
+        (root / "large").chmod(0o600)
+        (root / "large-token").write_text(client.replace('"token"', '"large"'))
+        assert b"invalid secret file" in run("check", "large-token", False).stderr
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(root / "fifo", 0o600)
+            assert b"configuration must be a regular file" in run("check", "fifo", False).stderr
+            (root / "fifo-token").write_text(client.replace('"token"', '"fifo"'))
+            assert b"invalid secret file" in run("check", "fifo-token", False).stderr
 
         for listen, mappings, valid in (
             ("0.0.0.0:8443", ["127.0.0.1:8443"], False),
@@ -127,7 +164,9 @@ dial = 3
         ):
             config = common.replace(f"127.0.0.1:{hub}", listen)
             rules = json.dumps([f"{addr}={backend}" for addr in mappings])
-            (root / "listeners").write_text(config + f'role = "server"\nmap = {rules}\n')
+            (root / "listeners").write_text(
+                config + f'role = "server"\nmap = {rules}\nallow_plaintext_remote = true\n'
+            )
             run("check", "listeners", valid)
 
         for addr in ("0.0.0.0:9090", "127.0.0.1:0", f"127.0.0.1:{hub}", f"127.0.0.1:{port}"):
@@ -155,11 +194,16 @@ dial = 3
             run("probe", "wrong", False)
             # A valid default TLS client must never retry the plaintext transport.
             ca = Path(__file__).resolve().parents[1] / "fixtures/lab-pki/root.der"
-            (root / "secure").write_text(
-                client.replace('protocol = "wsmux"', f'ca = "{ca.as_posix()}"')
-            )
+            secure = client.replace('protocol = "wsmux"', f'ca = "{ca.as_posix()}"')
+            (root / "secure").write_text(secure)
             run("check", "secure")
             run("probe", "secure", False)
+            (root / "invalid").write_text(secure + "allow_plaintext_remote = true\n")
+            run("check", "invalid", False)
+            (root / "candidate-token").write_text(secrets.token_hex(8))
+            (root / "candidate-token").chmod(0o600)
+            (root / "short-tls").write_text(secure.replace('"token"', '"candidate-token"'))
+            assert b"token is shorter than 32 characters" in run("check", "short-tls").stderr
             with concurrent.futures.ThreadPoolExecutor(2) as pool:
                 list(pool.map(transfer, [port, port]))
             until = time.monotonic() + 6

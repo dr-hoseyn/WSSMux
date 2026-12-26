@@ -427,6 +427,18 @@ fn wsmux_rejects_bad_token_before_admission() {
     })
 }
 #[test]
+fn ipv6_request_host_uses_brackets() {
+    for (input, expected) in [
+        ("::1", "[::1]"),
+        ("[::1]:8443", "[::1]:8443"),
+        ("127.0.0.1", "127.0.0.1"),
+        ("test.local", "test.local"),
+    ] {
+        assert_eq!(request_host(input), expected);
+    }
+}
+
+#[test]
 fn wsmux_does_not_send_token_or_accept_an_unsigned_upgrade() {
     run(async {
         let g = Supervisor::new(cfg());

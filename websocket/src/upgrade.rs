@@ -1,7 +1,9 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ring::{digest, hmac};
+use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::net::Ipv6Addr;
 use wssmux_protocol::{Version, negotiate};
 use wssmux_transport::{Tcp, tls::Tls};
 
@@ -261,6 +263,13 @@ fn host_ok(host: &str) -> bool {
         && host
             .bytes()
             .all(|v| v.is_ascii_alphanumeric() || b".-:[]_".contains(&v))
+}
+fn request_host(host: &str) -> Cow<'_, str> {
+    if host.parse::<Ipv6Addr>().is_ok() {
+        Cow::Owned(format!("[{host}]"))
+    } else {
+        Cow::Borrowed(host)
+    }
 }
 fn accept_key(key: &str) -> String {
     // SHA-1 is required solely for the public RFC 6455 handshake transform.
@@ -695,12 +704,13 @@ async fn connect_inner(
     if !host_ok(host) || opts.floor.is_some_and(|v| !(1..=65536).contains(&v)) {
         return Err(BAD);
     }
+    let host = request_host(host);
     let purpose = route(path)?;
     if link.handshake.wsmux {
         if !binary {
             return Err(BAD);
         }
-        ws_challenge(&mut link, Some(host), ctx).await?;
+        ws_challenge(&mut link, Some(&host), ctx).await?;
     }
     let mut nonce = [0u8; 16];
     SystemRandom::new()
