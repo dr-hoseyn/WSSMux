@@ -125,9 +125,9 @@ done
 |tls, version|Strings both / 12 / 13 and auto / 1 / 2|
 |sessions, pool, per, limit|Derived at startup from CPU, memory and explicit limits. The client maintains the pool floor.|
 |workers, frame, receive, stream|Automatic sizing when omitted, packaged settings below, 32768 configured frame, 32 MiB receive, 16 MiB stream windows in bytes|
+|shutdown_drain_seconds|0–300. Time for admitted connections to finish after SIGINT or SIGTERM, default 5. Zero proceeds directly to task cleanup. See planned maintenance below.|
 |drain_seconds|0–86400. Default 0. Zero on both peers disables timed retirement.|
 |drain_idle_seconds|0–86400. With drain_seconds=0, retire a carrier after an inactive sampling interval (default 300 seconds). Zero disables idle expiry.|
-|shutdown_drain_seconds|0–300. Time for admitted connections to finish after SIGINT or SIGTERM, default 5. Zero proceeds directly to task cleanup. See planned maintenance below.|
 |queue_limit, queue_per_map|Server only. Shared waiting limit 1–65536 (default 2048). Optional cap per listener from 1 to queue_limit, default queue_limit.|
 |route_timeout|Server only. Route setup budget in seconds, 1–300, default 12.|
 |stripe_upload|Off by default. Enable on both peers with stripe and v2 for bidirectional pairing.|
