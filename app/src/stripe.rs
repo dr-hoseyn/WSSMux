@@ -200,7 +200,18 @@ pub(super) async fn prefix(first: &Stream, second: &Stream, duplex: bool) -> Res
     header[2] = if duplex { 2 } else { 0 };
     let mut companion = header;
     companion[2] |= 1;
-    tokio::try_join!(first.write_relay(&header), second.write_relay(&companion))?;
+    let mut primary_write = std::pin::pin!(first.write_relay(&header));
+    let mut companion_write = std::pin::pin!(second.write_relay(&companion));
+    match either(&mut primary_write, &mut companion_write).await {
+        Side::First(result) => {
+            result?;
+            companion_write.await?;
+        }
+        Side::Second(result) => {
+            result?;
+            primary_write.await?;
+        }
+    }
     if !duplex {
         second.close_write().await?;
     }
