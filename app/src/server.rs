@@ -123,7 +123,7 @@ type ControlReplacement = (ws::Socket, Option<std::net::SocketAddr>);
 
 const COLD_BURST_WIDTH: usize = 4;
 const COLD_BURST_JOIN: Duration = Duration::from_millis(20);
-const COLD_BURST_WAIT: Duration = Duration::from_millis(2500);
+const COLD_BURST_WAIT: Duration = Duration::from_secs(4);
 
 struct ColdBurst {
     started: Instant,
@@ -968,7 +968,9 @@ impl Pool {
                         .agreed
                         .map_or(size + 1, |c| (size + 1).min(c.sessions));
                     if size > 1 && target > 1 && !epoch.ask.is_closed() {
-                        if ready < target && now < burst.started + Duration::from_secs(1) {
+                        if ready < target {
+                            // Renew expiring demand while the burst waits. A lost
+                            // or failed first wave of dials should not strand it.
                             demand.request(now, target - ready, 1, epoch);
                         }
                         spread_until = Some(deadline);
@@ -2622,6 +2624,9 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 assert!(Arc::ptr_eq(&later.link, &original_link));
+                tokio::time::advance(Duration::from_secs(1)).await;
+                assert!(timeout(Duration::ZERO, &mut first).await.is_err());
+                assert_eq!(requests.try_recv(), Ok(()));
                 {
                     let mut state = pool.state.lock().unwrap();
                     state.demand.0.pop_front();
