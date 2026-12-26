@@ -39,7 +39,6 @@ async def rotate(server, client, reader, writer):
         await lab.wait_for(lambda: status()["reload_rejected"] == 1)
         lab.KEY.write_text(lab.TOKEN)
         await verify(cfg, True)
-        lab.KEY.write_text(secrets.token_hex(32))
         for path in (cert, key):
             path.write_bytes((lab.ROOT / path.name.replace("valid", "renewed")).read_bytes())
         server.send_signal(signal.SIGHUP)
@@ -49,10 +48,9 @@ async def rotate(server, client, reader, writer):
         probe.write_text(cfg.read_text().replace(hashlib.sha256(original[0]).hexdigest(),
                                                   hashlib.sha256(cert.read_bytes()).hexdigest()))
         await verify(probe, True)
-        new = lab.KEY.read_text()
-        lab.KEY.write_text(lab.TOKEN)
+        lab.KEY.write_text(secrets.token_hex(32))
         await verify(probe, False)
-        lab.KEY.write_text(new)
+        lab.KEY.write_text(lab.TOKEN)
         before = lab.status()["restart_id"]
         cfg.write_text(probe.read_text())
         client.send_signal(signal.SIGHUP)
@@ -82,6 +80,25 @@ async def rotate(server, client, reader, writer):
         assert status()["reload_ok"] == 1
         assert status()["reload_rejected"] == 1
         await exchange(reader, writer)
+
+        # A token change revokes old streams and sessions without replacing
+        # the listening process. The client must reload before reconnecting.
+        original_pin = hashlib.sha256(original[0]).hexdigest()
+        cfg.write_text(cfg.read_text().replace(hashlib.sha256(
+            (lab.ROOT / "renewed.der").read_bytes()).hexdigest(), original_pin))
+        pid = status()["pid"]
+        lab.KEY.write_text(secrets.token_hex(32))
+        server.send_signal(signal.SIGHUP)
+        await lab.wait_for(lambda: status()["reload_ok"] == 2)
+        try:
+            assert not await a.wait_for(reader.read(1), 4)
+        except ConnectionResetError:
+            pass
+        await lab.wait_for(lambda: not status()["peer"] and not status()["carriers"])
+        client.send_signal(signal.SIGHUP)
+        await lab.wait_for(lambda: lab.status()["reload_ok"] == 2)
+        await lab.ready("new token")
+        assert status()["pid"] == pid
     finally:
         cert.write_bytes(original[0])
         key.write_bytes(original[1])
@@ -90,12 +107,24 @@ async def rotate(server, client, reader, writer):
 
 async def main():
     async with await a.start_server(lab.echo, lab.HOST, lab.TARGET):
-        server = lab.start("server", users_per_ip=1, users_per_map=1)
+        server = lab.start("server", users_per_ip=1, users_per_map=1,
+                           map_sources=[lab.HOST])
         try:
             client = lab.start("client", health=False)
             try:
                 await lab.ready("admission")
                 await lab.wait_for(lambda: status()["peer"] and not status()["connections"])
+                if os.name == "posix":
+                    rejected_count = status()["rejected_users"]
+                    denied, sock = await a.open_connection(
+                        lab.HOST, lab.USER, local_addr=("127.0.0.2", 0))
+                    try:
+                        assert not await a.wait_for(denied.read(1), 2)
+                    except ConnectionResetError:
+                        pass
+                    finally:
+                        sock.close()
+                    await lab.wait_for(lambda: status()["rejected_users"] > rejected_count)
                 reader, writer = await a.open_connection(lab.HOST, lab.USER)
                 try:
                     await exchange(reader, writer)
@@ -129,5 +158,39 @@ async def main():
             await lab.stop(server)
 
 
+async def mapping_isolation():
+    async with await a.start_server(lab.echo, lab.HOST, lab.TARGET):
+        server = lab.start("server", limit=4, sessions=2, per=4,
+                           extra_maps=[f"{lab.HOST}:{lab.FIRST}={lab.TARGET_ADDR}"])
+        try:
+            client = lab.start("client", limit=4, sessions=2, per=4)
+            try:
+                await lab.ready("mapping isolation")
+                await lab.wait_for(lambda: not status()["connections"])
+                held = []
+                try:
+                    for _ in range(2):
+                        reader, writer = await a.open_connection(lab.HOST, lab.USER)
+                        held.append(writer)
+                        await exchange(reader, writer)
+                    reader, writer = await a.open_connection(lab.HOST, lab.USER)
+                    held.append(writer)
+                    try:
+                        assert not await a.wait_for(reader.read(1), 2)
+                    except ConnectionResetError:
+                        pass
+                    reader, writer = await a.open_connection(lab.HOST, lab.FIRST)
+                    held.append(writer)
+                    await exchange(reader, writer)
+                finally:
+                    for writer in held:
+                        writer.close()
+            finally:
+                await lab.stop(client)
+        finally:
+            await lab.stop(server)
+
+
 if __name__ == "__main__":
+    a.run(mapping_isolation())
     a.run(main())
