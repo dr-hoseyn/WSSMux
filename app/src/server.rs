@@ -882,6 +882,7 @@ impl Pool {
             warm_retry,
             turn,
             cold,
+            waiters,
             ..
         } = state;
         if let Some(epoch) = current {
@@ -963,7 +964,9 @@ impl Pool {
                         *retry = (*retry).min(burst.started + COLD_BURST_JOIN - now);
                         return Ok(None);
                     }
-                    let target = epoch.agreed.map_or(size + 1, |c| (size + 1).min(c.sessions));
+                    let target = epoch
+                        .agreed
+                        .map_or(size + 1, |c| (size + 1).min(c.sessions));
                     if size > 1 && target > 1 && !epoch.ask.is_closed() {
                         if ready < target && now < burst.started + Duration::from_secs(1) {
                             demand.request(now, target - ready, 1, epoch);
@@ -995,10 +998,7 @@ impl Pool {
                         continue;
                     }
                     let load = e.link.assigned.load(Relaxed);
-                    if load >= per
-                        || !lanes.allows(&e.link, load)
-                        || e.link.session.recovering()
-                    {
+                    if load >= per || !lanes.allows(&e.link, load) || e.link.session.recovering() {
                         continue;
                     }
                     let key = (
@@ -1022,6 +1022,7 @@ impl Pool {
                 }
                 if matches!(placement, Placement::Ordinary)
                     && self.lossy_wan
+                    && waiters.is_empty()
                     && ready == 1
                     && active == 0
                     && entry.can_expand
