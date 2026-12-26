@@ -20,6 +20,11 @@ on:
         description: Concurrent WSS connections for token rotation (10000 to 25000, 0 to skip)
         default: "0"
         type: string
+      rotation_build:
+        description: Token rotation build and allocator
+        type: choice
+        options: [release-musl, gnu-heap]
+        default: release-musl
 permissions:
   contents: read
 jobs:
@@ -61,6 +66,7 @@ jobs:
           persist-credentials: false
       - run: sh fixtures/generate.sh
       - name: Build with the Linux release allocator
+        if: inputs.rotation_build == 'release-musl'
         env:
           CC: musl-gcc
           RUSTFLAGS: -C linker=musl-gcc
@@ -69,9 +75,14 @@ jobs:
           sudo apt-get install -y musl-tools
           rustup target add x86_64-unknown-linux-musl
           cargo build --locked --release -p wssmux --target x86_64-unknown-linux-musl
+          echo 'WSSMUX_BIN=target/x86_64-unknown-linux-musl/release/wssmux' >> "$GITHUB_ENV"
+      - name: Build with GNU allocation counters
+        if: inputs.rotation_build == 'gnu-heap'
+        run: |
+          cargo build --locked --release -p wssmux --features profile-alloc
+          echo 'WSSMUX_BIN=target/release/wssmux' >> "$GITHUB_ENV"
       - env:
           ROTATION_USERS: ${{ inputs.rotation_users }}
-          WSSMUX_BIN: target/x86_64-unknown-linux-musl/release/wssmux
         run: |
           [[ "$ROTATION_USERS" =~ ^[1-9][0-9]{4}$ ]] &&
             (( ROTATION_USERS >= 10000 && ROTATION_USERS <= 25000 )) || exit 2

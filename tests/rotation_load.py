@@ -28,6 +28,9 @@ async def rotation(users, cycles, idle_seconds, report):
             client = lab.start("client", pool=sessions, backend_rate=1000000, **opts)
             def sample(stage, target):
                 result = {"server": resources(server), "client": resources(client)}
+                for resource, snapshot in zip(result.values(), snapshots(), strict=True):
+                    if "live_heap_bytes" in snapshot:
+                        resource["live_heap_bytes"] = snapshot["live_heap_bytes"]
                 target[stage] = result
                 print(stage, json.dumps(result), flush=True)
                 return result
