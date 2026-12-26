@@ -16,11 +16,15 @@ on:
         default: "120"
         required: true
         type: string
+      rotation_users:
+        description: Concurrent WSS connections for token rotation (10000 to 25000, 0 to skip)
+        default: "0"
+        type: string
 permissions:
   contents: read
 jobs:
   resume:
-    if: inputs.resume
+    if: inputs.resume && inputs.rotation_users == '0'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     strategy:
@@ -47,8 +51,31 @@ jobs:
           else
             bash tests/resume_netem.sh "$PROFILE" "$NETEM_PROTOCOL"
           fi
+  rotation:
+    if: inputs.rotation_users != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: sh fixtures/generate.sh
+      - run: cargo build --locked --release -p wssmux
+      - env:
+          ROTATION_USERS: ${{ inputs.rotation_users }}
+        run: |
+          [[ "$ROTATION_USERS" =~ ^[1-9][0-9]{4}$ ]] &&
+            (( ROTATION_USERS >= 10000 && ROTATION_USERS <= 25000 )) || exit 2
+          ulimit -n 131072
+          python3 -B -u tests/rotation_load.py "$ROTATION_USERS" --report rotation-resources.json
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rotation-resources
+          path: rotation-resources.json
+          if-no-files-found: ignore
   compare:
-    if: ${{ !inputs.resume }}
+    if: ${{ !inputs.resume && inputs.rotation_users == '0' }}
     runs-on: ubuntu-latest
     timeout-minutes: 340
     steps:

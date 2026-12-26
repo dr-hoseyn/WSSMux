@@ -21,6 +21,45 @@ async def exchange(reader, writer):
     assert await a.wait_for(reader.readexactly(5), 4) == b"alive"
 
 
+async def expect_closed(reader, seconds=4):
+    try:
+        assert not await a.wait_for(reader.read(1), seconds)
+    except (ConnectionResetError, ssl.SSLEOFError):
+        pass
+
+
+async def probe_exit(path):
+    process = await a.create_subprocess_exec(lab.BIN, "probe", "--config", path)
+    return await a.wait_for(process.wait(), 10)
+
+
+async def handshake_during_rotation(server, cfg, context, expected_reload):
+    # Complete TLS using the old credential snapshot, then pause before the
+    # upgrade is complete. A rejected or cancelled handshake must close.
+    async with a.timeout(12):
+        blocked, wire = await a.open_connection(
+            lab.HOST, lab.HUB, ssl=context, server_hostname="test.local")
+        try:
+            wire.write(b"GET /probe HTTP/1.1\r\n")
+            await wire.drain()
+            old_key = lab.ROOT / "old-rotation-token"
+            old_key.write_text(lab.TOKEN)
+            old_key.chmod(0o600)
+            old_cfg = lab.ROOT / "old-rotation.toml"
+            old_cfg.write_text(cfg.read_text().replace(str(lab.KEY), str(old_key)))
+            racing = await a.gather(*(a.create_subprocess_exec(
+                lab.BIN, "probe", "--config", old_cfg) for _ in range(4)))
+            lab.KEY.write_text(secrets.token_hex(32))
+            server.send_signal(signal.SIGHUP)
+            await lab.wait_for(lambda: status()["reload_ok"] == expected_reload)
+            await expect_closed(blocked, seconds=2)
+            await a.gather(*(process.wait() for process in racing))
+            results = await a.gather(*(probe_exit(old_cfg) for _ in range(4)))
+            assert all(result != 0 for result in results), results
+        finally:
+            wire.close()
+
+
 async def rotate(server, client, reader, writer):
     cert = lab.ROOT / "valid.der"
     key = lab.ROOT / "valid-key.der"
@@ -29,8 +68,7 @@ async def rotate(server, client, reader, writer):
     probe = lab.ROOT / "rotated.toml"
 
     async def verify(path, expected):
-        p = await a.create_subprocess_exec(lab.BIN, "probe", "--config", path)
-        assert (await a.wait_for(p.wait(), 10) == 0) == expected
+        assert (await probe_exit(path) == 0) == expected
 
     try:
         # A failed reload must leave the previous credentials usable.
@@ -38,6 +76,7 @@ async def rotate(server, client, reader, writer):
         server.send_signal(signal.SIGHUP)
         await lab.wait_for(lambda: status()["reload_rejected"] == 1)
         lab.KEY.write_text(lab.TOKEN)
+        await exchange(reader, writer)
         await verify(cfg, True)
         for path in (cert, key):
             path.write_bytes((lab.ROOT / path.name.replace("valid", "renewed")).read_bytes())
@@ -87,13 +126,8 @@ async def rotate(server, client, reader, writer):
         cfg.write_text(cfg.read_text().replace(hashlib.sha256(
             (lab.ROOT / "renewed.der").read_bytes()).hexdigest(), original_pin))
         pid = status()["pid"]
-        lab.KEY.write_text(secrets.token_hex(32))
-        server.send_signal(signal.SIGHUP)
-        await lab.wait_for(lambda: status()["reload_ok"] == 2)
-        try:
-            assert not await a.wait_for(reader.read(1), 4)
-        except ConnectionResetError:
-            pass
+        await handshake_during_rotation(server, cfg, context, expected_reload=2)
+        await expect_closed(reader)
         await lab.wait_for(lambda: not status()["peer"] and not status()["carriers"])
         client.send_signal(signal.SIGHUP)
         await lab.wait_for(lambda: lab.status()["reload_ok"] == 2)
@@ -160,28 +194,109 @@ async def main():
 
 async def mapping_isolation():
     async with await a.start_server(lab.echo, lab.HOST, lab.TARGET):
+        ports = (lab.USER, lab.FIRST, lab.SECOND, lab.V4)
         server = lab.start("server", limit=4, sessions=2, per=4,
-                           extra_maps=[f"{lab.HOST}:{lab.FIRST}={lab.TARGET_ADDR}"])
+                           extra_maps=[f"{lab.HOST}:{port}={lab.TARGET_ADDR}" for port in ports[1:]])
         try:
             client = lab.start("client", limit=4, sessions=2, per=4)
             try:
                 await lab.ready("mapping isolation")
                 await lab.wait_for(lambda: not status()["connections"])
                 held = []
-                try:
-                    for _ in range(2):
-                        reader, writer = await a.open_connection(lab.HOST, lab.USER)
-                        held.append(writer)
+
+                async def connect(port, accepted=True):
+                    reader, writer = await a.open_connection(lab.HOST, port)
+                    held.append(writer)
+                    if accepted:
                         await exchange(reader, writer)
-                    reader, writer = await a.open_connection(lab.HOST, lab.USER)
+                    else:
+                        await expect_closed(reader)
+                        writer.close()
+                    return writer
+
+                try:
+                    first = [await connect(ports[0]) for _ in range(2)]
+                    await connect(ports[0], accepted=False)
+                    for _ in range(2):
+                        await connect(ports[1])
+                    # The cap protects against one busy mapping. The first
+                    # two combined can still fill the shared budget.
+                    await connect(ports[2], accepted=False)
+                    await connect(ports[3], accepted=False)
+                    for writer, port in zip(first, ports[2:]):
+                        writer.close()
+                        await lab.wait_for(lambda: status()["connections"] == 3)
+                        await connect(port)
+                finally:
+                    for writer in held:
+                        writer.close()
+            finally:
+                await lab.stop(client)
+        finally:
+            await lab.stop(server)
+
+
+async def proxy_sources():
+    async def proxy(reader, writer, destination):
+        async def copy(source, sink):
+            while data := await source.read(65536):
+                sink.write(data)
+                await sink.drain()
+
+        try:
+            upstream, connection = await a.open_connection(
+                lab.HOST, destination, local_addr=("127.0.0.2", 0))
+            try:
+                tasks = [a.create_task(copy(reader, connection)),
+                         a.create_task(copy(upstream, writer))]
+                _, pending = await a.wait(tasks, return_when=a.FIRST_COMPLETED)
+                for task in pending:
+                    task.cancel()
+                await a.gather(*tasks, return_exceptions=True)
+            finally:
+                connection.close()
+        finally:
+            writer.close()
+
+    async with (
+        await a.start_server(lab.echo, lab.HOST, lab.TARGET),
+        await a.start_server(lambda r, w: proxy(r, w, lab.USER), lab.HOST, lab.V4),
+        await a.start_server(lambda r, w: proxy(r, w, lab.FIRST), lab.HOST, lab.DEAD),
+    ):
+        server = lab.start(
+            "server", limit=4, sessions=2, per=4, listen=f"0.0.0.0:{lab.USER}",
+            extra_maps=[f"0.0.0.0:{lab.FIRST}={lab.TARGET_ADDR}",
+                        f"[::1]:{lab.SECOND}={lab.TARGET_ADDR}"],
+            map_sources=["127.0.0.2", "::1"],
+        )
+        try:
+            client = lab.start("client", limit=4, sessions=2, per=4)
+            try:
+                await lab.wait_for(lambda: status()["carriers"] > 0)
+                held = []
+
+                async def connect(host, port, source=None, accepted=True):
+                    local = None if source is None else (source, 0)
+                    reader, writer = await a.open_connection(host, port, local_addr=local)
                     held.append(writer)
-                    try:
-                        assert not await a.wait_for(reader.read(1), 2)
-                    except ConnectionResetError:
-                        pass
-                    reader, writer = await a.open_connection(lab.HOST, lab.FIRST)
-                    held.append(writer)
-                    await exchange(reader, writer)
+                    if accepted:
+                        await exchange(reader, writer)
+                    else:
+                        await expect_closed(reader)
+                        writer.close()
+                    return writer
+
+                try:
+                    await connect(lab.HOST, lab.USER, "127.0.0.3", accepted=False)
+                    first = await connect(lab.HOST, lab.V4, "127.0.0.3")
+                    await connect(lab.HOST, lab.DEAD, "127.0.0.4")
+                    # The proxy gives distinct clients one visible IP, as a
+                    # NAT does. The budget counts that IP across both maps.
+                    await connect(lab.HOST, lab.DEAD, "127.0.0.5", accepted=False)
+                    await connect("::1", lab.SECOND)
+                    first.close()
+                    await lab.wait_for(lambda: status()["connections"] == 2)
+                    await connect(lab.HOST, lab.DEAD, "127.0.0.5")
                 finally:
                     for writer in held:
                         writer.close()
@@ -193,4 +308,6 @@ async def mapping_isolation():
 
 if __name__ == "__main__":
     a.run(mapping_isolation())
+    if os.name == "posix":
+        a.run(proxy_sources())
     a.run(main())
