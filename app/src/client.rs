@@ -1,6 +1,6 @@
 use super::*;
 use ring::rand::{SecureRandom, SystemRandom};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 // Keep each data dial within a single deadline, reserving time for later
 // routes even when the first IP silently drops packets (BackPack #325).
 pub async fn dial(
@@ -12,17 +12,19 @@ pub async fn dial(
     dial_with(app, path, stop, first, app.cfg.opts).await
 }
 #[derive(Default)]
-struct ResumeRejection(AtomicBool);
+struct ResumeRejections(AtomicUsize);
 
-impl ResumeRejection {
-    fn observe(&self, err: &(dyn Error + 'static)) {
+impl ResumeRejections {
+    fn record(&self, err: Box<dyn Error + Send + Sync>) -> Box<dyn Error + Send + Sync> {
         if matches!(err.downcast_ref::<ws::Error>(), Some(ws::Error::Capacity)) {
-            self.0.store(true, Relaxed);
+            self.0.fetch_add(1, Relaxed);
+            return ws::Error::Unavailable.into();
         }
+        err
     }
 
-    fn finish<T>(self, result: Result<T>) -> Result<T> {
-        if result.is_err() && self.0.into_inner() {
+    fn finish<T>(self, result: Result<T>, routes: usize) -> Result<T> {
+        if result.is_err() && self.0.into_inner() == routes {
             return Err(ws::Error::Capacity.into());
         }
         result
@@ -40,9 +42,9 @@ pub(super) async fn dial_with(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(app.cfg.dial);
     let mut offset = 0;
     let mut last = None;
-    // Sibling attempts share a task. A later transport error must not hide
-    // a rejected resume ticket, but a successful upgrade still wins.
-    let rejected = ResumeRejection::default();
+    // A backup may connect to a different process. Its rejection cannot
+    // invalidate a ticket on an unreachable route.
+    let rejected = ResumeRejections::default();
     while offset < hubs.len() && !stop.requested() {
         let now = tokio::time::Instant::now();
         if now >= deadline {
@@ -95,10 +97,7 @@ pub(super) async fn dial_with(
                 }
                 match result {
                     Ok(Ok(up)) => Ok((up, index)),
-                    Ok(Err(err)) if opts.rejoin.is_some() => {
-                        rejected.observe(err.as_ref());
-                        Err(err)
-                    }
+                    Ok(Err(err)) if opts.rejoin.is_some() => Err(rejected.record(err)),
                     _ => Err(format!("{stage} {reason}").into()),
                 }
             }
@@ -130,9 +129,10 @@ pub(super) async fn dial_with(
         }
         last = result.err();
     }
-    rejected.finish(Err(
-        last.unwrap_or_else(|| "no available WSSMux route".into())
-    ))
+    rejected.finish(
+        Err(last.unwrap_or_else(|| "no available WSSMux route".into())),
+        hubs.len(),
+    )
 }
 
 // When equal shares become too short, overlap at most two handshakes.
@@ -619,34 +619,41 @@ pub async fn connect(app: Arc<App>) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn resume_rejection_survives_other_failures_but_success_wins() {
+    fn resume_rejection_requires_every_route_and_success_still_wins() {
         for reverse in [true, false] {
-            let mut errors = [ws::Error::Capacity, ws::Error::Unavailable];
+            let mut errors: [Box<dyn Error + Send + Sync>; 2] =
+                [ws::Error::Capacity.into(), "timeout".into()];
             if reverse {
                 errors.reverse();
             }
-            let rejected = ResumeRejection::default();
-            for err in &errors {
-                rejected.observe(err);
-            }
-            let err = rejected.finish::<()>(Err("timeout".into())).unwrap_err();
-            assert!(matches!(
-                err.downcast_ref::<ws::Error>(),
+            let rejected = ResumeRejections::default();
+            let [first, last] = errors;
+            drop(rejected.record(first));
+            let last = rejected.record(last);
+            assert!(!matches!(
+                rejected
+                    .finish::<()>(Err(last), 2)
+                    .unwrap_err()
+                    .downcast_ref::<ws::Error>(),
                 Some(ws::Error::Capacity)
             ));
         }
-        let rejected = ResumeRejection::default();
-        rejected.observe(&ws::Error::Capacity);
-        assert!(rejected.finish(Ok(())).is_ok());
-        let transient = ResumeRejection::default();
-        transient.observe(&ws::Error::Unavailable);
-        assert_eq!(
-            transient
-                .finish::<()>(Err("timeout".into()))
-                .unwrap_err()
-                .to_string(),
-            "timeout"
-        );
+        for routes in [1, 2] {
+            let rejected = ResumeRejections::default();
+            for _ in 0..routes {
+                drop(rejected.record(ws::Error::Capacity.into()));
+            }
+            assert!(matches!(
+                rejected
+                    .finish::<()>(Err(ws::Error::Unavailable.into()), routes)
+                    .unwrap_err()
+                    .downcast_ref::<ws::Error>(),
+                Some(ws::Error::Capacity)
+            ));
+        }
+        let rejected = ResumeRejections::default();
+        drop(rejected.record(ws::Error::Capacity.into()));
+        assert!(rejected.finish(Ok(()), 2).is_ok());
     }
 
     #[test]

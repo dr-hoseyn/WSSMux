@@ -75,14 +75,18 @@ congested link can therefore trigger a replacement earlier. Data writes
 retain their 13-second deadline. The client
 tries the next configured address first, then rotates through the same
 logical server's routes. Failed replacement rounds share a jittered retry delay of 250 ms to two seconds, cleared by a successful replacement. Recovery gets up to 30 seconds after detection.
+A round ends recovery early when every configured route rejects the ticket.
+A rejection from one route leaves recovery active if another route could
+not be reached or timed out.
 A failed offset exchange does not reset this deadline. Idle trimming sends WebSocket close code 4430 when possible so the peer can release its slot immediately. During a normal generation drain, both sides instead send a DONE smux NOP after local relays finish. They allow up to two seconds for this final exchange within the existing drain deadline so a peer can consume a queued FIN. The dialer closes first after both DONE markers, using code 4430 to prevent a redundant recovery attempt. The logical smux
 heartbeat allows 60 seconds, and the existing generation drain deadline,
 half-close rules, application timeouts, shutdown and capacity limits still
 apply. Fresh assignments skip a carrier while it is reconnecting.
 
-Both processes must remain alive. A restart, a different server process
-behind a backup address, expired state, a drain deadline or closed TCP
-endpoint can end a stream. There is no persistent replay store. A successful
+Both processes must remain alive. A restart, expired state, a drain deadline
+or closed TCP endpoint can end a stream. A backup running a different
+server process cannot resume a carrier owned by the original process.
+There is no persistent replay store. A successful
 resume acknowledges bytes accepted into the peer's mux input, not an
 application transaction or durable storage.
 
