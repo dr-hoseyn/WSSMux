@@ -100,6 +100,7 @@ struct Waiting<'a> {
     local: &'a AtomicUsize,
     ticket: u64,
     turn: Arc<Notify>,
+    cold: Option<Instant>,
 }
 
 impl Drop for Waiting<'_> {
@@ -113,12 +114,43 @@ impl Drop for Waiting<'_> {
         self.pool.waiting.fetch_sub(1, Relaxed);
         self.local.fetch_sub(1, Relaxed);
         if first && let Some((_, turn)) = state.waiters.first_key_value() {
-            turn.notify_one();
+            turn.notify.notify_one();
         }
     }
 }
 
 type ControlReplacement = (ws::Socket, Option<std::net::SocketAddr>);
+
+const COLD_BURST_WIDTH: usize = 4;
+const COLD_BURST_JOIN: Duration = Duration::from_millis(20);
+const COLD_BURST_WAIT: Duration = Duration::from_millis(1500);
+
+struct ColdBurst {
+    started: Instant,
+    remaining: usize,
+}
+
+impl ColdBurst {
+    fn join(&mut self, arrived: Instant) -> Option<Instant> {
+        if self.remaining == 0 || arrived >= self.started + COLD_BURST_JOIN {
+            return None;
+        }
+        self.remaining -= 1;
+        Some(self.started)
+    }
+}
+
+struct WaitTurn {
+    notify: Arc<Notify>,
+    cold: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+enum Placement {
+    Ordinary,
+    ColdBurst(Instant),
+    BusyOnly,
+}
 
 #[derive(Default)]
 struct State {
@@ -128,7 +160,8 @@ struct State {
     warm_retry: Option<Instant>,
     turn: usize,
     recovery: Option<(ws::Ticket, mpsc::Sender<ControlReplacement>)>,
-    waiters: BTreeMap<u64, Arc<Notify>>,
+    waiters: BTreeMap<u64, WaitTurn>,
+    cold: Option<ColdBurst>,
 }
 // Keep the incumbent until the new upgrade succeeds. A cancelled upgrade
 // only releases the pending reservation, even if the old peer wakes up.
@@ -411,26 +444,32 @@ fn best_exact(ranks: impl Iterator<Item = (PlacementRank, usize)>) -> Option<usi
 
 // Small pools benefit from an exact choice. In larger pools rotate four
 // probes so every entry gets sampled. Fall back before waiting or growing.
-fn candidate(entries: &[Entry], epoch: &Arc<Epoch>, per: usize, turn: usize) -> Option<usize> {
+fn candidate(
+    entries: &[Entry],
+    epoch: &Arc<Epoch>,
+    per: usize,
+    turn: usize,
+    occupied_only: bool,
+) -> Option<usize> {
     #[cfg(feature = "scheduler-profile")]
     let started = std::time::Instant::now();
     let rank = |i: usize| {
         let link = &entries[i].link;
         let assigned = link.assigned.load(Relaxed);
-        (Arc::ptr_eq(&link.epoch, epoch) && assigned < per && !link.session.recovering()).then(
-            || {
-                (
-                    entries[i].slow_samples >= 3 || link.session.deprioritized(),
-                    link.session.queue_delay_band(),
-                    // Prefer a quiet connection even when its assignment count
-                    // is slightly higher. Cap the penalty for long-lived streams.
-                    assigned
-                        + bulk_cost(link.downloads.load(Relaxed))
-                        + link.path.penalty.load(Relaxed),
-                    link.session.backlog_band(),
-                )
-            },
-        )
+        (Arc::ptr_eq(&link.epoch, epoch)
+            && assigned < per
+            && (!occupied_only || assigned > 0)
+            && !link.session.recovering())
+        .then(|| {
+            (
+                entries[i].slow_samples >= 3 || link.session.deprioritized(),
+                link.session.queue_delay_band(),
+                // Prefer a quiet connection even when its assignment count
+                // is slightly higher. Cap the penalty for long-lived streams.
+                assigned + bulk_cost(link.downloads.load(Relaxed)) + link.path.penalty.load(Relaxed),
+                link.session.backlog_band(),
+            )
+        })
     };
     // At low occupancy an exact tie-break reuses a compact working set.
     // Rotating idle winners warms buffers on otherwise unused sessions.
@@ -681,6 +720,7 @@ impl Pool {
         local_limit: usize,
         route_deadline: Instant,
     ) -> std::result::Result<Assignment<'_>, Refusal> {
+        let arrived = Instant::now();
         let mut waiting: Option<Waiting<'_>> = None;
         let mut spare_deadline = None;
         loop {
@@ -690,23 +730,49 @@ impl Pool {
             let mut retry = Duration::from_millis(250);
             let head = {
                 let mut state = self.state.lock().unwrap();
-                let head = match state.waiters.first_key_value() {
-                    None => true,
-                    Some((&ticket, _)) => waiting.as_ref().is_some_and(|w| w.ticket == ticket),
+                let (head, head_cold) = match state.waiters.first_key_value() {
+                    None => (true, None),
+                    Some((&ticket, turn)) => (
+                        waiting.as_ref().is_some_and(|w| w.ticket == ticket),
+                        turn.cold,
+                    ),
                 };
-                if head
+                let joined = waiting.is_none();
+                let cold = if let Some(waiter) = &waiting {
+                    waiter.cold
+                } else {
+                    state.cold.as_mut().and_then(|burst| burst.join(arrived))
+                };
+                let current_burst = state.cold.as_ref().map(|burst| burst.started);
+                let cold_deadline = |started: Instant| started + COLD_BURST_WAIT;
+                let bypass = !head
+                    && joined
+                    && cold.is_none()
+                    && head_cold.is_some_and(|started| {
+                        Some(started) == current_burst && Instant::now() < cold_deadline(started)
+                    });
+                let placement = if bypass {
+                    Placement::BusyOnly
+                } else if let Some(started) = cold.filter(|started| Some(*started) == current_burst)
+                {
+                    let route_budget = route_deadline.saturating_duration_since(arrived);
+                    Placement::ColdBurst(cold_deadline(started).min(arrived + route_budget / 2))
+                } else {
+                    Placement::Ordinary
+                };
+                if (head || bypass)
                     && let Some(assignment) = self.try_assign(
                         &mut state,
                         per,
                         route_deadline,
                         &mut spare_deadline,
                         &mut retry,
+                        placement,
                     )?
                 {
                     return Ok(assignment);
                 }
 
-                let joined = waiting.is_none();
                 if joined {
                     if self.waiting.load(Relaxed) >= queue_limit {
                         let reason = if state.current.is_some() {
@@ -726,7 +792,13 @@ impl Pool {
                         None => 0,
                     };
                     let turn = Arc::new(Notify::new());
-                    state.waiters.insert(ticket, turn.clone());
+                    state.waiters.insert(
+                        ticket,
+                        WaitTurn {
+                            notify: turn.clone(),
+                            cold,
+                        },
+                    );
                     self.waiting.fetch_add(1, Relaxed);
                     local.fetch_add(1, Relaxed);
                     waiting = Some(Waiting {
@@ -734,6 +806,7 @@ impl Pool {
                         local,
                         ticket,
                         turn,
+                        cold,
                     });
                 }
                 if (head || joined)
@@ -760,6 +833,7 @@ impl Pool {
         route_deadline: Instant,
         spare_deadline: &mut Option<(Weak<Epoch>, Instant)>,
         retry: &mut Duration,
+        placement: Placement,
     ) -> std::result::Result<Option<Assignment<'_>>, Refusal> {
         let State {
             current,
@@ -767,6 +841,7 @@ impl Pool {
             demand,
             warm_retry,
             turn,
+            cold,
             ..
         } = state;
         if let Some(epoch) = current {
@@ -837,9 +912,10 @@ impl Pool {
             } else {
                 0
             };
+            let occupied_only = matches!(placement, Placement::BusyOnly);
             let choice = if self.load_aware {
                 *turn = turn.wrapping_add(1);
-                candidate(entries, epoch, per, *turn).map(|i| {
+                candidate(entries, epoch, per, *turn, occupied_only).map(|i| {
                     let entry = &mut entries[i];
                     (entry.link.assigned.load(Relaxed), entry)
                 })
@@ -853,7 +929,7 @@ impl Pool {
                         continue;
                     }
                     let load = e.link.assigned.load(Relaxed);
-                    if load >= per || e.link.session.recovering() {
+                    if load >= per || (occupied_only && load == 0) || e.link.session.recovering() {
                         continue;
                     }
                     let key = (
@@ -872,6 +948,37 @@ impl Pool {
                 best
             };
             if let Some((load, entry)) = choice {
+                if occupied_only {
+                    // Someone is already waiting for independent capacity. Use
+                    // existing shared space without taking their next idle slot.
+                    return Ok(Some(self.assign(entry)));
+                }
+                let now = Instant::now();
+                if self.lossy_wan
+                    && ready == 1
+                    && active == 0
+                    && entry.can_expand
+                    && entry.slow_setup
+                    && epoch.capacity.available_permits() > 0
+                {
+                    *cold = Some(ColdBurst {
+                        started: now,
+                        remaining: COLD_BURST_WIDTH - 1,
+                    });
+                }
+                if let Placement::ColdBurst(deadline) = placement
+                    && load != 0
+                    && ready < COLD_BURST_WIDTH
+                    && epoch.agreed.is_none_or(|capacity| ready < capacity.sessions)
+                    && now < deadline
+                    && !epoch.ask.is_closed()
+                {
+                    // Only the first small burst waits for independent queues.
+                    // These handshakes run concurrently within the session cap.
+                    demand.request(now, COLD_BURST_WIDTH - ready, 1, epoch);
+                    *retry = (*retry).min(deadline - now);
+                    return Ok(None);
+                }
                 let stalled = entry.can_expand
                     && (entry.slow_samples >= 3 || entry.link.session.deprioritized());
                 let shared = entry.can_expand && can_spread && load != 0;
@@ -886,7 +993,6 @@ impl Pool {
                 if !stalled && !shared && !last_idle {
                     return Ok(Some(self.assign(entry)));
                 }
-                let now = Instant::now();
                 if stalled {
                     if spare_deadline.is_none() && epoch.capacity.available_permits() > 0 {
                         demand.request(now, 1, per, epoch);
@@ -1008,6 +1114,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                 state.recovery = ticket.map(|id| (id, handoff));
                 state.demand.0.clear();
                 state.warm_retry = None;
+                state.cold = None;
                 // Serialize reports with replacement so a retiring control
                 // cannot clear its successor's live peer.
                 let old = state.current.replace(epoch.clone());
@@ -2040,7 +2147,7 @@ mod tests {
                     state.entries.extend([busy, quiet]);
                     busy_link.path.penalty.store(3, Relaxed);
                     assert_eq!(
-                        candidate(&state.entries, state.current.as_ref().unwrap(), 4, 0),
+                        candidate(&state.entries, state.current.as_ref().unwrap(), 4, 0, false),
                         Some(1)
                     );
                     busy_link.path.penalty.store(0, Relaxed);
@@ -2359,7 +2466,14 @@ mod tests {
                     let mut retry = Duration::from_secs(1);
                     let deadline = now + Duration::from_secs(5);
                     let last_idle = pool
-                        .try_assign(&mut state, 8, deadline, &mut wait_until, &mut retry)
+                        .try_assign(
+                            &mut state,
+                            8,
+                            deadline,
+                            &mut wait_until,
+                            &mut retry,
+                            Placement::Ordinary,
+                        )
                         .unwrap()
                         .unwrap();
                     assert!(Arc::ptr_eq(&last_idle.link, &second_link));
@@ -2367,7 +2481,14 @@ mod tests {
 
                     // The warm request is outstanding, but both busy links have room.
                     let fallback = pool
-                        .try_assign(&mut state, 8, deadline, &mut wait_until, &mut retry)
+                        .try_assign(
+                            &mut state,
+                            8,
+                            deadline,
+                            &mut wait_until,
+                            &mut retry,
+                            Placement::Ordinary,
+                        )
                         .unwrap()
                         .unwrap();
                     assert!(Arc::ptr_eq(&fallback.link, &busy_link));
@@ -2375,7 +2496,14 @@ mod tests {
                     assert!(requests.try_recv().is_err());
                     state.entries.push(fresh);
                     let next = pool
-                        .try_assign(&mut state, 8, deadline, &mut wait_until, &mut retry)
+                        .try_assign(
+                            &mut state,
+                            8,
+                            deadline,
+                            &mut wait_until,
+                            &mut retry,
+                            Placement::Ordinary,
+                        )
                         .unwrap()
                         .unwrap();
                     assert!(Arc::ptr_eq(&next.link, &fresh_link));
@@ -2383,6 +2511,55 @@ mod tests {
                 busy_link.session.shutdown().await.unwrap();
                 second_link.session.shutdown().await.unwrap();
                 fresh_link.session.shutdown().await.unwrap();
+            });
+    }
+
+    #[test]
+    fn wan_cold_burst_waits_for_a_spare_while_later_arrivals_use_shared_capacity() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (epoch, mut requests) = wan_epoch();
+                let (mut original, _original_peer) = quiet_link(&epoch, false).await;
+                let (spare, _spare_peer) = quiet_link(&epoch, false).await;
+                original.can_expand = true;
+                original.slow_setup = true;
+                let original_link = original.link.clone();
+                let spare_link = spare.link.clone();
+                let pool = Pool {
+                    lossy_wan: true,
+                    load_aware: true,
+                    ..Pool::default()
+                };
+                {
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(epoch);
+                    state.entries.push(original);
+                }
+                tokio::time::pause();
+                let _first = pool.acquire(8, 8).await.unwrap();
+                assert!(requests.try_recv().is_err());
+                let mut next = pin!(pool.acquire(8, 8));
+                assert!(timeout(Duration::ZERO, &mut next).await.is_err());
+                assert_eq!(requests.try_recv(), Ok(()));
+                assert_eq!(pool.waiting.load(Relaxed), 1);
+                tokio::time::advance(COLD_BURST_JOIN).await;
+                let later = timeout(Duration::ZERO, pool.acquire(8, 8))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(Arc::ptr_eq(&later.link, &original_link));
+                {
+                    let mut state = pool.state.lock().unwrap();
+                    state.demand.0.pop_front();
+                    state.entries.push(spare);
+                }
+                pool.changed.notify_waiters();
+                let earlier = timeout(Duration::ZERO, &mut next).await.unwrap().unwrap();
+                assert!(Arc::ptr_eq(&earlier.link, &spare_link));
+                assert_eq!(pool.waiting.load(Relaxed), 0);
             });
     }
 
