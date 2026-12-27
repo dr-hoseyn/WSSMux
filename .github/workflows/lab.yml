@@ -83,6 +83,8 @@ jobs:
           echo 'WSSMUX_BIN=target/release/wssmux' >> "$GITHUB_ENV"
       - env:
           ROTATION_USERS: ${{ inputs.rotation_users }}
+          MIMALLOC_PURGE_DELAY: '0'
+          MIMALLOC_SHOW_STATS: '1'
         run: |
           [[ "$ROTATION_USERS" =~ ^[1-9][0-9]{4}$ ]] &&
             (( ROTATION_USERS >= 10000 && ROTATION_USERS <= 25000 )) || exit 2
