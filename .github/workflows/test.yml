@@ -65,6 +65,21 @@ jobs:
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B tests/wsmux.py
       - run: sh tests/release_installer.sh
       - run: bash tests/deployment.sh
+      - name: Check memory admission with a relocated cgroup mount
+        run: |
+          sudo unshare --mount --propagation private bash -euc '
+            project=$PWD
+            scratch=$(mktemp -d)
+            custom="$scratch/cgroup mount"
+            mkdir "$custom" "$scratch/fixtures"
+            cp -R fixtures/lab-pki "$scratch/fixtures/"
+            trap '\''umount "$custom"; rmdir "$custom"'\'' EXIT
+            mount --bind /sys/fs/cgroup "$custom"
+            mount -t tmpfs none /sys/fs/cgroup
+            cd "$scratch"
+            WSSMUX_TEST_CGROUP="$custom" WSSMUX_BIN="$project/target/debug/wssmux" \
+              python3 -B -u "$project/tests/memory_pressure.py"
+          '
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/stream_capacity.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/cancellation.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/descriptors.py

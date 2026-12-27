@@ -9,7 +9,8 @@ pub async fn dial(
     stop: Stop,
     first: usize,
 ) -> Result<((ws::Upgraded, Endpoints), usize)> {
-    dial_with(app, path, stop, first, app.cfg.opts).await
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(app.cfg.dial);
+    dial_with(app, path, stop, first, app.cfg.opts, deadline).await
 }
 #[derive(Default)]
 struct ResumeRejections(AtomicUsize);
@@ -37,9 +38,9 @@ pub(super) async fn dial_with(
     stop: Stop,
     first: usize,
     opts: ws::Options,
+    deadline: tokio::time::Instant,
 ) -> Result<((ws::Upgraded, Endpoints), usize)> {
     let hubs = &app.cfg.hubs;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(app.cfg.dial);
     let mut offset = 0;
     let mut last = None;
     // A backup may connect to a different process. Its rejection cannot
@@ -376,7 +377,7 @@ async fn data(
         }
         let Ok(permit) = app.users.clone().try_acquire_owned() else {
             app.metrics
-                .rejected_users
+                .capacity_rejected
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             stream.reset();
             continue;
@@ -390,7 +391,7 @@ async fn data(
             continue;
         }
         if !app.resources.admit() {
-            app.metrics.rejected_users.fetch_add(1, Relaxed);
+            app.metrics.capacity_rejected.fetch_add(1, Relaxed);
             stream.reset();
             continue;
         }
@@ -492,7 +493,7 @@ async fn generation(
         app.cfg.hubs.len(),
         app.cfg.primary_first,
     );
-    let ((up, _), active) = attempt?;
+    let ((up, _), mut active) = attempt?;
     let peer = control::Peer::Server {
         heartbeat_3s: up.info.heartbeat_3s,
     };
@@ -563,8 +564,9 @@ async fn generation(
                 rejoin: Some(id),
                 ..app.cfg.opts
             };
-            let reconnect = dial_with(&app, "/channel", app.halt.token(), active, opts);
-            let Ok(Ok(((next, _), index))) = timeout(Duration::from_secs(3), reconnect).await
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(app.cfg.dial.min(3));
+            let Ok(((next, _), index)) =
+                dial_with(&app, "/channel", app.halt.token(), active, opts, deadline).await
             else {
                 return result;
             };
@@ -573,7 +575,12 @@ async fn generation(
                 return result;
             }
             socket = next.framed()?;
-            app.report_peer(Some(app.cfg.hubs[index]));
+            active = index;
+            *first = next_start(active, None, app.cfg.hubs.len(), app.cfg.primary_first);
+            if !app.cfg.health {
+                health::prefer(&app, active, "control");
+            }
+            app.report_peer(Some(app.cfg.hubs[active]));
         }
     };
     // Dropping the monitor cancels its pending probes with this epoch.

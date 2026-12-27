@@ -165,7 +165,8 @@ pub struct Metrics {
     reload_rejected: AtomicU64,
     pub control_timeout: AtomicU64,
     pub data_timeout: AtomicU64,
-    pub rejected_users: AtomicU64,
+    pub capacity_rejected: AtomicU64,
+    pub map_source_rejected: AtomicU64,
     pub maintenance_rejected: AtomicU64,
     pub striped: AtomicU64,
     pub duplex: AtomicU64,
@@ -285,6 +286,8 @@ impl Metrics {
         let agreed = *self.agreed.lock().unwrap();
         let maintenance = app.in_maintenance();
         let connections = app.budget.users - app.users.available_permits();
+        let capacity_rejected = self.capacity_rejected.load(Relaxed);
+        let map_source_rejected = self.map_source_rejected.load(Relaxed);
         let (workers, draining) = app.pool.counts();
         let mut status = json!({"wssmux":true,"state":state,"pid":std::process::id(),"role":app.cfg.role,
           "unix":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
@@ -293,15 +296,16 @@ impl Metrics {
           "striped":self.striped.load(Relaxed),"duplex":self.duplex.load(Relaxed),
           "fd_soft_limit":app.budget.soft,"fd_current_limit":descriptors::current_limit(),"fd_open":descriptors::open_count(),
           "queue_full":self.queue_full.load(Relaxed),"control_timeout":self.control_timeout.load(Relaxed),
-          "data_timeout":self.data_timeout.load(Relaxed),"capacity_rejected":self.rejected_users.load(Relaxed),
+          "data_timeout":self.data_timeout.load(Relaxed),"capacity_rejected":capacity_rejected,
           "growth_target":app.cfg.growth_target,"sessions":app.cfg.sessions,"pool":app.cfg.floor,"per":app.cfg.per,
           "agreed_sessions":agreed.map(|c| c.sessions),"agreed_limit":agreed.map(|c| c.users),
           "workers":workers,"configured_limit":app.cfg.max,"effective_limit":app.budget.users,
-          "fd_accept_errors":self.fd_errors.load(Relaxed),"rejected_users":self.rejected_users.load(Relaxed),
+          "fd_accept_errors":self.fd_errors.load(Relaxed),"rejected_users":capacity_rejected.saturating_add(map_source_rejected),
           "connections":connections,"sent":self.sent.load(Relaxed),
           "received":self.received.load(Relaxed),"reconnects":self.established.load(Relaxed).saturating_sub(1),
           "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),
           "switches":self.switches.load(Relaxed),"health":*self.health.lock().unwrap()});
+        status["map_source_rejected"] = json!(map_source_rejected);
         #[cfg(target_os = "linux")]
         if let Some(ticks) = process_start_ticks(std::process::id()) {
             status["process_start_ticks"] = json!(ticks);

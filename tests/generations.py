@@ -3,6 +3,7 @@ import asyncio as a
 from contextlib import asynccontextmanager
 import json
 from pathlib import Path
+from statistics import median
 import sys
 import time
 
@@ -21,7 +22,7 @@ def status(role):
         return json.loads(path.read_text())
 
 
-async def settled(generation, users, old=0, groups=0, current=2):
+async def settled(generation, users, old=0, groups=0, current=2, after=None):
     states = []
     for _ in range(260):
         states = [status(role) for role in ("server", "client")]
@@ -30,7 +31,8 @@ async def settled(generation, users, old=0, groups=0, current=2):
                 assert s["carrier_limit"] == 6
                 assert max(s["carriers"], s["carrier_slots_used"], s["carrier_slots_peak"]) <= 6
                 assert s["fd_accept_errors"] == s["fd_pauses"] == 0
-        if (states[1]["reconnects"] == generation - 1
+        if ((after is None or all(s["unix"] > t for s, t in zip(states, after, strict=True)))
+                and states[1]["reconnects"] == generation - 1
                 and all(s["carriers"] == current + old and s["connections"] == users
                         and s["streams"] == users for s in states)
                 and all(s["current_carriers"] == current and s["retiring_carriers"] == old
@@ -260,8 +262,15 @@ async def churn(profile=False):
             idle = await settled(gen, 0)
             history.append(sample(idle))
             if profile:
-                heap.append([s["live_heap_bytes"] for s in idle])
-                print("server/client idle live heap bytes", heap[-1], flush=True)
+                # The first idle snapshot can still include a transient buffer
+                # while a retired task finishes. Read three distinct snapshots
+                # so a single in-flight allocation cannot set the idle baseline.
+                readings = []
+                for _ in range(3):
+                    idle = await settled(gen, 0, after=[s["unix"] for s in idle])
+                    readings.append([s["live_heap_bytes"] for s in idle])
+                heap.append([median(peer) for peer in zip(*readings, strict=True)])
+                print("server/client idle live heap bytes", heap[-1], readings, flush=True)
         for live in zip(*heap):
             assert max(live) - min(live) < 65536, live
             assert not all(x < y for x, y in zip(live, live[1:])), live

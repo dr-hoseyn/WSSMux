@@ -74,7 +74,7 @@ probe wait. Each nonempty binary fragment renews this deadline. Time blocked on 
 congested link can trigger a replacement. The WAN default gives a probe queued behind a data frame extra time within the read budget. Data writes
 retain their 13-second deadline. The client
 tries the next configured address first, then rotates through the same
-logical server's routes. Failed replacement rounds share a jittered retry delay of 250 ms to two seconds, cleared by a successful replacement. Recovery gets up to 30 seconds after detection.
+logical server's routes. Failed replacement rounds share a jittered retry delay of 250 ms to two seconds, cleared by a successful replacement. Recovery gets up to 30 seconds after detection. Each dial round shares the remaining recovery time across routes, even when the configured `dial` is longer.
 A round ends recovery early when every configured route rejects the ticket.
 A rejection from one route leaves recovery active if another route could
 not be reached or timed out.
