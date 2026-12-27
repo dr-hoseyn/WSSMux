@@ -833,76 +833,6 @@ token_file={}"#,
     }
 
     #[test]
-    fn failed_initial_sync_releases_socket_while_waiting_for_replacement() {
-        check_broken_socket_released("release-sync-socket", false);
-    }
-
-    #[test]
-    fn failed_active_carrier_releases_socket_while_waiting_for_replacement() {
-        check_broken_socket_released("release-active-socket", true);
-    }
-
-    fn check_broken_socket_released(label: &str, sync_first: bool) {
-        runtime(RuntimeConfig::new(1, 8).unwrap())
-            .unwrap()
-            .block_on(async {
-                let (app, up, peer) = wsmux_pair(label).await;
-                let ticket = up.info.ticket.unwrap();
-                let session = app
-                    .start(
-                        up,
-                        Role::Client,
-                        &Generation::new(),
-                        None,
-                        TcpPath::new(None),
-                    )
-                    .unwrap();
-                let (mut reader, mut writer) = peer.framed().unwrap().split();
-                let mut ctx = scope(app.halt.token(), 5);
-                let mut buf = [0; 125];
-                loop {
-                    if reader
-                        .receive(&mut buf, &mut ctx)
-                        .await
-                        .unwrap()
-                        .message_end
-                    {
-                        break;
-                    }
-                }
-                assert!(session.recovering());
-                if sync_first {
-                    let changed = app.carrier_changed.notified();
-                    writer
-                        .send(Kind::Binary, true, &[0; 8], &mut ctx)
-                        .await
-                        .unwrap();
-                    timeout(Duration::from_secs(2), changed)
-                        .await
-                        .expect("initial synchronization did not finish");
-                    assert!(!session.recovering());
-                }
-                // Send a close without dropping the peer socket. The logical
-                // session should wait for a replacement without keeping this TCP link.
-                writer.close(1000, "", &mut ctx).await.unwrap();
-                let end = timeout(Duration::from_secs(1), async {
-                    loop {
-                        if let Err(error) = reader.receive(&mut buf, &mut ctx).await {
-                            break error;
-                        }
-                    }
-                })
-                .await
-                .expect("old socket stayed open while waiting for replacement");
-                assert!(matches!(end, ws::Error::Truncated), "{end}");
-                assert!(session.recovering());
-                assert!(session.status().error.is_none());
-                assert!(app.registry.0.lock().unwrap().contains_key(&ticket));
-                session.shutdown().await.unwrap();
-            });
-    }
-
-    #[test]
     fn wsmux_keeps_streams_open_during_receive_stalls() {
         runtime(RuntimeConfig::new(1, 8).unwrap())
             .unwrap()
@@ -1003,6 +933,76 @@ token_file={}"#,
                 .expect("client did not start recovery");
                 client.shutdown().await.unwrap();
                 assert_eq!(app.metrics.resume_failed.load(Relaxed), 0);
+            });
+    }
+
+    #[test]
+    fn failed_initial_sync_releases_socket_while_waiting_for_replacement() {
+        check_broken_socket_released("release-sync-socket", false);
+    }
+
+    #[test]
+    fn failed_active_carrier_releases_socket_while_waiting_for_replacement() {
+        check_broken_socket_released("release-active-socket", true);
+    }
+
+    fn check_broken_socket_released(label: &str, sync_first: bool) {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (app, up, peer) = wsmux_pair(label).await;
+                let ticket = up.info.ticket.unwrap();
+                let session = app
+                    .start(
+                        up,
+                        Role::Client,
+                        &Generation::new(),
+                        None,
+                        TcpPath::new(None),
+                    )
+                    .unwrap();
+                let (mut reader, mut writer) = peer.framed().unwrap().split();
+                let mut ctx = scope(app.halt.token(), 5);
+                let mut buf = [0; 125];
+                loop {
+                    if reader
+                        .receive(&mut buf, &mut ctx)
+                        .await
+                        .unwrap()
+                        .message_end
+                    {
+                        break;
+                    }
+                }
+                assert!(session.recovering());
+                if sync_first {
+                    let changed = app.carrier_changed.notified();
+                    writer
+                        .send(Kind::Binary, true, &[0; 8], &mut ctx)
+                        .await
+                        .unwrap();
+                    timeout(Duration::from_secs(2), changed)
+                        .await
+                        .expect("initial synchronization did not finish");
+                    assert!(!session.recovering());
+                }
+                // Send a close without dropping the peer socket. The logical
+                // session should wait for a replacement without keeping this TCP link.
+                writer.close(1000, "", &mut ctx).await.unwrap();
+                let end = timeout(Duration::from_secs(1), async {
+                    loop {
+                        if let Err(error) = reader.receive(&mut buf, &mut ctx).await {
+                            break error;
+                        }
+                    }
+                })
+                .await
+                .expect("old socket stayed open while waiting for replacement");
+                assert!(matches!(end, ws::Error::Truncated), "{end}");
+                assert!(session.recovering());
+                assert!(session.status().error.is_none());
+                assert!(app.registry.0.lock().unwrap().contains_key(&ticket));
+                session.shutdown().await.unwrap();
             });
     }
 
