@@ -120,27 +120,34 @@ async def rotate(server, client, reader, writer):
         await verify(cfg, True)
         await exchange(reader, writer)
 
-        # Renew without SIGHUP. Existing traffic and explicit reload counters
-        # stay intact. The new TLS handshake must present the original leaf.
+        # Renew without SIGHUP while unrelated configuration is staged.
         context = ssl.create_default_context(
             cadata=ssl.DER_cert_to_PEM_cert((lab.ROOT / "root.der").read_bytes()))
-        for path, data in zip((cert, key), original):
-            path.write_bytes(data)
-        deadline = lab.NOW() + 40
-        while lab.NOW() < deadline:
-            _, tls = await a.wait_for(a.open_connection(
-                lab.HOST, lab.HUB, ssl=context, server_hostname="test.local"), 4)
-            presented = tls.get_extra_info("ssl_object").getpeercert(binary_form=True)
-            tls.close()
-            await tls.wait_closed()
-            if presented == original[0]:
-                break
-            await a.sleep(1)
-        else:
-            raise AssertionError("certificate was not automatically reloaded")
-        assert status()["reload_ok"] == 1
-        assert status()["reload_rejected"] == 1
-        await exchange(reader, writer)
+        server_cfg = lab.ROOT / "server.toml"
+        active_config = server_cfg.read_text()
+        try:
+            server_cfg.write_text(active_config + "\n# unfinished settings\nworkers =\n")
+            lab.KEY.write_text("")
+            for path, data in zip((cert, key), original, strict=True):
+                path.write_bytes(data)
+            deadline = lab.NOW() + 40
+            while lab.NOW() < deadline:
+                _, tls = await a.wait_for(a.open_connection(
+                    lab.HOST, lab.HUB, ssl=context, server_hostname="test.local"), 4)
+                presented = tls.get_extra_info("ssl_object").getpeercert(binary_form=True)
+                tls.close()
+                await tls.wait_closed()
+                if presented == original[0]:
+                    break
+                await a.sleep(1)
+            else:
+                raise AssertionError("certificate renewal was blocked by staged configuration")
+            assert status()["reload_ok"] == 1
+            assert status()["reload_rejected"] == 1
+            await exchange(reader, writer)
+        finally:
+            server_cfg.write_text(active_config)
+            lab.KEY.write_text(lab.TOKEN)
 
         # A token change revokes old streams and sessions without replacing
         # the listening process. The client must reload before reconnecting.
