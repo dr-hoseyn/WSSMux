@@ -92,7 +92,9 @@ pub(super) async fn dial_with(
                     gate,
                     &mut stage,
                 );
-                let result = within_deadline(end, work).await;
+                // Each staggered route owns a full TLS/WebSocket handshake.
+                // Keep its state out of the nested deadline and generation futures.
+                let result = within_deadline(end, Box::pin(work)).await;
                 let reason = match &result {
                     Err(_) => "timeout",
                     Ok(Err(err)) => ops::failure_reason(err.as_ref()),
@@ -291,7 +293,7 @@ impl UpgradeGate {
     // Reserve the final third only while another route can still use it.
     // The outer batch deadline continues to bound both attempts.
     async fn upgrade<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
-        let mut work = pin!(work);
+        let mut work = Box::pin(work);
         if let Some(end) = self.deadline {
             let waiting = self.waiting.notified();
             let left = end.saturating_duration_since(tokio::time::Instant::now());

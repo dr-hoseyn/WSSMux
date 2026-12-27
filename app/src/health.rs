@@ -389,7 +389,7 @@ async fn rounds(app: &Arc<App>, stop: Stop) {
                     &gate,
                     &mut stage,
                 );
-                let Ok(Ok((up, _))) = within_deadline(deadline, dial).await else {
+                let Ok(Ok((up, _))) = within_deadline(deadline, Box::pin(dial)).await else {
                     return (i, payload, None);
                 };
                 let ms = start.elapsed().as_secs_f64() * 1000.;
