@@ -1,8 +1,6 @@
 name: Adaptive WAN benchmark
 on:
   workflow_dispatch:
-  push:
-    branches: [experiment/adaptive-high-loss]
 permissions:
   contents: read
 jobs:
@@ -15,16 +13,16 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: |
-          cargo fmt --all
-          git diff > formatting.patch
+          cargo fmt --all -- --check
           sh fixtures/generate.sh
           cargo test --workspace --locked -- --test-threads=1
           cargo build --release --locked -p wssmux
           mkdir pair
           cp target/release/wssmux pair/candidate
           git worktree add --detach ../baseline 5566a59fbd68a9e9ffc684c68074ece686b3c5b5
-          CARGO_TARGET_DIR="$PWD/target" cargo build --manifest-path ../baseline/Cargo.toml --release --locked -p wssmux
-          cp target/release/wssmux pair/baseline
+          cargo build --manifest-path ../baseline/Cargo.toml --release --locked -p wssmux
+          cp ../baseline/target/release/wssmux pair/baseline
+          if cmp -s pair/baseline pair/candidate; then exit 1; fi
           sha256sum pair/*
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
@@ -32,7 +30,6 @@ jobs:
           name: adaptive-build
           path: |
             pair/
-            formatting.patch
   compare:
     needs: build
     runs-on: ubuntu-latest
