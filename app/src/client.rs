@@ -501,7 +501,24 @@ async fn generation(
     let agreed = up.info.capacity;
     let sessions = agreed.map_or(app.cfg.sessions, |c| c.sessions);
     let floor = app.cfg.floor.min(sessions);
-    let socket = up.framed()?;
+    let check_maps = up.info.control_maps;
+    let mut socket = up.framed()?;
+    let maps = if check_maps {
+        let allow = app
+            .cfg
+            .allowed
+            .as_deref()
+            .ok_or("client targets required")?;
+        let mut ctx = scope(app.halt.token(), app.cfg.dial);
+        Some(
+            carriers
+                .during(control::match_maps(&mut socket, allow, &mut ctx))
+                .await?,
+        )
+    } else {
+        None
+    };
+    *app.metrics.control_maps.lock().unwrap() = maps;
     *app.metrics.agreed.lock().unwrap() = agreed;
     *app.metrics.rotation.lock().unwrap() = health::Rotation::default();
     health::prefer(&app, active, "control");
@@ -596,6 +613,7 @@ async fn generation(
     *app.metrics.health.lock().unwrap() = serde_json::Value::Null;
     *app.metrics.agreed.lock().unwrap() = None;
     app.report_peer(None);
+    *app.metrics.control_maps.lock().unwrap() = None;
     result
 }
 

@@ -237,6 +237,7 @@ async fn one(tcp: Tcp, is_server: bool, case: String) {
         probe_payload: false,
         resume: false,
         control_resume: false,
+        control_maps: false,
         rejoin: None,
         allow_raw: case == "raw",
         limits: if case == "oversize" {
