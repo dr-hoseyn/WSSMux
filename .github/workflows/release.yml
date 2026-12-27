@@ -66,9 +66,9 @@ jobs:
       - name: Generate the release binary SBOM
         run: |
           cargo cyclonedx --manifest-path app/Cargo.toml --target "$ARCH-unknown-linux-musl" \
-            --format json --spec-version 1.6 --describe binaries --override-filename wssmux
+            --format json --spec-version 1.6 --describe binaries
           git diff --exit-code -- Cargo.lock
-          sbom=app/wssmux.cdx.json
+          sbom=app/wssmux_bin.cdx.json
           jq -e '.bomFormat == "CycloneDX" and (.components | length > 0)' "$sbom" > /dev/null
           mv "$sbom" "dist/wssmux-linux-$ARCH.cdx.json"
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2

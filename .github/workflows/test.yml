@@ -59,8 +59,9 @@ jobs:
       - name: Check the declared MSRV
         run: |
           msrv=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["rust-version"])')
-          rustup toolchain install "$msrv.0" --profile minimal
-          cargo +"$msrv.0" check --workspace --locked --all-targets
+          if [[ "$msrv" =~ ^[0-9]+\.[0-9]+$ ]]; then msrv="$msrv.0"; fi
+          rustup toolchain install "$msrv" --profile minimal
+          cargo +"$msrv" check --workspace --locked --all-targets
   dependency-policy:
     name: Cargo security and license policy
     needs: scope
