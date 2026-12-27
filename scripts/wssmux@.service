@@ -16,7 +16,8 @@ ExecStart=/usr/local/bin/wssmux %i --config /etc/wssmux/%i.toml
 ExecReload=/usr/local/bin/wssmux systemd-reload --config /etc/wssmux/%i.toml
 Restart=on-failure
 RestartSec=10
-TimeoutStopSec=25
+# Allow the maximum 300-second application drain plus task cleanup.
+TimeoutStopSec=315
 LimitNOFILE=262144
 NoNewPrivileges=true
 PrivateTmp=true

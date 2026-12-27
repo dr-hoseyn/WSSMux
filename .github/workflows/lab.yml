@@ -20,6 +20,11 @@ on:
         description: Concurrent WSS connections for token rotation (10000 to 25000, 0 to skip)
         default: "0"
         type: string
+      rotation_build:
+        description: Token rotation build and allocator
+        type: choice
+        options: [release-musl, gnu-heap]
+        default: release-musl
 permissions:
   contents: read
 jobs:
@@ -60,7 +65,22 @@ jobs:
         with:
           persist-credentials: false
       - run: sh fixtures/generate.sh
-      - run: cargo build --locked --release -p wssmux
+      - name: Build with the Linux release allocator
+        if: inputs.rotation_build == 'release-musl'
+        env:
+          CC: musl-gcc
+          RUSTFLAGS: -C linker=musl-gcc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --locked --release -p wssmux --target x86_64-unknown-linux-musl
+          echo 'WSSMUX_BIN=target/x86_64-unknown-linux-musl/release/wssmux' >> "$GITHUB_ENV"
+      - name: Build with GNU allocation counters
+        if: inputs.rotation_build == 'gnu-heap'
+        run: |
+          cargo build --locked --release -p wssmux --features profile-alloc
+          echo 'WSSMUX_BIN=target/release/wssmux' >> "$GITHUB_ENV"
       - env:
           ROTATION_USERS: ${{ inputs.rotation_users }}
         run: |
@@ -68,7 +88,10 @@ jobs:
             (( ROTATION_USERS >= 10000 && ROTATION_USERS <= 25000 )) || exit 2
           # The harness holds both TCP endpoints for each test connection.
           ulimit -Sn 65536
-          python3 -B -u tests/rotation_load.py "$ROTATION_USERS" --report rotation-resources.json
+          cycles=1
+          if (( ROTATION_USERS == 10000 )); then cycles=3; fi
+          python3 -B -u tests/rotation_load.py "$ROTATION_USERS" --cycles "$cycles" \
+            --idle-seconds 75 --report rotation-resources.json
       - uses: actions/upload-artifact@v7
         if: always()
         with:

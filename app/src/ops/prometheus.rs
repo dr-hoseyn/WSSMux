@@ -73,6 +73,8 @@ pub(super) fn render(snapshot: &Value) -> String {
         ("connection_errors", "connection_errors_total"),
         ("relay_failures", "relay_failures_total"),
         ("rejected_users", "rejected_users_total"),
+        ("capacity_rejected", "capacity_rejected_total"),
+        ("map_source_rejected", "map_source_rejected_total"),
         ("queue_full", "queue_full_total"),
         ("queue_abandoned", "queue_abandoned_total"),
         ("backend_failures", "backend_failures_total"),
@@ -229,11 +231,15 @@ fn metrics_accept_retries_resource_errors_and_serves_again() {
 fn metrics_are_numeric_and_exclude_sensitive_snapshot_fields() {
     let text = render(&json!({
         "role":"server", "unix":17, "peer":"127.0.0.1:99", "restart_id":"secret",
-        "sent":123, "connections":2, "rss_kib":4, "fd_open":null, "maintenance":true
+        "sent":123, "connections":2, "rss_kib":4, "fd_open":null, "maintenance":true,
+        "rejected_users":5, "capacity_rejected":3, "map_source_rejected":2
     }));
     assert!(text.contains("# TYPE wssmux_sent_bytes_total counter\n"));
     assert!(text.contains("wssmux_sent_bytes_total{role=\"server\"} 123\n"));
     assert!(text.contains("wssmux_resident_memory_bytes{role=\"server\"} 4096\n"));
     assert!(text.contains("wssmux_maintenance{role=\"server\"} 1\n"));
+    assert!(text.contains("wssmux_rejected_users_total{role=\"server\"} 5\n"));
+    assert!(text.contains("wssmux_capacity_rejected_total{role=\"server\"} 3\n"));
+    assert!(text.contains("wssmux_map_source_rejected_total{role=\"server\"} 2\n"));
     assert!(!text.contains("secret") && !text.contains("127.0.0.1") && !text.contains("fd_open"));
 }
