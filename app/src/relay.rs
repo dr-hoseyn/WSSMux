@@ -369,19 +369,24 @@ impl Backends {
                 break;
             }
             let limit = budget.capped(share);
-            let result = limit.run(dial(index, limit)).await;
-            self.record(
-                key,
-                index,
-                matches!(result, Ok(Ok(_))),
-                &mut order[pos + 1..],
-            );
-            match result {
-                Ok(Ok(tcp)) => return Ok(tcp),
-                Ok(Err(error)) if pos + 1 == count || budget.remaining().is_zero() => {
-                    return Err(error);
+            // The dial bounds DNS, pacing and TCP with this deadline. Let
+            // those stages report their own errors before updating cooldown.
+            match dial(index, limit).await {
+                Ok(tcp) => {
+                    self.record(key, index, true, &mut order[pos + 1..]);
+                    return Ok(tcp);
                 }
-                _ => {}
+                Err(error) => {
+                    if !matches!(
+                        error.downcast_ref::<ops::Failure>(),
+                        Some(ops::Failure::BackendConnectNotStarted)
+                    ) {
+                        self.record(key, index, false, &mut order[pos + 1..]);
+                    }
+                    if pos + 1 == count || budget.remaining().is_zero() {
+                        return Err(error);
+                    }
+                }
             }
         }
         Err(ops::Failure::Timeout.into())
@@ -405,7 +410,7 @@ async fn connect_address(dst: SocketAddr, stop: &Stop, limit: Deadline, app: &Ap
     if !app.backend_pacer.wait(app.cfg.backend_rate, limit).await {
         app.metrics.backend_pacing_timeouts.fetch_add(1, Relaxed);
         app.metrics.backend_timeouts.fetch_add(1, Relaxed);
-        return Err(ops::Failure::Timeout.into());
+        return Err(ops::Failure::BackendConnectNotStarted.into());
     }
     // Pacing can use the whole address budget. Cap only the TCP handshake,
     // preserving any shorter deadline reserved for fallback addresses.
@@ -503,7 +508,7 @@ async fn dial_family(
 ) -> Result<Tcp> {
     let choices = addrs.iter().filter(|addr| addr.is_ipv4() == ipv4);
     let count = choices.clone().count();
-    let mut failure = ops::Failure::Timeout.into();
+    let mut failure = ops::Failure::BackendConnectNotStarted.into();
     for (pos, &dst) in choices.enumerate() {
         let share = attempt(budget.remaining(), count - pos);
         if share.is_zero() || stop.requested() {
@@ -1523,9 +1528,9 @@ mod tests {
                 let key = "slow|ready";
                 let budget = || Deadline::after(Duration::from_secs(1)).unwrap();
                 let result = pool
-                    .connect(key, 2, budget(), |index, _| async move {
+                    .connect(key, 2, budget(), |index, limit| async move {
                         if index == 0 {
-                            std::future::pending::<()>().await;
+                            limit.run(std::future::pending::<()>()).await?;
                         }
                         Ok(index)
                     })
@@ -1544,6 +1549,30 @@ mod tests {
                     .await
                     .is_err()
                 );
+            });
+    }
+
+    #[test]
+    fn backend_pacing_timeout_keeps_member_in_rotation() {
+        use super::*;
+        runtime(RuntimeConfig::new(1, 2).unwrap())
+            .unwrap()
+            .block_on(async {
+                let backends = Backends::default();
+                let key = "a|b";
+                let budget = Deadline::after(Duration::from_secs(2)).unwrap();
+                let used = backends
+                    .connect(key, 2, budget, |index, _| async move {
+                        if index == 0 {
+                            return Err(ops::Failure::BackendConnectNotStarted.into());
+                        }
+                        Ok(index)
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(used, 1);
+                assert_eq!(order::<2>(&backends, key).0, [1, 0]);
+                assert_eq!(order::<2>(&backends, key).0, [0, 1]);
             });
     }
 
