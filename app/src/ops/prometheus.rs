@@ -129,22 +129,33 @@ async fn scrape(
 }
 
 pub(super) async fn serve(listener: TcpListener, cache: &Cache) -> Result<()> {
+    serve_with(|| listener.accept(), cache).await
+}
+
+async fn serve_with<F>(accept: impl Fn() -> F, cache: &Cache) -> Result<()>
+where
+    F: Future<Output = std::io::Result<(TcpStream, std::net::SocketAddr)>>,
+{
     let mut tasks = JoinSet::new();
+    let mut failures = 0u64;
     loop {
         if tasks.len() == MAX_SCRAPES {
             tasks.join_next().await;
             continue;
         }
         let accepted = if tasks.is_empty() {
-            listener.accept().await
+            accept().await
         } else {
-            match either(tasks.join_next(), listener.accept()).await {
+            match either(tasks.join_next(), accept()).await {
                 Side::First(_) => continue,
                 Side::Second(result) => result,
             }
         };
         let (socket, _) = match accepted {
-            Ok(connection) => connection,
+            Ok(connection) => {
+                failures = 0;
+                connection
+            }
             Err(error)
                 if matches!(
                     error.kind(),
@@ -153,19 +164,65 @@ pub(super) async fn serve(listener: TcpListener, cache: &Cache) -> Result<()> {
             {
                 continue;
             }
-            #[cfg(unix)]
-            Err(error) if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
-                // Scrapes can resume as soon as the process has room again.
+            Err(error) => {
+                // A failed scrape accept should not stop the data plane.
+                failures = failures.saturating_add(1);
+                if failures.is_power_of_two() {
+                    log_event!(
+                        "{}",
+                        json!({"event":"metrics_accept_error","count":failures,"kind":format!("{:?}", error.kind()),"errno":error.raw_os_error()})
+                    );
+                }
                 sleep(Duration::from_millis(100)).await;
                 continue;
             }
-            Err(error) => return Err(error.into()),
         };
         let snapshot = cache.subscribe();
         tasks.spawn(async move {
             let _ = timeout(Duration::from_secs(2), scrape(socket, snapshot)).await;
         });
     }
+}
+
+#[test]
+fn metrics_accept_retries_resource_errors_and_serves_again() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let cache = tokio::sync::watch::Sender::new(Arc::from("sample_metric 1\n"));
+            let attempts = std::cell::Cell::new(0);
+            let accept = || async {
+                let attempt = attempts.get();
+                attempts.set(attempt + 1);
+                if attempt < 2 {
+                    return Err(std::io::ErrorKind::OutOfMemory.into());
+                }
+                listener.accept().await
+            };
+            let scrape = async {
+                let mut socket = TcpStream::connect(address).await.unwrap();
+                socket
+                    .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut response = String::new();
+                socket.read_to_string(&mut response).await.unwrap();
+                assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+                assert!(response.ends_with("\r\n\r\nsample_metric 1\n"));
+            };
+            let result = timeout(
+                Duration::from_secs(3),
+                either(serve_with(accept, &cache), scrape),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(result, Side::Second(())));
+            assert!(attempts.get() >= 3);
+        });
 }
 
 #[test]
