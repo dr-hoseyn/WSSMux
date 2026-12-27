@@ -257,7 +257,11 @@ pub(super) async fn serve(
         rx
     };
     let _pending = Pending { pairs, key };
-    let (other, _other_permit, other_role, mut partner) = timeout_at(limit, rx).await??;
+    let (other, _other_permit, other_role, mut partner) =
+        match either(stream.aborted(), timeout_at(limit, rx)).await {
+            Side::First(error) => return Err(error.into()),
+            Side::Second(joined) => joined??,
+        };
     if role ^ other_role != 1 {
         return Err("duplicate stripe lane".into());
     }
@@ -327,6 +331,68 @@ impl<'a> Cursor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_releases_an_unpaired_lane_after_clean_fin() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (app, server, client) = resume::tests::wsmux_pair("stripe-pair-reset").await;
+                let generation = Generation::new();
+                let sender = app
+                    .start(server, Role::Client, &generation, None, TcpPath::new(None))
+                    .unwrap();
+                let receiver = app
+                    .start(
+                        client,
+                        Role::Server,
+                        &generation,
+                        Some(0),
+                        TcpPath::new(None),
+                    )
+                    .unwrap();
+                let out = sender.open().await.unwrap();
+                let input = timeout(Duration::from_secs(3), receiver.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let pairs = Arc::new(Pairs::default());
+                let permit = app.users.clone().try_acquire_owned().unwrap();
+                let mut waiting = tokio::spawn({
+                    let app = app.clone();
+                    let pairs = pairs.clone();
+                    let stop = generation.end.token();
+                    async move { serve(&app, input, permit, stop, &pairs, true, false).await }
+                });
+                let mut header = [0; 19];
+                header[2] = 1; // Download companion; its upload closes before pairing.
+                timeout(Duration::from_secs(3), async {
+                    out.write_relay(&header).await.unwrap();
+                    out.close_write().await.unwrap();
+                    while pairs.0.lock().unwrap().is_empty() {
+                        sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("lane never entered pairing");
+                assert!(
+                    timeout(Duration::from_millis(30), &mut waiting)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(app.users.available_permits() + 1, app.budget.users);
+
+                out.reset();
+                let error = timeout(Duration::from_secs(1), waiting)
+                    .await
+                    .expect("reset left the lane waiting for its companion")
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(error.downcast_ref(), Some(&wssmux_smux::Error::Reset));
+                assert_eq!(app.users.available_permits(), app.budget.users);
+                assert!(pairs.0.lock().unwrap().is_empty());
+            });
+    }
 
     fn record(history: &History, bytes: u64, elapsed: Duration, paired: bool) {
         history.record_download(bytes, elapsed, paired, DownloadTiming::default());
