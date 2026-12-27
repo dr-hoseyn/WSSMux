@@ -234,7 +234,15 @@ async fn redial(app: &App, info: ws::Negotiated, route: &AtomicUsize) -> Result<
         }
         let result = {
             let _permit = app.handshakes.acquire().await?;
-            client::dial_with(app, "/tunnel/resume", app.halt.token(), first, opts).await
+            client::dial_with(
+                app,
+                "/tunnel/resume",
+                app.halt.token(),
+                first,
+                opts,
+                app.cfg.dial,
+            )
+            .await
         };
         match result {
             Ok(((up, endpoints), index)) => {
