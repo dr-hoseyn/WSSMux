@@ -2,6 +2,7 @@
 pub(crate) mod feedback;
 use super::*;
 use std::collections::{BTreeMap, VecDeque};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use tokio::{sync::Notify, time::Instant};
 
@@ -113,6 +114,15 @@ impl Drop for Waiting<'_> {
         state.waiters.remove(&self.ticket);
         self.pool.waiting.fetch_sub(1, Relaxed);
         self.local.fetch_sub(1, Relaxed);
+        if let Some(burst) = state
+            .cold
+            .as_mut()
+            .filter(|burst| Some(burst.started) == self.cold)
+        {
+            burst.remaining += 1;
+            // A cancelled follower can make the head eligible for the original carrier.
+            self.pool.changed.notify_waiters();
+        }
         if first && let Some((_, turn)) = state.waiters.first_key_value() {
             turn.notify.notify_one();
         }
@@ -132,12 +142,8 @@ struct ColdBurst {
 }
 
 impl ColdBurst {
-    fn join(&mut self, arrived: Instant) -> Option<Instant> {
-        if self.remaining == 0 || arrived >= self.started + COLD_BURST_JOIN {
-            return None;
-        }
-        self.remaining -= 1;
-        Some(self.started)
+    fn can_join(&self, arrived: Instant) -> bool {
+        self.remaining > 0 && arrived < self.started + COLD_BURST_JOIN
     }
 }
 
@@ -149,7 +155,7 @@ struct WaitTurn {
 #[derive(Clone, Copy)]
 enum Placement {
     Ordinary,
-    ColdBurst(Instant),
+    ColdBurst { deadline: Instant, joining: bool },
     BypassBurst,
 }
 
@@ -761,11 +767,12 @@ impl Pool {
                     ),
                 };
                 let joined = waiting.is_none();
-                let cold = if let Some(waiter) = &waiting {
-                    waiter.cold
-                } else {
-                    state.cold.as_mut().and_then(|burst| burst.join(arrived))
-                };
+                let joining = state
+                    .cold
+                    .as_ref()
+                    .filter(|burst| joined && burst.can_join(arrived))
+                    .map(|burst| burst.started);
+                let cold = waiting.as_ref().map_or(joining, |waiter| waiter.cold);
                 let current_burst = state.cold.as_ref().map(|burst| burst.started);
                 let cold_deadline = |started: Instant| started + COLD_BURST_WAIT;
                 let bypass = !head
@@ -779,12 +786,15 @@ impl Pool {
                 } else if let Some(started) = cold.filter(|started| Some(*started) == current_burst)
                 {
                     let route_budget = route_deadline.saturating_duration_since(arrived);
-                    Placement::ColdBurst(cold_deadline(started).min(arrived + route_budget / 2))
+                    Placement::ColdBurst {
+                        deadline: cold_deadline(started).min(arrived + route_budget / 2),
+                        joining: joining.is_some(),
+                    }
                 } else {
                     Placement::Ordinary
                 };
-                if (head || bypass)
-                    && let Some(assignment) = self.try_assign(
+                let assignment = if head || bypass {
+                    self.try_assign(
                         &mut state,
                         per,
                         route_deadline,
@@ -792,11 +802,11 @@ impl Pool {
                         &mut retry,
                         placement,
                     )?
-                {
-                    return Ok(assignment);
-                }
+                } else {
+                    None
+                };
 
-                if joined {
+                if joined && assignment.is_none() {
                     let cold = cold.or_else(|| {
                         state
                             .cold
@@ -841,6 +851,21 @@ impl Pool {
                     if cold.is_some() && !head {
                         self.changed.notify_waiters();
                     }
+                }
+                // Only an assignment or a reserved queue slot joins the burst.
+                if let Some(burst) = state
+                    .cold
+                    .as_mut()
+                    .filter(|burst| Some(burst.started) == joining)
+                {
+                    burst.remaining -= 1;
+                }
+                if let Some(assignment) = assignment {
+                    if let Some(waiter) = &mut waiting {
+                        // The assigned connection still counts toward this burst.
+                        waiter.cold = None;
+                    }
+                    return Ok(assignment);
                 }
                 let waiting_for_burst = waiting
                     .as_ref()
@@ -959,8 +984,10 @@ impl Pool {
             let mut spread_until = None;
             let lanes = match (placement, cold.as_ref(), original.as_deref()) {
                 (Placement::BypassBurst, _, Some(original)) => LaneChoice::Original(original),
-                (Placement::ColdBurst(deadline), Some(burst), Some(original)) if now < deadline => {
-                    let size = COLD_BURST_WIDTH - burst.remaining;
+                (Placement::ColdBurst { deadline, joining }, Some(burst), Some(original))
+                    if now < deadline =>
+                {
+                    let size = COLD_BURST_WIDTH - burst.remaining + usize::from(joining);
                     if size == 1 && now < burst.started + COLD_BURST_JOIN {
                         *retry = (*retry).min(burst.started + COLD_BURST_JOIN - now);
                         return Ok(None);
@@ -1181,10 +1208,27 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
             let heartbeat_3s = pending.info().heartbeat_3s;
             let agreed = pending.info().capacity;
             let sessions = agreed.map_or(app.cfg.sessions, |c| c.sessions);
-            let socket = authorization
+            let check_maps = pending.info().control_maps;
+            let mut socket = authorization
                 .until(pending.admit(true, &mut ctx))
                 .await??
                 .framed()?;
+            let maps = if check_maps {
+                let maps = authorization
+                    .until(control::offer_maps(&mut socket, &app.cfg.maps, &mut ctx))
+                    .await??;
+                if app.cfg.log && !maps.unmatched.is_empty() {
+                    let listeners: Vec<_> =
+                        maps.unmatched.iter().map(|&i| app.cfg.maps[i].0).collect();
+                    log_event!(
+                        "{}",
+                        serde_json::json!({"event":"map_allow_mismatch","listeners":listeners})
+                    );
+                }
+                Some(maps)
+            } else {
+                None
+            };
             let (ask, mut rx) = mpsc::channel(sessions.min(32));
             let epoch = Arc::new(Epoch {
                 generation: Generation::new(),
@@ -1209,6 +1253,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                 // cannot clear its successor's live peer.
                 let old = state.current.replace(epoch.clone());
                 *app.metrics.agreed.lock().unwrap() = agreed;
+                *app.metrics.control_maps.lock().unwrap() = maps;
                 app.report_peer(peer);
                 old
             };
@@ -1277,6 +1322,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                 state.current = None;
                 *app.metrics.agreed.lock().unwrap() = None;
                 app.report_peer(None);
+                *app.metrics.control_maps.lock().unwrap() = None;
             }
             pool.changed.notify_waiters();
             result
@@ -1720,6 +1766,65 @@ fn user_admission_shares_ipv6_prefixes_and_mapped_ipv4_addresses() {
 struct Mapping {
     target: String,
     waiting: AtomicUsize,
+    users: Arc<Semaphore>,
+}
+
+pub(super) struct Readiness {
+    pool: Arc<Pool>,
+    maps: Vec<(SocketAddr, Arc<Mapping>)>,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct AdmissionSnapshot {
+    available_lanes: usize,
+    queued: usize,
+    queue_full: bool,
+    blocked_maps: Vec<SocketAddr>,
+}
+
+impl Readiness {
+    pub(super) fn snapshot(&self, app: &App) -> AdmissionSnapshot {
+        let state = self.pool.state.lock().unwrap();
+        let available_lanes = state.current.as_ref().map_or(0, |epoch| {
+            let lanes: usize = state
+                .entries
+                .iter()
+                .filter(|entry| {
+                    Arc::ptr_eq(&entry.link.epoch, epoch) && !entry.link.session.recovering()
+                })
+                .map(|entry| {
+                    app.cfg
+                        .per
+                        .saturating_sub(entry.link.assigned.load(Relaxed))
+                })
+                .sum();
+            epoch.agreed.map_or(lanes, |capacity| {
+                lanes.min(
+                    capacity
+                        .users
+                        .saturating_sub(self.pool.live_lanes.load(Relaxed)),
+                )
+            })
+        });
+        let queued = state.waiters.len();
+        let queue_full = queued >= app.cfg.queue_limit.min(app.budget.users);
+        let blocked_maps = self
+            .maps
+            .iter()
+            .filter_map(|(addr, map)| {
+                (map.users.available_permits() == 0
+                    || map.waiting.load(Relaxed) >= app.cfg.queue_per_map)
+                    .then_some(*addr)
+            })
+            .collect();
+
+        AdmissionSnapshot {
+            available_lanes,
+            queued,
+            queue_full,
+            blocked_maps,
+        }
+    }
 }
 
 enum Connection {
@@ -1744,17 +1849,6 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
     let handshakes = Arc::new(Semaphore::new(public));
     let returning = Arc::new(Semaphore::new(reserve));
     let peers = IpCounts::default();
-    let default_map_limit = if app.cfg.maps.len() > 1 {
-        app.budget.users.div_ceil(2)
-    } else {
-        app.budget.users
-    };
-    let mapping = Arc::new(Semaphore::new(
-        app.cfg
-            .users_per_map
-            .unwrap_or(default_map_limit)
-            .min(app.budget.users),
-    ));
     let remote_mapping = target.is_some()
         && listener
             .local_addr()
@@ -1826,7 +1920,7 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
                     continue;
                 }
                 let endpoint = relay::Endpoint::new(tcp, true);
-                let Some(user) = admit(&mapping, &app.user_ips, peer.ip(), users_per_ip) else {
+                let Some(user) = admit(&addr.users, &app.user_ips, peer.ip(), users_per_ip) else {
                     app.metrics.capacity_rejected.fetch_add(1, Relaxed);
                     continue;
                 };
@@ -1953,14 +2047,25 @@ async fn supervise_listeners(tasks: &mut JoinSet<()>, mut halt: Stop, pool: &Poo
 
 pub async fn serve(app: Arc<App>) -> Result<()> {
     let mut sockets = vec![(Listener::bind(app.cfg.hub).await?, None)];
+    let default_map_limit = if app.cfg.maps.len() > 1 {
+        app.budget.users.div_ceil(2)
+    } else {
+        app.budget.users
+    };
+    let map_limit = app
+        .cfg
+        .users_per_map
+        .unwrap_or(default_map_limit)
+        .min(app.budget.users);
+    let mut maps = Vec::with_capacity(app.cfg.maps.len());
     for (addr, target) in &app.cfg.maps {
-        sockets.push((
-            Listener::bind(*addr).await?,
-            Some(Arc::new(Mapping {
-                target: target.clone(),
-                waiting: AtomicUsize::new(0),
-            })),
-        ))
+        let mapping = Arc::new(Mapping {
+            target: target.clone(),
+            waiting: AtomicUsize::new(0),
+            users: Arc::new(Semaphore::new(map_limit)),
+        });
+        sockets.push((Listener::bind(*addr).await?, Some(mapping.clone())));
+        maps.push((*addr, mapping));
     }
     let pool = Arc::new(Pool {
         live_lanes: app.metrics.live_lanes.clone(),
@@ -1969,6 +2074,10 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
         wan_cold_burst: app.cfg.wan_cold_burst,
         changed: app.carrier_changed.clone(),
         ..Pool::default()
+    });
+    let _ = app.metrics.server_readiness.set(Readiness {
+        pool: pool.clone(),
+        maps,
     });
     let mut tasks = JoinSet::new();
     #[cfg(target_os = "linux")]
@@ -2694,6 +2803,98 @@ mod tests {
                     .unwrap();
                 assert!(Arc::ptr_eq(&first.link, &link));
                 assert!(Arc::ptr_eq(&next.link, &link));
+                assert_eq!(pool.waiting.load(Relaxed), 0);
+            });
+    }
+
+    #[test]
+    fn refused_waiter_does_not_make_a_lone_wan_connection_wait_for_a_spare() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                for (global_limit, map_limit, reason) in
+                    [(1, 8, "data_queue_full"), (8, 1, "mapping_queue_full")]
+                {
+                    let (epoch, _requests) = wan_epoch();
+                    let (mut original, _peer) = quiet_link(&epoch, false).await;
+                    original.can_expand = true;
+                    original.slow_setup = true;
+                    let link = original.link.clone();
+                    let pool = Pool {
+                        lossy_wan: true,
+                        wan_cold_burst: true,
+                        load_aware: true,
+                        ..Pool::default()
+                    };
+                    {
+                        let mut state = pool.state.lock().unwrap();
+                        state.current = Some(epoch);
+                        state.entries.push(original);
+                    }
+                    tokio::time::pause();
+                    let local = AtomicUsize::new(0);
+                    let due = Instant::now() + Duration::from_secs(12);
+                    let acquire = || pool.acquire_for(8, global_limit, &local, map_limit, due);
+                    let mut first = pin!(acquire());
+                    assert!(timeout(Duration::ZERO, &mut first).await.is_err());
+                    assert_eq!(local.load(Relaxed), 1);
+                    assert!(matches!(
+                        timeout(Duration::ZERO, acquire()).await,
+                        Ok(Err(Refusal::Queue(rejected))) if rejected == reason
+                    ));
+                    tokio::time::advance(COLD_BURST_JOIN).await;
+                    let assigned = timeout(Duration::from_millis(5), &mut first)
+                        .await
+                        .expect("an accepted connection waited for a spare after a queue refusal")
+                        .unwrap();
+                    assert!(Arc::ptr_eq(&assigned.link, &link));
+                    assert_eq!(local.load(Relaxed), 0);
+                    tokio::time::resume();
+                }
+            });
+    }
+
+    #[test]
+    fn cancelled_wan_burst_waiter_releases_the_original_carrier_for_the_head() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (epoch, mut requests) = wan_epoch();
+                let (mut original, _peer) = quiet_link(&epoch, false).await;
+                original.can_expand = true;
+                original.slow_setup = true;
+                let link = original.link.clone();
+                let pool = Pool {
+                    lossy_wan: true,
+                    wan_cold_burst: true,
+                    load_aware: true,
+                    ..Pool::default()
+                };
+                {
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(epoch);
+                    state.entries.push(original);
+                }
+                tokio::time::pause();
+                let mut first = pin!(pool.acquire(8, 8));
+                assert!(timeout(Duration::ZERO, &mut first).await.is_err());
+                {
+                    let mut cancelled = pin!(pool.acquire(8, 8));
+                    assert!(timeout(Duration::ZERO, &mut cancelled).await.is_err());
+                    tokio::time::advance(COLD_BURST_JOIN).await;
+                    assert!(timeout(Duration::ZERO, &mut first).await.is_err());
+                    assert_eq!(requests.try_recv(), Ok(()));
+                    assert_eq!(pool.waiting.load(Relaxed), 2);
+                }
+                let assigned = timeout(Duration::from_millis(5), &mut first)
+                    .await
+                    .expect("the cancelled waiter kept the head waiting for a spare")
+                    .unwrap();
+                assert!(Arc::ptr_eq(&assigned.link, &link));
                 assert_eq!(pool.waiting.load(Relaxed), 0);
             });
     }

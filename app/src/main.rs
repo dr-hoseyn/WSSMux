@@ -415,7 +415,11 @@ fn main() -> Result<()> {
             println!("{}", std::str::from_utf8(&data)?);
             return Ok(());
         }
-        snapshot = Some((v["pid"].clone(), v["process_start_ticks"].clone()));
+        snapshot = Some((
+            v["pid"].clone(),
+            v["process_start_ticks"].clone(),
+            v["control_maps"].clone(),
+        ));
     }
     let mut cfg = Config::parse(f.clone())?;
     cfg.credentials().warn_if_short();
@@ -441,6 +445,7 @@ fn main() -> Result<()> {
     let probing = matches!(cmd.as_str(), "ready" | "probe");
     if probing {
         cfg.backend_rate = 2048;
+        cfg.backend_parallel = relay::READINESS_PARALLEL;
         cfg.workers = 1;
     }
     let rt = runtime(RuntimeConfig::new(cfg.workers, cfg.max)?)?;
@@ -470,13 +475,16 @@ fn main() -> Result<()> {
     }
     let app = App::new(cfg, budget);
     run_command(rt, probing, async {
-        if let Some((pid, start_ticks)) = snapshot {
-            relay::check_backends(&app).await?;
+        if let Some((pid, start_ticks, maps)) = snapshot {
+            let selection: Option<control::Maps> = serde_json::from_value(maps.clone())?;
+            relay::check_backends(&app, selection.as_ref().map(|maps| maps.allowed.as_slice()))
+                .await?;
             let path = f.status_file.as_ref().ok_or("no status_file configured")?;
             let data = ops::read_status(path)?;
             let v: serde_json::Value = serde_json::from_slice(&data)?;
             if v["pid"] != pid
                 || v["process_start_ticks"] != start_ticks
+                || v["control_maps"] != maps
                 || v["role"] != f.role
                 || v["wssmux"] != true
             {

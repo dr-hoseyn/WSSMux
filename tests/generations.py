@@ -12,14 +12,15 @@ import lab
 
 def status(role):
     path = lab.ROOT / (role + ".json")
-    try:
-        return json.loads(path.read_text())
-    except PermissionError:
-        if sys.platform != "win32":
-            raise
-        # A concurrent snapshot replacement can briefly deny a Windows open.
-        time.sleep(.01)
-        return json.loads(path.read_text())
+    deadline = time.monotonic() + .1
+    while True:
+        try:
+            return json.loads(path.read_text())
+        except PermissionError:
+            if sys.platform != "win32" or time.monotonic() >= deadline:
+                raise
+            # A concurrent snapshot replacement can briefly deny a Windows open.
+            time.sleep(.01)
 
 
 async def settled(generation, users, old=0, groups=0, current=2, after=None):
@@ -262,6 +263,11 @@ async def churn(profile=False):
             idle = await settled(gen, 0)
             history.append(sample(idle))
             if profile:
+                # The pool places these overlapping streams on the two idle
+                # carriers. Exercise both receive buffers before comparing heap.
+                async with users(2):
+                    await settled(gen, 2)
+                idle = await settled(gen, 0)
                 # The first idle snapshot can still include a transient buffer
                 # while a retired task finishes. Read three distinct snapshots
                 # so a single in-flight allocation cannot set the idle baseline.
