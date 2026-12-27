@@ -104,8 +104,8 @@ pub(super) async fn match_maps(
         if message.is_empty() {
             break;
         }
-        let chunks = message.chunks_exact(MAP_DIGEST_BYTES);
-        if !chunks.remainder().is_empty() || reply.len() + chunks.len() > settings::MAX_MAPS {
+        let (chunks, remainder) = message.as_chunks::<MAP_DIGEST_BYTES>();
+        if !remainder.is_empty() || reply.len() + chunks.len() > settings::MAX_MAPS {
             return Err("invalid control map offer".into());
         }
         for digest in chunks {
