@@ -212,6 +212,8 @@ fn pending_fin_survives_recovery_but_still_has_a_deadline() {
                         Err(Error::Timeout)
                     );
                 }
+                // The managed reader waits for the driver's inbound sender to close.
+                drop(port);
                 session.shutdown().await.unwrap();
             }
         })
