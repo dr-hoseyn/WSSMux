@@ -295,7 +295,7 @@ pub(super) async fn serve(
         (other, stream)
     };
     partner
-        .until(async {
+        .until(pin!(async {
             let prelude = pin!(async {
                 if !duplex && timeout_at(limit, second.read(&mut [0])).await?? != 0 {
                     return Err("unexpected secondary upload".into());
@@ -309,7 +309,7 @@ pub(super) async fn serve(
                 Side::Second(result) => result?,
             };
             relay::backend(app, &first, stop, target_len, Some(&second), duplex, limit).await
-        })
+        }))
         .await?
 }
 
