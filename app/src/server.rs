@@ -490,7 +490,9 @@ fn candidate(
         .then(|| {
             (
                 entries[i].slow_samples >= 3 || link.session.deprioritized(),
-                link.session.queue_delay_band().saturating_add(link.path.adaptive_delay.load(Relaxed)),
+                link.session
+                    .queue_delay_band()
+                    .saturating_add(link.path.adaptive_delay.load(Relaxed)),
                 // Prefer a quiet connection even when its assignment count
                 // is slightly higher. Cap the penalty for long-lived streams.
                 assigned

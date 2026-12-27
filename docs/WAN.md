@@ -14,6 +14,33 @@ carrier_congestion = "bbr"
 
 The setting is local to the Rust implementation and applies to new and rejoined WSSMux and WSMux data carriers. It leaves control connections, probes, application sockets and system defaults alone. No wire negotiation is required. Run `wssmux check --config <file>` as the service user and restart each changed peer. On Linux use `ss -tin` to inspect the active data sockets.
 
+## Experimental adaptive placement and pacing
+
+On the server, `adaptive_scheduler = true` enables the load-aware scheduler
+and adds a bounded TCP queue-drain penalty to its existing placement rank.
+The Linux socket sampler considers ACK progress, unsent bytes, RTT inflation
+above the socket minimum, and new retransmissions. It uses two consecutive
+samples with persistent unsent data. The extra penalty decays when pressure
+clears and is reset on carrier replacement. It affects new stream placement.
+
+Set `adaptive_pacing = true` on either sending endpoint to enable optional
+application-level pacing of resumable bulk data. It estimates a rate from
+recent TCP ACK progress only during persistent congestion, and briefly spaces
+bulk record bursts. The delay is bounded to four milliseconds per pacing turn.
+Small records and heartbeat-only messages do not accrue pacing debt. TCP's own
+congestion control remains active. A replacement carrier starts with no pacing
+state. Both options default to false and use Linux TCP feedback. `pacing_waits`
+in the extended status snapshot counts applied delays. Missing TCP feedback
+allows normal sending. Pacing is local to each sender and requires resumable
+framing for effect; no new wire negotiation is necessary.
+
+The `Adaptive WAN benchmark` workflow compares the pinned previous version,
+adaptive placement alone, and placement plus pacing on matched 200 Mbps
+netem workloads with 60 ms simulated RTT and 0%, 0.1%, and 1% random loss.
+Each trial verifies bulk payloads and short responses, reports per-second
+rates and short-request latency, and records the pacing counter. This is a
+staging experiment. Start with the options disabled on production systems.
+
 ## Coordinated WAN preset
 
 Enable `lossy_wan = true` on both peers and restart together. The preset selects version 2 (including when set to auto), enables striped download negotiation, and requests eight warm client carriers subject to explicit session limits and peer capacity. The server enables load-aware scheduling and adaptive pairing. Set `stripe_first = true` on the server to try a pair before it has observed a bulk download. Resumable carriers default to 16,400-byte sends including room for smux headers and a 15-second read timeout in this profile. Smaller records add framing overhead and longer timeouts delay silent-path detection. Explicit pool, load_aware, stripe, stripe_adaptive, stripe_first and resume_read_timeout settings take priority. Version 1 conflicts with the preset. Set stripe to false on both peers to keep one lane per download. Adaptive pairing needs a spare after the pair, so allow at least three carriers for trials.

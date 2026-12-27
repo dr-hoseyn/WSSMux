@@ -426,9 +426,15 @@ impl Metrics {
                 self.tcp_penalized.load(Relaxed).into(),
             );
             snapshot.insert("load_aware".into(), app.cfg.load_aware.into());
-            snapshot.insert("adaptive_scheduler".into(), app.cfg.adaptive_scheduler.into());
+            snapshot.insert(
+                "adaptive_scheduler".into(),
+                app.cfg.adaptive_scheduler.into(),
+            );
             snapshot.insert("adaptive_pacing".into(), app.cfg.adaptive_pacing.into());
-            snapshot.insert("pacing_waits".into(), self.pacing_waits.load(Relaxed).into());
+            snapshot.insert(
+                "pacing_waits".into(),
+                self.pacing_waits.load(Relaxed).into(),
+            );
             snapshot.insert("stripe_adaptive".into(), app.cfg.stripe_adaptive.into());
             #[cfg(feature = "scheduler-profile")]
             snapshot.insert(

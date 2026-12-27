@@ -17,9 +17,12 @@ impl Sample {
             return (0, 0);
         };
         let ms = now.saturating_duration_since(then).as_millis();
-        if self.cookie != prev.cookie || !(100..=2000).contains(&ms)
-            || self.unsent < 32768 || prev.unsent < 16384
-            || self.acked < prev.acked || self.retrans < prev.retrans
+        if self.cookie != prev.cookie
+            || !(100..=2000).contains(&ms)
+            || self.unsent < 32768
+            || prev.unsent < 16384
+            || self.acked < prev.acked
+            || self.retrans < prev.retrans
         {
             return (0, 0);
         }
@@ -28,10 +31,18 @@ impl Sample {
         let inflated = self.min_rtt_us > 0 && excess >= 15000;
         let loss = self.retrans > prev.retrans;
         let drain_ms = u64::from(self.unsent) * 1000 / ack_rate.max(1);
-        let delay = (drain_ms / 32).min(16) + if inflated { u64::from(excess / 32000).min(8) } else { 0 } + u64::from(loss);
+        let delay = (drain_ms / 32).min(16)
+            + if inflated {
+                u64::from(excess / 32000).min(8)
+            } else {
+                0
+            }
+            + u64::from(loss);
         let rate = if drain_ms >= 40 && (inflated || loss || drain_ms >= 125) {
             (ack_rate.saturating_mul(6) / 5).clamp(8 << 20, 256 << 20)
-        } else { 0 };
+        } else {
+            0
+        };
         (delay, rate)
     }
 
@@ -136,7 +147,11 @@ mod linux {
                     acked: u64::from_ne_bytes(data.get(120..128)?.try_into().ok()?),
                     unsent: u32::from_ne_bytes(data.get(144..148)?.try_into().ok()?),
                     rtt_us: u32::from_ne_bytes(data.get(68..72)?.try_into().ok()?),
-                    min_rtt_us: data.get(148..152).and_then(|v| v.try_into().ok()).map(u32::from_ne_bytes).unwrap_or(0),
+                    min_rtt_us: data
+                        .get(148..152)
+                        .and_then(|v| v.try_into().ok())
+                        .map(u32::from_ne_bytes)
+                        .unwrap_or(0),
                     retrans: u32::from_ne_bytes(data.get(100..104)?.try_into().ok()?),
                     at: Some(std::time::Instant::now()),
                 });
@@ -238,7 +253,9 @@ mod linux {
                         continue;
                     }
                     let mut remote = prior.map_or(0, |(_, _, peer)| peer / 2);
-                    let (delay, rate) = current.zip(prior).map_or((0, 0), |(s, (old, _, _))| s.adaptive(old));
+                    let (delay, rate) = current
+                        .zip(prior)
+                        .map_or((0, 0), |(s, (old, _, _))| s.adaptive(old));
                     if owner.cfg.adaptive_scheduler {
                         let old = path.adaptive_delay.load(Relaxed);
                         path.adaptive_delay.store((old + delay * 3) / 4, Relaxed);
@@ -363,6 +380,11 @@ fn adaptive_feedback_requires_persistent_queue_and_valid_samples() {
     assert_eq!(rate, 8 << 20);
     assert_eq!(Sample { cookie: 2, ..next }.adaptive(old), (0, 0));
     assert_eq!(Sample { unsent: 0, ..next }.adaptive(old), (0, 0));
-    let fast = Sample { acked: 100 + 16 * 1024 * 1024, rtt_us: 30000, retrans: 0, ..next };
+    let fast = Sample {
+        acked: 100 + 16 * 1024 * 1024,
+        rtt_us: 30000,
+        retrans: 0,
+        ..next
+    };
     assert_eq!(fast.adaptive(old), (0, 0));
 }

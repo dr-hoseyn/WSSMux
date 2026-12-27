@@ -697,7 +697,9 @@ async fn send(
                 } else {
                     paced_bytes += size;
                     if paced_bytes >= 32768 {
-                        let target = Duration::from_micros((paced_bytes as u64 * 1_000_000 / rate).min(4000));
+                        let target = Duration::from_micros(
+                            (paced_bytes as u64 * 1_000_000 / rate).min(4000),
+                        );
                         let delay = target.saturating_sub(pace_start.elapsed());
                         if delay >= Duration::from_millis(1) {
                             app.metrics.pacing_waits.fetch_add(1, Relaxed);

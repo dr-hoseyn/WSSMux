@@ -34,7 +34,7 @@ jobs:
             formatting.patch
   compare:
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -48,6 +48,8 @@ jobs:
         with:
           name: adaptive-build
       - run: |
+          set -euo pipefail
+          tc -V
           chmod +x pair/*
           sh fixtures/generate.sh
           for seed in 81 82 83; do
@@ -60,9 +62,10 @@ jobs:
               binary=pair/candidate
               if [[ "$mode" == baseline ]]; then binary=pair/baseline; fi
               echo "TRIAL $seed $mode loss=${{ matrix.loss }}" | tee -a results/adaptive.log
-              sudo bash tests/adaptive_bench.sh "$binary" "$mode" '${{ matrix.loss }}' "$seed" | tee -a results/adaptive.log
+              sudo bash tests/adaptive_bench.sh "$binary" "$mode" '${{ matrix.loss }}' "$seed" 2>&1 | tee -a results/adaptive.log
             done
           done
+          test "$(grep -c "^RESULT " results/adaptive.log)" = 9
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

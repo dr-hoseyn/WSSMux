@@ -9,7 +9,11 @@ exec unshare --net bash -euc '
   ip link set lo mtu 1500
   ethtool -K lo tso off gso off gro off
   tc qdisc add dev lo root handle 1: prio
-  tc qdisc add dev lo parent 1:3 handle 30: netem limit 8192 delay 30ms loss random "$3%" seed "$4" rate 200mbit
+  if ! tc qdisc add dev lo parent 1:3 handle 30: netem limit 8192 delay 30ms loss random "$3%" seed "$4" rate 200mbit; then
+      echo "Seeded netem unavailable; using unseeded random loss"
+      tc qdisc add dev lo parent 1:3 handle 30: netem limit 8192 delay 30ms loss random "$3%" rate 200mbit
+  fi
+  tc qdisc show dev lo
   for field in src_port dst_port; do
       tc filter add dev lo protocol ip parent 1: prio 1 flower ip_proto tcp "$field" 18443 flowid 1:3
   done
