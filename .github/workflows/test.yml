@@ -62,6 +62,17 @@ jobs:
           if [[ "$msrv" =~ ^[0-9]+\.[0-9]+$ ]]; then msrv="$msrv.0"; fi
           rustup toolchain install "$msrv" --profile minimal
           cargo +"$msrv" check --workspace --locked --all-targets
+      - name: Verify muxalloc counters on Linux musl
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          cargo run --locked --release --target x86_64-unknown-linux-musl \
+            -p wssmux-smux --example muxalloc -- wss multi 1 true RoundRobin > "$RUNNER_TEMP/muxalloc.log"
+          awk '$1 == "TOTAL" { print; ok = ($5 > 0 && $6 > 0) } END { exit !ok }' "$RUNNER_TEMP/muxalloc.log"
   dependency-policy:
     name: Cargo security and license policy
     needs: scope
