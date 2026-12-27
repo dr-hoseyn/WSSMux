@@ -959,6 +959,7 @@ impl Config {
         }
         let opts = ws::Options {
             carrier_congestion: carrier_congestion(f.carrier_congestion.as_deref())?,
+            carrier_lowat: f.adaptive_pacing.unwrap_or(false).then_some(64 * 1024),
             stripe_upload: f.stripe_upload.unwrap_or(false),
             probe_payload: f.probe_payload.unwrap_or(true),
             version,
