@@ -70,12 +70,42 @@ async fn either<A: Future, B: Future>(a: A, b: B) -> Side<A::Output, B::Output> 
     })
     .await
 }
+// Tokio normally polls work before its timer. Do not start or resume an
+// expired operation, or accept a result that crossed the deadline in poll.
+async fn within_deadline<F: Future>(
+    end: tokio::time::Instant,
+    work: F,
+) -> std::io::Result<F::Output> {
+    let mut timed = pin!(tokio::time::timeout_at(end, work));
+    poll_fn(|cx| {
+        if tokio::time::Instant::now() >= end {
+            return Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()));
+        }
+        match timed.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(value)) if tokio::time::Instant::now() < end => Poll::Ready(Ok(value)),
+            Poll::Ready(_) => Poll::Ready(Err(std::io::ErrorKind::TimedOut.into())),
+        }
+    })
+    .await
+}
+
 fn owner() -> Supervisor {
     Supervisor::new(RuntimeConfig::new(1, 1).unwrap())
 }
 fn scope(stop: Stop, seconds: u64) -> Scope {
     Scope::new(stop, Deadline::after(Duration::from_secs(seconds)).unwrap())
 }
+// A peer close is final even when a partial write prevents a reply.
+async fn acknowledge_close(stop: Stop, writer: &mut ws::Writer, payload: &[u8]) {
+    let mut ctx = scope(stop, 1);
+    let _ = timeout(
+        Duration::from_millis(100),
+        writer.respond(Kind::Close, payload, &mut ctx),
+    )
+    .await;
+}
+
 async fn finish(tasks: &mut JoinSet<()>) {
     if timeout(Duration::from_secs(5), async {
         while let Some(done) = tasks.join_next().await {
@@ -114,12 +144,24 @@ impl Generation {
         self.end.request_stop();
     }
 
-    async fn drain(&self, app: &App, session: &Session, idle: impl Future<Output = ()>) {
+    async fn drain(
+        &self,
+        app: &App,
+        session: &Session,
+        path: &TcpPath,
+        idle: impl Future<Output = ()>,
+    ) {
         if let Some(&due) = self.deadline.get() {
             let drained = async {
                 idle.await;
-                // A lost peer must not pin an empty generation indefinitely.
-                let _ = timeout(Duration::from_secs(2), session.finish_drain()).await;
+                // Once the final exchange times out the local owner exits.
+                // Tell the peer that reconnecting cannot restore this session.
+                if timeout(Duration::from_secs(2), session.finish_drain())
+                    .await
+                    .is_err()
+                {
+                    session.evict();
+                }
             };
             // Zero keeps the retirement timestamp for ordering and accounting.
             // Shutdown, carrier eviction and transport failure still cancel the wait.
@@ -130,11 +172,17 @@ impl Generation {
                     if interval.is_zero() {
                         return std::future::pending::<()>().await;
                     }
-                    let mut progress = session.drain_progress();
+                    // A disconnect and successful resume may both occur
+                    // between ticks, even on identical socket addresses.
+                    let sample = || {
+                        (!session.recovering())
+                            .then(|| (session.drain_progress(), path.socket.lock().unwrap().1))
+                    };
+                    let mut progress = sample();
                     loop {
                         sleep(interval).await;
-                        let next = session.drain_progress();
-                        if progress == next && !session.recovering() {
+                        let next = sample();
+                        if next.is_some() && progress == next && !session.recovering() {
                             // Expiry is intentional. Notify the peer so it
                             // does not attempt to replay a retired socket.
                             session.evict();
@@ -144,12 +192,10 @@ impl Generation {
                     }
                 };
                 let _ = app.halt.token().until(either(work, expiry)).await;
-            } else {
-                let _ = app
-                    .halt
-                    .token()
-                    .until(tokio::time::timeout_at(due, work))
-                    .await;
+            } else if let Ok(Err(_)) = app.halt.token().until(within_deadline(due, work)).await {
+                // This generation cannot resume after its deadline. Signal
+                // retirement so a peer with a longer drain releases its slot.
+                session.evict();
             }
         }
     }
@@ -404,7 +450,7 @@ fn main() -> Result<()> {
             return Err("invalid status".into());
         }
         if cmd != "status" {
-            ops::ready(&v)?;
+            ops::ready(&v, path)?;
         }
         if cmd == "ready" {
             ops::admitting(&v, &f)?;
@@ -416,6 +462,7 @@ fn main() -> Result<()> {
         snapshot = Some((
             v["pid"].clone(),
             v["process_start_ticks"].clone(),
+            v["status_instance"].clone(),
             v["control_maps"].clone(),
         ));
     }
@@ -473,29 +520,38 @@ fn main() -> Result<()> {
     }
     let app = App::new(cfg, budget);
     rt.block_on(async {
-        if let Some((pid, start_ticks, maps)) = snapshot {
+        if let Some((pid, start_ticks, instance, maps)) = snapshot {
             let selection: Option<control::Maps> = serde_json::from_value(maps.clone())?;
             relay::check_backends(&app, selection.as_ref().map(|maps| maps.allowed.as_slice()))
                 .await?;
+            // Probes may span several dial budgets. The selected indices are
+            // meaningful only for the configuration that started this check.
+            if settings::read(path)? != f {
+                return Err("configuration changed during readiness check".into());
+            }
             let path = f.status_file.as_ref().ok_or("no status_file configured")?;
             let data = ops::read_status(path)?;
             let v: serde_json::Value = serde_json::from_slice(&data)?;
             if v["pid"] != pid
                 || v["process_start_ticks"] != start_ticks
+                || v["status_instance"] != instance
                 || v["control_maps"] != maps
                 || v["role"] != f.role
                 || v["wssmux"] != true
             {
                 return Err("service changed during readiness check".into());
             }
-            ops::ready(&v)?;
+            ops::ready(&v, path)?;
             ops::admitting(&v, &f)?;
             println!("{}", std::str::from_utf8(&data)?);
             return Ok(());
         }
         if cmd == "probe" {
-            let (index, sample) = timeout(Duration::from_secs(app.cfg.dial), async {
-                let ((up, _), index) = client::dial(&app, "/probe", app.halt.token(), 0).await?;
+            let end = tokio::time::Instant::now() + Duration::from_secs(app.cfg.dial);
+            let (index, sample) = within_deadline(end, async {
+                let ((up, _), index) =
+                    client::dial_with(&app, "/probe", app.halt.token(), 0, app.cfg.opts, end)
+                        .await?;
                 let sample = health::measure(up, app.halt.token(), app.cfg.dial).await?;
                 Result::Ok((index, sample))
             })

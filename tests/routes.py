@@ -10,6 +10,120 @@ import signal
 import lab
 
 
+async def route_failure_sampling():
+    route = lab.Route()
+    attempts = 0
+
+    async def accept(reader, writer):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            # Hold the TLS handshake until the client's dial deadline.
+            try:
+                await reader.read()
+            except ConnectionError:
+                pass
+            finally:
+                writer.close()
+        else:
+            await route.accept(reader, writer)
+
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(await a.start_server(accept, lab.HOST, lab.V4))
+        stack.push_async_callback(lab.stop, lab.start("server"))
+        cfg = lab.ROOT / "route-errors.toml"
+        cfg.write_text(f'role="client"\ndial=1\nhub="{lab.HOST}:{lab.V4}"\n'
+                       f'token_file="{lab.KEY.as_posix()}"\nallow=["{lab.TARGET_ADDR}"]\n'
+                       f'ca="{(lab.ROOT / "root.der").as_posix()}"\nname="test.local"\n'
+                       f'leaf_sha256="{"00"*32}"\nhealth=false\n')
+        client = await a.create_subprocess_exec(lab.BIN, "client", "--config", cfg,
+                                                stdout=a.subprocess.PIPE, stderr=a.subprocess.STDOUT)
+        failures = []
+        retries = 0
+        try:
+            async with a.timeout(15):
+                while retries < 3:
+                    line = await client.stdout.readline()
+                    assert line, failures
+                    event = json.loads(line)
+                    if event["event"] == "route_failure":
+                        failures.append(event)
+                    elif event["event"] == "control_retry":
+                        retries += 1
+        finally:
+            if client.returncode is None:
+                client.terminate()
+            await client.wait()
+        assert [f["count"] for f in failures] == [1, 2, 3], failures
+        assert [f["reason_count"] for f in failures] == [1, 2, 1], failures
+        assert [f["reason"] for f in failures] == ["timeout", "timeout", "pin_mismatch"], failures
+
+
+async def remaining_upgrade_budget():
+    stall = False
+    stalled = a.Event()
+
+    async def unavailable(reader, writer):
+        try:
+            if stall:
+                stalled.set()
+                await reader.read()
+        except ConnectionError:
+            pass
+        finally:
+            writer.close()
+
+    async def delayed_upgrade(reader, writer):
+        upstream, sender = await a.open_connection(lab.HOST, lab.HUB)
+
+        async def pipe(src, dst):
+            while data := await src.read(65536):
+                dst.write(data)
+                await dst.drain()
+
+        # Forward the ClientHello record immediately, even across TCP reads.
+        # Delay the rest of the upload beyond the normal two-thirds cut-off.
+        async def upload():
+            header = await reader.readexactly(5)
+            sender.write(header + await reader.readexactly(int.from_bytes(header[3:], "big")))
+            await sender.drain()
+            await a.sleep(.8)
+            await pipe(reader, sender)
+
+        tasks = [a.create_task(upload()), a.create_task(pipe(upstream, writer))]
+        try:
+            await a.wait(tasks, return_when=a.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await a.gather(*tasks, return_exceptions=True)
+            writer.close()
+            sender.close()
+
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(await a.start_server(unavailable, lab.HOST, lab.FIRST))
+        await stack.enter_async_context(await a.start_server(delayed_upgrade, lab.HOST, lab.SECOND))
+        stack.push_async_callback(lab.stop, lab.start("server"))
+        await lab.wait_for(lambda: (lab.ROOT / "server.json").exists()
+                           and json.loads((lab.ROOT / "server.json").read_text())["state"] == "running")
+        cfg = lab.ROOT / "upgrade-budget.toml"
+        slow = f"{lab.HOST}:{lab.SECOND}"
+        other = f"{lab.HOST}:{lab.FIRST}"
+        # A failed primary and a backup stuck in TLS both leave the
+        # remaining upgrade time available to the connected route.
+        for stall, primary, backup in [(False, other, slow), (True, slow, other)]:
+            cfg.write_text(f'role="client"\ndial=1\nprobe_payload=false\n'
+                           f'ca="{(lab.ROOT / "root.der").as_posix()}"\nname="test.local"\n'
+                           f'hub="{primary}"\nbackups=["{backup}"]\n'
+                           f'token_file="{lab.KEY.as_posix()}"\nallow=["{lab.TARGET_ADDR}"]\n')
+            proc = await a.create_subprocess_exec(lab.BIN, "probe", "--config", cfg,
+                                                  stdout=a.subprocess.PIPE, stderr=a.subprocess.PIPE)
+            out, err = await a.wait_for(proc.communicate(), 5)
+            assert not proc.returncode and f"verified {slow}".encode() in out, (out, err)
+            if stall:
+                assert stalled.is_set()
+
+
 async def manual_probe():
     # WSMux has two handshake round trips and a separate payload round trip.
     route = lab.Route()
@@ -210,6 +324,8 @@ async def loopback_rotation():
 
 
 if __name__ == "__main__":
+    a.run(route_failure_sampling())
+    a.run(remaining_upgrade_budget())
     a.run(manual_probe())
     a.run(a.wait_for(loopback_rotation(), 30))
     a.run(routes())

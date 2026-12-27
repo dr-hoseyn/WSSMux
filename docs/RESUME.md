@@ -80,7 +80,15 @@ A rejection from one route leaves recovery active if another route could
 not be reached or timed out.
 Each peer must send exactly eight bytes for its offset. A failed offset exchange does not reset the recovery deadline. If a stream is still waiting for its FIN after 30 seconds and the carrier is recovering, the stream gets one extension of up to 30 seconds. Carrier failure or stream reset ends the wait immediately.
 
-Idle trimming sends WebSocket close code 4430 when possible so the peer can release its slot immediately. During a normal generation drain, both sides instead send a DONE smux NOP after local relays finish. They allow up to two seconds for this final exchange within the existing drain deadline so a peer can consume a queued FIN. The dialer closes first after both DONE markers, using code 4430 to prevent a redundant recovery attempt. The logical smux
+Idle trimming and expiry of a fixed generation drain deadline send WebSocket
+close code 4430 when possible so the peer can release its slot immediately.
+During a normal generation drain, both sides send a DONE smux NOP after
+local relays finish. They allow up to two seconds for this final exchange
+within the existing drain deadline so a peer can consume a queued FIN.
+The dialer closes first after both DONE markers. If the exchange times out,
+either side can initiate the close. Both paths use code 4430 when possible
+to prevent a redundant recovery attempt. Code 4430 also ends the session
+during the initial or replacement offset exchange. The logical smux
 heartbeat allows 60 seconds, and the existing generation drain deadline,
 half-close rules, application timeouts, shutdown and capacity limits still
 apply. Fresh assignments skip a carrier while it is reconnecting.
@@ -95,7 +103,9 @@ application transaction or durable storage.
 Status counts only connected transports in the carriers, current_carriers
 and retiring_carriers fields. Disconnected sessions appear separately as
 recovering_carriers. Their slots, streams and buffered bytes still count
-toward the same limits until recovery or expiry.
+toward the same limits until recovery or expiry. A retiring generation
+remains in `retiring_generations` while any of its sessions is connected
+or recovering, even when `retiring_carriers` is zero.
 
 Status reports `carrier_resumes` for successful replacements and
 `resume_failures` for drivers ending in an unrecovered error. Control

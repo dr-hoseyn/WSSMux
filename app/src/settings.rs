@@ -485,13 +485,21 @@ fn dual_stack_default() -> bool {
     false
 }
 
+fn backend_port(raw: &str) -> Option<u16> {
+    // Rust's integer parser also accepts a leading '+' unlike SocketAddr.
+    if !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u16>().ok().filter(|&port| port != 0)
+}
+
 fn normalize_target(target: &str) -> Result<String> {
     let target = match target
         .strip_prefix("loopback4(")
         .and_then(|port| port.strip_suffix(')'))
     {
         Some(port) => {
-            let port = port.parse::<u16>()?;
+            let port = backend_port(port).ok_or("invalid backend target")?;
             (1..=4)
                 .map(|host| format!("127.0.0.{host}:{port}"))
                 .collect::<Vec<_>>()
@@ -513,8 +521,8 @@ fn valid_target(t: &str) -> bool {
         && t.len() <= 65535
         && t.split('|').count() <= MAX_BACKEND_MEMBERS
         && t.split('|').all(|addr| {
-            if let Ok(port) = addr.parse::<u16>() {
-                return port > 0;
+            if backend_port(addr).is_some() {
+                return true;
             }
             if let Ok(a) = addr.parse::<SocketAddr>() {
                 return a.port() != 0;
@@ -524,7 +532,7 @@ fn valid_target(t: &str) -> bool {
                     && host
                         .bytes()
                         .all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c))
-                    && port.parse::<u16>().is_ok_and(|v| v > 0)
+                    && backend_port(port).is_some()
             })
         })
 }
@@ -1011,6 +1019,14 @@ impl Config {
         if let Some(ref path) = f.status_file {
             ops::check_status_path(path, &role)?;
         }
+        if !server
+            && let Some(addr) = f.metrics_bind
+            && hubs.iter().any(|route| {
+                route.port() == addr.port() && route.ip().to_canonical() == addr.ip().to_canonical()
+            })
+        {
+            return Err("metrics_bind conflicts with a client hub or backup".into());
+        }
         if let Some(addr) = f.metrics_bind
             && (!addr.ip().is_loopback()
                 || addr.port() == 0
@@ -1101,8 +1117,17 @@ fn parse_pin(s: &str) -> Result<[u8; 32]> {
     Ok(pin)
 }
 
+// Dial mapped IPv4 routes with an IPv4 socket. Keep native IPv6 addresses
+// intact so link-local routes on distinct interfaces remain independent.
+pub(super) fn dial_address(addr: SocketAddr) -> SocketAddr {
+    match addr.ip().to_canonical() {
+        IpAddr::V4(ip) => SocketAddr::from((ip, addr.port())),
+        IpAddr::V6(_) => addr,
+    }
+}
+
 fn addresses(primary: SocketAddr, backups: &str) -> Result<Vec<SocketAddr>> {
-    let mut hubs = vec![primary];
+    let mut hubs = vec![dial_address(primary)];
     if primary.port() == 0 {
         return Err("missing primary port".into());
     }
@@ -1112,7 +1137,8 @@ fn addresses(primary: SocketAddr, backups: &str) -> Result<Vec<SocketAddr>> {
                 Ok(ip) => SocketAddr::new(ip, primary.port()),
                 Err(_) => raw.parse::<SocketAddr>()?,
             };
-            if addr.port() == 0 || addr.ip().to_canonical().is_unspecified() {
+            let addr = dial_address(addr);
+            if addr.port() == 0 || addr.ip().is_unspecified() {
                 return Err("invalid backup address".into());
             }
             if !hubs.contains(&addr) {
@@ -1355,6 +1381,53 @@ mod tests {
         assert!(!valid_target("localhost:80|"));
         assert!(valid_target("localhost:80|[::1]:80"));
     }
+
+    #[test]
+    fn backend_ports_require_unsigned_decimal_digits() {
+        for target in [
+            "+80",
+            "localhost:+80",
+            "127.0.0.1:+80",
+            "[::1]:+80",
+            "loopback4(+80)",
+            "80|localhost:+443",
+            "loopback4(0)",
+            "65536",
+        ] {
+            assert!(normalize_target(target).is_err(), "{target}");
+        }
+        for target in ["1", "00080", "localhost:65535", "[::1]:443|127.0.0.1:80"] {
+            assert_eq!(normalize_target(target).unwrap(), target);
+        }
+        assert_eq!(
+            normalize_target("loopback4(080)").unwrap(),
+            "127.0.0.1:80|127.0.0.2:80|127.0.0.3:80|127.0.0.4:80"
+        );
+    }
+    #[test]
+    fn mapped_routes_share_ipv4_slots_but_preserve_ports_and_ipv6_scopes() {
+        let primary: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let alias = "[::ffff:192.0.2.1]:443".parse().unwrap();
+        let expected = [
+            "192.0.2.1:443",
+            "192.0.2.1:444",
+            "[fe80::1%1]:443",
+            "[fe80::1%2]:443",
+        ]
+        .map(|s| s.parse::<SocketAddr>().unwrap());
+        for hub in [primary, alias] {
+            let peers = addresses(hub,
+                "::ffff:192.0.2.1, 192.0.2.1, [::ffff:192.0.2.1]:444, 192.0.2.1:444, [fe80::1%1]:443, [fe80::1%2]:443"
+            ).unwrap();
+            assert_eq!(peers, expected);
+        }
+        let mut backups = (2..=32).map(|i| format!("192.0.2.{i}")).collect::<Vec<_>>();
+        backups.push("::ffff:192.0.2.1".into());
+        assert_eq!(addresses(primary, &backups.join(",")).unwrap().len(), 32);
+        backups.push("192.0.2.33".into());
+        assert!(addresses(primary, &backups.join(",")).is_err());
+    }
+
     #[test]
     fn backup_order_ports_and_validation() {
         let hub = "192.0.2.1:443".parse().unwrap();

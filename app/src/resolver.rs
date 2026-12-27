@@ -5,11 +5,13 @@ use std::{
     thread,
 };
 use tokio::sync::{mpsc, oneshot};
+use wssmux_transport::Deadline;
 
 const MAX_WORKERS: usize = 16;
 
 struct Lookup {
     host: String,
+    budget: Deadline,
     reply: oneshot::Sender<io::Result<Vec<SocketAddr>>>,
 }
 
@@ -21,6 +23,7 @@ impl Resolver {
         &self,
         host: &str,
         backend_parallel: usize,
+        budget: Deadline,
     ) -> io::Result<Vec<SocketAddr>> {
         let queue = {
             let mut queue = self.0.lock().unwrap();
@@ -33,6 +36,7 @@ impl Resolver {
         queue
             .send(Lookup {
                 host: host.to_owned(),
+                budget,
                 reply,
             })
             .await
@@ -52,10 +56,16 @@ impl Resolver {
                 .spawn(move || {
                     loop {
                         let job = receiver.lock().unwrap().blocking_recv();
-                        let Some(Lookup { host, reply }) = job else {
+                        let Some(Lookup {
+                            host,
+                            reply,
+                            budget,
+                        }) = job
+                        else {
                             break;
                         };
-                        if !reply.is_closed() {
+                        // The caller may not have polled its timeout yet.
+                        if !reply.is_closed() && !budget.remaining().is_zero() {
                             let addresses = host.to_socket_addrs().map(Iterator::collect);
                             let _ = reply.send(addresses);
                         }
@@ -70,5 +80,29 @@ impl Resolver {
             }
         }
         Ok(queue)
+    }
+}
+
+#[test]
+fn worker_skips_expired_jobs_with_a_live_receiver() {
+    use std::time::Duration;
+    let queue = Resolver::start(1).unwrap();
+    for duration in [Duration::ZERO, Duration::from_secs(10)] {
+        let (reply, result) = oneshot::channel();
+        queue
+            .blocking_send(Lookup {
+                host: "127.0.0.1:80".into(),
+                budget: Deadline::after(duration).unwrap(),
+                reply,
+            })
+            .unwrap();
+        if duration.is_zero() {
+            assert!(result.blocking_recv().is_err());
+        } else {
+            assert_eq!(
+                result.blocking_recv().unwrap().unwrap(),
+                ["127.0.0.1:80".parse::<SocketAddr>().unwrap()]
+            );
+        }
     }
 }

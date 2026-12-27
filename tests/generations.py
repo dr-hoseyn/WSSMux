@@ -1,6 +1,6 @@
-"""Real TLS/smux peers. Only the control TCP socket is cut."""
+"""Real TLS/smux peers across control changes and data recovery."""
 import asyncio as a
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 import json
 from pathlib import Path
 from statistics import median
@@ -151,6 +151,69 @@ async def users(n):
     finally:
         for _, writer in pairs:
             writer.close()
+
+
+async def asymmetric_expiry(expiring):
+    route = Route()
+    roles = ("server", "client")
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(await a.start_server(route.backend, lab.HOST, lab.TARGET))
+        await stack.enter_async_context(await a.start_server(route.accept, lab.HOST, lab.V4))
+        for role in roles:
+            port = lab.HUB if role == "server" else lab.V4
+            peer = start(role, hub=f"{lab.HOST}:{port}", sessions=1, per=1, limit=1,
+                         control_resume=False, drain_idle_seconds=0,
+                         drain_seconds=3 if role == expiring else 0)
+            stack.push_async_callback(lab.stop, peer)
+        await lab.wait_for(lambda: (lab.ROOT / "client.json").exists()
+                           and status("client")["current_carriers"] == 1)
+        async with users(1) as pairs:
+            await lab.wait_for(lambda: status("server")["connections"] == 1)
+            route.cut_control()
+            await lab.wait_for(lambda: all(status(r)["retiring_carriers"] == 1
+                                           and status(r)["current_carriers"] == 1 for r in roles))
+            assert await echo(pairs[0], b"still draining")
+            # Keep the user socket open. Its close must not be what frees the slot.
+            async with a.timeout(7):
+                await lab.wait_for(lambda: all(status(r)["connections"] == 0
+                                               and status(r)["carrier_slots_used"] == 1 for r in roles))
+            for role in roles:
+                s = status(role)
+                assert s["recovering_carriers"] == s["retiring_generations"] == 0
+                assert s["resume_failures"] == s["carrier_resumes"] == 0
+            await a.wait_for(lab.transfer(), 4)
+            print("terminal drain released the only user slot", expiring, flush=True)
+
+
+async def recovering_generation():
+    async with peers("retiring socket recovery") as route:
+        async with users(1) as pairs:
+            await settled(1, 1)
+            original = route.backends.copy()
+            old = set(route.links) - {route.control}
+            route.cut_control()
+            await settled(2, 1, 1, 1)
+            await lab.wait_for(lambda: len(old.intersection(route.links)) == 1)
+            # Keep the new control and pool live while the only remaining
+            # carrier of the previous generation waits for a new socket.
+            route.open = False
+            try:
+                old.intersection(route.links).pop().transport.abort()
+                roles = ("server", "client")
+                await lab.wait_for(lambda: all(status(role)["recovering_carriers"] == 1
+                                               for role in roles))
+                for role in roles:
+                    s = status(role)
+                    assert s["carriers"] == s["current_carriers"] == 2
+                    assert s["retiring_carriers"] == 0
+                    assert s["streams"] == 1 and s["current_streams"] == 0
+                    assert s["retiring_generations"] == 1, (role, s["retiring_generations"])
+            finally:
+                route.open = True
+            await settled(2, 1, 1, 1)
+            assert await survivors(pairs, "after data recovery") == 1
+            assert route.backends == original
+        await settled(2, 0)
 
 
 async def consecutive():
@@ -337,6 +400,9 @@ async def expiry():
 
 
 async def main():
+    for role in ("client", "server"):
+        await asymmetric_expiry(role)
+    await recovering_generation()
     await consecutive()
     await overlap()
     await churn()

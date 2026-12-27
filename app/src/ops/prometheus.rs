@@ -56,8 +56,18 @@ pub(super) fn render(snapshot: &Value) -> String {
             metric(field, "gauge", value);
         }
     }
-    for field in ["maintenance", "fd_paused", "memory_pressure"] {
-        if let Some(value) = snapshot[field].as_bool() {
+    // Resources::status publishes the recovery reserve only on platforms
+    // with an admission monitor, even when a memory sample is unavailable.
+    let monitored = snapshot["memory_recovery_bytes"].is_u64();
+    for (field, available) in [
+        ("maintenance", true),
+        ("fd_paused", monitored),
+        (
+            "memory_pressure",
+            monitored && snapshot["memory_available_bytes"].is_u64(),
+        ),
+    ] {
+        if available && let Some(value) = snapshot[field].as_bool() {
             metric(field, "gauge", u64::from(value));
         }
     }
@@ -81,13 +91,21 @@ pub(super) fn render(snapshot: &Value) -> String {
         ("backend_timeouts", "backend_timeouts_total"),
         ("backend_refused", "backend_refused_total"),
         ("dns_failures", "dns_failures_total"),
-        ("fd_rejected", "fd_rejected_total"),
-        ("memory_rejected", "memory_rejected_total"),
         ("reload_ok", "reload_successes_total"),
         ("reload_rejected", "reload_failures_total"),
     ] {
         if let Some(value) = snapshot[field].as_u64() {
             metric(name, "counter", value);
+        }
+    }
+    if monitored {
+        for (field, name) in [
+            ("fd_rejected", "fd_rejected_total"),
+            ("memory_rejected", "memory_rejected_total"),
+        ] {
+            if let Some(value) = snapshot[field].as_u64() {
+                metric(name, "counter", value);
+            }
         }
     }
     out
@@ -225,6 +243,36 @@ fn metrics_accept_retries_resource_errors_and_serves_again() {
             assert!(matches!(result, Side::Second(())));
             assert!(attempts.get() >= 3);
         });
+}
+
+#[test]
+fn pressure_metrics_distinguish_unavailable_samples_from_zero() {
+    let mut snapshot = json!({
+        "role":"client", "maintenance":false, "fd_paused":false, "memory_pressure":false,
+        "memory_available_bytes":null, "memory_recovery_bytes":null,
+        "fd_rejected":0, "memory_rejected":0, "capacity_rejected":0
+    });
+    let unavailable = render(&snapshot);
+    for name in [
+        "fd_paused",
+        "memory_pressure",
+        "fd_rejected_total",
+        "memory_rejected_total",
+    ] {
+        assert!(!unavailable.contains(name), "{name}");
+    }
+    assert!(unavailable.contains("wssmux_capacity_rejected_total{role=\"client\"} 0\n"));
+    snapshot["memory_recovery_bytes"] = json!(65536);
+    let unsampled = render(&snapshot);
+    assert!(!unsampled.contains("memory_pressure"));
+    assert!(unsampled.contains("wssmux_fd_paused{role=\"client\"} 0\n"));
+    assert!(unsampled.contains("wssmux_fd_rejected_total{role=\"client\"} 0\n"));
+    snapshot["memory_available_bytes"] = json!(0);
+    snapshot["memory_pressure"] = json!(true);
+    snapshot["memory_rejected"] = json!(3);
+    let exhausted = render(&snapshot);
+    assert!(exhausted.contains("wssmux_memory_pressure{role=\"client\"} 1\n"));
+    assert!(exhausted.contains("wssmux_memory_rejected_total{role=\"client\"} 3\n"));
 }
 
 #[test]

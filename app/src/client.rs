@@ -1,6 +1,7 @@
 use super::*;
 use ring::rand::{SecureRandom, SystemRandom};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
 // Keep each data dial within a single deadline, reserving time for later
 // routes even when the first IP silently drops packets (BackPack #325).
 pub async fn dial(
@@ -67,7 +68,10 @@ pub(super) async fn dial_with(
             batch(left, count, offset == 0)
         };
         let end = now + budget;
-        let gate = tokio::sync::Mutex::new((width == 2).then_some(end));
+        let gate = UpgradeGate {
+            deadline: (width == 2).then_some(end),
+            ..Default::default()
+        };
         let attempt = |pos: usize| {
             let index = order
                 .as_ref()
@@ -88,7 +92,7 @@ pub(super) async fn dial_with(
                     gate,
                     &mut stage,
                 );
-                let result = tokio::time::timeout_at(end, work).await;
+                let result = within_deadline(end, work).await;
                 let reason = match &result {
                     Err(_) => "timeout",
                     Ok(Err(err)) => ops::failure_reason(err.as_ref()),
@@ -99,17 +103,16 @@ pub(super) async fn dial_with(
                     let counts = routes.entry(addr).or_default();
                     if reason == "ok" {
                         counts.success += 1;
-                    } else {
-                        counts.failed += 1;
-                        let count = counts.failed;
+                    } else if let Some((count, reason_count)) =
+                        counts.failure(stage, reason, app.cfg.log)
+                    {
                         drop(routes);
-                        if app.cfg.log && count.is_power_of_two() {
-                            log_event!(
-                                "{}",
-                                serde_json::json!({"event":"route_failure","addr":addr,
-                            "stage":stage,"reason":reason,"elapsed_ms":started.elapsed().as_millis(),"count":count})
-                            );
-                        }
+                        log_event!(
+                            "{}",
+                            serde_json::json!({"event":"route_failure","addr":addr,
+                                "stage":stage,"reason":reason,"elapsed_ms":started.elapsed().as_millis(),
+                                "count":count,"reason_count":reason_count})
+                        );
                     }
                 }
                 match result {
@@ -188,7 +191,7 @@ pub(super) async fn dial_peer(
     mut ctx: Scope,
     hub: std::net::SocketAddr,
     opts: ws::Options,
-    gate: &tokio::sync::Mutex<Option<tokio::time::Instant>>,
+    gate: &UpgradeGate,
     stage: &mut &'static str,
 ) -> Result<(ws::Upgraded, Endpoints)> {
     #[cfg(feature = "diagnostics")]
@@ -225,9 +228,9 @@ pub(super) async fn dial_peer(
                     .state()
                     .peer_certificates()
                     .and_then(|chain| chain.first())
-                    .ok_or("missing TLS leaf")?;
+                    .ok_or(ops::Failure::MissingCertificate)?;
                 if ring::digest::digest(&ring::digest::SHA256, leaf.as_ref()).as_ref() != pin {
-                    return Err("server certificate pin mismatch".into());
+                    return Err(ops::Failure::PinMismatch.into());
                 }
             }
             (ws::Link::secure(tls, true)?, host)
@@ -238,19 +241,10 @@ pub(super) async fn dial_peer(
     let secured = started.elapsed();
     // Only one contender may register a control or data channel at a time.
     *stage = "upgrade_queue";
-    let mut guard = gate.lock().await;
+    let _guard = gate.enter().await;
     *stage = "websocket";
     let upgrade = ws::connect(link, &host, path, &credentials.token, opts, &mut ctx);
-    // A peer can finish TLS yet stall on the HTTP response. Reserve the
-    // last third of the remaining upgrade time for its waiting sibling.
-    let upgraded = if let Some(end) = guard.take() {
-        let left = end.saturating_duration_since(tokio::time::Instant::now());
-        timeout(left - left / 3, upgrade)
-            .await
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??
-    } else {
-        upgrade.await?
-    };
+    let upgraded = gate.upgrade(async { Ok(upgrade.await?) }).await?;
     #[cfg(feature = "diagnostics")]
     if app.trace {
         trace_line!(
@@ -265,6 +259,43 @@ pub(super) async fn dial_peer(
 }
 // All floor and on-demand dials on this control generation share a
 // cooldown. A failed route does not count if a backup succeeds.
+#[derive(Default)]
+pub(super) struct UpgradeGate {
+    serial: tokio::sync::Mutex<()>,
+    deadline: Option<tokio::time::Instant>,
+    waiting: tokio::sync::Notify,
+}
+
+impl UpgradeGate {
+    async fn enter(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        if let Ok(guard) = self.serial.try_lock() {
+            return guard;
+        }
+        self.waiting.notify_waiters();
+        self.serial.lock().await
+    }
+
+    // Reserve the final third only while another route can still use it.
+    // The outer batch deadline continues to bound both attempts.
+    async fn upgrade<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
+        let mut work = pin!(work);
+        if let Some(end) = self.deadline {
+            let waiting = self.waiting.notified();
+            let left = end.saturating_duration_since(tokio::time::Instant::now());
+            if let Ok(result) = timeout(left - left / 3, &mut work).await {
+                return result;
+            }
+            // A sibling still connecting over TCP or TLS cannot use the
+            // serial upgrade slot yet. Yield only once it reaches the gate.
+            return match either(work, waiting).await {
+                Side::First(result) => result,
+                Side::Second(()) => Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),
+            };
+        }
+        work.await
+    }
+}
+
 fn jitter(ms: u64) -> u64 {
     let mut sample = [0; 2];
     if SystemRandom::new().fill(&mut sample).is_err() {
@@ -280,19 +311,29 @@ pub(super) struct Retry {
     delay_ms: u64,
     next: Option<tokio::time::Instant>,
     stable_after: Option<tokio::time::Instant>,
+    reopened: Arc<tokio::sync::Notify>,
 }
 impl Retry {
+    pub(super) fn reset(&mut self) {
+        std::mem::take(self).reopened.notify_waiters();
+    }
+
+    fn clear_if_stable(&mut self, now: tokio::time::Instant) {
+        if self.stable_after.is_some_and(|due| now >= due) {
+            self.reset();
+        }
+    }
+
     pub(super) fn failed(&mut self, now: tokio::time::Instant) {
+        // A full pool may have made no reservations since the last recovery.
+        self.clear_if_stable(now);
         self.stable_after = None;
         self.delay_ms = (self.delay_ms * 2).clamp(250, 2000);
         self.next = Some(now + Duration::from_millis(jitter(self.delay_ms)));
     }
-    pub(super) fn reserve(&mut self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
+    fn reserve(&mut self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        self.clear_if_stable(now);
         let at = self.next?;
-        if self.stable_after.is_some_and(|due| now >= due) {
-            *self = Self::default();
-            return None;
-        }
         if at > now {
             return Some(at);
         }
@@ -300,7 +341,46 @@ impl Retry {
         self.next = Some(now + Duration::from_millis(jitter(self.delay_ms)));
         None
     }
+
+    fn wait_until(&self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        let next = self.next?;
+        let due = self.stable_after.map_or(next, |stable| stable.min(next));
+        (due > now).then_some(due)
+    }
 }
+pub(super) async fn retry_permit<T, F: Future<Output = Result<T>>>(
+    retry: &Mutex<Retry>,
+    acquire: impl Fn() -> F,
+) -> Result<T> {
+    loop {
+        // Keep sleeping retries out of the shared handshake queue.
+        // Subscribe under the same lock as the deadline check so a
+        // successful recovery cannot race the start of this sleep.
+        let wait = {
+            let gate = retry.lock().unwrap();
+            gate.wait_until(tokio::time::Instant::now())
+                .map(|until| (until, gate.reopened.clone().notified_owned()))
+        };
+        if let Some((until, reopened)) = wait {
+            let _ = either(tokio::time::sleep_until(until), reopened).await;
+            continue;
+        }
+        // A failure can start a cooldown while we are queued. Reserve only
+        // once the dial can start, and release all permits before sleeping.
+        let permit = acquire().await?;
+        if retry
+            .lock()
+            .unwrap()
+            .reserve(tokio::time::Instant::now())
+            .is_none()
+        {
+            return Ok(permit);
+        }
+        // Recheck the stability deadline as well as the next retry slot.
+        drop(permit);
+    }
+}
+
 async fn data(
     app: Arc<App>,
     epoch: Arc<Generation>,
@@ -310,14 +390,16 @@ async fn data(
     let mut stop = epoch.end.token();
     // Bound refill tasks independently of the handshake permits used by resume.
     let fresh = stop.until(app.fresh_handshakes.acquire()).await??;
-    loop {
-        let until = retry.lock().unwrap().reserve(tokio::time::Instant::now());
-        let Some(until) = until else { break };
-        stop.until(tokio::time::sleep_until(until)).await?;
-    }
     // A retiring carrier owns its slot until it drains. Never evict live
     // users just to refill the pool. Cancellation still follows the epoch.
-    let _carrier = stop.until(app.carriers.acquire()).await??;
+    let (_carrier, setup) = stop
+        .until(retry_permit(retry, || async {
+            Ok((
+                app.carriers.acquire().await?,
+                app.handshakes.acquire().await?,
+            ))
+        }))
+        .await??;
     app.record_slots();
     let preferred = app
         .metrics
@@ -342,7 +424,6 @@ async fn data(
         .iter()
         .map(|x| format!("{x:02x}"))
         .collect::<String>();
-    let setup = stop.until(app.handshakes.acquire()).await??;
     let attempt = dial(&app, &format!("/tunnel/{name}"), stop.clone(), first).await;
     if !stop.requested() {
         let mut gate = retry.lock().unwrap();
@@ -364,13 +445,8 @@ async fn data(
     let init = std::time::Instant::now();
     let striped = up.info.stripe;
     let duplex = up.info.stripe_upload;
-    let sess = app.start(
-        up,
-        Role::Server,
-        &epoch,
-        Some(route),
-        TcpPath::new(endpoints),
-    )?;
+    let path = TcpPath::new(endpoints);
+    let sess = app.start(up, Role::Server, &epoch, Some(route), path.clone())?;
     // A successful upgrade alone is insufficient during rapid flapping.
     // Reopen the gate after two seconds without a new setup failure.
     retry
@@ -425,6 +501,11 @@ async fn data(
             continue;
         }
         let relay_app = app.clone();
+        let incoming = stripe::Incoming {
+            stream,
+            _permit: permit,
+            limit: tokio::time::Instant::now() + app.cfg.prelude_timeout,
+        };
         let mut alive = group.token();
         let pairs = pairs.clone();
         app.pool.spawn(&mut tasks, true, async move {
@@ -432,7 +513,7 @@ async fn data(
             let token = alive.clone();
             let result = alive
                 .until(stripe::serve(
-                    &app, stream, permit, token, &pairs, striped, duplex,
+                    &app, incoming, token, &pairs, striped, duplex,
                 ))
                 .await;
             if let Ok(Err(e)) = result {
@@ -457,7 +538,7 @@ async fn data(
                 sleep(Duration::from_millis(50)).await;
             }
         };
-        epoch.drain(&app, &sess, drain).await;
+        epoch.drain(&app, &sess, &path, drain).await;
     }
     group.request_stop();
     if let Some(error @ wssmux_smux::Error::ReceiveAccounting) = sess.status().error {
@@ -606,6 +687,8 @@ async fn generation(
             if result.is_ok() || app.halt.token().requested() {
                 return result;
             }
+            // The generation survives the handoff, but its control socket did not.
+            app.report_peer(None);
             let opts = ws::Options {
                 rejoin: Some(id),
                 ..app.cfg.opts
@@ -727,6 +810,125 @@ mod tests {
     }
 
     #[test]
+    fn expired_route_does_not_start_a_staggered_attempt() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let end = tokio::time::Instant::now();
+                let expired = within_deadline(end, async {
+                    panic!("started a dial without remaining time");
+                })
+                .await;
+                assert_eq!(expired.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+                let next = end + Duration::from_secs(1);
+                assert_eq!(within_deadline(next, async { 42 }).await.unwrap(), 42);
+            });
+    }
+
+    #[test]
+    fn late_upgrade_cannot_win_an_expired_route_attempt() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (mut app, _, _) = resume::tests::wsmux_pair("late-upgrade").await;
+                let listener = Listener::bind("127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap();
+                let addr = listener.local_addr().unwrap();
+                Arc::get_mut(&mut app).unwrap().cfg.hubs = vec![addr];
+                let credentials = app.cfg.credentials();
+                let mut ctx = scope(app.halt.token(), 5);
+                let accept = async {
+                    let tcp = listener.accept(&mut ctx).await.unwrap();
+                    ws::accept(
+                        ws::Link::wsmux(tcp),
+                        &credentials.token,
+                        app.cfg.opts,
+                        &mut ctx,
+                    )
+                    .await
+                    .unwrap()
+                };
+                let end = tokio::time::Instant::now() + Duration::from_secs(1);
+                let mut attempt = pin!(dial_with(
+                    &app,
+                    "/channel",
+                    app.halt.token(),
+                    0,
+                    app.cfg.opts,
+                    end,
+                ));
+                let Side::Second(pending) = either(&mut attempt, accept).await else {
+                    panic!("dial ended before admission");
+                };
+                let _peer = pending.admit(true, &mut ctx).await.unwrap();
+                // Leave the reply readable but delay polling the dial past its deadline.
+                sleep(Duration::from_millis(20)).await;
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(2)).await;
+                let error = attempt.await.err().expect("late upgrade accepted");
+                assert_eq!(error.to_string(), "websocket timeout");
+                let routes = app.metrics.routes.lock().unwrap();
+                assert_eq!(routes[&addr].success, 0);
+                assert_eq!(routes[&addr].failed, 1);
+            });
+    }
+
+    #[test]
+    fn upgrade_yields_only_to_a_ready_route_and_preserves_the_batch_deadline() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                for ready_ms in [1000, 2200, 2800] {
+                    let start = tokio::time::Instant::now();
+                    let end = start + Duration::from_secs(3);
+                    let gate = UpgradeGate {
+                        deadline: Some(end),
+                        ..Default::default()
+                    };
+                    let primary = async {
+                        let _guard = gate.enter().await;
+                        gate.upgrade(async {
+                            sleep(Duration::from_millis(2500)).await;
+                            Ok("primary")
+                        })
+                        .await
+                    };
+                    let backup = async {
+                        sleep(Duration::from_millis(ready_ms)).await;
+                        let _guard = gate.enter().await;
+                        gate.upgrade(async {
+                            sleep(Duration::from_millis(100)).await;
+                            Ok("backup")
+                        })
+                        .await
+                    };
+                    let result =
+                        within_deadline(end, relay::staggered(primary, backup, Duration::ZERO))
+                            .await
+                            .unwrap()
+                            .unwrap();
+                    if ready_ms > 2500 {
+                        assert_eq!(result, "primary");
+                    } else {
+                        assert_eq!(result, "backup");
+                        let elapsed = start.elapsed().as_millis();
+                        let expected = ready_ms.max(2000) as u128 + 100;
+                        assert!((expected..expected + 20).contains(&elapsed), "{elapsed}");
+                    }
+                }
+            });
+    }
+
+    #[test]
     fn short_shares_overlap_without_extending_deadline() {
         assert_eq!(
             batch(Duration::from_secs(10), 32, true),
@@ -759,6 +961,125 @@ mod tests {
         assert_eq!(next_start(0, None, 2, true), 0);
         assert_eq!(next_start(0, None, 1, false), 0);
     }
+    #[test]
+    fn queued_handshake_observes_stability_before_later_retry_slot() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let retry = Mutex::new(Retry::default());
+                let slots = Semaphore::new(0);
+                let mut waiting = pin!(retry_permit(&retry, || async {
+                    Ok(slots.acquire().await?)
+                }));
+                assert!(matches!(
+                    either(&mut waiting, std::future::ready(())).await,
+                    Side::Second(())
+                ));
+                let now = tokio::time::Instant::now();
+                {
+                    let mut gate = retry.lock().unwrap();
+                    gate.delay_ms = 2000;
+                    gate.next = Some(now + Duration::from_secs(1));
+                    gate.stable_after = Some(now + Duration::from_millis(100));
+                }
+                slots.add_permits(1);
+                let _permit = timeout(Duration::from_millis(200), waiting)
+                    .await
+                    .expect("missed stability deadline")
+                    .unwrap();
+                assert!(now.elapsed() >= Duration::from_millis(100));
+            });
+    }
+
+    #[test]
+    fn retry_window_changes_while_waiting_for_a_permit() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let retry = Mutex::new(Retry::default());
+                let slots = Semaphore::new(0);
+                let acquire = || async { Ok(slots.acquire().await?) };
+                let mut first = pin!(retry_permit(&retry, acquire));
+                let mut second = pin!(retry_permit(&retry, acquire));
+                for task in [&mut first, &mut second] {
+                    assert!(matches!(
+                        either(task, std::future::ready(())).await,
+                        Side::Second(())
+                    ));
+                }
+                retry.lock().unwrap().failed(tokio::time::Instant::now());
+                slots.add_permits(2);
+                for task in [&mut first, &mut second] {
+                    assert!(matches!(
+                        either(task, std::future::ready(())).await,
+                        Side::Second(())
+                    ));
+                }
+                assert_eq!(slots.available_permits(), 2);
+                let _first = first.await.unwrap();
+                let started = tokio::time::Instant::now();
+                let _second = second.await.unwrap();
+                assert!(started.elapsed() >= Duration::from_millis(200));
+            });
+    }
+
+    #[test]
+    fn retry_window_cancellation_neither_holds_slots_nor_spends_a_retry() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let retry = Mutex::new(Retry::default());
+                retry.lock().unwrap().failed(tokio::time::Instant::now());
+                let due = retry.lock().unwrap().next.unwrap();
+                let carriers = Semaphore::new(1);
+                let handshakes = Semaphore::new(0);
+                let acquire =
+                    || async { Ok((carriers.acquire().await?, handshakes.acquire().await?)) };
+                {
+                    let mut waiting = pin!(retry_permit(&retry, acquire));
+                    assert!(matches!(
+                        either(&mut waiting, std::future::ready(())).await,
+                        Side::Second(())
+                    ));
+                    assert_eq!(carriers.available_permits(), 1);
+                    tokio::time::sleep_until(due).await;
+                    assert!(matches!(
+                        either(&mut waiting, std::future::ready(())).await,
+                        Side::Second(())
+                    ));
+                    assert_eq!(carriers.available_permits(), 0);
+                }
+                assert_eq!(carriers.available_permits(), 1);
+                assert_eq!(retry.lock().unwrap().next, Some(due));
+                handshakes.add_permits(1);
+                assert!(matches!(
+                    either(retry_permit(&retry, acquire), std::future::ready(())).await,
+                    Side::First(Ok(_))
+                ));
+            });
+    }
+
+    #[test]
+    fn retry_window_after_stability_starts_at_minimum_delay() {
+        let now = tokio::time::Instant::now();
+        let mut gate = Retry::default();
+        for _ in 0..4 {
+            gate.failed(now);
+        }
+        gate.stable_after = Some(now + Duration::from_secs(2));
+        gate.failed(now + Duration::from_secs(10));
+        assert_eq!(gate.delay_ms, 250);
+    }
+
     #[test]
     fn stable_upgrade_restores_parallelism_but_flapping_does_not() {
         let mut gate = Retry::default();

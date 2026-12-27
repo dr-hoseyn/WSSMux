@@ -1,6 +1,6 @@
 # IP backup and recovery
 
-All IPs must terminate on the same logical WSSMux server and share its certificate identity, token and control state. A backup can specify a port or inherit the primary port. Use brackets around IPv6 with a port. Up to 32 unique socket addresses including the primary are retained in order. Ordered dialing is the default.
+All IPs must terminate on the same logical WSSMux server and share its certificate identity, token and control state. A backup can specify a port or inherit the primary port. Use brackets around IPv6 with a port. Up to 32 unique socket addresses including the primary are retained in order. The client dials IPv4-mapped IPv6 addresses over IPv4, so `192.0.2.1:443` and `[::ffff:192.0.2.1]:443` share one route. Different ports and native IPv6 scope IDs remain distinct. Ordered dialing is the default.
 
 ## Spreading new data carriers
 
@@ -32,6 +32,13 @@ The client starts with the primary. Each control, probe command or data dial has
 After a fully failed control round the first address rotates unless primary_first is enabled. Data retries independently rotate after all routes fail and return to current preference on success. Rotation cannot recover a path if every route consumes its full share and the dial budget is too short.
 
 Control loss retires the generation. With both peers upgraded, healthy data carriers keep existing work within the configured drain and idle deadlines. If all carrier slots are busy, new users wait for a free slot and can hit route_timeout. Capacity pressure alone does not evict an active carrier. By default the next cycle starts at the address after the last connected hub. Set `primary_first = true` on the client to start every control reconnect at the configured hub. For IPv4 primary and IPv6 standby, use an IPv4 hub, an IPv6 backup and `health = false`. After at least 30 seconds of stable control, the first reconnect waits 100 ms. Startup failures and further retries back off from 400 ms to 10 seconds. Time spent trying to connect or cleaning up does not count. A recovered primary does not preempt a healthy backup control connection. The negotiated 3-second control heartbeat uses a 12-second silence limit. Older server connections use a 100-second client limit. Data heartbeat negotiation enables 4-second keepalives and a 12-second threshold sampled periodically, with receive backpressure protection. Detection of a silent path differs from an immediate socket close. With [negotiated recovery](RESUME.md), a replacement socket can continue the same logical carrier. Legacy data sockets still lose their streams on failure.
+
+With `control_resume` enabled, either peer can detect a broken control socket
+while data carriers still serve existing streams. During the handoff, that
+peer reports `peer = null` in its next status snapshot and
+`wssmux_control_connected` drops to zero. Both `ready` and `tunnel-ready`
+require a live control peer. A successful replacement restores the peer
+address and increments `reconnects` once.
 
 ### When only data handshakes fail
 
