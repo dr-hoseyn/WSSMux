@@ -136,7 +136,9 @@ async def map_readiness():
         client = lab.start("client", sessions=1, limit=8, per=4)
         try:
             await lab.ready("matched map still forwards")
-            await lab.wait_for(lambda: status("server")["current_carriers"] == 1)
+            await lab.wait_for(lambda: all(
+                status(role)["current_carriers"] == 1 for role in ("server", "client")
+            ))
             await check("ready", False, "server", listeners)
             await check("ready", False, errors=("2 server map target(s)",))
             await check("tunnel-ready", True, "server")
