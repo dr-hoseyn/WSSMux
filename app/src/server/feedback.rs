@@ -35,8 +35,15 @@ impl Sample {
         let inflated = self.min_rtt_us > 0 && excess >= (self.min_rtt_us / 2).max(20000);
         // Fresh small-flow samples also distinguish a recently lossy/slow lane.
         let quality = if segments > 0 || retrans > 0 {
-            u64::from(lossy) + if inflated { u64::from(excess / 32000).min(2) } else { 0 }
-        } else { 0 };
+            u64::from(lossy)
+                + if inflated {
+                    u64::from(excess / 32000).min(2)
+                } else {
+                    0
+                }
+        } else {
+            0
+        };
         if self.unsent < 32768 || prev.unsent < 16384 {
             return (quality, 0, lossy);
         }

@@ -219,7 +219,12 @@ impl CarrierCongestion {
 
     /// A tighter unsent queue still leaves the TCP congestion window in flight.
     #[cfg(target_os = "linux")]
-    pub fn tune_with_lowat(self, rx: Rx, tx: Tx, limit: u32) -> io::Result<(Rx, Tx, Option<String>)> {
+    pub fn tune_with_lowat(
+        self,
+        rx: Rx,
+        tx: Tx,
+        limit: u32,
+    ) -> io::Result<(Rx, Tx, Option<String>)> {
         use socket2::SockRef;
         let policy = if self == Self::Auto && !bbr_available(|path| std::fs::read_to_string(path)) {
             Self::System
@@ -436,8 +441,14 @@ mod congestion_tests {
         let target = tcp();
         let other = tcp();
         let before = other.tcp_notsent_lowat().unwrap();
-        CarrierCongestion::System.configure(&target, 32 * 1024).unwrap();
-        let inherited = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_notsent_lowat").unwrap().trim().parse::<u32>().unwrap();
+        CarrierCongestion::System
+            .configure(&target, 32 * 1024)
+            .unwrap();
+        let inherited = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_notsent_lowat")
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
         if inherited > 32 * 1024 {
             assert_eq!(target.tcp_notsent_lowat().unwrap(), 32 * 1024);
         }
