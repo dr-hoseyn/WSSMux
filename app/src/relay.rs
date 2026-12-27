@@ -1,6 +1,7 @@
 use super::*;
 use crate::settings::MAX_BACKEND_MEMBERS;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use tokio::time::Instant;
 
@@ -33,12 +34,14 @@ enum Member {
     Connected,
     RetryAt(Instant),
 }
+// The order stays in the dial future across every fallback attempt.
+const _: () = assert!(MAX_BACKEND_MEMBERS <= u8::MAX as usize + 1);
 impl Group {
-    fn refresh(&self, remaining: &mut [usize], now: Instant) {
+    fn refresh(&self, remaining: &mut [u8], now: Instant) {
         // Other streams can discover both working and cooling members
         // while this dial is pending. Preserve rotation within each class
         // and keep cooling members available as a last resort.
-        remaining.sort_by_key(|&i| match self.members[i].1 {
+        remaining.sort_by_key(|&i| match self.members[usize::from(i)].1 {
             Member::Connected => 0,
             Member::RetryAt(due) if due > now => 2,
             _ => 1,
@@ -47,7 +50,7 @@ impl Group {
 }
 
 impl Backends {
-    fn order(&self, key: &str, order: &mut [usize], budget: Deadline) -> Option<u8> {
+    fn order(&self, key: &str, order: &mut [u8], budget: Deadline) -> Option<u8> {
         let mut groups = self.groups.lock().unwrap();
         // The budget may expire while waiting for the group lock. Leave
         // both the rotation cursor and the cache untouched in that case.
@@ -72,19 +75,19 @@ impl Backends {
         for i in (next..count).chain(0..next) {
             if matches!(group.members[i].1, Member::RetryAt(t) if t > now) {
                 cooling -= 1;
-                order[cooling] = i;
+                order[cooling] = i as u8;
             } else {
-                order[ready] = i;
+                order[ready] = i as u8;
                 ready += 1;
             }
         }
         order[cooling..].reverse();
-        group.next = (order[0] + 1) % count;
+        group.next = (usize::from(order[0]) + 1) % count;
         let ticket = group.ticket;
         group.ticket = ticket.wrapping_add(1);
         Some(ticket)
     }
-    fn record(&self, key: &str, index: usize, attempt: u64, ok: bool, remaining: &mut [usize]) {
+    fn record(&self, key: &str, index: usize, attempt: u64, ok: bool, remaining: &mut [u8]) {
         if let Some(group) = self.groups.lock().unwrap().get_mut(key) {
             let now = Instant::now();
             let (last, member) = &mut group.members[index];
@@ -105,7 +108,7 @@ impl Backends {
     }
 
     #[cfg(test)]
-    fn observe(&self, key: &str, index: usize, ok: bool, remaining: &mut [usize]) {
+    fn observe(&self, key: &str, index: usize, ok: bool, remaining: &mut [u8]) {
         self.record(
             key,
             index,
@@ -120,7 +123,7 @@ impl Backends {
 // A clean FIN leaves the opposite direction usable.
 pub(super) async fn aborted(stream: &Stream, second: Option<&Stream>) -> wssmux_smux::Error {
     match second {
-        Some(side) => match either(stream.aborted(), side.aborted()).await {
+        Some(side) => match either(pin!(stream.aborted()), pin!(side.aborted())).await {
             Side::First(e) | Side::Second(e) => e,
         },
         None => stream.aborted().await,
@@ -259,24 +262,28 @@ fn readiness_targets(targets: &[String]) -> Vec<usize> {
 }
 
 /// Probe the mapped groups, or all allow groups when the peer is older.
-pub(super) async fn check_backends(app: &Arc<App>, selected: Option<&[usize]>) -> Result<()> {
+pub(super) async fn check_backends(app: &Arc<App>, selected: Option<Vec<usize>>) -> Result<()> {
     let targets = app.cfg.allowed.as_ref().ok_or("client targets required")?;
     let mut selected = selected
-        .map_or_else(|| readiness_targets(targets), |ids| ids.to_vec())
+        .unwrap_or_else(|| readiness_targets(targets))
         .into_iter();
     let mut probes = JoinSet::new();
     let mut failures = Vec::new();
     loop {
         while probes.len() < READINESS_PARALLEL {
             let Some(index) = selected.next() else { break };
-            let target = targets
-                .get(index)
-                .ok_or("invalid readiness target")?
-                .clone();
+            if index >= targets.len() {
+                return Err("invalid readiness target".into());
+            }
             let app = app.clone();
             probes.spawn(async move {
+                // The task owns an Arc to the same immutable allow list.
+                let target = &app.cfg.allowed.as_ref().unwrap()[index];
                 let budget = Deadline::after(Duration::from_secs(app.cfg.dial.min(3))).unwrap();
-                let result = connect_target(&app, &target, &app.halt.token(), budget).await;
+                let result = match app.backend_dials.target(target) {
+                    Ok(target) => connect_target(&app, target, &app.halt.token(), budget).await,
+                    Err(error) => Err(error),
+                };
                 (
                     index,
                     result
@@ -306,7 +313,35 @@ pub(super) async fn check_backends(app: &Arc<App>, selected: Option<&[usize]>) -
 
 pub(super) struct BackendDials {
     global: Semaphore,
-    targets: std::collections::HashMap<String, Option<Semaphore>>,
+    targets: std::collections::HashMap<String, DialPlan>,
+}
+
+struct DialPlan {
+    limit: Option<Semaphore>,
+    members: Box<[Destination]>,
+}
+
+enum Destination {
+    Address(SocketAddr),
+    Host(Arc<str>),
+}
+
+impl Destination {
+    fn parse(entry: &str) -> Self {
+        let literal = entry
+            .parse::<u16>()
+            .map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
+            .or_else(|_| entry.parse::<SocketAddr>());
+        match literal {
+            Ok(dst) => Self::Address(settings::dial_address(dst)),
+            Err(_) => Self::Host(entry.into()),
+        }
+    }
+}
+
+struct AllowedTarget<'a> {
+    name: &'a str,
+    plan: &'a DialPlan,
 }
 
 struct BackendDialPermit<'a> {
@@ -321,7 +356,26 @@ impl BackendDials {
             (parallel > 1 && unique.len() > 1).then(|| parallel.div_ceil(unique.len().min(4)));
         let targets = unique
             .into_iter()
-            .map(|target| (target.clone(), per_target.map(Semaphore::new)))
+            // Validate each immutable key once. Incoming targets must match it exactly.
+            .filter(|target| {
+                !target.is_empty()
+                    && !target.contains("://")
+                    && !target.chars().any(char::is_control)
+            })
+            .map(|target| {
+                let members = target
+                    .split('|')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .take(MAX_BACKEND_MEMBERS)
+                    .map(Destination::parse)
+                    .collect();
+                let plan = DialPlan {
+                    limit: per_target.map(Semaphore::new),
+                    members,
+                };
+                (target.clone(), plan)
+            })
             .collect();
         Self {
             global: Semaphore::new(parallel),
@@ -329,23 +383,22 @@ impl BackendDials {
         }
     }
 
-    fn allowed_target(&self, bytes: &[u8]) -> Result<&str> {
-        let target = std::str::from_utf8(bytes)?;
-        let Some((known, _)) = self.targets.get_key_value(target) else {
-            return Err(ops::Failure::TargetNotAllowed.into());
-        };
-        if target.contains("://") || target.is_empty() || target.chars().any(char::is_control) {
-            return Err(ops::Failure::TargetNotAllowed.into());
-        }
-        Ok(known)
+    fn allowed_target(&self, bytes: &[u8]) -> Result<AllowedTarget<'_>> {
+        self.target(std::str::from_utf8(bytes)?)
     }
 
-    async fn acquire(&self, target: &str) -> Result<BackendDialPermit<'_>> {
+    fn target(&self, target: &str) -> Result<AllowedTarget<'_>> {
+        let Some((name, plan)) = self.targets.get_key_value(target) else {
+            return Err(ops::Failure::TargetNotAllowed.into());
+        };
+        Ok(AllowedTarget { name, plan })
+    }
+
+    async fn acquire<'a>(&'a self, plan: &'a DialPlan) -> Result<BackendDialPermit<'a>> {
         // A waiter for a busy target must not hold any shared capacity.
-        let local = match self.targets.get(target) {
-            Some(Some(limit)) => Some(limit.acquire().await?),
-            Some(None) => None,
-            None => return Err(ops::Failure::TargetNotAllowed.into()),
+        let local = match &plan.limit {
+            Some(limit) => Some(limit.acquire().await?),
+            None => None,
         };
         Ok(BackendDialPermit {
             _global: self.global.acquire().await?,
@@ -353,12 +406,12 @@ impl BackendDials {
         })
     }
 
-    async fn acquire_until(
-        &self,
-        target: &str,
+    async fn acquire_until<'a>(
+        &'a self,
+        target: &'a DialPlan,
         budget: Deadline,
         metrics: &ops::Metrics,
-    ) -> Result<BackendDialPermit<'_>> {
+    ) -> Result<BackendDialPermit<'a>> {
         // Tokio can poll a newly available permit before its expired timer.
         // Do not start DNS or rotate a backend group after the queue deadline.
         if let Ok(result) = budget.run(self.acquire(target)).await {
@@ -373,32 +426,26 @@ impl BackendDials {
     }
 }
 
-async fn connect_target(app: &App, target: &str, stop: &Stop, budget: Deadline) -> Result<Tcp> {
+async fn connect_target(
+    app: &App,
+    target: AllowedTarget<'_>,
+    stop: &Stop,
+    budget: Deadline,
+) -> Result<Tcp> {
     let _permit = app
         .backend_dials
-        .acquire_until(target, budget, &app.metrics)
+        .acquire_until(target.plan, budget, &app.metrics)
         .await?;
-    let mut choices = target
-        .split('|')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .take(MAX_BACKEND_MEMBERS);
-    let first = choices.next().ok_or("empty backend list")?;
-    if let Some(second) = choices.next() {
-        let mut entries = [first; MAX_BACKEND_MEMBERS];
-        entries[1] = second;
-        let mut count = 2;
-        for entry in choices {
-            entries[count] = entry;
-            count += 1;
+    match target.plan.members.as_ref() {
+        [] => Err("empty backend list".into()),
+        [only] => dial_backend(only, stop, budget, app).await,
+        entries => {
+            app.backends
+                .connect(target.name, entries.len(), budget, |index, limit| {
+                    dial_backend(&entries[index], stop, limit, app)
+                })
+                .await
         }
-        app.backends
-            .connect(target, count, budget, |index, limit| {
-                dial_backend(entries[index], stop, limit, app)
-            })
-            .await
-    } else {
-        dial_backend(first, stop, budget, app).await
     }
 }
 
@@ -437,7 +484,7 @@ impl Backends {
             .ok_or(ops::Failure::BackendConnectNotStarted)?;
         let mut failure = None;
         for pos in 0..count {
-            let index = order[pos];
+            let index = usize::from(order[pos]);
             let mut share = attempt(budget.remaining(), count - pos);
             if pos == 0 && count > 1 {
                 share = first_share(share, ticket);
@@ -473,18 +520,17 @@ impl Backends {
     }
 }
 
-async fn dial_backend(entry: &str, stop: &Stop, budget: Deadline, app: &App) -> Result<Tcp> {
-    // The usual single IP or local port needs neither DNS nor a String.
-    let literal = entry
-        .parse::<u16>()
-        .map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
-        .or_else(|_| entry.parse::<SocketAddr>());
-    if let Ok(dst) = literal {
-        // Keep the exact configured string for allow checks and rotation.
-        return connect_address(settings::dial_address(dst), stop, budget, app).await;
+async fn dial_backend(
+    entry: &Destination,
+    stop: &Stop,
+    budget: Deadline,
+    app: &App,
+) -> Result<Tcp> {
+    match entry {
+        Destination::Address(dst) => connect_address(*dst, stop, budget, app).await,
+        // Share the configured name, never the DNS response.
+        Destination::Host(host) => Box::pin(dial_hostname(host, stop, budget, app)).await,
     }
-    // Keep resolver and dual-stack state off numeric connections.
-    Box::pin(dial_hostname(entry, stop, budget, app)).await
 }
 
 async fn connect_address(dst: SocketAddr, stop: &Stop, limit: Deadline, app: &App) -> Result<Tcp> {
@@ -519,35 +565,11 @@ async fn connect_address(dst: SocketAddr, stop: &Stop, limit: Deadline, app: &Ap
         })?)
 }
 
-// Keep distinct resolver answers in order, reserving the last slot for
-// a late second family.
-fn select_addresses(resolved: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
-    let mut resolved = resolved.map(settings::dial_address);
-    let mut addrs = Vec::with_capacity(8);
-    for addr in resolved.by_ref() {
-        if !addrs.contains(&addr) {
-            addrs.push(addr);
-            if addrs.len() == 8 {
-                break;
-            }
-        }
-    }
-    if addrs.len() == 8 {
-        let v4 = addrs[0].is_ipv4();
-        if addrs.iter().all(|a| a.is_ipv4() == v4)
-            && let Some(other) = resolved.find(|a| a.is_ipv4() != v4)
-        {
-            addrs[7] = other;
-        }
-    }
-    addrs
-}
-
 fn backend_addresses(
     resolved: std::io::Result<Vec<SocketAddr>>,
     metrics: &ops::Metrics,
 ) -> Result<(Vec<SocketAddr>, bool)> {
-    let addrs = select_addresses(resolved.unwrap_or_default().into_iter());
+    let addrs = resolved.unwrap_or_default();
     let Some(first) = addrs.first() else {
         metrics.dns_failures.fetch_add(1, Relaxed);
         return Err(ops::Failure::Dns.into());
@@ -573,8 +595,10 @@ async fn resolve_backend(
     Err(ops::Failure::Timeout.into())
 }
 
-async fn dial_hostname(entry: &str, stop: &Stop, budget: Deadline, app: &App) -> Result<Tcp> {
-    let lookup = app.resolver.lookup(entry, app.cfg.backend_parallel, budget);
+async fn dial_hostname(entry: &Arc<str>, stop: &Stop, budget: Deadline, app: &App) -> Result<Tcp> {
+    let lookup = app
+        .resolver
+        .lookup(entry.clone(), app.cfg.backend_parallel, budget);
     let (addrs, ipv4) = resolve_backend(lookup, budget, &app.metrics).await?;
     let connect = |addr, limit| connect_address(addr, stop, limit, app);
     let primary = dial_family(&addrs, ipv4, stop, budget, connect);
@@ -644,7 +668,7 @@ async fn dial_family<T, F: Future<Output = Result<T>>>(
 ) -> Result<T> {
     let choices = addrs.iter().filter(|addr| addr.is_ipv4() == ipv4);
     let count = choices.clone().count();
-    let mut failure = ops::Failure::BackendConnectNotStarted.into();
+    let mut failure = None;
     for (pos, &dst) in choices.enumerate() {
         let share = attempt(budget.remaining(), count - pos);
         if share.is_zero() || stop.requested() {
@@ -652,10 +676,11 @@ async fn dial_family<T, F: Future<Output = Result<T>>>(
         }
         match connect(dst, budget.capped(share)).await {
             Ok(tcp) => return Ok(tcp),
-            Err(error) => failure = prefer_dial_error(failure, error),
+            Err(error) if failure.is_some() && connect_not_started(error.as_ref()) => {}
+            Err(error) => failure = Some(error),
         }
     }
-    Err(failure)
+    Err(failure.unwrap_or_else(|| ops::Failure::BackendConnectNotStarted.into()))
 }
 const MAX_PROXY_HEADER: usize = 52;
 const COMPACT_PRELUDE: usize = 512;
@@ -681,15 +706,33 @@ fn proxy(src: SocketAddr, dst: SocketAddr, out: &mut [u8]) -> Result<usize> {
     out[ports + 2..ports + 4].copy_from_slice(&dst.port().to_be_bytes());
     Ok(ports + 4)
 }
-pub async fn prelude(
+
+// The length and target are identical for every stream on a mapping.
+pub(super) struct TargetPrelude(Box<[u8]>);
+
+impl TargetPrelude {
+    pub(super) fn new(target: &str) -> Result<Self> {
+        let len = u16::try_from(target.len())?;
+        let mut bytes = Vec::with_capacity(2 + target.len());
+        bytes.extend_from_slice(&len.to_be_bytes());
+        bytes.extend_from_slice(target.as_bytes());
+        Ok(Self(bytes.into_boxed_slice()))
+    }
+}
+
+pub(super) async fn prelude(
     st: &Stream,
     tcp: &mut Tcp,
-    target: &str,
+    target: &TargetPrelude,
     with_proxy: bool,
     compact: bool,
 ) -> Result<(usize, usize)> {
-    let len = u16::try_from(target.len())?;
-    let target_end = 2 + target.len();
+    let target = &target.0[..];
+    let target_end = target.len();
+    if !with_proxy && (!compact || target_end >= COMPACT_PRELUDE) {
+        st.write_relay(target).await?;
+        return Ok((0, 0));
+    }
     let capacity = target_end + if with_proxy { MAX_PROXY_HEADER } else { 0 };
     let mut inline = [0; COMPACT_PRELUDE];
     let mut large;
@@ -699,8 +742,6 @@ pub async fn prelude(
         large = vec![0; capacity];
         &mut large[..]
     };
-    bytes[..2].copy_from_slice(&len.to_be_bytes());
-    bytes[2..target_end].copy_from_slice(target.as_bytes());
     let mut header = target_end;
     if with_proxy {
         header += proxy(
@@ -726,7 +767,13 @@ pub async fn prelude(
         0
     };
     let end = header + early;
-    st.write_relay(&bytes[..end]).await?;
+    let payload = if end == target_end {
+        target
+    } else {
+        bytes[..target_end].copy_from_slice(target);
+        &bytes[..end]
+    };
+    st.write_relay(payload).await?;
     Ok((early, end - target_end))
 }
 // No parked stream owns a scratch buffer. Cache only one per worker
@@ -938,8 +985,12 @@ impl Drop for BulkDownload<'_> {
     }
 }
 
-async fn expire_bulk<F: Future>(io: F, bulk: &mut Option<BulkDownload<'_>>) -> F::Output {
-    let mut io = pin!(io);
+// Pin each I/O future at its call site. The nested timeout and timing
+// helpers only need a reference while the relay is suspended.
+async fn expire_bulk<F: Future>(
+    mut io: Pin<&mut F>,
+    bulk: &mut Option<BulkDownload<'_>>,
+) -> F::Output {
     if let Some(mark) = bulk {
         match tokio::time::timeout_at(mark.expires, &mut io).await {
             Ok(result) => return result,
@@ -1030,7 +1081,7 @@ async fn write_or_abort(
     stream: &Stream,
     second: Option<&Stream>,
 ) -> std::io::Result<usize> {
-    match either(write, aborted(stream, second)).await {
+    match either(pin!(write), pin!(aborted(stream, second))).await {
         Side::First(result) => result,
         Side::Second(e) => Err(std::io::Error::other(e)),
     }
@@ -1040,12 +1091,11 @@ async fn write_or_abort(
 // A paused reader is legitimate while the carrier still has room for others.
 // Keepalive releases dead peers. Shed a live one only for holding up the carrier.
 async fn write_progress(
-    write: impl Future<Output = std::io::Result<usize>>,
+    mut write: Pin<&mut impl Future<Output = std::io::Result<usize>>>,
     interval: Duration,
     slow: &mut SlowWriter,
     pressure: impl Fn() -> ReceivePressure,
 ) -> Result<usize> {
-    let mut write = pin!(write);
     if let Side::First(result) = either(&mut write, std::future::ready(())).await {
         let sent = result?;
         if sent != 0 && !slow.waiting.is_zero() && slow.sample(pressure()) {
@@ -1082,7 +1132,7 @@ fn stalled_write_checks_its_own_receive_pressure() {
             for pressured_at in [1, 20] {
                 let polls = std::cell::Cell::new(0);
                 let result = write_progress(
-                    std::future::pending(),
+                    pin!(std::future::pending()),
                     Duration::from_millis(1),
                     &mut SlowWriter::default(),
                     || {
@@ -1123,8 +1173,9 @@ fn bulk_mark_expires_without_cancelling_a_pending_write() {
                 Poll::Ready(Ok(1))
             });
             let mut slow = SlowWriter::default();
+            let write = pin!(write);
             let write = write_progress(write, Duration::from_secs(5), &mut slow, || [None, None]);
-            let sent = timeout(Duration::from_secs(1), expire_bulk(write, &mut bulk))
+            let sent = timeout(Duration::from_secs(1), expire_bulk(pin!(write), &mut bulk))
                 .await
                 .unwrap()
                 .unwrap();
@@ -1133,17 +1184,15 @@ fn bulk_mark_expires_without_cancelling_a_pending_write() {
         });
 }
 
-/// Poll both directions independently. EOF seals only that half.
-/// Drop on error cancels the opposite future and the owner resets this stream.
+/// Record only time spent waiting after the initial poll.
 async fn measure_pending<F: Future>(
-    io: F,
+    mut io: Pin<&mut F>,
     elapsed: Option<&mut Duration>,
     mut on_wait: impl FnMut(),
 ) -> F::Output {
     let Some(elapsed) = elapsed else {
         return io.await;
     };
-    let mut io = pin!(io);
     let mut started = None;
     let result = poll_fn(|cx| {
         let result = io.as_mut().poll(cx);
@@ -1161,6 +1210,53 @@ async fn measure_pending<F: Future>(
     result
 }
 
+#[test]
+fn timing_preserves_the_pending_operation_and_releases_it_on_cancellation() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut elapsed = Duration::ZERO;
+            let mut waits = 0;
+            let ready = measure_pending(pin!(std::future::ready(7)), Some(&mut elapsed), || {
+                waits += 1;
+            })
+            .await;
+            assert_eq!((ready, waits, elapsed), (7, 0, Duration::ZERO));
+
+            let mut starts = 0;
+            let delayed = async {
+                starts += 1;
+                sleep(Duration::from_millis(50)).await;
+                42
+            };
+            let result = measure_pending(pin!(delayed), Some(&mut elapsed), || waits += 1).await;
+            assert_eq!((result, starts), (42, 1));
+            assert!(waits >= 2);
+            assert_eq!(elapsed, Duration::from_millis(50));
+
+            let grants = Grants::new();
+            let blocked = async {
+                let _buffer = grants.take(true);
+                std::future::pending::<()>().await;
+            };
+            let cancelled = timeout(
+                Duration::from_millis(1),
+                measure_pending(pin!(blocked), Some(&mut elapsed), || {
+                    assert_eq!(grants.bulk.available_permits(), 7)
+                }),
+            )
+            .await;
+            assert!(cancelled.is_err());
+            assert_eq!(grants.bulk.available_permits(), 8);
+            assert_eq!(elapsed, Duration::from_millis(50));
+        });
+}
+
+/// Poll both directions independently. EOF seals only that half.
+/// Drop on error cancels the opposite future and the owner resets this stream.
 pub(super) async fn bridge(
     mut endpoint: Endpoint,
     stream: &Stream,
@@ -1241,7 +1337,7 @@ pub(super) async fn bridge(
                 uploaded = uploaded.saturating_add(n as u64);
             }
             measure_pending(
-                tx.current().write_buffer_with_progress(b, payload_progress),
+                pin!(tx.current().write_buffer_with_progress(b, payload_progress)),
                 endpoint
                     .upload_history
                     .is_some()
@@ -1281,15 +1377,15 @@ pub(super) async fn bridge(
                     b
                 });
                 let mut read = pin!(read);
-                let read = poll_fn(|cx| {
+                let read = pin!(poll_fn(|cx| {
                     let result = read.as_mut().poll(cx);
                     if result.is_pending() {
                         slow = SlowWriter::default();
                     }
                     result
-                });
+                }));
                 measure_pending(
-                    expire_bulk(read, &mut bulk_guard),
+                    pin!(expire_bulk(read, &mut bulk_guard)),
                     first_byte.is_some().then_some(&mut timing.read_wait),
                     || {
                         saw_congestion |= endpoint
@@ -1328,18 +1424,19 @@ pub(super) async fn bridge(
             let mut off = 0;
             while off < n {
                 check()?;
-                let sent = write_progress(
-                    write_or_abort(
-                        writer.write(&b.as_ref()[off..n]),
-                        stream,
-                        extra_rx.or(extra_tx),
-                    ),
+                let write = pin!(write_or_abort(
+                    writer.write(&b.as_ref()[off..n]),
+                    stream,
+                    extra_rx.or(extra_tx),
+                ));
+                let sent = pin!(write_progress(
+                    write,
                     Duration::from_secs(5),
                     &mut slow,
-                    pressure,
-                );
+                    pressure
+                ));
                 let sent = measure_pending(
-                    expire_bulk(sent, &mut bulk_guard),
+                    pin!(expire_bulk(sent, &mut bulk_guard)),
                     first_byte.is_some().then_some(&mut timing.write_wait),
                     || {},
                 )
@@ -1376,7 +1473,7 @@ pub(super) async fn bridge(
     // After mux EOF there is no reader left to observe a later reset.
     // Wake even when the TCP source is idle and half expiry is disabled.
     let mut send_rest = pin!(async {
-        match either(up, aborted(stream, second)).await {
+        match either(up, pin!(aborted(stream, second))).await {
             Side::First(done) => done,
             Side::Second(e) => Err(e.into()),
         }
@@ -1661,7 +1758,7 @@ mod tests {
             });
     }
 
-    fn order<const N: usize>(pool: &super::Backends, key: &str) -> ([usize; N], u8) {
+    fn order<const N: usize>(pool: &super::Backends, key: &str) -> ([u8; N], u8) {
         let mut plan = [0; N];
         let ticket = pool
             .order(
@@ -1692,9 +1789,16 @@ mod tests {
                 let metrics = ops::Metrics::default();
                 for parallel in [1, 2] {
                     let pool = BackendDials::new(parallel, Some(&targets));
-                    let held = pool.acquire(&targets[0]).await.unwrap();
+                    let held = pool
+                        .acquire(pool.target(&targets[0]).unwrap().plan)
+                        .await
+                        .unwrap();
                     let deadline = Deadline::after(Duration::from_secs(1)).unwrap();
-                    let mut waiting = pin!(pool.acquire_until(&targets[0], deadline, &metrics));
+                    let mut waiting = pin!(pool.acquire_until(
+                        pool.target(&targets[0]).unwrap().plan,
+                        deadline,
+                        &metrics
+                    ));
                     assert!(timeout(Duration::ZERO, &mut waiting).await.is_err());
                     tokio::time::advance(Duration::from_secs(2)).await;
                     drop(held);
@@ -1702,7 +1806,7 @@ mod tests {
                     assert_eq!(pool.global.available_permits(), parallel);
                     let fresh = Deadline::after(Duration::from_secs(1)).unwrap();
                     assert!(
-                        pool.acquire_until(&targets[0], fresh, &metrics)
+                        pool.acquire_until(pool.target(&targets[0]).unwrap().plan, fresh, &metrics)
                             .await
                             .is_ok()
                     );
@@ -1720,15 +1824,17 @@ mod tests {
             .block_on(async {
                 let targets = ["slow", "ready", "third", "fourth"].map(str::to_owned);
                 let pool = BackendDials::new(64, Some(&targets));
+                let slow_plan = pool.target("slow").unwrap().plan;
+                let ready_plan = pool.target("ready").unwrap().plan;
                 let mut slow = Vec::new();
                 for _ in 0..16 {
-                    slow.push(pool.acquire("slow").await.unwrap());
+                    slow.push(pool.acquire(slow_plan).await.unwrap());
                 }
-                let mut waiting = pin!(pool.acquire("slow"));
+                let mut waiting = pin!(pool.acquire(slow_plan));
                 assert!(timeout(Duration::ZERO, &mut waiting).await.is_err());
                 assert_eq!(pool.global.available_permits(), 48);
 
-                let ready = timeout(Duration::from_secs(1), pool.acquire("ready"))
+                let ready = timeout(Duration::from_secs(1), pool.acquire(ready_plan))
                     .await
                     .unwrap()
                     .unwrap();
@@ -1752,14 +1858,60 @@ mod tests {
                 let targets = ["only".to_owned(), "only".to_owned()];
                 let pool = BackendDials::new(2, Some(&targets));
                 assert_eq!(pool.targets.len(), 1);
-                assert!(pool.targets["only"].is_none());
-                assert!(pool.acquire("not allowed").await.is_err());
-                let _first = pool.acquire("only").await.unwrap();
-                let _second = timeout(Duration::from_secs(1), pool.acquire("only"))
+                assert!(pool.targets["only"].limit.is_none());
+                assert!(pool.target("not allowed").is_err());
+                let plan = pool.target("only").unwrap().plan;
+                let _first = pool.acquire(plan).await.unwrap();
+                let _second = timeout(Duration::from_secs(1), pool.acquire(plan))
                     .await
                     .unwrap()
                     .unwrap();
                 assert_eq!(pool.global.available_permits(), 0);
+            });
+    }
+
+    #[test]
+    fn configured_destinations_preserve_order_duplicates_and_address_families() {
+        use super::*;
+        let group = "8000|example.test:81|[::1]:82|127.0.0.2:83|8000";
+        let targets = [group.to_owned(), group.to_owned()];
+        let pool = BackendDials::new(2, Some(&targets));
+        let from_wire = pool.allowed_target(group.as_bytes()).unwrap();
+        let from_probe = pool.target(group).unwrap();
+        assert!(std::ptr::eq(from_wire.plan, from_probe.plan));
+        let members = &from_wire.plan.members;
+        assert_eq!(members.len(), 5);
+        for (index, addr) in [
+            (0, "127.0.0.1:8000"),
+            (2, "[::1]:82"),
+            (3, "127.0.0.2:83"),
+            (4, "127.0.0.1:8000"),
+        ] {
+            assert!(
+                matches!(members[index], Destination::Address(a) if a == addr.parse().unwrap())
+            );
+        }
+        assert!(matches!(&members[1], Destination::Host(host) if &**host == "example.test:81"));
+        assert!(pool.allowed_target(b"8000").is_err());
+    }
+
+    #[test]
+    fn cancelled_global_wait_returns_the_target_permit() {
+        use super::*;
+        runtime(RuntimeConfig::new(1, 2).unwrap())
+            .unwrap()
+            .block_on(async {
+                let targets = ["a:1".to_owned(), "b:2".to_owned()];
+                let pool = BackendDials::new(2, Some(&targets));
+                let plan = pool.target("a:1").unwrap().plan;
+                let limit = plan.limit.as_ref().unwrap();
+                let _busy = pool.global.acquire_many(2).await.unwrap();
+                {
+                    let mut pending = pin!(pool.acquire(plan));
+                    assert!(timeout(Duration::ZERO, &mut pending).await.is_err());
+                    assert_eq!(limit.available_permits(), 0);
+                }
+                assert_eq!(limit.available_permits(), 1);
             });
     }
 
@@ -1772,13 +1924,16 @@ mod tests {
             String::new(),
             "a\nb".to_owned(),
             "http://host".to_owned(),
+            "host\u{85}:80".to_owned(),
         ];
         let pool = super::BackendDials::new(4, Some(&targets));
+        assert_eq!(pool.targets.len(), 2);
+        assert!(pool.allowed_target("host\u{85}:80".as_bytes()).is_err());
         for target in &targets[..2] {
             let resolved = pool.allowed_target(target.as_bytes()).unwrap();
-            assert_eq!(resolved, target);
+            assert_eq!(resolved.name, target);
             assert_eq!(
-                resolved.as_ptr(),
+                resolved.name.as_ptr(),
                 pool.targets.get_key_value(target).unwrap().0.as_ptr()
             );
         }
@@ -1793,7 +1948,7 @@ mod tests {
         let targets = ["a".to_owned(), "b".to_owned(), "a".to_owned()];
         let pool = BackendDials::new(1, Some(&targets));
         assert_eq!(pool.targets.len(), 2);
-        assert!(pool.targets["a"].is_none() && pool.targets["b"].is_none());
+        assert!(pool.targets["a"].limit.is_none() && pool.targets["b"].limit.is_none());
         assert!(!pool.targets.contains_key("A"));
     }
 
@@ -1900,7 +2055,8 @@ mod tests {
         let ipv4 = "127.0.0.1:80".parse().unwrap();
         let ipv6 = "[::1]:80".parse().unwrap();
         let metrics = ops::Metrics::default();
-        let answers = vec![mapped, ipv4, ipv6];
+        use crate::resolver::select_addresses;
+        let answers = select_addresses([mapped, ipv4, ipv6].into_iter());
         assert_eq!(
             backend_addresses(Ok(answers), &metrics).unwrap(),
             (vec![ipv4, ipv6], true)
@@ -1910,33 +2066,6 @@ mod tests {
         assert_eq!(selected[7], ipv6);
     }
 
-    #[test]
-    fn late_dns_family_survives_address_cap() {
-        use super::{SocketAddr, select_addresses};
-        let v4: SocketAddr = "127.0.0.1:80".parse().unwrap();
-        let v6: SocketAddr = "[::1]:80".parse().unwrap();
-        for (first, last) in [(v4, v6), (v6, v4)] {
-            let same_family: Vec<_> = (80..89)
-                .map(|port| SocketAddr::new(first.ip(), port))
-                .collect();
-            let answers = same_family.iter().copied();
-            assert_eq!(select_addresses(answers.clone()), same_family[..8]);
-            let picked = select_addresses(answers.chain([last]));
-            assert_eq!(&picked[..7], &same_family[..7]);
-            assert_eq!(picked[7], last);
-        }
-    }
-
-    #[test]
-    fn duplicate_dns_answers_leave_room_for_same_family_fallback() {
-        use super::{SocketAddr, select_addresses};
-        let first = SocketAddr::from(([127, 0, 0, 1], 80));
-        let next = SocketAddr::from(([127, 0, 0, 2], 80));
-        let answers = std::iter::repeat_n(first, 12).chain([next, first, next]);
-        assert_eq!(select_addresses(answers), [first, next]);
-    }
-
-    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn rejected_managed_user_observes_reset_even_before_a_carrier_is_assigned() {
         use super::*;
@@ -2174,6 +2303,24 @@ mod tests {
     }
 
     #[test]
+    fn address_family_without_a_candidate_never_starts_a_dial() {
+        use super::*;
+        runtime(RuntimeConfig::new(1, 2).unwrap())
+            .unwrap()
+            .block_on(async {
+                let supervisor = owner();
+                let stop = supervisor.token();
+                let budget = Deadline::after(Duration::from_secs(2)).unwrap();
+                let addrs = [SocketAddr::from(([127, 0, 0, 1], 80))];
+                let result = dial_family::<(), _>(&addrs, false, &stop, budget, |_, _| async {
+                    panic!("unexpected IPv4 dial");
+                })
+                .await;
+                assert!(connect_not_started(result.unwrap_err().as_ref()));
+            });
+    }
+
+    #[test]
     fn refused_address_then_pacing_timeout_keeps_backend_in_cooldown() {
         use super::*;
         runtime(RuntimeConfig::new(1, 2).unwrap())
@@ -2243,12 +2390,24 @@ mod tests {
     }
 
     #[test]
+    fn full_backend_group_rotates_every_position_before_wrapping() {
+        use super::*;
+        let pool = Backends::default();
+        for start in 0..=MAX_BACKEND_MEMBERS {
+            let (plan, _) = order::<MAX_BACKEND_MEMBERS>(&pool, "full");
+            for (offset, index) in plan.into_iter().enumerate() {
+                assert_eq!(usize::from(index), (start + offset) % MAX_BACKEND_MEMBERS);
+            }
+        }
+    }
+
+    #[test]
     fn first_attempt_spreads_across_a_bounded_window() {
         use super::*;
         let pool = Backends::default();
         for n in 0..=u8::MAX {
             let (plan, ticket) = order::<2>(&pool, "a|b");
-            assert_eq!(plan[0], usize::from(n % 2));
+            assert_eq!(plan[0], n % 2);
             assert_eq!(ticket, n);
             let d = first_share(Duration::from_millis(250), ticket);
             assert!((Duration::from_millis(200)..=Duration::from_millis(250)).contains(&d));
@@ -2459,6 +2618,17 @@ mod tests {
         assert_eq!(order::<4>(&pool, key).0, [1, 3, 2, 0]);
         assert_eq!(order::<4>(&pool, key).0, [3, 1, 2, 0]);
     }
+    #[test]
+    fn target_prelude_preserves_wire_length_and_bytes() {
+        for n in [1, 255, 256, 458, 459, 509, 510, 511, u16::MAX as usize] {
+            let name = "a".repeat(n);
+            let encoded = super::TargetPrelude::new(&name).unwrap();
+            assert_eq!(&encoded.0[..2], &(n as u16).to_be_bytes());
+            assert_eq!(&encoded.0[2..], name.as_bytes());
+        }
+        assert!(super::TargetPrelude::new(&"a".repeat(u16::MAX as usize + 1)).is_err());
+    }
+
     #[test]
     fn mapped_proxy_endpoints_encode_the_same_tcp4_header_as_native_ipv4() {
         let mut native = [0; super::MAX_PROXY_HEADER];

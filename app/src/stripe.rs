@@ -219,7 +219,7 @@ pub(super) async fn send_prelude(
     second: &Stream,
     duplex: bool,
     tcp: &mut Tcp,
-    target: &str,
+    target: &relay::TargetPrelude,
     compact: bool,
 ) -> Result<(usize, usize)> {
     let write = pin!(async {
@@ -325,7 +325,7 @@ pub(super) async fn serve(
         (other.stream, incoming.stream)
     };
     partner
-        .until(async {
+        .until(pin!(async {
             let prelude = pin!(async {
                 if !duplex && timeout_at(limit, second.read(&mut [0])).await?? != 0 {
                     return Err("unexpected secondary upload".into());
@@ -339,7 +339,7 @@ pub(super) async fn serve(
                 Side::Second(result) => result?,
             };
             relay::backend(app, &first, stop, target_len, Some(&second), duplex, limit).await
-        })
+        }))
         .await?
 }
 
@@ -465,7 +465,7 @@ mod tests {
 
                 // Stop reading before the primary's small receive window can
                 // admit the whole target, while the companion stays writable.
-                let target = "a".repeat(128);
+                let target = relay::TargetPrelude::new(&"a".repeat(128)).unwrap();
                 let mut prelude = pin!(send_prelude(
                     &app, &primary, &companion, false, &mut tcp, &target, false,
                 ));
@@ -483,7 +483,7 @@ mod tests {
                     assert_eq!(remote_companion.read(&mut [0]).await.unwrap(), 0);
                     let mut len = [0; 2];
                     relay::exact(&remote_primary, &mut len).await.unwrap();
-                    assert_eq!(usize::from(u16::from_be_bytes(len)), target.len());
+                    assert_eq!(u16::from_be_bytes(len), 128);
                     remote_companion.reset();
                 };
                 let reset = pin!(reset);

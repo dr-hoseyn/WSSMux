@@ -479,7 +479,7 @@ fn carrier(
     let carrier = if raw {
         Carrier::Raw(Input::raw(rx, tail), tx)
     } else {
-        let socket = Socket::open(Input::new(rx, tail), tx, server, limits);
+        let socket = Socket::open(rx, tail, tx, server, limits);
         #[cfg(target_os = "linux")]
         let socket = Socket {
             congestion: congestion.map(String::into_boxed_str),

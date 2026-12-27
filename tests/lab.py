@@ -61,7 +61,7 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
           shutdown_drain_seconds=None,
           users_per_ip=None, users_per_map=None, backend_rate=None, instance=None, half=None,
           listen=None, map_sources=None, extra_maps=(), process_env=None, lossy_wan=False,
-          extra_allow=()):
+          proxy=False, extra_allow=()):
     binary = binary or BIN
     target = target or TARGET_ADDR
     cfg = ROOT / ((instance or role) + ".toml")
@@ -109,6 +109,8 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
     if stripe_adaptive:
         opts["stripe_adaptive"] = True
     if role == "server":
+        if proxy:
+            opts["proxy"] = True
         listen = listen or f"{HOST}:{USER}"
         rule = f"{listen}={target}"
         env.update(W7_CERT=str(ROOT/"valid.der"), W7_KEY=str(ROOT/"valid-key.der"), W7_MAP=rule)
