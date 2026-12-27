@@ -60,7 +60,7 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
           drain_idle_seconds=None, queue_per_map=None, target=None, protocol="wssmux",
           shutdown_drain_seconds=None,
           users_per_ip=None, users_per_map=None, backend_rate=None, instance=None, half=None,
-          listen=None, map_sources=None, extra_maps=()):
+          listen=None, map_sources=None, extra_maps=(), process_env=None):
     binary = binary or BIN
     target = target or TARGET_ADDR
     cfg = ROOT / ((instance or role) + ".toml")
@@ -127,7 +127,7 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
         return subprocess.Popen([BASE, role], env={**os.environ, **env})
     cfg.write_text("".join(f"{k} = {json.dumps(v)}\n" for k, v in opts.items()))
     subprocess.run([binary, "check", "--config", cfg], check=True)
-    return subprocess.Popen([binary, role, "--config", cfg])
+    return subprocess.Popen([binary, role, "--config", cfg], env=process_env)
 
 
 async def stop(p):
