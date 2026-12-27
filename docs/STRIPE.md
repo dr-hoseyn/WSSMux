@@ -67,11 +67,14 @@ paired samples within response-size bands on the same backend, controlling
 backend pacing and client read rate before changing the online policy.
 The paced loopback check in `tests/stripe.py` times a 1 MiB response from a throttled backend, an 8 MiB burst to a reader that pauses, and a 1 MiB upload from a throttled sender. Each case then checks whether the next request was paired.
 
-Pair setup requires zero ordinary waiters, a healthy primary without measured
-queue delay and at least half the live generation idle and healthy (minimum
-two idle carriers including the companion).
-The per-pool pair cap is one per four live carriers (rounded down, minimum
-one). When negotiated user capacity is available the check reserves one
+Pair setup requires zero ordinary waiters and a healthy primary without
+measured queue delay. The standard profile also requires at least half
+the live generation idle and healthy (minimum two idle carriers including
+the companion).
+The standard per-pool pair cap is one per four live carriers (rounded down,
+minimum one). In the explicit WAN preset, the cap is half the ready pool
+after reserving one carrier, rounded down, and two healthy idle carriers
+must remain available before allocating a companion. When negotiated user capacity is available the check reserves one
 user slot after allocating the second lane. The assignment guard releases
 the budget on completion, cancellation or failed setup. Pairing skips carriers with current TCP queue pressure. The policy rejects a
 ratio of 2:1 or worse between two substantive receive-rate samples, and also checks

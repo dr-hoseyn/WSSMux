@@ -581,6 +581,9 @@ impl Pool {
             if !Arc::ptr_eq(&link.epoch, &first.epoch) {
                 continue;
             }
+            if self.lossy_wan && link.session.recovering() {
+                continue;
+            }
             live += 1;
             if entry.slow_samples >= 3
                 || link.assigned.load(Relaxed) != 0
@@ -607,7 +610,15 @@ impl Pool {
                 best = Some(key);
             }
         }
-        if idle < live.div_ceil(2).max(2) || self.paired.load(Relaxed) >= (live / 4).max(1) {
+        let (idle_required, pair_limit) = if self.lossy_wan {
+            // The WAN preset provisions independent warm queues. Allow
+            // more useful pairs while keeping a healthy idle carrier for
+            // an arriving ordinary user.
+            (2, live.saturating_sub(1) / 2)
+        } else {
+            (live.div_ceil(2).max(2), (live / 4).max(1))
+        };
+        if idle < idle_required || self.paired.load(Relaxed) >= pair_limit {
             return None;
         }
         let mut assignment = self.assign(&mut state.entries[best?.2]);
@@ -2253,6 +2264,57 @@ mod tests {
             },
             peer.await.unwrap(),
         )
+    }
+
+    #[test]
+    fn wan_adaptive_striping_uses_idle_carriers_but_preserves_one_spare() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                for (lossy_wan, expected) in [(false, 1), (true, 3)] {
+                    let (epoch, _requests) = wan_epoch();
+                    let pool = Pool {
+                        lossy_wan,
+                        ..Pool::default()
+                    };
+                    let mut entries = Vec::new();
+                    let mut peers = Vec::new();
+                    for _ in 0..8 {
+                        let (mut entry, peer) = quiet_link(&epoch, false).await;
+                        Arc::get_mut(&mut entry.link).unwrap().stripe = true;
+                        entries.push(entry);
+                        peers.push(peer);
+                    }
+                    let primaries: Vec<_> = {
+                        let mut state = pool.state.lock().unwrap();
+                        state.current = Some(epoch);
+                        state.entries = entries;
+                        state.entries[..4]
+                            .iter_mut()
+                            .map(|entry| pool.assign(entry))
+                            .collect()
+                    };
+                    let pairs: Vec<_> = primaries
+                        .iter()
+                        .filter_map(|primary| pool.companion(&primary.link, true))
+                        .collect();
+                    assert_eq!(pairs.len(), expected);
+                    assert_eq!(pool.paired.load(Relaxed), expected);
+                    assert_eq!(
+                        pool.state
+                            .lock()
+                            .unwrap()
+                            .entries
+                            .iter()
+                            .filter(|entry| entry.link.assigned.load(Relaxed) == 0)
+                            .count(),
+                        4 - expected
+                    );
+                    drop(pairs);
+                    assert_eq!(pool.paired.load(Relaxed), 0);
+                    drop((primaries, peers));
+                }
+            });
     }
 
     #[test]

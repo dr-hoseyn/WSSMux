@@ -79,6 +79,8 @@ jobs:
       matrix:
         include:
           - {loss: 0, users: 4}
+          - {loss: 1, users: 1}
+          - {loss: 1, users: 4}
           - {loss: 3, users: 1}
           - {loss: 5, users: 1}
           - {loss: 3, users: 4}

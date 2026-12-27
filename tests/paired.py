@@ -17,6 +17,8 @@ def analyze(folder, output, profile=False):
     cases = [(0, 4), (3, 1), (5, 1)]
     if extended:
         cases += [(3, 4), (5, 4)]
+        if (folder / "trials-1-1").is_dir():
+            cases += [(1, 1), (1, 4)]
     for loss, users in cases:
         times = {"before": [], "after": []}
         delay, blocks, rounds = (80, 2, 6 if profile else 3) if loss else (10, 64, 4)
