@@ -153,12 +153,16 @@ async def recover_control():
         stack.push_async_callback(lab.stop, server)
         await lab.wait_for(lambda: (lab.ROOT / "server.json").exists()
                            and status("server")["state"] == "running")
-        client = lab.start("client", hub=f"{lab.HOST}:{lab.V4}", backups=[backup_addr], dial=10, **opts)
+        client = lab.start("client", hub=f"{lab.HOST}:{lab.V4}", backups=[backup_addr],
+                           dial=10, health=True, interval=3600, **opts)
         stack.push_async_callback(lab.stop, client)
         await lab.wait_for(lambda: status("server")["current_carriers"] == 1)
         old = await a.open_connection(lab.HOST, lab.USER)
         stack.callback(old[1].close)
         assert await echo(old, b"before")
+        await lab.wait_for(lambda: status("client")["health"]
+                           and len(primary.links) == 2 and not backup.links)
+        assert status("client")["health"][0]["sample"]["reachable"]
         control = primary.control
         data, = [w for w in primary.links if w is not control]
         # A silent handshake on the old route must not use the whole rejoin window.
@@ -170,7 +174,12 @@ async def recover_control():
             assert await echo(old, b"retained")
             await lab.transfer(32768)
             assert status("client")["peer"] == backup_addr
-            assert primary.links == [data] and len(backup.links) == 1
+            if i == 1:
+                # The hour-long interval must be interrupted by control replacement.
+                await lab.wait_for(lambda: status("client")["health"]
+                                   and not status("client")["health"][0]["sample"]["reachable"])
+                assert status("client")["health"][1]["sample"]["probe_transfer_fresh"]
+            await lab.wait_for(lambda: primary.links == [data] and len(backup.links) == 1)
             control = backup.control
             assert status("client")["carrier_slots_peak"] == 1
             # A reachable original route must not distract the next rejoin.

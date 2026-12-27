@@ -520,8 +520,8 @@ async fn generation(
     };
     *app.metrics.control_maps.lock().unwrap() = maps;
     *app.metrics.agreed.lock().unwrap() = agreed;
-    *app.metrics.rotation.lock().unwrap() = health::Rotation::default();
-    health::prefer(&app, active, "control");
+    health::reset(&app, active);
+    let restart_health = tokio::sync::Notify::new();
     let connected = tokio::time::Instant::now();
     app.report_peer(Some(app.cfg.hubs[active]));
     let (demand, mut rx) = mpsc::channel(sessions);
@@ -594,14 +594,14 @@ async fn generation(
             socket = next.framed()?;
             active = index;
             *first = next_start(active, None, app.cfg.hubs.len(), app.cfg.primary_first);
-            if !app.cfg.health {
-                health::prefer(&app, active, "control");
-            }
+            health::reset(&app, active);
+            restart_health.notify_one();
             app.report_peer(Some(app.cfg.hubs[active]));
         }
     };
     // Dropping the monitor cancels its pending probes with this epoch.
-    let result = match either(work, either(pool, health::monitor(&app, epoch.end.token()))).await {
+    let monitor = health::monitor(&app, epoch.end.token(), &restart_health);
+    let result = match either(work, either(pool, monitor)).await {
         Side::First(r) => r,
         _ => Ok(()),
     };

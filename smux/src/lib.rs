@@ -1395,12 +1395,20 @@ impl Stream {
             self.core.space.notify_waiters();
             self.sig.write.notify_waiters()
         }
-        timeout(
-            Duration::from_secs(30),
-            self.wait_for(|s| s.fin.load(Ordering::Acquire)),
-        )
-        .await
-        .map_err(|_| Error::Timeout)?
+        let limit = Duration::from_secs(30);
+        let deadline = Instant::now() + limit;
+        let mut fin = std::pin::pin!(self.wait_for(|s| s.fin.load(Ordering::Acquire)));
+        match timeout_at(deadline, &mut fin).await {
+            Ok(result) => result,
+            // Recovery starts after failure detection. Give a pending FIN one
+            // bounded extension while the driver reconnects and replays its batch.
+            Err(_) if self.core.recovering.load(Ordering::Acquire) => {
+                timeout_at(deadline + limit, fin)
+                    .await
+                    .map_err(|_| Error::Timeout)?
+            }
+            Err(_) => Err(Error::Timeout),
+        }
     }
     /// Wait for a reset or carrier failure even after read EOF. Clean FINs
     /// do not resolve this future. Race it against the remaining send work.
