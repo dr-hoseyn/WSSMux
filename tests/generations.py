@@ -262,6 +262,11 @@ async def churn(profile=False):
             idle = await settled(gen, 0)
             history.append(sample(idle))
             if profile:
+                # The pool places these overlapping streams on the two idle
+                # carriers. Exercise both receive buffers before comparing heap.
+                async with users(2):
+                    await settled(gen, 2)
+                idle = await settled(gen, 0)
                 # The first idle snapshot can still include a transient buffer
                 # while a retired task finishes. Read three distinct snapshots
                 # so a single in-flight allocation cannot set the idle baseline.
