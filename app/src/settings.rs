@@ -1101,7 +1101,7 @@ impl Config {
 }
 
 fn parse_pin(s: &str) -> Result<[u8; 32]> {
-    if s.len() != 64 || !s.is_ascii() {
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("leaf_sha256 must be 64 hex digits".into());
     }
     let mut pin = [0; 32];
@@ -1353,6 +1353,13 @@ mod tests {
         for v in ["0", "129", "-1", "'4'", "'other'", "true", "1.5"] {
             assert!(parse(&format!("workers={v}")).is_err());
         }
+    }
+
+    #[test]
+    fn regression_pin_requires_only_hex_digits() {
+        assert_eq!(parse_pin(&"aF".repeat(32)).unwrap(), [0xaf; 32]);
+        assert!(parse_pin(&"+a".repeat(32)).is_err());
+        assert!(parse_pin(&format!("{}+1", "00".repeat(31))).is_err());
     }
 
     #[test]
