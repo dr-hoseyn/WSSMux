@@ -69,13 +69,11 @@ jobs:
           if [[ "$SUSTAINED" == true ]]; then args+=(--gigabit); fi
           "$RUNNER_TEMP/bench-venv/bin/python" -B tests/performance_report.py \
             pair/base pair/candidate "$USERS" reports "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Measure allocations in opt-in component examples
+      - name: Measure allocations with the existing opt-in instrumentation
         run: |
-          for target in 'websocket wsalloc' 'transport allocations' 'smux muxalloc'; do
-            read -r crate example <<< "$target"
-            cargo run --release --locked -p "wssmux-$crate" --example "$example" \
-              2>&1 | tee "reports/$example.log"
-          done
+          cargo run --release --locked -p wssmux-smux --example muxalloc --             wss many256 3 true RoundRobin 2>&1 | tee reports/muxalloc.log
+          cargo build --release --locked -p wssmux --features profile-alloc
+          PROFILE=1 WSSMUX_BIN="$PWD/target/release/wssmux"             python3 -B -u tests/lab.py 2>&1 | tee reports/tunnel-allocations.log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:

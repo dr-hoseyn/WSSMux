@@ -65,7 +65,7 @@ jobs:
   dependency-policy:
     name: Cargo security and license policy
     needs: scope
-    if: always() && (github.event_name == 'schedule' || needs.scope.outputs.full == 'true')
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || needs.scope.outputs.full == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -203,7 +203,7 @@ jobs:
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/generations.py --heap-churn
   required:
     name: Required checks
-    if: always() && github.event_name != 'schedule'
+    if: ${{ !cancelled() && github.event_name != 'schedule' }}
     needs: [scope, format, lint, dependency-policy, workflow-security, wsmux-interop, test]
     runs-on: ubuntu-24.04
     timeout-minutes: 5

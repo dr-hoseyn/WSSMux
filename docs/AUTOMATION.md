@@ -47,7 +47,7 @@ Licenses are allowed by an explicit SPDX list. The private-workspace exception a
 
 ## Performance interpretation and reproduction
 
-The manual workflow uses one Ubuntu runner for both builds, the same Rust toolchain, locked dependency graphs, and four trials with alternating execution order. It executes the existing end-to-end TLS tunnel workload through the normal server and client binaries. Configurable load holds 128–4096 connections open, with 16 active producers. Sustained mode paces bulk traffic at 1 Gbit/s for about 30 seconds per trial. The report includes bulk throughput, CPU cores used during transfer, combined RSS, open descriptors, p50/p95/p99 round-trip probes after transfer, executable size and target-specific allocation example logs. The older WAN and scheduler harnesses cover impairment and latency during mixed bulk and short-request traffic.
+The manual workflow uses one Ubuntu runner for both builds, the same Rust toolchain, locked dependency graphs, and four trials with alternating execution order. It executes the existing end-to-end TLS tunnel workload through the normal server and client binaries. Configurable load holds 128–4096 connections open, with 16 active producers. Sustained mode paces bulk traffic at 1 Gbit/s for about 30 seconds per trial. The report includes bulk throughput, CPU cores used during transfer, combined RSS, open descriptors, p50/p95/p99 round-trip probes after transfer, executable size and allocation logs from the smux example and the instrumented end-to-end tunnel. The older WAN and scheduler harnesses cover impairment and latency during mixed bulk and short-request traffic.
 
 Timing and resource differences larger than 10% in the adverse direction in all four matched pairs are flagged for a repeat. GitHub-hosted numbers are advisory. For a dedicated Linux host, build both revisions with the same toolchain, target, flags and allocator, generate the fixtures, and run from the candidate checkout:
 
@@ -57,7 +57,7 @@ ulimit -Sn 65536
 python3 -B tests/performance_report.py /path/to/base/wssmux /path/to/candidate/wssmux 1024 reports --gigabit
 ```
 
-Python 3.11+ and psutil 7.2.2 are used by the workflow. Record idle host load and CPU governor for controlled trials. Use the same candidate harness for both revisions. Allocation examples measure single components using the existing opt-in instrumentation. The loopback latency probes measure warm paths after transfer and the RSS value is a sample.
+Python 3.11+ and psutil 7.2.2 are used by the workflow. Record idle host load and CPU governor for controlled trials. Use the same candidate harness for both revisions. The smux example measures component allocations. The separate instrumented tunnel run reports allocation counts across 1,000 transfers. The loopback latency probes measure warm paths after transfer and the RSS value is a sample.
 
 ## GitHub activation and maintenance
 
