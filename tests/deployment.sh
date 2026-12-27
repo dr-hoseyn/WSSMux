@@ -13,11 +13,24 @@ systemd-analyze verify "$tmp/wssmux@.service"
 umask 077
 openssl rand -hex 32 > "$tmp/token"
 cp fixtures/lab-pki/valid-key.der "$tmp/private.key"
-cp fixtures/lab-pki/valid.der "$tmp/fullchain.pem"
-cp fixtures/lab-pki/root.der "$tmp/ca.pem"
+cp fixtures/lab-pki/valid.der "$tmp/chain.der"
+cp fixtures/lab-pki/root.der "$tmp/root.der"
+ln -s chain.der "$tmp/fullchain.pem"
+ln -s root.der "$tmp/ca.pem"
+truncate -s 1048577 "$tmp/oversized.pem"
 for role in client server; do
   sed "s|/etc/wssmux|$tmp|g" "configs/$role.toml" > "$tmp/$role.toml"
   target/debug/wssmux check --config "$tmp/$role.toml"
+  if [ "$role" = client ]; then
+    input=ca.pem
+    diagnostic='CA bundle too large'
+  else
+    input=fullchain.pem
+    diagnostic='certificate chain too large'
+  fi
+  sed "s|$tmp/$input|$tmp/oversized.pem|" "$tmp/$role.toml" > "$tmp/bad.toml"
+  if target/debug/wssmux check --config "$tmp/bad.toml" > "$tmp/error" 2>&1; then exit 1; fi
+  grep -F "$diagnostic" "$tmp/error"
   grep -qx 'workers = "auto"' "$tmp/$role.toml"
   if grep -q '^max_workers =' "$tmp/$role.toml"; then exit 1; fi
   for invalid in 0 3 129; do

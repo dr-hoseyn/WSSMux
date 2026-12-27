@@ -369,19 +369,21 @@ impl Backends {
                 break;
             }
             let limit = budget.capped(share);
-            let result = limit.run(dial(index, limit)).await;
-            self.record(
-                key,
-                index,
-                matches!(result, Ok(Ok(_))),
-                &mut order[pos + 1..],
-            );
-            match result {
-                Ok(Ok(tcp)) => return Ok(tcp),
-                Ok(Err(error)) if pos + 1 == count || budget.remaining().is_zero() => {
-                    return Err(error);
+            // The dial bounds DNS, pacing and TCP with this deadline. Let
+            // those stages report their own errors before updating cooldown.
+            match dial(index, limit).await {
+                Ok(tcp) => {
+                    self.record(key, index, true, &mut order[pos + 1..]);
+                    return Ok(tcp);
                 }
-                _ => {}
+                Err(error) => {
+                    if !connect_not_started(error.as_ref()) {
+                        self.record(key, index, false, &mut order[pos + 1..]);
+                    }
+                    if pos + 1 == count || budget.remaining().is_zero() {
+                        return Err(error);
+                    }
+                }
             }
         }
         Err(ops::Failure::Timeout.into())
@@ -405,7 +407,7 @@ async fn connect_address(dst: SocketAddr, stop: &Stop, limit: Deadline, app: &Ap
     if !app.backend_pacer.wait(app.cfg.backend_rate, limit).await {
         app.metrics.backend_pacing_timeouts.fetch_add(1, Relaxed);
         app.metrics.backend_timeouts.fetch_add(1, Relaxed);
-        return Err(ops::Failure::Timeout.into());
+        return Err(ops::Failure::BackendConnectNotStarted.into());
     }
     // Pacing can use the whole address budget. Cap only the TCP handshake,
     // preserving any shorter deadline reserved for fallback addresses.
@@ -461,17 +463,37 @@ async fn dial_hostname(entry: &str, stop: &Stop, budget: Deadline, app: &App) ->
         })?;
     let addrs = select_addresses(resolved.into_iter());
     let ipv4 = addrs.first().ok_or(ops::Failure::Dns)?.is_ipv4();
-    let primary = dial_family(&addrs, ipv4, stop, budget, app);
+    let connect = |addr, limit| connect_address(addr, stop, limit, app);
+    let primary = dial_family(&addrs, ipv4, stop, budget, connect);
     if addrs.iter().all(|addr| addr.is_ipv4() == ipv4) {
         return primary.await;
     }
     let delay = Duration::from_millis(250).min(budget.remaining() / 2);
     staggered(
         primary,
-        dial_family(&addrs, !ipv4, stop, budget, app),
+        dial_family(&addrs, !ipv4, stop, budget, connect),
         delay,
     )
     .await
+}
+
+fn connect_not_started(error: &(dyn Error + 'static)) -> bool {
+    matches!(
+        error.downcast_ref::<ops::Failure>(),
+        Some(ops::Failure::BackendConnectNotStarted)
+    )
+}
+
+// Keep the last destination failure when local pacing prevents a later dial.
+fn prefer_dial_error(
+    previous: Box<dyn Error + Send + Sync>,
+    next: Box<dyn Error + Send + Sync>,
+) -> Box<dyn Error + Send + Sync> {
+    if connect_not_started(next.as_ref()) {
+        previous
+    } else {
+        next
+    }
 }
 
 // Start the fallback on failure or delay. Drop the loser before returning.
@@ -483,35 +505,41 @@ pub(super) async fn staggered<T>(
     let mut primary = pin!(primary);
     match timeout(delay, &mut primary).await {
         Ok(Ok(value)) => return Ok(value),
-        Ok(Err(_)) => return fallback.await,
+        Ok(Err(first)) => {
+            return fallback
+                .await
+                .map_err(|next| prefer_dial_error(first, next));
+        }
         Err(_) => {}
     }
     let mut fallback = pin!(fallback);
     match either(&mut primary, &mut fallback).await {
         Side::First(Ok(value)) | Side::Second(Ok(value)) => Ok(value),
-        Side::First(Err(_)) => fallback.await,
-        Side::Second(Err(_)) => primary.await,
+        Side::First(Err(first)) => fallback
+            .await
+            .map_err(|next| prefer_dial_error(first, next)),
+        Side::Second(Err(first)) => primary.await.map_err(|next| prefer_dial_error(first, next)),
     }
 }
 
-async fn dial_family(
+async fn dial_family<T, F: Future<Output = Result<T>>>(
     addrs: &[SocketAddr],
     ipv4: bool,
     stop: &Stop,
     budget: Deadline,
-    app: &App,
-) -> Result<Tcp> {
+    connect: impl Fn(SocketAddr, Deadline) -> F,
+) -> Result<T> {
     let choices = addrs.iter().filter(|addr| addr.is_ipv4() == ipv4);
     let count = choices.clone().count();
-    let mut failure = ops::Failure::Timeout.into();
+    let mut failure = ops::Failure::BackendConnectNotStarted.into();
     for (pos, &dst) in choices.enumerate() {
         let share = attempt(budget.remaining(), count - pos);
         if share.is_zero() || stop.requested() {
             break;
         }
-        match connect_address(dst, stop, budget.capped(share), app).await {
+        match connect(dst, budget.capped(share)).await {
             Ok(tcp) => return Ok(tcp),
-            Err(error) => failure = error,
+            Err(error) => failure = prefer_dial_error(failure, error),
         }
     }
     Err(failure)
@@ -1466,6 +1494,27 @@ mod tests {
     }
 
     #[test]
+    fn dual_stack_pacing_timeout_preserves_refusal_in_either_family() {
+        use super::*;
+        runtime(RuntimeConfig::new(1, 2).unwrap())
+            .unwrap()
+            .block_on(async {
+                let refused = || std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into();
+                let paced = || ops::Failure::BackendConnectNotStarted.into();
+                for (first, second) in [(refused(), paced()), (paced(), refused())] {
+                    let error = staggered(
+                        std::future::ready(Err::<(), _>(first)),
+                        std::future::ready(Err(second)),
+                        Duration::from_secs(1),
+                    )
+                    .await
+                    .unwrap_err();
+                    assert_eq!(ops::failure_reason(error.as_ref()), "refused");
+                }
+            });
+    }
+
+    #[test]
     fn pacing_rejects_an_expired_dial_even_when_unlimited() {
         use super::{Deadline, Duration, Pacer};
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1523,9 +1572,9 @@ mod tests {
                 let key = "slow|ready";
                 let budget = || Deadline::after(Duration::from_secs(1)).unwrap();
                 let result = pool
-                    .connect(key, 2, budget(), |index, _| async move {
+                    .connect(key, 2, budget(), |index, limit| async move {
                         if index == 0 {
-                            std::future::pending::<()>().await;
+                            limit.run(std::future::pending::<()>()).await?;
                         }
                         Ok(index)
                     })
@@ -1544,6 +1593,75 @@ mod tests {
                     .await
                     .is_err()
                 );
+            });
+    }
+
+    #[test]
+    fn refused_address_then_pacing_timeout_keeps_backend_in_cooldown() {
+        use super::*;
+        runtime(RuntimeConfig::new(1, 2).unwrap())
+            .unwrap()
+            .block_on(async {
+                let backends = Backends::default();
+                let key = "host:80|backup:80";
+                let supervisor = owner();
+                let stop = &supervisor.token();
+                let addresses = &[
+                    SocketAddr::from(([127, 0, 0, 1], 80)),
+                    SocketAddr::from(([127, 0, 0, 2], 80)),
+                ];
+                let pacer = &Pacer::default();
+                let budget = Deadline::after(Duration::from_secs(1)).unwrap();
+                let connect = |addr, slot| async move {
+                    if !pacer.wait(1, slot).await {
+                        assert_eq!(addr, addresses[1]);
+                        return Err(ops::Failure::BackendConnectNotStarted.into());
+                    }
+                    assert_eq!(addr, addresses[0]);
+                    Err::<usize, _>(
+                        std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into(),
+                    )
+                };
+                let used = backends
+                    .connect(key, 2, budget, |index, limit| async move {
+                        if index == 1 {
+                            return Ok(index);
+                        }
+                        let error = dial_family(addresses, true, stop, limit, connect)
+                            .await
+                            .unwrap_err();
+                        assert_eq!(ops::failure_reason(error.as_ref()), "refused");
+                        Err(error)
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(used, 1);
+                assert_eq!(order::<2>(&backends, key).0, [1, 0]);
+                assert_eq!(order::<2>(&backends, key).0, [1, 0]);
+            });
+    }
+
+    #[test]
+    fn backend_pacing_timeout_keeps_member_in_rotation() {
+        use super::*;
+        runtime(RuntimeConfig::new(1, 2).unwrap())
+            .unwrap()
+            .block_on(async {
+                let backends = Backends::default();
+                let key = "a|b";
+                let budget = Deadline::after(Duration::from_secs(2)).unwrap();
+                let used = backends
+                    .connect(key, 2, budget, |index, _| async move {
+                        if index == 0 {
+                            return Err(ops::Failure::BackendConnectNotStarted.into());
+                        }
+                        Ok(index)
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(used, 1);
+                assert_eq!(order::<2>(&backends, key).0, [1, 0]);
+                assert_eq!(order::<2>(&backends, key).0, [0, 1]);
             });
     }
 

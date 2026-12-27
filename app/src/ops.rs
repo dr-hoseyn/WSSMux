@@ -53,6 +53,7 @@ pub(super) enum Failure {
     TargetNotAllowed,
     Dns,
     Timeout,
+    BackendConnectNotStarted,
 }
 
 impl Failure {
@@ -60,7 +61,7 @@ impl Failure {
         match self {
             Self::TargetNotAllowed => "target_not_allowed",
             Self::Dns => "dns",
-            Self::Timeout => "timeout",
+            Self::Timeout | Self::BackendConnectNotStarted => "timeout",
         }
     }
 }

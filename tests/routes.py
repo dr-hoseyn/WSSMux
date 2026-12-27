@@ -162,7 +162,7 @@ async def loopback_rotation():
     target = rule.split("=", 1)[1]
     hosts = [f"127.0.0.{i}" for i in range(1, 5)]
     assert client["allow"] == [target]
-    assert target == "loopback4(9000)"
+    assert target == "127.0.0.1:9000"
     target = target.replace("9000", str(lab.TARGET))
     expanded = "|".join(f"{host}:{lab.TARGET}" for host in hosts)
     hits = Counter()
@@ -176,8 +176,19 @@ async def loopback_rotation():
         for host in hosts:
             listener = await a.start_server(backend, host, lab.TARGET)
             listeners.append(await stack.enter_async_context(listener))
-        # Match the packaged shorthand with the existing explicit allow list.
-        for role, configured_target in (("server", target), ("client", expanded)):
+        async with AsyncExitStack() as peers:
+            for role in ("server", "client"):
+                peer = lab.start(role, sessions=1, target=target)
+                peers.push_async_callback(lab.stop, peer)
+            await lab.wait_for(lambda: (lab.ROOT / "client.json").exists()
+                               and lab.status()["current_carriers"] == 1)
+            for _ in range(4):
+                await lab.transfer()
+            assert hits == Counter({hosts[0]: 4}), hits
+        hits.clear()
+
+        # Match the optional shorthand with the equivalent explicit allow list.
+        for role, configured_target in (("server", f"loopback4({lab.TARGET})"), ("client", expanded)):
             peer = lab.start(role, sessions=1, target=configured_target)
             stack.push_async_callback(lab.stop, peer)
         await lab.wait_for(lambda: (lab.ROOT / "client.json").exists()
