@@ -10,7 +10,7 @@ import lab
 import wan
 
 BLOCK = hashlib.shake_256(b"adaptive mixed traffic").digest(65536)
-DURATION = 15
+DURATION = 30
 
 
 async def backend(reader, writer):
@@ -40,13 +40,13 @@ async def trial(binary, mode):
                        load_aware=True, adaptive_scheduler=scheduler, adaptive_pacing=pacing)
     try:
         client = lab.start("client", binary=binary, hub=wan.HUB, sessions=4, pool=4,
-                           version="2", adaptive_pacing=pacing)
+                           version="2", adaptive_scheduler=scheduler, adaptive_pacing=pacing)
         try:
             status = lab.ROOT / "server.json"
             await lab.wait_for(lambda: status.exists() and json.loads(status.read_text())["carriers"] == 4)
             bins = [0] * DURATION
             latency = []
-            start = time.monotonic() + 3
+            start = time.monotonic() + 5
             end = start + DURATION
 
             async def bulk():
@@ -95,7 +95,9 @@ async def trial(binary, mode):
                         variation=statistics.pstdev(rates) / statistics.mean(rates),
                         short_p99_ms=latency[min(len(latency)-1, int(len(latency)*.99))],
                         short_samples=len(latency), rates=rates,
-                        tcp_samples=final.get("tcp_samples", 0),
+                        tcp_samples=final.get("tcp_samples", 0)+peer.get("tcp_samples", 0),
+                        peer_scores=final.get("peer_scores", 0),
+                        adaptive_penalized=final.get("adaptive_penalized", 0),
                         pacing_waits=final.get("pacing_waits", 0)+peer.get("pacing_waits", 0))
         finally:
             await lab.stop(client)

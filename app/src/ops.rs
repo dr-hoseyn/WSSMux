@@ -169,6 +169,7 @@ pub struct Metrics {
     pub peer_scores: AtomicU64,
     pub tcp_samples: AtomicU64,
     pub pacing_waits: AtomicU64,
+    pub adaptive_penalized: AtomicU64,
     pub tcp_penalized: AtomicU64,
     pub queue_full: AtomicU64,
     reload_ok: AtomicU64,
@@ -421,6 +422,10 @@ impl Metrics {
             snapshot.insert("control_silence".into(), app.cfg.control_silence.into());
             snapshot.insert("peer_scores".into(), self.peer_scores.load(Relaxed).into());
             snapshot.insert("tcp_samples".into(), self.tcp_samples.load(Relaxed).into());
+            snapshot.insert(
+                "adaptive_penalized".into(),
+                self.adaptive_penalized.load(Relaxed).into(),
+            );
             snapshot.insert(
                 "tcp_penalized".into(),
                 self.tcp_penalized.load(Relaxed).into(),

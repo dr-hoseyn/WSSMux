@@ -256,10 +256,6 @@ mod linux {
                     let (delay, rate) = current
                         .zip(prior)
                         .map_or((0, 0), |(s, (old, _, _))| s.adaptive(old));
-                    if owner.cfg.adaptive_scheduler {
-                        let old = path.adaptive_delay.load(Relaxed);
-                        path.adaptive_delay.store((old + delay * 3) / 4, Relaxed);
-                    }
                     if owner.cfg.adaptive_pacing {
                         path.pacing_bytes_per_sec.store(rate, Relaxed);
                     }
@@ -277,6 +273,15 @@ mod linux {
                             remote = value;
                             owner.metrics.peer_scores.fetch_add(1, Relaxed);
                         }
+                        if owner.cfg.adaptive_scheduler {
+                            let old = path.adaptive_delay.load(Relaxed);
+                            let delay = delay.max(u64::from(remote).div_ceil(2));
+                            let smoothed = (old + delay * 3) / 4;
+                            path.adaptive_delay.store(smoothed, Relaxed);
+                            if smoothed > 0 {
+                                owner.metrics.adaptive_penalized.fetch_add(1, Relaxed);
+                            }
+                        }
                         let penalty = super::combined(local, remote);
                         if penalty > 0 {
                             owner.metrics.tcp_penalized.fetch_add(1, Relaxed);
@@ -284,8 +289,17 @@ mod linux {
                         path.penalty.store(penalty, Relaxed);
                         path.send_congested.store(local > 0, Relaxed);
                         path.peer_penalty.store(remote, Relaxed);
-                    } else if local > 0 {
-                        session.report_tcp_score(local);
+                    } else {
+                        // The reverse sender already has authenticated, bounded score
+                        // hints. Feed adaptive pressure into the same score range.
+                        let score = if owner.cfg.adaptive_scheduler {
+                            local.max((delay * 2).min(16) as u8)
+                        } else {
+                            local
+                        };
+                        if score > 0 {
+                            session.report_tcp_score(score);
+                        }
                     }
                     if current.is_some() || remote > 0 {
                         next.insert(key, (current.unwrap_or_default(), local, remote));

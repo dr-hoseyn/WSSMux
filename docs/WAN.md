@@ -16,12 +16,15 @@ The setting is local to the Rust implementation and applies to new and rejoined 
 
 ## Experimental adaptive placement and pacing
 
-On the server, `adaptive_scheduler = true` enables the load-aware scheduler
+On both endpoints, set `adaptive_scheduler = true`. On the server it enables the load-aware scheduler
 and adds a bounded TCP queue-drain penalty to its existing placement rank.
 The Linux socket sampler considers ACK progress, unsent bytes, RTT inflation
 above the socket minimum, and new retransmissions. It uses two consecutive
 samples with persistent unsent data. The extra penalty decays when pressure
-clears and is reset on carrier replacement. It affects new stream placement.
+clears and is reset on carrier replacement. The client sends its adaptive
+pressure using the existing authenticated TCP score hints, so the server can
+consider the reverse direction as well. It affects new stream placement.
+`adaptive_penalized` counts penalized carrier samples in status.
 
 Set `adaptive_pacing = true` on either sending endpoint to enable optional
 application-level pacing of resumable bulk data. It estimates a rate from
@@ -37,7 +40,7 @@ framing for effect; no new wire negotiation is necessary.
 The `Adaptive WAN benchmark` workflow compares the pinned previous version,
 adaptive placement alone, and placement plus pacing on matched 200 Mbps
 netem workloads with 60 ms simulated RTT and 0%, 0.1%, and 1% random loss.
-Each trial verifies bulk payloads and short responses, reports per-second
+Each trial measures 30 seconds after a five-second warmup, verifies bulk payloads and short responses, reports per-second
 rates and short-request latency, and records the pacing counter. This is a
 staging experiment. Start with the options disabled on production systems.
 
