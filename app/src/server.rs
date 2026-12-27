@@ -1889,7 +1889,13 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
                 Connection::User(endpoint, addr) => cfg
                     .halt
                     .token()
-                    .until(forward(&cfg, &pool, endpoint, &addr.target, &addr.waiting))
+                    .until(Box::pin(forward(
+                        &cfg,
+                        &pool,
+                        endpoint,
+                        &addr.target,
+                        &addr.waiting,
+                    )))
                     .await
                     .unwrap_or(Ok(())),
                 Connection::Carrier(tcp, lease) => {
