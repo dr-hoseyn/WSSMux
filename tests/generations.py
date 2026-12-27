@@ -3,6 +3,7 @@ import asyncio as a
 from contextlib import asynccontextmanager
 import json
 from pathlib import Path
+from statistics import median
 import sys
 import time
 
@@ -261,15 +262,15 @@ async def churn(profile=False):
             idle = await settled(gen, 0)
             history.append(sample(idle))
             if profile:
-                # Idle snapshots can overlap short-lived work. A live
-                # allocation retained across the window raises its floor.
+                # Ignore a single transient reading while detecting growth
+                # that persists in two of the three idle snapshots.
                 samples = [[s["live_heap_bytes"] for s in idle]]
                 for _ in range(2):
                     idle = await settled(gen, 0, after=[s["unix"] for s in idle])
                     samples.append([s["live_heap_bytes"] for s in idle])
-                heap.append([min(peer) for peer in zip(*samples)])
+                heap.append([median(peer) for peer in zip(*samples, strict=True)])
                 print("server/client idle live heap bytes", samples,
-                      "minimum", heap[-1], flush=True)
+                      "median", heap[-1], flush=True)
         for live in zip(*heap):
             assert max(live) - min(live) < 65536, live
             assert not all(x < y for x, y in zip(live, live[1:])), live
