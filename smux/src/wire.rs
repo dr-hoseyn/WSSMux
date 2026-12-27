@@ -1251,6 +1251,7 @@ mod tests {
             backlog: AtomicU64::new(0),
             rates: AtomicU64::new(0),
             write_stall_ms: AtomicU32::new(0),
+            closed: AtomicBool::new(false),
             deprioritized: AtomicBool::new(false),
             peer_stalled: AtomicBool::new(false),
             tcp_out: AtomicU32::new(0),

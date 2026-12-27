@@ -22,6 +22,10 @@ pub fn runtime(cfg: RuntimeConfig) -> io::Result<Runtime> {
     } else {
         let mut builder = Builder::new_multi_thread();
         builder.worker_threads(cfg.workers());
+        // The MSVC linker setting in app/build.rs covers the main thread.
+        // Debug workers also poll nested TLS and relay futures on their own stacks.
+        #[cfg(all(target_env = "msvc", debug_assertions))]
+        builder.thread_stack_size(8 * 1024 * 1024);
         // Check for new socket readiness between shorter runs of already
         // runnable relay tasks when multiple carriers are busy.
         if cfg.workers() >= 4 {
@@ -78,6 +82,10 @@ impl Listener {
     }
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.0.local_addr()
+    }
+    /// Read IPV6_V6ONLY from a bound IPv6 listener.
+    pub fn only_v6(&self) -> io::Result<bool> {
+        socket2::SockRef::from(&self.0).only_v6()
     }
     pub async fn accept(&self, ctx: &mut Scope) -> io::Result<Tcp> {
         Tcp::adopt(ctx.run(self.0.accept()).await?.0)

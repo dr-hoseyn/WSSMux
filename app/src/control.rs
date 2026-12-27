@@ -147,7 +147,7 @@ pub async fn channel(
     socket: ws::Socket,
     session: &Supervisor,
     peer: Peer,
-    requests: &mut mpsc::Receiver<()>,
+    requests: &mut mpsc::Receiver<Arc<server::CarrierRequest>>,
     demand: mpsc::Sender<()>,
     heard: impl Fn(),
 ) -> Result<()> {
@@ -155,6 +155,7 @@ pub async fn channel(
     let (interval, bound) = peer.timing(true, app.cfg.control_silence);
     let (mut read, mut writer) = socket.split();
     let (tx, mut rx) = mpsc::channel(16);
+    let mut close = None;
     let watch = async {
         let mut buf = [0; 1024];
         let gap = Duration::from_secs(bound);
@@ -164,17 +165,23 @@ pub async fn channel(
             let mut size = 0;
             let mut first = 0;
             let mut binary = false;
+            // A delayed poll can find a complete frame and an expired
+            // timer together. Never refresh the lease from that frame.
+            let due = last + gap;
             loop {
                 let part =
-                    tokio::time::timeout_at(last + gap, read.receive(&mut buf, &mut deadline))
-                        .await??;
+                    within_deadline(due, pin!(read.receive(&mut buf, &mut deadline))).await??;
                 match part.kind {
                     Kind::Ping => {
-                        tx.send(Message::Pong(buf[..part.len].to_vec())).await?;
+                        within_deadline(due, tx.send(Message::Pong(buf[..part.len].to_vec())))
+                            .await??;
                         continue;
                     }
                     Kind::Pong => continue,
-                    Kind::Close => return Result::Ok(()),
+                    Kind::Close => {
+                        close = Some(buf[..part.len].to_vec());
+                        return Result::Ok(());
+                    }
                     _ => {}
                 }
                 if size == 0 && part.len > 0 {
@@ -186,19 +193,25 @@ pub async fn channel(
                     break;
                 }
             }
-            last = tokio::time::Instant::now();
-            heard();
             if size != 1 || !binary {
                 continue;
             }
-            match first {
+            // Only a signal valid in this direction proves liveness.
+            // Ignore unknown client replies without extending ownership.
+            let reply = match first {
                 3 => return Ok(()),
-                0 | 6 if !server => tx.send(Message::Signal(first)).await?,
+                0 | 6 => !server,
                 1 if !server => {
                     let _ = demand.try_send(());
+                    false
                 }
-                _ if server => (),
+                _ if server => continue,
                 _ => return Err("unexpected control".into()),
+            };
+            last = tokio::time::Instant::now();
+            heard();
+            if reply {
+                within_deadline(last + gap, tx.send(Message::Signal(first))).await??;
             }
         }
     };
@@ -219,7 +232,14 @@ pub async fn channel(
                         Message::Signal(0)
                     }
                     Side::Second(Side::First(Some(m))) => m,
-                    Side::Second(Side::Second(Some(()))) => Message::Signal(1),
+                    Side::Second(Side::Second(Some(request))) => {
+                        // The request queue survives a control handoff. Its
+                        // one-second leases can expire and be renewed meanwhile.
+                        if !request.dispatch(tokio::time::Instant::now()) {
+                            continue;
+                        }
+                        Message::Signal(1)
+                    }
                     _ => return Result::Ok(()),
                 }
             } else if let Some(m) = rx.recv().await {
@@ -234,12 +254,15 @@ pub async fn channel(
             }
         }
     };
+    // Keep a single copy of each I/O future across both cancellation scopes.
     let result = app
         .halt
         .token()
-        .until(session.token().until(either(watch, output)))
+        .until(session.token().until(either(pin!(watch), pin!(output))))
         .await;
-    if app.halt.token().requested() {
+    if let Some(payload) = close {
+        acknowledge_close(app.halt.token(), &mut writer, &payload).await;
+    } else if app.halt.token().requested() {
         let temp = owner();
         let _ = writer
             .send(Kind::Binary, true, &[3], &mut scope(temp.token(), 1))
@@ -254,6 +277,259 @@ pub async fn channel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_close_echoes_status_without_renewing_the_lease() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                for code in [Some(1001u16), None] {
+                    let (app, server, client) = resume::tests::wsmux_pair("control-close").await;
+                    let (mut reader, mut writer) = client.framed().unwrap().split();
+                    let session = owner();
+                    let (_tx, mut requests) = mpsc::channel(1);
+                    let mut ctx = scope(session.token(), 2);
+                    if let Some(code) = code {
+                        writer.close(code, "going away", &mut ctx).await.unwrap();
+                    } else {
+                        writer.send(Kind::Close, true, &[], &mut ctx).await.unwrap();
+                    }
+                    timeout(
+                        Duration::from_secs(1),
+                        channel(
+                            &app,
+                            server.framed().unwrap(),
+                            &session,
+                            Peer::Server { heartbeat_3s: true },
+                            &mut requests,
+                            mpsc::channel(1).0,
+                            || panic!("close renewed control lease"),
+                        ),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    let mut buf = [0; 125];
+                    let reply = reader
+                        .receive(&mut buf, &mut ctx)
+                        .await
+                        .expect("missing close reply");
+                    assert_eq!(reply.kind, Kind::Close);
+                    assert_eq!(ws::close_code(&buf[..reply.len]).unwrap(), code);
+                }
+            });
+    }
+
+    #[test]
+    fn control_handoff_skips_expired_requests_and_sends_fresh_demand() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (app, server, client) = resume::tests::wsmux_pair("control-queue").await;
+                let (mut reader, _writer) = client.framed().unwrap().split();
+                let session = owner();
+                let (tx, mut requests) = mpsc::channel(4);
+                let now = tokio::time::Instant::now();
+                tx.try_send(server::CarrierRequest::new(now, false))
+                    .unwrap();
+                tx.try_send(server::CarrierRequest::new(now, false))
+                    .unwrap();
+                tx.try_send(server::CarrierRequest::new(
+                    now + Duration::from_secs(1),
+                    false,
+                ))
+                .unwrap();
+                let work = channel(
+                    &app,
+                    server.framed().unwrap(),
+                    &session,
+                    Peer::Client { heartbeat_3s: true },
+                    &mut requests,
+                    mpsc::channel(1).0,
+                    || {},
+                );
+                let observe = async {
+                    let mut buf = [0; 125];
+                    let mut ctx = scope(session.token(), 2);
+                    let mut signals = Vec::new();
+                    loop {
+                        let part = reader.receive(&mut buf, &mut ctx).await.unwrap();
+                        assert_eq!(part.kind, Kind::Binary);
+                        assert_eq!(part.len, 1);
+                        if buf[0] == 0 && !signals.is_empty() {
+                            break;
+                        }
+                        if buf[0] != 0 {
+                            signals.push(buf[0]);
+                        }
+                    }
+                    assert_eq!(signals, [1]);
+                };
+                assert!(matches!(either(work, observe).await, Side::Second(())));
+            });
+    }
+
+    #[test]
+    fn ignored_messages_do_not_refresh_the_control_owner() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (app, server, client) =
+                    resume::tests::wsmux_pair("control-invalid-owner").await;
+                let (_, mut writer) = client.framed().unwrap().split();
+                let session = owner();
+                let (_tx, mut requests) = mpsc::channel(1);
+                let heard = std::cell::Cell::new(0);
+                let mut ctx = scope(session.token(), 2);
+                writer
+                    .send(Kind::Binary, true, &[], &mut ctx)
+                    .await
+                    .unwrap();
+                writer
+                    .send(Kind::Binary, true, &[0, 0], &mut ctx)
+                    .await
+                    .unwrap();
+                writer.send(Kind::Text, true, b"0", &mut ctx).await.unwrap();
+                writer
+                    .send(Kind::Binary, true, &[255], &mut ctx)
+                    .await
+                    .unwrap();
+                writer
+                    .send(Kind::Binary, true, &[1], &mut ctx)
+                    .await
+                    .unwrap();
+                writer
+                    .send(Kind::Binary, true, &[0], &mut ctx)
+                    .await
+                    .unwrap();
+                writer
+                    .send(Kind::Binary, true, &[6], &mut ctx)
+                    .await
+                    .unwrap();
+                writer.close(1000, "", &mut ctx).await.unwrap();
+                timeout(
+                    Duration::from_secs(2),
+                    channel(
+                        &app,
+                        server.framed().unwrap(),
+                        &session,
+                        Peer::Client { heartbeat_3s: true },
+                        &mut requests,
+                        mpsc::channel(1).0,
+                        || heard.set(heard.get() + 1),
+                    ),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(heard.get(), 2, "ignored frames counted as heartbeats");
+            });
+    }
+
+    #[test]
+    fn ignored_message_does_not_extend_control_silence() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (app, server, client) =
+                    resume::tests::wsmux_pair("control-invalid-silence").await;
+                let (mut reader, mut writer) = server.framed().unwrap().split();
+                let session = owner();
+                let mut requests = mpsc::channel(1).1;
+                let mut work = pin!(channel(
+                    &app,
+                    client.framed().unwrap(),
+                    &session,
+                    Peer::Server { heartbeat_3s: true },
+                    &mut requests,
+                    mpsc::channel(1).0,
+                    || {}
+                ));
+                assert!(matches!(
+                    either(&mut work, std::future::ready(())).await,
+                    Side::Second(())
+                ));
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(app.cfg.control_silence - 2)).await;
+                tokio::time::resume();
+                let mut ctx = scope(session.token(), 2);
+                writer
+                    .send(Kind::Binary, true, &[0, 1], &mut ctx)
+                    .await
+                    .unwrap();
+                // A pong confirms the preceding invalid message was processed.
+                writer.send(Kind::Ping, true, &[], &mut ctx).await.unwrap();
+                let mut buf = [0; 125];
+                assert!(
+                    matches!(either(&mut work, reader.receive(&mut buf, &mut ctx)).await,
+                    Side::Second(Ok(part)) if part.kind == Kind::Pong)
+                );
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(3)).await;
+                let result = timeout(Duration::from_millis(100), work)
+                    .await
+                    .expect("invalid message extended silence");
+                assert_eq!(ops::failure_reason(result.unwrap_err().as_ref()), "timeout");
+            });
+    }
+
+    #[test]
+    fn late_control_demand_cannot_revive_a_silent_channel() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (app, server, client) = resume::tests::wsmux_pair("control-silence").await;
+                let (_, mut writer) = server.framed().unwrap().split();
+                let session = owner();
+                let (demand, mut received) = mpsc::channel(2);
+                let mut requests = mpsc::channel(1).1;
+                let heard = std::cell::Cell::new(0);
+                let mut work = pin!(channel(
+                    &app,
+                    client.framed().unwrap(),
+                    &session,
+                    Peer::Server { heartbeat_3s: true },
+                    &mut requests,
+                    demand,
+                    || heard.set(heard.get() + 1),
+                ));
+                writer
+                    .send(Kind::Binary, true, &[1], &mut scope(session.token(), 2))
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    either(&mut work, received.recv()).await,
+                    Side::Second(Some(()))
+                ));
+                assert_eq!(heard.get(), 1);
+                // The next read is pending. Delay its next poll past the
+                // silence limit with a complete demand frame ready to read.
+                writer
+                    .send(Kind::Binary, true, &[1], &mut scope(session.token(), 2))
+                    .await
+                    .unwrap();
+                sleep(Duration::from_millis(20)).await;
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(app.cfg.control_silence + 1)).await;
+                let result = timeout(Duration::from_millis(100), work).await;
+                assert_eq!(heard.get(), 1, "late demand refreshed the control lease");
+                assert!(received.try_recv().is_err());
+                assert_eq!(
+                    ops::failure_reason(result.unwrap().unwrap_err().as_ref()),
+                    "timeout"
+                );
+            });
+    }
 
     #[test]
     fn map_chunks_preserve_payload_across_controls_and_enforce_bounds() {

@@ -7,7 +7,7 @@ use std::{
 };
 use tokio::{
     sync::{Notify, watch},
-    time::{Instant, timeout_at},
+    time::Instant,
 };
 use wssmux_smux::{Inbound, Outbound, Port};
 
@@ -31,6 +31,36 @@ const CONTROL_ROOM: usize = 125;
 const RETIRED: u16 = 4430;
 
 type Replacement = (ws::Socket, Endpoints);
+
+// A close already sent on the old socket can still be waiting for
+// the I/O driver when the registry wakes us. Keep the replacement
+// even if the old socket finishes with an ordinary transport error.
+async fn until_replaced<T>(
+    work: impl Future<Output = T>,
+    replacements: &mut mpsc::Receiver<Replacement>,
+    listener: bool,
+    incoming: &mut Option<Replacement>,
+    recovering: &AtomicBool,
+    deadline: &mut Option<Instant>,
+) -> Option<T> {
+    if !listener {
+        return Some(work.await);
+    }
+    let mut work = pin!(work);
+    match either(&mut work, replacements.recv()).await {
+        Side::First(result) => Some(result),
+        Side::Second(new) => {
+            *incoming = new;
+            // Closing the previous socket spends recovery time, even
+            // when the task is not polled again until after the grace.
+            deadline.get_or_insert_with(|| Instant::now() + GRACE);
+            // The old socket can still deliver a close, but it must no
+            // longer accept new assignments during this interval.
+            recovering.store(true, Relaxed);
+            timeout(Duration::from_millis(10), work).await.ok()
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Registry(Mutex<HashMap<ws::Ticket, mpsc::Sender<Replacement>>>);
@@ -232,34 +262,27 @@ async fn redial(
     opts.rejoin = info.ticket;
     opts.version = Some(info.version);
     loop {
-        // All lost carriers share one backoff after an outage. Do not
-        // occupy handshake permits while waiting for the retry window.
-        let wait = app.resume_retry.lock().unwrap().reserve(Instant::now());
-        if let Some(until) = wait {
-            tokio::time::sleep_until(until).await;
-            continue;
-        }
-        let result = {
-            let _permit = app.handshakes.acquire().await?;
-            // Share only the time still available after queueing and backoff.
-            let deadline =
-                recovery_deadline.min(Instant::now() + Duration::from_secs(app.cfg.dial));
-            client::dial_with(
-                app,
-                "/tunnel/resume",
-                app.halt.token(),
-                first,
-                opts,
-                deadline,
-            )
-            .await
-        };
+        // Publish the outcome before waking another queued handshake.
+        let _permit = client::retry_permit(&app.resume_retry, || async {
+            Ok(app.handshakes.acquire().await?)
+        })
+        .await?;
+        // Share only the time still available after queueing and backoff.
+        let deadline = recovery_deadline.min(Instant::now() + Duration::from_secs(app.cfg.dial));
+        let result = client::dial_with(
+            app,
+            "/tunnel/resume",
+            app.halt.token(),
+            first,
+            opts,
+            deadline,
+        )
+        .await;
         match result {
             Ok(((up, endpoints), index)) => {
                 if !up.info.rejoining || up.info.ticket != info.ticket {
                     return Err("lost resume negotiation".into());
                 }
-                *app.resume_retry.lock().unwrap() = client::Retry::default();
                 route.store(index, Relaxed);
                 return Ok((up.framed()?, endpoints));
             }
@@ -288,19 +311,43 @@ impl State {
             let (mut reader, mut writer) = socket.split();
             writer.pack_prefix();
             let due = deadline.unwrap_or_else(|| Instant::now() + GRACE);
-            let exchange = timeout_at(
+            let mut incoming = None;
+            let exchange = within_deadline(
                 due,
-                sync(self.port.stop.clone(), &mut reader, &mut writer, self.rx),
+                until_replaced(
+                    sync(self.port.stop.clone(), &mut reader, &mut writer, self.rx),
+                    replacements,
+                    route.is_none(),
+                    &mut incoming,
+                    &self.port.recovering,
+                    &mut deadline,
+                ),
             )
             .await?;
-            let mut incoming = None;
-            if let Ok(ack) = exchange {
+            if matches!(exchange, Some(Ok(None))) {
+                // Explicit retirement applies to the whole logical session.
+                return Ok(());
+            }
+            // A buffered offset can finish on the very first poll, before
+            // until_replaced polls the registry channel.
+            if route.is_none() && incoming.is_none() {
+                incoming = replacements.try_recv().ok();
+            }
+            // A late offset from a superseded socket must not publish
+            // readiness or reset the original recovery deadline.
+            if let Some(Ok(Some(ack))) = exchange
+                && incoming.is_none()
+            {
                 self.tx.accept(ack)?;
                 if self.tx.bytes.is_empty() {
                     self.port.outbound.complete()?;
                 }
                 if let Some(pair) = replacement.take() {
                     self.path.replace(pair);
+                    // An upgrade alone does not confirm the peer can resume.
+                    if route.is_some() {
+                        app.resume_retry.lock().unwrap().reset();
+                    }
                 }
                 self.port.recovering.store(false, Relaxed);
                 if route.is_none() {
@@ -310,52 +357,64 @@ impl State {
                     app.metrics.resumed.fetch_add(1, Relaxed);
                 }
                 let mut stop = self.port.stop.clone();
-                let drive = async {
-                    let active = pin!(self.active(app, reader, &mut writer));
-                    if route.is_some() {
-                        Side::Second(active.await)
-                    } else {
-                        either(replacements.recv(), active).await
-                    }
-                };
-                // Release the active reader and the writer borrow before
-                // closing or attaching a replacement socket.
-                let result = stop.until(pin!(drive)).await;
-                match result {
-                    Err(_) => {
-                        // Normal drain can finish before the peer consumes the
-                        // final FIN from its mux pipe. Only close explicitly after
-                        // mutual drain confirmation or administrative eviction.
-                        if !self
-                            .port
-                            .terminal_close
-                            .load(std::sync::atomic::Ordering::Acquire)
-                        {
-                            return Ok(());
-                        }
-                        // A busy writer refuses a second frame after a partial write.
-                        let _ = writer
-                            .close(RETIRED, "retired", &mut scope(app.halt.token(), 1))
-                            .await;
+                let recovering = self.port.recovering.clone();
+                let drive = until_replaced(
+                    self.active(app, &mut reader, &mut writer),
+                    replacements,
+                    route.is_none(),
+                    &mut incoming,
+                    &recovering,
+                    &mut deadline,
+                );
+                if let Ok(Some(Ok(payload))) = stop.until(drive).await {
+                    deadline.get_or_insert_with(|| Instant::now() + GRACE);
+                    self.port.recovering.store(true, Relaxed);
+                    acknowledge_close(app.halt.token(), &mut writer, &payload).await;
+                    if ws::close_code(&payload)? == Some(RETIRED) {
                         return Ok(());
                     }
-                    Ok(Side::First(new)) => incoming = new,
-                    Ok(Side::Second(Ok(()))) => return Ok(()),
-                    Ok(Side::Second(Err(_))) => {}
                 }
-            } else {
-                drop(reader);
             }
             // The mux reader/writer may have dropped its pipe while
             // active() was being polled. Never redial a stopped owner.
             if self.port.stop.requested() {
+                // Eviction can interrupt either the offset exchange or active
+                // traffic. Ordinary shutdown may still have a FIN in flight.
+                if self
+                    .port
+                    .terminal_close
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    // A busy writer refuses a second frame after a partial write.
+                    let mut ctx = scope(app.halt.token(), 1);
+                    if writer.close(RETIRED, "retired", &mut ctx).await.is_ok() {
+                        // Dropping a socket with an unread probe may reset TCP
+                        // before the peer reads RETIRED. Allow a close reply or
+                        // EOF within the managed driver's 150 ms shutdown grace.
+                        let _ = timeout(Duration::from_millis(100), async {
+                            let mut buf = [0; 1024];
+                            while let Ok(part) = reader.receive(&mut buf, &mut ctx).await {
+                                if part.kind == Kind::Close {
+                                    break;
+                                }
+                            }
+                        })
+                        .await;
+                    }
+                }
                 return Ok(());
             }
             self.port.recovering.store(true, Relaxed);
+            // An unconsumed replacement failed its offset exchange. Keep
+            // these attempts on the same cooldown as failed dial rounds.
+            if route.is_some() && replacement.is_some() {
+                app.resume_retry.lock().unwrap().failed(Instant::now());
+            }
             let due = *deadline.get_or_insert_with(|| Instant::now() + GRACE);
             self.path.replace(None);
             self.port.outbound.reset_tcp_hints();
             // Release the physical connection before waiting for a replacement.
+            drop(reader);
             drop(writer);
             let wait = async {
                 if let Some(ref route) = route {
@@ -369,7 +428,7 @@ impl State {
                         .ok_or_else(|| "registry closed".into())
                 }
             };
-            let Ok(result) = self.port.stop.until(timeout_at(due, wait)).await else {
+            let Ok(result) = self.port.stop.until(within_deadline(due, wait)).await else {
                 return Ok(());
             };
             let (mut next, endpoints) = result??;
@@ -381,9 +440,9 @@ impl State {
     async fn active(
         &mut self,
         app: &App,
-        reader: ws::Reader,
+        reader: &mut ws::Reader,
         writer: &mut ws::Writer,
-    ) -> Result<()> {
+    ) -> Result<Vec<u8>> {
         let (progress, changed) = watch::channel((self.tx.base, self.rx));
         let heartbeats = Heartbeats::default();
         let read = receive(
@@ -404,15 +463,16 @@ impl State {
             &heartbeats,
         );
         match either(pin!(read), pin!(write)).await {
-            Side::First(r) | Side::Second(r) => r,
+            Side::First(r) => r,
+            Side::Second(r) => match r? {},
         }
     }
 }
 
 // Offset exchange precedes every attachment. A peer cannot request bytes
 // that were already discarded, nor acknowledge beyond the buffered tail.
-async fn sync(stop: Stop, r: &mut ws::Reader, w: &mut ws::Writer, rx: u64) -> Result<u64> {
-    let mut ctx = scope(stop, 5);
+async fn sync(stop: Stop, r: &mut ws::Reader, w: &mut ws::Writer, rx: u64) -> Result<Option<u64>> {
+    let mut ctx = scope(stop.clone(), 5);
     w.send(Kind::Binary, true, &rx.to_be_bytes(), &mut ctx)
         .await?;
     let mut buf = [0; 8];
@@ -425,6 +485,16 @@ async fn sync(stop: Stop, r: &mut ws::Reader, w: &mut ws::Writer, rx: u64) -> Re
                 w.respond(chunk.kind, &part[..chunk.len], &mut ctx).await?;
                 continue;
             }
+            Kind::Close => {
+                let payload = &part[..chunk.len];
+                let retired = ws::close_code(payload)? == Some(RETIRED);
+                acknowledge_close(stop, w, payload).await;
+                // Only explicit retirement ends the logical session.
+                if retired {
+                    return Ok(None);
+                }
+                return Err("carrier closed during sync".into());
+            }
             Kind::Binary if n + chunk.len <= 8 => {}
             _ => return Err("bad resume header".into()),
         }
@@ -434,7 +504,7 @@ async fn sync(stop: Stop, r: &mut ws::Reader, w: &mut ws::Writer, rx: u64) -> Re
             if n != buf.len() {
                 return Err("short resume header".into());
             }
-            return Ok(u64::from_be_bytes(buf[..n].try_into()?));
+            return Ok(Some(u64::from_be_bytes(buf[..n].try_into()?)));
         }
     }
 }
@@ -533,12 +603,12 @@ impl RecordIdle {
 
 async fn receive(
     app: &App,
-    mut reader: ws::Reader,
+    reader: &mut ws::Reader,
     output: &mut Inbound,
     rx: &mut u64,
     progress: watch::Sender<(u64, u64)>,
     heartbeats: &Heartbeats,
-) -> Result<()> {
+) -> Result<Vec<u8>> {
     let mut buf = vec![0; INITIAL_RECORD + CONTROL_ROOM].into_boxed_slice();
     let mut idle = RecordIdle::default();
     loop {
@@ -571,9 +641,7 @@ async fn receive(
                     }
                     continue;
                 }
-                Kind::Close if ws::close_code(&buf[n..n + part.len])? == Some(RETIRED) => {
-                    return Ok(());
-                }
+                Kind::Close => return Ok(buf[n..n + part.len].to_vec()),
                 Kind::Binary => {}
                 _ => return Err("carrier closed".into()),
             }
@@ -670,7 +738,7 @@ async fn send(
     limit: usize,
     mut changed: watch::Receiver<(u64, u64)>,
     heartbeats: &Heartbeats,
-) -> Result<()> {
+) -> Result<std::convert::Infallible> {
     let mut cursor = tx.base;
     let mut budget = WriteBudget::default();
     let mut reported = changed.borrow().1;
@@ -946,7 +1014,7 @@ token_file={}"#,
                         .unwrap();
                     let result = sync(app.halt.token(), &mut reader, &mut writer, 0).await;
                     if len == 8 {
-                        assert_eq!(result.unwrap(), 0);
+                        assert_eq!(result.unwrap(), Some(0));
                     } else {
                         assert!(result.is_err());
                     }
@@ -1004,6 +1072,91 @@ token_file={}"#,
                 assert!(!session.recovering());
                 session.shutdown().await.unwrap();
             })
+    }
+
+    #[test]
+    fn local_retirement_during_sync_notifies_the_waiting_peer() {
+        check_retirement("sync-local-retirement", Retirement::LocalDuringSync);
+    }
+
+    #[test]
+    fn remote_retirement_during_sync_releases_the_registration() {
+        check_retirement("sync-remote-retirement", Retirement::RemoteDuringSync);
+    }
+
+    #[test]
+    fn remote_retirement_after_sync_gets_close_reply() {
+        check_retirement("active-remote-retirement", Retirement::RemoteActive);
+    }
+
+    enum Retirement {
+        LocalDuringSync,
+        RemoteDuringSync,
+        RemoteActive,
+    }
+
+    fn check_retirement(label: &str, mode: Retirement) {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (app, up, peer) = wsmux_pair(label).await;
+                let session = app
+                    .start(
+                        up,
+                        Role::Client,
+                        &Generation::new(),
+                        None,
+                        TcpPath::new(None),
+                    )
+                    .unwrap();
+                let (mut reader, mut writer) = peer.framed().unwrap().split();
+                let mut ctx = scope(app.halt.token(), 2);
+                let mut buf = [0; 125];
+                loop {
+                    let part = reader.receive(&mut buf, &mut ctx).await.unwrap();
+                    assert_eq!(part.kind, Kind::Binary);
+                    if part.message_end {
+                        break;
+                    }
+                }
+                assert!(session.recovering());
+                if matches!(mode, Retirement::LocalDuringSync) {
+                    session.evict();
+                    let part = reader.receive(&mut buf, &mut ctx).await.unwrap();
+                    assert_eq!(part.kind, Kind::Close);
+                    assert_eq!(ws::close_code(&buf[..part.len]).unwrap(), Some(RETIRED));
+                } else {
+                    if matches!(mode, Retirement::RemoteActive) {
+                        let changed = app.carrier_changed.notified();
+                        writer
+                            .send(Kind::Binary, true, &[0; 8], &mut ctx)
+                            .await
+                            .unwrap();
+                        timeout(Duration::from_secs(1), changed).await.unwrap();
+                        assert!(!session.recovering());
+                    } else {
+                        // A control frame may interrupt a fragmented offset.
+                        writer
+                            .send(Kind::Binary, false, &[0; 4], &mut ctx)
+                            .await
+                            .unwrap();
+                    }
+                    writer.close(RETIRED, "retired", &mut ctx).await.unwrap();
+                    let reply = reader
+                        .receive(&mut buf, &mut ctx)
+                        .await
+                        .expect("missing close reply");
+                    assert_eq!(reply.kind, Kind::Close);
+                    assert_eq!(ws::close_code(&buf[..reply.len]).unwrap(), Some(RETIRED));
+                    timeout(Duration::from_secs(1), session.closed())
+                        .await
+                        .expect("waiting for replacement after explicit retirement");
+                }
+                session.shutdown().await.unwrap();
+                assert!(app.registry.0.lock().unwrap().is_empty());
+                assert_eq!(app.metrics.resumed.load(Relaxed), 0);
+                assert_eq!(app.metrics.resume_failed.load(Relaxed), 0);
+            });
     }
 
     #[test]
@@ -1114,6 +1267,460 @@ token_file={}"#,
     }
 
     #[test]
+    fn accepted_replacement_immediately_removes_old_socket_from_placement() {
+        check_active_handoff("placement-during-handoff", false);
+    }
+
+    #[test]
+    fn stalled_close_grace_does_not_restart_the_recovery_window() {
+        check_active_handoff("expired-during-handoff", true);
+    }
+
+    fn check_active_handoff(label: &str, expire: bool) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (app, up, peer) = wsmux_pair(label).await;
+                let ticket = up.info.ticket.unwrap();
+                let ready = app.carrier_changed.notified();
+                let session = app
+                    .start(
+                        up,
+                        Role::Client,
+                        &Generation::new(),
+                        None,
+                        TcpPath::new(None),
+                    )
+                    .unwrap();
+                let (mut reader, mut writer) = peer.framed().unwrap().split();
+                assert_eq!(
+                    sync(app.halt.token(), &mut reader, &mut writer, 0)
+                        .await
+                        .unwrap(),
+                    Some(0)
+                );
+                timeout(Duration::from_secs(1), ready).await.unwrap();
+                assert!(!session.recovering());
+                let (_, next, next_peer) = wsmux_pair(&format!("{label}-next")).await;
+                let slot = app.registry.0.lock().unwrap()[&ticket].clone();
+                tokio::time::pause();
+                slot.try_send((next.framed().unwrap(), None)).unwrap();
+                // The one-slot channel has capacity again as soon as the
+                // driver accepts the handoff, before the close grace ends.
+                let permit = timeout(Duration::from_millis(5), slot.reserve())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    session.recovering(),
+                    "old socket still eligible during handoff"
+                );
+                drop(permit);
+                if expire {
+                    // The handoff is already detected, but the driver cannot
+                    // finish waiting for the old socket until after expiry.
+                    tokio::time::advance(GRACE + Duration::from_secs(1)).await;
+                }
+                tokio::time::resume();
+                if expire {
+                    let (mut reader, _writer) = next_peer.framed().unwrap().split();
+                    let mut ctx = scope(app.halt.token(), 2);
+                    assert!(
+                        matches!(
+                            reader.receive(&mut [0; 125], &mut ctx).await,
+                            Err(ws::Error::Truncated)
+                        ),
+                        "expired handoff sent a fresh offset"
+                    );
+                    timeout(Duration::from_secs(1), session.closed())
+                        .await
+                        .unwrap();
+                    assert_eq!(app.metrics.resume_failed.load(Relaxed), 1);
+                    assert_eq!(app.metrics.resumed.load(Relaxed), 0);
+                }
+                session.shutdown().await.unwrap();
+            });
+    }
+
+    #[test]
+    fn queued_replacement_suppresses_ready_offset_from_old_socket() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (app, up, peer) = wsmux_pair("old-ready-offset").await;
+                let ticket = up.info.ticket.unwrap();
+                let (_reader, mut writer) = peer.framed().unwrap().split();
+                let mut ctx = scope(app.halt.token(), 3);
+                writer
+                    .send(Kind::Binary, true, &[0; 8], &mut ctx)
+                    .await
+                    .unwrap();
+                let (_, next, peer) = wsmux_pair("queued-new-offset").await;
+                let (mut new_reader, mut new_writer) = peer.framed().unwrap().split();
+                // Queue the replacement before the driver polls the buffered offset.
+                let stale = app.carrier_changed.notified();
+                let session = app
+                    .start(
+                        up,
+                        Role::Client,
+                        &Generation::new(),
+                        None,
+                        TcpPath::new(None),
+                    )
+                    .unwrap();
+                let slot = app.registry.0.lock().unwrap()[&ticket].clone();
+                slot.try_send((next.framed().unwrap(), None)).unwrap();
+                let mut buf = [0; 125];
+                while !new_reader
+                    .receive(&mut buf, &mut ctx)
+                    .await
+                    .unwrap()
+                    .message_end
+                {}
+                assert!(
+                    timeout(Duration::ZERO, stale).await.is_err(),
+                    "superseded offset published readiness"
+                );
+                assert!(session.recovering());
+                let fresh = app.carrier_changed.notified();
+                new_writer
+                    .send(Kind::Binary, true, &[0; 8], &mut ctx)
+                    .await
+                    .unwrap();
+                timeout(Duration::from_secs(1), fresh).await.unwrap();
+                assert!(!session.recovering());
+                assert_eq!(app.metrics.resumed.load(Relaxed), 1);
+                session.shutdown().await.unwrap();
+            });
+    }
+
+    #[test]
+    fn replacement_interrupts_stalled_offset_exchange() {
+        check_replacement_race(false);
+    }
+
+    #[test]
+    fn buffered_retirement_wins_over_queued_replacement() {
+        check_replacement_race(true);
+    }
+
+    fn check_replacement_race(retire: bool) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let label = if retire {
+                    "pending-retire"
+                } else {
+                    "pending-offset"
+                };
+                let (app, up, peer) = wsmux_pair(label).await;
+                let ticket = up.info.ticket.unwrap();
+                let session = app
+                    .start(
+                        up,
+                        Role::Client,
+                        &Generation::new(),
+                        None,
+                        TcpPath::new(None),
+                    )
+                    .unwrap();
+                let (mut reader, mut writer) = peer.framed().unwrap().split();
+                let mut ctx = scope(app.halt.token(), 3);
+                let mut buf = [0; 125];
+                while !reader
+                    .receive(&mut buf, &mut ctx)
+                    .await
+                    .unwrap()
+                    .message_end
+                {}
+                let (_, next, peer) = wsmux_pair(&format!("{label}-next")).await;
+                let (mut new_reader, mut new_writer) = peer.framed().unwrap().split();
+                let slot = app.registry.0.lock().unwrap()[&ticket].clone();
+                if retire {
+                    let changed = app.carrier_changed.notified();
+                    writer
+                        .send(Kind::Binary, true, &[0; 8], &mut ctx)
+                        .await
+                        .unwrap();
+                    timeout(Duration::from_secs(1), changed).await.unwrap();
+                    writer.close(RETIRED, "retired", &mut ctx).await.unwrap();
+                }
+                let ready = app.carrier_changed.notified();
+                slot.try_send((next.framed().unwrap(), None)).unwrap();
+                if retire {
+                    timeout(Duration::from_secs(1), session.closed())
+                        .await
+                        .expect("retirement ignored");
+                    assert_eq!(app.metrics.resumed.load(Relaxed), 0);
+                } else {
+                    let offset = timeout(
+                        Duration::from_secs(1),
+                        sync(app.halt.token(), &mut new_reader, &mut new_writer, 0),
+                    )
+                    .await
+                    .expect("replacement stuck behind stale sync")
+                    .unwrap();
+                    assert_eq!(offset, Some(0));
+                    timeout(Duration::from_secs(1), ready).await.unwrap();
+                    assert!(!session.recovering());
+                    assert_eq!(app.metrics.resumed.load(Relaxed), 1);
+                }
+                session.shutdown().await.unwrap();
+                assert!(app.registry.0.lock().unwrap().is_empty());
+                assert_eq!(app.metrics.resume_failed.load(Relaxed), 0);
+            });
+    }
+
+    #[test]
+    fn queued_replacement_cannot_revive_an_expired_carrier() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (app, up, peer) = wsmux_pair("expired-recovery").await;
+                let ticket = up.info.ticket.unwrap();
+                let session = app
+                    .start(
+                        up,
+                        Role::Client,
+                        &Generation::new(),
+                        None,
+                        TcpPath::new(None),
+                    )
+                    .unwrap();
+                let (mut reader, mut writer) = peer.framed().unwrap().split();
+                sync(app.halt.token(), &mut reader, &mut writer, 0)
+                    .await
+                    .unwrap()
+                    .expect("expected an initial offset");
+                let mut ctx = scope(app.halt.token(), 5);
+                writer.close(1000, "", &mut ctx).await.unwrap();
+                let mut buf = [0; 125];
+                let reply = reader.receive(&mut buf, &mut ctx).await.unwrap();
+                assert_eq!(reply.kind, Kind::Close);
+                assert_eq!(ws::close_code(&buf[..reply.len]).unwrap(), Some(1000));
+                assert!(session.recovering());
+
+                let (_, next, peer) = wsmux_pair("queued-replacement").await;
+                let (mut reader, _writer) = peer.framed().unwrap().split();
+                let slot = app.registry.0.lock().unwrap()[&ticket].clone();
+                // Queue a replacement, then delay the driver until
+                // both the recovery timer and the replacement are ready.
+                tokio::time::pause();
+                slot.try_send((next.framed().unwrap(), None)).unwrap();
+                tokio::time::advance(GRACE + Duration::from_secs(1)).await;
+                tokio::time::resume();
+                let mut ctx = scope(app.halt.token(), 2);
+                assert!(
+                    matches!(
+                        reader.receive(&mut [0; 125], &mut ctx).await,
+                        Err(ws::Error::Truncated)
+                    ),
+                    "sent a sync offset after the recovery deadline"
+                );
+                assert_eq!(app.metrics.resumed.load(Relaxed), 0);
+                assert_eq!(app.metrics.resume_failed.load(Relaxed), 1);
+                assert!(!app.registry.0.lock().unwrap().contains_key(&ticket));
+                session.shutdown().await.unwrap();
+            });
+    }
+
+    #[test]
+    fn retirement_keeps_socket_open_for_close_reply_after_crossed_ping() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (app, up, peer) = wsmux_pair("retirement-ping").await;
+                let session = app
+                    .start(
+                        up,
+                        Role::Client,
+                        &Generation::new(),
+                        None,
+                        TcpPath::new(None),
+                    )
+                    .unwrap();
+                let (mut reader, mut writer) = peer.framed().unwrap().split();
+                let mut ctx = scope(app.halt.token(), 2);
+                let mut buf = [0; 125];
+                while !reader
+                    .receive(&mut buf, &mut ctx)
+                    .await
+                    .unwrap()
+                    .message_end
+                {}
+                let changed = app.carrier_changed.notified();
+                writer
+                    .send(Kind::Binary, true, &[0; 8], &mut ctx)
+                    .await
+                    .unwrap();
+                timeout(Duration::from_secs(2), changed).await.unwrap();
+                session.evict();
+                writer.send(Kind::Ping, true, &[], &mut ctx).await.unwrap();
+                let part = reader.receive(&mut buf, &mut ctx).await.unwrap();
+                assert_eq!(part.kind, Kind::Close);
+                assert_eq!(ws::close_code(&buf[..part.len]).unwrap(), Some(RETIRED));
+                assert!(
+                    timeout(Duration::ZERO, session.shutdown()).await.is_err(),
+                    "dropped socket before close reply"
+                );
+                writer
+                    .respond(Kind::Close, &buf[..part.len], &mut ctx)
+                    .await
+                    .unwrap();
+                session.shutdown().await.unwrap();
+                assert!(app.registry.0.lock().unwrap().is_empty());
+            });
+    }
+
+    #[test]
+    fn missing_drain_confirmation_does_not_leave_peer_waiting_for_recovery() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (app, server, client) = wsmux_pair("missing-drain-confirmation").await;
+                let generation = Generation::new();
+                let server = app
+                    .start(server, Role::Client, &generation, None, TcpPath::new(None))
+                    .unwrap();
+                let path = TcpPath::new(None);
+                let client = app
+                    .start(client, Role::Server, &generation, Some(0), path.clone())
+                    .unwrap();
+                timeout(Duration::from_secs(3), async {
+                    while server.recovering() || client.recovering() {
+                        sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                // Only the dialer has finished its local work. The listener
+                // keeps the socket open without sending its own DONE.
+                generation.retire(Duration::ZERO);
+                let started = Instant::now();
+                timeout(
+                    Duration::from_secs(4),
+                    generation.drain(&app, &client, &path, std::future::ready(())),
+                )
+                .await
+                .unwrap();
+                assert!(started.elapsed() >= Duration::from_secs(2));
+                client.shutdown().await.unwrap();
+                timeout(Duration::from_secs(1), server.closed())
+                    .await
+                    .expect("listener tried to recover a retired carrier");
+                server.shutdown().await.unwrap();
+                assert_eq!(app.metrics.resume_failed.load(Relaxed), 0);
+                assert!(app.registry.0.lock().unwrap().is_empty());
+            });
+    }
+
+    #[test]
+    fn failed_replacement_offsets_back_off_until_sync_succeeds() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (mut app, up, peer) = wsmux_pair("resume-offset-backoff").await;
+                let listener = Listener::bind("127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap();
+                Arc::get_mut(&mut app).unwrap().cfg.hubs = vec![listener.local_addr().unwrap()];
+                let session = app
+                    .start(
+                        peer,
+                        Role::Server,
+                        &Generation::new(),
+                        Some(0),
+                        TcpPath::new(None),
+                    )
+                    .unwrap();
+                let (mut reader, mut writer) = up.framed().unwrap().split();
+                assert_eq!(
+                    sync(app.halt.token(), &mut reader, &mut writer, 0)
+                        .await
+                        .unwrap(),
+                    Some(0)
+                );
+                drop((reader, writer));
+                let mut ctx = scope(app.halt.token(), 6);
+                let mut start = Instant::now();
+                for minimum in [0, 190, 390] {
+                    let tcp = listener.accept(&mut ctx).await.unwrap();
+                    assert!(
+                        start.elapsed() >= Duration::from_millis(minimum),
+                        "redial after {:?}, expected at least {minimum}ms",
+                        start.elapsed()
+                    );
+                    let up = ws::accept(
+                        ws::Link::wsmux(tcp),
+                        &app.cfg.credentials().token,
+                        app.cfg.opts,
+                        &mut ctx,
+                    )
+                    .await
+                    .unwrap()
+                    .admit(true, &mut ctx)
+                    .await
+                    .unwrap();
+                    assert!(up.info.rejoining);
+                    let (mut reader, mut writer) = up.framed().unwrap().split();
+                    if minimum == 390 {
+                        // Another carrier has little recovery time left. Its
+                        // retry is already sleeping when this offset arrives.
+                        let mut waiting =
+                            pin!(client::retry_permit(&app.resume_retry, || async { Ok(()) }));
+                        assert!(matches!(
+                            either(&mut waiting, std::future::ready(())).await,
+                            Side::Second(())
+                        ));
+                        assert_eq!(
+                            sync(app.halt.token(), &mut reader, &mut writer, 0)
+                                .await
+                                .unwrap(),
+                            Some(0)
+                        );
+                        timeout(Duration::from_secs(1), async {
+                            while session.recovering() {
+                                tokio::task::yield_now().await;
+                            }
+                        })
+                        .await
+                        .unwrap();
+                        assert_eq!(app.metrics.resumed.load(Relaxed), 1);
+                        timeout(Duration::from_millis(100), waiting)
+                            .await
+                            .expect("waiting carrier slept through confirmed recovery")
+                            .unwrap();
+                        session.shutdown().await.unwrap();
+                        break;
+                    }
+                    while !reader
+                        .receive(&mut [0; 125], &mut ctx)
+                        .await
+                        .unwrap()
+                        .message_end
+                    {}
+                    start = Instant::now();
+                    writer
+                        .send(Kind::Binary, true, &[0; 7], &mut ctx)
+                        .await
+                        .unwrap();
+                }
+            });
+    }
+
+    #[test]
     fn stopping_a_recovering_carrier_is_not_a_resume_failure() {
         runtime(RuntimeConfig::new(1, 8).unwrap())
             .unwrap()
@@ -1150,6 +1757,66 @@ token_file={}"#,
                 .expect("client did not start recovery");
                 client.shutdown().await.unwrap();
                 assert_eq!(app.metrics.resume_failed.load(Relaxed), 0);
+            });
+    }
+
+    #[test]
+    fn ordinary_close_allows_replacement_before_and_after_sync() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                for active in [false, true] {
+                    let (app, up, peer) = wsmux_pair("ordinary-close").await;
+                    let ticket = up.info.ticket.unwrap();
+                    let session = app
+                        .start(
+                            up,
+                            Role::Client,
+                            &Generation::new(),
+                            None,
+                            TcpPath::new(None),
+                        )
+                        .unwrap();
+                    let (mut reader, mut writer) = peer.framed().unwrap().split();
+                    let mut ctx = scope(app.halt.token(), 3);
+                    let mut buf = [0; 125];
+                    while !reader
+                        .receive(&mut buf, &mut ctx)
+                        .await
+                        .unwrap()
+                        .message_end
+                    {}
+                    if active {
+                        let changed = app.carrier_changed.notified();
+                        writer
+                            .send(Kind::Binary, true, &[0; 8], &mut ctx)
+                            .await
+                            .unwrap();
+                        timeout(Duration::from_secs(1), changed).await.unwrap();
+                    }
+                    writer.close(1001, "going away", &mut ctx).await.unwrap();
+                    let reply = reader
+                        .receive(&mut buf, &mut ctx)
+                        .await
+                        .expect("missing ordinary close reply");
+                    assert_eq!(reply.kind, Kind::Close);
+                    assert_eq!(ws::close_code(&buf[..reply.len]).unwrap(), Some(1001));
+                    let (_, next, peer) = wsmux_pair("after-ordinary-close").await;
+                    let (mut reader, mut writer) = peer.framed().unwrap().split();
+                    let changed = app.carrier_changed.notified();
+                    let slot = app.registry.0.lock().unwrap()[&ticket].clone();
+                    slot.try_send((next.framed().unwrap(), None)).unwrap();
+                    assert_eq!(
+                        sync(app.halt.token(), &mut reader, &mut writer, 0)
+                            .await
+                            .unwrap(),
+                        Some(0)
+                    );
+                    timeout(Duration::from_secs(1), changed).await.unwrap();
+                    assert!(!session.recovering());
+                    assert_eq!(app.metrics.resumed.load(Relaxed), 1);
+                    session.shutdown().await.unwrap();
+                }
             });
     }
 
@@ -1203,9 +1870,12 @@ token_file={}"#,
                         .expect("initial synchronization did not finish");
                     assert!(!session.recovering());
                 }
-                // Send a close without dropping the peer socket. The logical
-                // session should wait for a replacement without keeping this TCP link.
-                writer.close(1000, "", &mut ctx).await.unwrap();
+                // A short binary record fails both offset and active parsing.
+                // Keep the peer open so we can observe TCP EOF directly.
+                writer
+                    .send(Kind::Binary, true, &[0], &mut ctx)
+                    .await
+                    .unwrap();
                 let end = timeout(Duration::from_secs(1), async {
                     loop {
                         if let Err(error) = reader.receive(&mut buf, &mut ctx).await {
@@ -1219,6 +1889,52 @@ token_file={}"#,
                 assert!(session.recovering());
                 assert!(session.status().error.is_none());
                 assert!(app.registry.0.lock().unwrap().contains_key(&ticket));
+                session.shutdown().await.unwrap();
+            });
+    }
+
+    #[test]
+    fn retiring_session_needs_an_uninterrupted_idle_interval_after_recovery() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (mut app, up, peer) = wsmux_pair("idle-after-recovery").await;
+                let interval = Duration::from_secs(2);
+                Arc::get_mut(&mut app).unwrap().cfg.drain_idle = interval;
+                let generation = Generation::new();
+                let path = TcpPath::new(None);
+                let session = app
+                    .start(up, Role::Client, &generation, None, path.clone())
+                    .unwrap();
+                let (mut reader, mut writer) = peer.framed().unwrap().split();
+                let ready = app.carrier_changed.notified();
+                sync(app.halt.token(), &mut reader, &mut writer, 0)
+                    .await
+                    .unwrap()
+                    .expect("expected an initial offset");
+                timeout(interval, ready).await.unwrap();
+                tokio::time::pause();
+                generation.retire(Duration::ZERO);
+                let mut drain =
+                    pin!(generation.drain(&app, &session, &path, std::future::pending()));
+                assert!(timeout(Duration::ZERO, &mut drain).await.is_err());
+                tokio::time::advance(interval / 2).await;
+                // Both transitions occur between samples, without payload bytes.
+                path.replace(None);
+                path.replace(None);
+                tokio::time::advance(interval / 2).await;
+                assert!(
+                    timeout(Duration::from_millis(10), &mut drain)
+                        .await
+                        .is_err()
+                );
+                assert!(!session.is_closed());
+                timeout(interval, drain)
+                    .await
+                    .expect("idle session never expired");
+                tokio::time::resume();
                 session.shutdown().await.unwrap();
             });
     }

@@ -47,8 +47,10 @@ pub(super) struct DownloadTiming {
     pub carrier_congested: bool,
 }
 
+const NANOS_PER_SECOND: u128 = Duration::from_secs(1).as_nanos();
+
 fn below_trial_rate(bytes: u64, elapsed: Duration) -> bool {
-    u128::from(bytes) * 1000 < (1 << 20) * elapsed.as_millis()
+    u128::from(bytes) * NANOS_PER_SECOND < (1 << 20) * elapsed.as_nanos()
 }
 
 impl History {
@@ -172,7 +174,7 @@ impl History {
             Some((v << 1 | u8::from(wan_bulk)) & 7)
         });
         if measurable && !elapsed.is_zero() && !application_limited {
-            let rate = (u128::from(bytes) * 1000 / elapsed.as_millis().max(1))
+            let rate = (u128::from(bytes) * NANOS_PER_SECOND / elapsed.as_nanos())
                 .min(u128::from(u32::MAX)) as u32;
             let sample = if paired {
                 &self.paired_rate
@@ -187,7 +189,13 @@ impl History {
 }
 
 type Key = [u8; 16];
-type Lane = (Stream, OwnedSemaphorePermit, u8, Stop);
+pub(super) struct Incoming {
+    pub stream: Stream,
+    pub _permit: OwnedSemaphorePermit,
+    pub limit: Instant,
+}
+
+type Lane = (Incoming, u8, Stop);
 type Waiters = HashMap<Key, Option<oneshot::Sender<Lane>>>;
 
 // Shared only by authenticated carriers of one control generation.
@@ -258,24 +266,27 @@ async fn prefix(first: &Stream, second: &Stream, duplex: bool) -> Result<()> {
 
 pub(super) async fn serve(
     app: &App,
-    stream: Stream,
-    permit: OwnedSemaphorePermit,
+    incoming: Incoming,
     stop: Stop,
     pairs: &Pairs,
     enabled: bool,
     allow_upload: bool,
 ) -> Result<()> {
-    let limit = Instant::now() + app.cfg.prelude_timeout;
+    let limit = incoming.limit;
+    let stream = &incoming.stream;
+    if Instant::now() >= limit {
+        return Err(ops::Failure::Timeout.into());
+    }
     let mut len = [0; 2];
-    timeout_at(limit, relay::exact(&stream, &mut len)).await??;
+    timeout_at(limit, relay::exact(stream, &mut len)).await??;
     if len != [0; 2] {
-        return relay::backend(app, &stream, stop, len, None, false, limit).await;
+        return relay::backend(app, stream, stop, len, None, false, limit).await;
     }
     if !enabled {
         return Err("unnegotiated stripe".into());
     }
     let mut header = [0; 17];
-    timeout_at(limit, relay::exact(&stream, &mut header)).await??;
+    timeout_at(limit, relay::exact(stream, &mut header)).await??;
     let role = header[0];
     let duplex = role & 2 != 0;
     if role > 3 || (duplex && !allow_upload) {
@@ -287,7 +298,7 @@ pub(super) async fn serve(
         if let Some(slot) = map.get_mut(&key) {
             let tx = slot.take().ok_or("stripe already joined")?;
             return tx
-                .send((stream, permit, role, stop))
+                .send((incoming, role, stop))
                 .map_err(|_| "stripe expired".into());
         }
         let (tx, rx) = oneshot::channel();
@@ -295,7 +306,7 @@ pub(super) async fn serve(
         rx
     };
     let _pending = Pending { pairs, key };
-    let (other, _other_permit, other_role, mut partner) =
+    let (other, other_role, mut partner) =
         match either(stream.aborted(), timeout_at(limit, rx)).await {
             Side::First(error) => return Err(error.into()),
             Side::Second(joined) => joined??,
@@ -303,10 +314,15 @@ pub(super) async fn serve(
     if role ^ other_role != 1 {
         return Err("duplicate stripe lane".into());
     }
+    // Header arrival order can differ from stream admission order.
+    let limit = limit.min(other.limit);
+    if Instant::now() >= limit {
+        return Err(ops::Failure::Timeout.into());
+    }
     let (first, second) = if role & 1 == 0 {
-        (stream, other)
+        (incoming.stream, other.stream)
     } else {
-        (other, stream)
+        (other.stream, incoming.stream)
     };
     partner
         .until(pin!(async {
@@ -516,7 +532,12 @@ mod tests {
                     let app = app.clone();
                     let pairs = pairs.clone();
                     let stop = generation.end.token();
-                    async move { serve(&app, input, permit, stop, &pairs, true, false).await }
+                    let incoming = Incoming {
+                        stream: input,
+                        _permit: permit,
+                        limit: Instant::now() + app.cfg.prelude_timeout,
+                    };
+                    async move { serve(&app, incoming, stop, &pairs, true, false).await }
                 });
                 let mut header = [0; 19];
                 header[2] = 1; // Download companion; its upload closes before pairing.
@@ -550,15 +571,20 @@ mod tests {
 
     #[test]
     fn primary_reset_cancels_wait_for_companion_fin() {
-        check_paired_prelude_reset("stripe-wait-fin", false);
+        check_paired_prelude("stripe-wait-fin", false, false);
     }
 
     #[test]
     fn companion_reset_cancels_wait_for_target_body() {
-        check_paired_prelude_reset("stripe-wait-target", true);
+        check_paired_prelude("stripe-wait-target", true, false);
     }
 
-    fn check_paired_prelude_reset(label: &str, send_length: bool) {
+    #[test]
+    fn pairing_preserves_the_earlier_companion_deadline() {
+        check_paired_prelude("stripe-earlier-limit", false, true);
+    }
+
+    fn check_paired_prelude(label: &str, send_length: bool, early_companion: bool) {
         runtime(RuntimeConfig::new(1, 8).unwrap())
             .unwrap()
             .block_on(async {
@@ -587,8 +613,19 @@ mod tests {
                         let out = sender.open().await.unwrap();
                         let input = receiver.accept().await.unwrap();
                         let permit = app.users.clone().try_acquire_owned().unwrap();
+                        let limit = Instant::now()
+                            + if early_companion && role == 1 {
+                                Duration::from_secs(1)
+                            } else {
+                                app.cfg.prelude_timeout
+                            };
+                        let incoming = Incoming {
+                            stream: input,
+                            _permit: permit,
+                            limit,
+                        };
                         let task = tokio::spawn(async move {
-                            serve(&app, input, permit, stop, &pairs, true, false).await
+                            serve(&app, incoming, stop, &pairs, true, false).await
                         });
                         let mut header = [0; 19];
                         header[2] = role;
@@ -611,6 +648,17 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 assert_eq!(app.users.available_permits() + 2, app.budget.users);
+                if early_companion {
+                    let error = timeout(Duration::from_secs(3), waiting)
+                        .await
+                        .expect("joining discarded the companion deadline")
+                        .unwrap()
+                        .unwrap_err();
+                    assert_eq!(ops::failure_reason(error.as_ref()), "timeout");
+                    assert_eq!(app.users.available_permits(), app.budget.users);
+                    assert!(pairs.0.lock().unwrap().is_empty());
+                    return;
+                }
                 if send_length {
                     timeout(Duration::from_secs(3), async {
                         companion.close_write().await.unwrap();
@@ -787,6 +835,22 @@ mod tests {
         assert_eq!(cache.0.len(), 256);
         assert!(Arc::ptr_eq(&oldest, &cache.get([10, 0, 0, 0].into())));
         assert!(!Arc::ptr_eq(&next, &cache.get([10, 0, 0, 1].into())));
+    }
+
+    #[test]
+    fn submillisecond_remainder_matters_at_upload_threshold() {
+        assert!(!below_trial_rate(2 << 20, Duration::from_secs(2)));
+        assert!(below_trial_rate(2 << 20, Duration::from_micros(2_000_500)));
+    }
+
+    #[test]
+    fn measured_gain_below_one_quarter_keeps_sparse_trials() {
+        let history = History::default();
+        for _ in 0..3 {
+            record(&history, 2 << 20, Duration::from_secs(1), false);
+        }
+        record(&history, 2 << 20, Duration::from_micros(800_500), true);
+        assert_eq!((0..8).filter(|_| history.expects_bulk(false)).count(), 1);
     }
 
     #[test]

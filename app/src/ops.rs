@@ -91,6 +91,8 @@ fn check_snapshot_process(v: &Value) -> Result<()> {
 
 #[derive(Debug)]
 pub(super) enum Failure {
+    MissingCertificate,
+    PinMismatch,
     TargetNotAllowed,
     Dns,
     Timeout,
@@ -100,6 +102,8 @@ pub(super) enum Failure {
 impl Failure {
     fn reason(&self) -> &'static str {
         match self {
+            Self::MissingCertificate => "missing_certificate",
+            Self::PinMismatch => "pin_mismatch",
             Self::TargetNotAllowed => "target_not_allowed",
             Self::Dns => "dns",
             Self::Timeout | Self::BackendConnectNotStarted => "timeout",
@@ -119,6 +123,9 @@ pub(super) fn failure_reason(mut error: &(dyn Error + 'static)) -> &'static str 
     loop {
         if let Some(failure) = error.downcast_ref::<Failure>() {
             return failure.reason();
+        }
+        if let Some(refusal) = error.downcast_ref::<server::Refusal>() {
+            return refusal.reason();
         }
         if let Some(smux) = error.downcast_ref::<wssmux_smux::Error>() {
             use wssmux_smux::Error::*;
@@ -176,9 +183,30 @@ pub(super) fn failure_reason(mut error: &(dyn Error + 'static)) -> &'static str 
 pub struct Attempts {
     pub success: u64,
     pub failed: u64,
+    #[serde(skip)]
+    log_counts: std::collections::HashMap<(&'static str, &'static str), u64>,
+}
+
+impl Attempts {
+    pub(super) fn failure(
+        &mut self,
+        stage: &'static str,
+        reason: &'static str,
+        log: bool,
+    ) -> Option<(u64, u64)> {
+        self.failed += 1;
+        if !log {
+            return None;
+        }
+        let n = self.log_counts.entry((stage, reason)).or_default();
+        *n += 1;
+        n.is_power_of_two().then_some((self.failed, *n))
+    }
 }
 #[derive(Default)]
 pub struct Metrics {
+    #[cfg(windows)]
+    status_instance: std::sync::OnceLock<u64>,
     pub live_lanes: Arc<AtomicUsize>,
     pub saturated: tokio::sync::Notify,
     pub agreed: Mutex<Option<ws::Capacity>>,
@@ -240,7 +268,11 @@ fn count_congestion(counts: &mut std::collections::BTreeMap<Box<str>, usize>, na
 
 impl Metrics {
     pub fn peer(&self, peer: Option<SocketAddr>, app: &App) {
-        *self.peer.lock().unwrap() = peer;
+        // A failed handoff can reach teardown after reporting control loss.
+        let previous = std::mem::replace(&mut *self.peer.lock().unwrap(), peer);
+        if peer.is_none() && previous.is_none() {
+            return;
+        }
         if peer.is_some() {
             self.established.fetch_add(1, Relaxed);
         }
@@ -302,7 +334,12 @@ impl Metrics {
                 // A retained session still owns its streams and memory,
                 // but cannot carry traffic until offset exchange completes.
                 streams += status.active;
-                if generation.deadline.get().is_none() {
+                let retired = generation.deadline.get().is_some();
+                if retired {
+                    // The generation still owns the session while its physical
+                    // carrier is disconnected and waiting for recovery.
+                    generations.insert(Arc::as_ptr(&generation));
+                } else {
                     current_streams += status.active;
                 }
                 buffered += u64::from(status.buffered);
@@ -319,9 +356,8 @@ impl Metrics {
                         counts.1 += status.active;
                     }
                 }
-                if generation.deadline.get().is_some() {
+                if retired {
                     retiring += 1;
-                    generations.insert(Arc::as_ptr(&generation));
                 }
             }
         }
@@ -356,6 +392,10 @@ impl Metrics {
             status["health"] = self.health.lock().unwrap().clone();
             status["control_maps"] = json!(*self.control_maps.lock().unwrap());
             status["carrier_congestion"] = json!(congestion);
+        }
+        #[cfg(windows)]
+        if let Some(instance) = self.status_instance.get() {
+            status["status_instance"] = json!(instance);
         }
         status["map_source_rejected"] = json!(map_source_rejected);
         #[cfg(target_os = "linux")]
@@ -543,6 +583,29 @@ fn claim_status(path: &str, role: &str) -> Result<fs::File> {
     Ok(lock)
 }
 
+#[cfg(windows)]
+fn mark_status_owner(path: &str, metrics: &Metrics) -> Result<fs::File> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    let mut bytes = [0; 8];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| "status instance ID unavailable")?;
+    let instance = u64::from_le_bytes(bytes);
+    let owner = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(format!("{path}.{}.{instance}.owner", std::process::id()))?;
+    owner.try_lock()?;
+    metrics
+        .status_instance
+        .set(instance)
+        .map_err(|_| "status instance already set")?;
+    Ok(owner)
+}
+
 fn snapshot_file(path: &str) -> std::io::Result<(String, fs::File)> {
     // Do not truncate or remove an old temporary file after PID reuse.
     for index in 0..32 {
@@ -571,9 +634,9 @@ fn write_snapshot(file: impl std::io::Write, snapshot: &Value) -> std::io::Resul
 #[cfg(windows)]
 fn replace_snapshot(mut rename: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
     let mut result = rename();
-    for delay in [1, 2, 4, 8] {
+    for delay in [2, 4, 8, 16, 32] {
         match &result {
-            Err(error) if matches!(error.raw_os_error(), Some(5 | 32)) => {
+            Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) => {
                 std::thread::sleep(Duration::from_millis(delay));
                 result = rename();
             }
@@ -665,7 +728,34 @@ pub fn admitting(v: &Value, file: &settings::File) -> Result<()> {
     Ok(())
 }
 
-pub fn ready(v: &Value) -> Result<()> {
+pub(super) fn ready(v: &Value, _path: &str) -> Result<()> {
+    check_ready_snapshot(v)?;
+    #[cfg(windows)]
+    {
+        // The stable lock may already belong to a replacement process.
+        let pid = v["pid"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or("missing or invalid pid")?;
+        let instance = v["status_instance"]
+            .as_u64()
+            .ok_or("missing status instance")?;
+        let owner = match fs::File::open(format!("{_path}.{pid}.{instance}.owner")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err("tunnel process no longer running".into());
+            }
+            result => result?,
+        };
+        match owner.try_lock_shared() {
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+            Ok(()) => return Err("tunnel process no longer running".into()),
+        }
+    }
+    Ok(())
+}
+
+fn check_ready_snapshot(v: &Value) -> Result<()> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
@@ -890,6 +980,13 @@ pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<(
     let cache = listener
         .as_ref()
         .map(|_| tokio::sync::watch::Sender::new(Arc::new(String::new())));
+    #[cfg(windows)]
+    let _owner = app
+        .cfg
+        .status_file
+        .as_deref()
+        .map(|path| mark_status_owner(path, &app.metrics))
+        .transpose()?;
     publish(&app, "starting", cache.as_ref())?;
     let mut pending = None;
     let monitor = async {
@@ -990,6 +1087,7 @@ mod tests {
                     Attempts {
                         success: 12,
                         failed: 2,
+                        ..Attempts::default()
                     },
                 );
                 let full = metrics.snapshot(&app, "running", true);
@@ -1150,6 +1248,41 @@ mod tests {
     }
 
     #[test]
+    fn route_log_sampling_keeps_attempt_totals_and_separates_stages() {
+        let mut counts = Attempts::default();
+        assert_eq!(counts.failure("tcp", "timeout", false), None);
+        assert!(counts.log_counts.is_empty());
+        assert_eq!(counts.failure("tcp", "timeout", true), Some((2, 1)));
+        assert_eq!(counts.failure("tcp", "timeout", true), Some((3, 2)));
+        assert_eq!(counts.failure("tcp", "timeout", true), None);
+        assert_eq!(counts.failure("tls", "timeout", true), Some((5, 1)));
+        assert_eq!(counts.failure("tls", "tls_failed", true), Some((6, 1)));
+        assert_eq!(counts.failure("tcp", "timeout", true), Some((7, 4)));
+        assert_eq!(json!(counts), json!({"success": 0, "failed": 7}));
+    }
+
+    #[test]
+    fn route_refusals_keep_separate_log_counts() {
+        use server::Refusal;
+        let metrics = Metrics::default();
+        for refusal in [
+            Refusal::Capacity,
+            Refusal::Queue("data_queue_full"),
+            Refusal::Queue("control_queue_full"),
+            Refusal::Queue("mapping_queue_full"),
+            Refusal::Queue("mapping_queue_full"),
+        ] {
+            metrics.connection_error("forward", &refusal, true);
+        }
+        let counts = metrics.connection_log_counts.lock().unwrap();
+        assert_eq!(counts[&("forward", "capacity")], 1);
+        assert_eq!(counts[&("forward", "data_queue_full")], 1);
+        assert_eq!(counts[&("forward", "control_queue_full")], 1);
+        assert_eq!(counts[&("forward", "mapping_queue_full")], 2);
+        assert_eq!(metrics.connection_errors.load(Relaxed), 5);
+    }
+
+    #[test]
     fn failure_reason_uses_types_and_never_error_text() {
         let auth = ws::Error::Authentication;
         let refused = ws::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
@@ -1157,6 +1290,11 @@ mod tests {
         assert_eq!(failure_reason(&auth), "auth_failed");
         assert_eq!(failure_reason(&refused), "refused");
         assert_eq!(failure_reason(&Failure::Dns), "dns");
+        assert_eq!(failure_reason(&Failure::PinMismatch), "pin_mismatch");
+        assert_eq!(
+            failure_reason(&Failure::MissingCertificate),
+            "missing_certificate"
+        );
         assert_eq!(
             failure_reason(&wssmux_smux::Error::ReceiveAccounting),
             "receive_accounting"
@@ -1175,9 +1313,9 @@ mod tests {
             .as_secs();
         let mut v = json!({"pid":std::process::id(), "state":"running", "unix":now,
                            "peer":"localhost", "current_carriers":1, "fd_paused":false});
-        assert!(ready(&v).is_ok());
+        assert!(check_ready_snapshot(&v).is_ok());
         v["fd_paused"] = true.into();
-        assert!(ready(&v).is_err());
+        assert!(check_ready_snapshot(&v).is_err());
     }
 
     #[test]
@@ -1220,6 +1358,54 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn snapshot_replacement_survives_a_brief_windows_reader() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = std::env::temp_dir()
+            .join(format!(
+                "wssmux-reader-{}-{}.json",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_nanos()
+            ))
+            .to_string_lossy()
+            .into_owned();
+        let (tmp, file) = snapshot_file(&path)?;
+        drop(file);
+        fs::write(&tmp, "new")?;
+        std::io::Write::write_all(&mut open_private(&path, true)?, b"old")?;
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)?;
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(12));
+            drop(reader);
+        });
+        let result = replace_snapshot(|| fs::rename(&tmp, &path));
+        release.join().unwrap();
+        let contents = fs::read_to_string(&path)?;
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)?;
+        let (blocked, file) = snapshot_file(&path)?;
+        drop(file);
+        assert!(replace_snapshot(|| fs::rename(&blocked, &path)).is_err());
+        drop(held);
+        assert_eq!(fs::read_to_string(&path)?, contents);
+        fs::remove_file(blocked)?;
+        fs::remove_file(&path)?;
+        if result.is_err() {
+            fs::remove_file(tmp)?;
+        }
+        result?;
+        assert_eq!(contents, "new");
+        Ok(())
+    }
+
     #[test]
     fn buffered_status_preserves_bytes_and_reports_flush_errors() {
         use std::io::{self, Write};
@@ -1249,7 +1435,7 @@ mod tests {
         }
         for n in [64, 4096] {
             let snapshot = json!({"state": "running", "items": vec![123; n], "escaped": "a\\b\nc",
-                "sample": [null, true, 0.125, "مقصد", u64::MAX]});
+                "sample": [null, true, 0.125, "ط·آ¸أ¢â‚¬آ¦ط·آ¸أ¢â‚¬ع‘ط·آ·ط¢آµط·آ·ط¢آ¯", u64::MAX]});
             let mut plain = Sink::default();
             writeln!(plain, "{snapshot}").unwrap();
             let mut buffered = Sink::default();
@@ -1293,7 +1479,7 @@ mod tests {
         })
         .unwrap();
         assert!(errors.next().is_none());
-        for (code, expected) in [(2, 1), (5, 5), (32, 5)] {
+        for (code, expected) in [(2, 1), (5, 6), (32, 6), (33, 6)] {
             let mut attempts = 0;
             let error = replace_snapshot(|| {
                 attempts += 1;

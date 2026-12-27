@@ -617,6 +617,7 @@ struct Core {
     backlog: AtomicU64,
     rates: AtomicU64,
     write_stall_ms: AtomicU32,
+    closed: AtomicBool,
     deprioritized: AtomicBool,
     peer_stalled: AtomicBool,
     tcp_out: AtomicU32,
@@ -655,6 +656,7 @@ impl Core {
             return;
         }
         h.failure = Some(cause);
+        self.closed.store(true, Ordering::Relaxed);
         self.deprioritized.store(true, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         {
@@ -803,6 +805,7 @@ impl Session {
             backlog: AtomicU64::new(0),
             rates: AtomicU64::new(0),
             write_stall_ms: AtomicU32::new(0),
+            closed: AtomicBool::new(false),
             deprioritized: AtomicBool::new(false),
             peer_stalled: AtomicBool::new(false),
             tcp_out: AtomicU32::new(0),
@@ -859,6 +862,11 @@ impl Session {
             .swap(0, Ordering::Relaxed)
             .checked_sub(1)
             .map(|p| p as u8)
+    }
+    /// Terminal state for lock-free pool scans. A concurrent close can still
+    /// race an open, which checks the failure under the hub lock.
+    pub fn is_closed(&self) -> bool {
+        self.core.closed.load(Ordering::Relaxed)
     }
     pub fn recovering(&self) -> bool {
         self.core.recovering.load(Ordering::Relaxed)

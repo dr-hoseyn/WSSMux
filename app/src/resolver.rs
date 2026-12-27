@@ -5,11 +5,13 @@ use std::{
     thread,
 };
 use tokio::sync::{OnceCell, mpsc, oneshot};
+use wssmux_transport::Deadline;
 
 const MAX_WORKERS: usize = 16;
 
 struct Lookup {
     host: Arc<str>,
+    budget: Deadline,
     reply: oneshot::Sender<io::Result<Vec<SocketAddr>>>,
 }
 
@@ -21,6 +23,7 @@ impl Resolver {
         &self,
         host: Arc<str>,
         backend_parallel: usize,
+        budget: Deadline,
     ) -> io::Result<Vec<SocketAddr>> {
         // Borrow the shared sender. A failed worker startup leaves the cell
         // empty so the next request can retry.
@@ -30,7 +33,11 @@ impl Resolver {
             .await?;
         let (reply, result) = oneshot::channel();
         queue
-            .send(Lookup { host, reply })
+            .send(Lookup {
+                host,
+                budget,
+                reply,
+            })
             .await
             .map_err(io::Error::other)?;
         result.await.map_err(io::Error::other)?
@@ -48,11 +55,16 @@ impl Resolver {
                 .spawn(move || {
                     loop {
                         let job = receiver.lock().unwrap().blocking_recv();
-                        let Some(Lookup { host, reply }) = job else {
+                        let Some(Lookup {
+                            host,
+                            reply,
+                            budget,
+                        }) = job
+                        else {
                             break;
                         };
-                        if !reply.is_closed() {
-                            // Bound the reply before handing it to the async dialer.
+                        // The caller may not have polled its timeout yet.
+                        if !reply.is_closed() && !budget.remaining().is_zero() {
                             let addresses = host.to_socket_addrs().map(select_addresses);
                             let _ = reply.send(addresses);
                         }
@@ -70,9 +82,34 @@ impl Resolver {
     }
 }
 
+#[test]
+fn worker_skips_expired_jobs_with_a_live_receiver() {
+    use std::time::Duration;
+    let queue = Resolver::start(1).unwrap();
+    for duration in [Duration::ZERO, Duration::from_secs(10)] {
+        let (reply, result) = oneshot::channel();
+        queue
+            .blocking_send(Lookup {
+                host: "127.0.0.1:80".into(),
+                budget: Deadline::after(duration).unwrap(),
+                reply,
+            })
+            .unwrap();
+        if duration.is_zero() {
+            assert!(result.blocking_recv().is_err());
+        } else {
+            assert_eq!(
+                result.blocking_recv().unwrap().unwrap(),
+                ["127.0.0.1:80".parse::<SocketAddr>().unwrap()]
+            );
+        }
+    }
+}
+
 // Keep distinct resolver answers in order, reserving the last slot for
 // a late second family.
-fn select_addresses(mut resolved: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+pub(super) fn select_addresses(resolved: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut resolved = resolved.map(super::settings::dial_address);
     let mut addrs = Vec::with_capacity(resolved.size_hint().1.unwrap_or(8).min(8));
     for addr in resolved.by_ref() {
         if !addrs.contains(&addr) {
@@ -109,7 +146,15 @@ mod tests {
                 let resolver = std::sync::Arc::new(resolver);
                 let lookup = || {
                     let resolver = resolver.clone();
-                    tokio::spawn(async move { resolver.lookup("localhost:80".into(), 1).await })
+                    tokio::spawn(async move {
+                        resolver
+                            .lookup(
+                                "localhost:80".into(),
+                                1,
+                                super::Deadline::after(std::time::Duration::from_secs(10)).unwrap(),
+                            )
+                            .await
+                    })
                 };
                 let first = lookup();
                 let cancelled = requests.recv().await.unwrap();
@@ -144,10 +189,26 @@ mod tests {
             .unwrap()
             .block_on(async {
                 let resolver = super::Resolver::default();
-                assert!(resolver.lookup("missing-port".into(), 1).await.is_err());
+                assert!(
+                    resolver
+                        .lookup(
+                            "missing-port".into(),
+                            1,
+                            super::Deadline::after(std::time::Duration::from_secs(10)).unwrap()
+                        )
+                        .await
+                        .is_err()
+                );
                 let expected = SocketAddr::from(([127, 0, 0, 1], 8080));
                 assert_eq!(
-                    resolver.lookup("127.0.0.1:8080".into(), 1).await.unwrap(),
+                    resolver
+                        .lookup(
+                            "127.0.0.1:8080".into(),
+                            1,
+                            super::Deadline::after(std::time::Duration::from_secs(10)).unwrap()
+                        )
+                        .await
+                        .unwrap(),
                     [expected]
                 );
             });
