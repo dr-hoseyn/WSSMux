@@ -654,9 +654,9 @@ fn write_snapshot(file: impl std::io::Write, snapshot: &Value) -> std::io::Resul
 #[cfg(windows)]
 fn replace_snapshot(mut rename: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
     let mut result = rename();
-    for delay in [1, 2, 4, 8] {
+    for delay in [2, 4, 8, 16, 32] {
         match &result {
-            Err(error) if matches!(error.raw_os_error(), Some(5 | 32)) => {
+            Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) => {
                 std::thread::sleep(Duration::from_millis(delay));
                 result = rename();
             }
@@ -1404,7 +1404,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(12));
             drop(reader);
         });
-        let result = replace_snapshot(&tmp, &path);
+        let result = replace_snapshot(|| fs::rename(&tmp, &path));
         release.join().unwrap();
         let contents = fs::read_to_string(&path)?;
         let held = fs::OpenOptions::new()
@@ -1413,7 +1413,7 @@ mod tests {
             .open(&path)?;
         let (blocked, file) = snapshot_file(&path)?;
         drop(file);
-        assert!(replace_snapshot(&blocked, &path).is_err());
+        assert!(replace_snapshot(|| fs::rename(&blocked, &path)).is_err());
         drop(held);
         assert_eq!(fs::read_to_string(&path)?, contents);
         fs::remove_file(blocked)?;
@@ -1455,7 +1455,7 @@ mod tests {
         }
         for n in [64, 4096] {
             let snapshot = json!({"state": "running", "items": vec![123; n], "escaped": "a\\b\nc",
-                "sample": [null, true, 0.125, "ط¸â€¦ط¸â€ڑط·آµط·آ¯", u64::MAX]});
+                "sample": [null, true, 0.125, "ط·آ¸أ¢â‚¬آ¦ط·آ¸أ¢â‚¬ع‘ط·آ·ط¢آµط·آ·ط¢آ¯", u64::MAX]});
             let mut plain = Sink::default();
             writeln!(plain, "{snapshot}").unwrap();
             let mut buffered = Sink::default();
@@ -1499,7 +1499,7 @@ mod tests {
         })
         .unwrap();
         assert!(errors.next().is_none());
-        for (code, expected) in [(2, 1), (5, 5), (32, 5)] {
+        for (code, expected) in [(2, 1), (5, 6), (32, 6), (33, 6)] {
             let mut attempts = 0;
             let error = replace_snapshot(|| {
                 attempts += 1;
