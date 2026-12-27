@@ -9,7 +9,7 @@ Target selection and proxy headers stay on the primary stream. Uploads use one l
 
 Enable `stripe_upload = true` on both peers with v2 and striping enabled. This works with `lossy_wan = true` or manual configuration. A missing upload capability on either carrier preserves download-only operation. The server counts negotiated bidirectional setups in `duplex`, a subset of `striped`. With adaptive striping, uploads have their own bounded per-source history and can trigger a trial without a large download. A clean upload half-close records the sample. An upload below 1 MiB/s qualifies only if the sender sees TCP queue pressure on the carrier and spends at least half the measured time waiting to write to it. Larger, faster uploads can still qualify through the regular bulk rule.
 
-`stripe_first = true` on an adaptive v2 server permits an initial trial per cached source IP on the first request with companion capacity available. The server cannot know response size in advance. Even a small request can use two slots. The initial trial and upload pairing are opt-in, including with the adaptive WAN preset.
+`stripe_first = true` on an adaptive v2 server permits an initial trial per cached source IP on the first request with companion capacity available. The server cannot know response size in advance. Even a small request can use two slots. The explicit WAN preset enables the initial trial; set `stripe_first = false` to skip it. Upload pairing remains opt-in.
 
 ## Setup
 
@@ -61,7 +61,7 @@ space per listener, are local to the process, and reset on restart. The server
 smooths single and paired delivery rates for completed downloads of at least
 512 KiB when the destination did not spend more than a quarter of the transfer blocked on writes. With unknown rates or less than 25% observed improvement, only one
 of eight eligible decisions may try a pair. With sufficient improvement up
-to four of eight may pair, keeping fresh single-lane samples. Different payload sizes, application pacing and destination read
+to four of eight may pair, keeping fresh single-lane samples. With the explicit WAN preset, three measurable transfers of at least 512 KiB and 300 ms can qualify for trials, and up to seven of eight decisions can pair after the same measured gain. Existing spare-carrier and admission limits still apply. Different payload sizes, application pacing and destination read
 speed can bias this comparison. For future validation, compare single and
 paired samples within response-size bands on the same backend, controlling
 backend pacing and client read rate before changing the online policy.

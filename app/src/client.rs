@@ -120,12 +120,15 @@ pub(super) async fn dial_with(
             }
         };
         let result = if width == 2 {
-            relay::staggered(
-                attempt(offset),
-                attempt(offset + 1),
-                (budget / 5).min(Duration::from_millis(150)),
-            )
-            .await
+            // Rejoining is about keeping an established generation. Give
+            // the first ranked route a longer head start before a faster
+            // but previously failed route can claim its replacement.
+            let delay = if control_rejoin && offset == 0 {
+                (budget / 2).min(Duration::from_millis(750))
+            } else {
+                (budget / 5).min(Duration::from_millis(150))
+            };
+            relay::staggered(attempt(offset), attempt(offset + 1), delay).await
         } else {
             attempt(offset).await
         };

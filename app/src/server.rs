@@ -1542,8 +1542,8 @@ async fn forward(
                 .is_none_or(|h| {
                     first_trial.is_some()
                         || slow_trial.is_some()
-                        || h.expects_bulk()
-                        || upload_history.is_some_and(|up| up.expects_bulk())
+                        || h.expects_bulk(app.cfg.lossy_wan)
+                        || upload_history.is_some_and(|up| up.expects_bulk(app.cfg.lossy_wan))
                 })
                 .then(|| pool.companion(&assignment.link, adaptive))
                 .flatten()

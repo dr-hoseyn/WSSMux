@@ -134,7 +134,7 @@ done
 |revoke_on_token_reload|Server only, Unix reload. Changing the token ends existing control and data sessions by default. Set to false before starting the server to preserve sessions during planned rotation.|
 |route_timeout|Server only. Route setup budget in seconds, 1–300, default 12.|
 |stripe_upload|Off by default. Enable on both peers with stripe and v2 for bidirectional pairing.|
-|stripe_first|On an adaptive v2 server, allow an initial pairing trial per source IP and mapping. Defaults to off.|
+|stripe_first|On an adaptive v2 server, allow an initial pairing trial per source IP and mapping. Defaults to on with lossy_wan and adaptive striping, otherwise off.|
 |probe_payload|Enabled on both peers by default. Health monitoring samples 16 KiB on the first round and every 12 rounds thereafter. See [probe costs](docs/FAILOVER.md).|
 |carrier_congestion|Local data sockets on either peer. Default `auto` retains conditional Linux BBR. Use `system` to inherit the OS policy or explicitly request `bbr` or `cubic` on Linux. See [carrier congestion control](docs/WAN.md#carrier-congestion-control).|
 |resume_record_bytes|Maximum outbound replay payload, 16384–65504 bytes. Defaults to 65504 or 16400 with lossy_wan.|

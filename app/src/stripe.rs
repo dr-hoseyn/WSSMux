@@ -32,6 +32,7 @@ impl Histories {
 #[derive(Default)]
 pub(super) struct History {
     recent: std::sync::atomic::AtomicU8,
+    recent_wan: std::sync::atomic::AtomicU8,
     first_trial: std::sync::atomic::AtomicU8,
     trials: std::sync::atomic::AtomicU8,
     slow_trial: std::sync::atomic::AtomicBool,
@@ -75,9 +76,13 @@ impl History {
         self.first_trial.store(state, Relaxed);
         opened
     }
-    pub fn expects_bulk(&self) -> bool {
+    pub fn expects_bulk(&self, lossy_wan: bool) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        let recent = self.recent.load(Relaxed);
+        let recent = if lossy_wan {
+            self.recent_wan.load(Relaxed)
+        } else {
+            self.recent.load(Relaxed)
+        };
         if recent != 7 {
             return false;
         }
@@ -85,8 +90,10 @@ impl History {
         let single = u64::from(self.single_rate.load(Relaxed));
         let paired = u64::from(self.paired_rate.load(Relaxed));
         // Keep a single-lane control sample, and occasionally retry a pair
-        // after an unfavorable comparison to follow changing routes.
-        ticket == 0 || (ticket < 4 && single > 0 && paired * 4 >= single * 5)
+        // after an unfavorable comparison to follow changing routes. The
+        // explicit WAN profile exploits a measured gain more often.
+        let paired_share = if lossy_wan { 7 } else { 4 };
+        ticket == 0 || (ticket < paired_share && single > 0 && paired * 4 >= single * 5)
     }
 
     pub fn slow_trial_pending(&self) -> bool {
@@ -157,6 +164,13 @@ impl History {
         let _ = self
             .recent
             .try_update(Relaxed, Relaxed, |v| Some((v << 1 | u8::from(bulk)) & 7));
+        // On high-loss paths even 512 KiB can keep a carrier busy for
+        // seconds. Short or application-limited transfers still break the
+        // streak, and higher pairing frequency requires measured gain.
+        let wan_bulk = measurable && !application_limited && elapsed >= Duration::from_millis(300);
+        let _ = self.recent_wan.try_update(Relaxed, Relaxed, |v| {
+            Some((v << 1 | u8::from(wan_bulk)) & 7)
+        });
         if measurable && !elapsed.is_zero() && !application_limited {
             let rate = (u128::from(bytes) * 1000 / elapsed.as_millis().max(1))
                 .min(u128::from(u32::MAX)) as u32;
@@ -710,7 +724,7 @@ mod tests {
                 );
                 assert!(!history.slow_trial_pending());
             }
-            assert!(!history.expects_bulk());
+            assert!(!history.expects_bulk(false));
         }
 
         let history = History::default();
@@ -730,7 +744,7 @@ mod tests {
     fn fast_bulk_uploads_still_qualify_for_the_regular_trial() {
         let history = History::default();
         for _ in 0..3 {
-            assert!(!history.expects_bulk());
+            assert!(!history.expects_bulk(false));
             history.record_upload(
                 2 << 20,
                 Duration::from_secs(1),
@@ -739,7 +753,7 @@ mod tests {
                 false,
             );
         }
-        assert!(history.expects_bulk());
+        assert!(history.expects_bulk(false));
     }
     #[test]
     fn isolate_sources_and_bound_history() {
@@ -748,8 +762,8 @@ mod tests {
         for _ in 0..3 {
             record(&first, 2 << 20, Duration::from_secs(1), false);
         }
-        assert!(!cache.get([10, 0, 0, 2].into()).expects_bulk());
-        assert!(cache.get([10, 0, 0, 1].into()).expects_bulk());
+        assert!(!cache.get([10, 0, 0, 2].into()).expects_bulk(false));
+        assert!(cache.get([10, 0, 0, 1].into()).expects_bulk(false));
         for i in 0..=255 {
             cache.get([10, 0, 1, i].into());
         }
@@ -779,14 +793,33 @@ mod tests {
     fn require_streak_and_rate_gain_before_frequent_pairing() {
         let history = History::default();
         for _ in 0..3 {
-            assert!(!history.expects_bulk());
+            assert!(!history.expects_bulk(false));
             record(&history, 2 << 20, Duration::from_secs(1), false);
         }
-        assert_eq!((0..8).filter(|_| history.expects_bulk()).count(), 1);
+        assert_eq!((0..8).filter(|_| history.expects_bulk(false)).count(), 1);
         record(&history, 2 << 20, Duration::from_millis(500), true);
-        assert_eq!((0..8).filter(|_| history.expects_bulk()).count(), 4);
+        assert_eq!((0..8).filter(|_| history.expects_bulk(false)).count(), 4);
         record(&history, 1 << 20, Duration::from_secs(2), false);
-        assert!(!history.expects_bulk());
+        assert!(!history.expects_bulk(false));
+    }
+
+    #[test]
+    fn wan_pairs_measurable_shorter_downloads_after_a_gain() {
+        let history = History::default();
+        for _ in 0..3 {
+            record(&history, 512 << 10, Duration::from_secs(2), false);
+        }
+        assert!(!history.expects_bulk(false));
+        assert_eq!((0..8).filter(|_| history.expects_bulk(true)).count(), 1);
+        record(&history, 512 << 10, Duration::from_secs(1), true);
+        assert_eq!((0..8).filter(|_| history.expects_bulk(true)).count(), 7);
+        // A short transfer breaks the WAN streak as well.
+        record(&history, 1024, Duration::from_millis(500), false);
+        assert!(!history.expects_bulk(true));
+        for _ in 0..3 {
+            record(&history, 512 << 10, Duration::from_secs(4), true);
+        }
+        assert_eq!((0..8).filter(|_| history.expects_bulk(true)).count(), 1);
     }
 
     #[test]
@@ -796,8 +829,8 @@ mod tests {
             record(&history, 2 << 20, Duration::from_secs(1), false);
         }
         record(&history, 2 << 20, Duration::from_secs(2), true);
-        assert_eq!((0..16).filter(|_| history.expects_bulk()).count(), 2);
+        assert_eq!((0..16).filter(|_| history.expects_bulk(false)).count(), 2);
         record(&history, 200, Duration::from_secs(1), false);
-        assert!(!history.expects_bulk());
+        assert!(!history.expects_bulk(false));
     }
 }

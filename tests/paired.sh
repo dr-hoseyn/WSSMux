@@ -4,6 +4,11 @@ loss=$1
 count=${2:-1}
 if ((loss == 0)); then count=4; fi
 mode=${STRIPE_TEST:-false}
+profile=${WAN_PROFILE:-false}
+if [[ $mode == true && $profile == true ]]; then
+    echo "Select either forced striping or the WAN preset" >&2
+    exit 2
+fi
 mkdir trials
 tc -V
 pids=()
@@ -15,12 +20,16 @@ run() {
     cp -r fixtures/lab-pki "trials/$name/fixtures/"
     (
         cd "trials/$name" || exit 1
-        local stripe=0 pool=1
+        local stripe=0 pool=1 wan=0
         if [[ $mode == true ]]; then
             pool=$((users * 2))
             if [[ $tag == after ]]; then stripe=1; fi
         fi
-        sudo WSSMUX_STRIPE="$stripe" WSSMUX_POOL="$pool" bash tests/speed.sh \
+        if [[ $profile == true ]]; then
+            pool=8
+            wan=1
+        fi
+        sudo WSSMUX_STRIPE="$stripe" WSSMUX_POOL="$pool" WSSMUX_WAN_PROFILE="$wan" bash tests/speed.sh \
             "../../pair/$tag" "$delay" "$loss" "$i" "$users" "$blocks" "$rounds"
     ) > "trials/$name.log" 2>&1 || {
         tail "trials/$name.log"
@@ -45,7 +54,9 @@ for ((i=first; i<first+12; i++)); do
         if ((loss == 0)); then
             run "$tag" "$i" 10 "$count" 64 4
         else
-            run "$tag" "$i" 80 "$count" 2 3 &
+            rounds=3
+            if [[ $profile == true ]]; then rounds=6; fi
+            run "$tag" "$i" 80 "$count" 2 "$rounds" &
             pids+=("$!")
         fi
     done
