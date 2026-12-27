@@ -113,6 +113,15 @@ impl Drop for Waiting<'_> {
         state.waiters.remove(&self.ticket);
         self.pool.waiting.fetch_sub(1, Relaxed);
         self.local.fetch_sub(1, Relaxed);
+        if let Some(burst) = state
+            .cold
+            .as_mut()
+            .filter(|burst| Some(burst.started) == self.cold)
+        {
+            burst.remaining += 1;
+            // A cancelled follower can make the head eligible for the original carrier.
+            self.pool.changed.notify_waiters();
+        }
         if first && let Some((_, turn)) = state.waiters.first_key_value() {
             turn.notify.notify_one();
         }
@@ -851,6 +860,10 @@ impl Pool {
                     burst.remaining -= 1;
                 }
                 if let Some(assignment) = assignment {
+                    if let Some(waiter) = &mut waiting {
+                        // The assigned connection still counts toward this burst.
+                        waiter.cold = None;
+                    }
                     return Ok(assignment);
                 }
                 let waiting_for_burst = waiting
@@ -2748,6 +2761,49 @@ mod tests {
                     assert_eq!(local.load(Relaxed), 0);
                     tokio::time::resume();
                 }
+            });
+    }
+
+    #[test]
+    fn cancelled_wan_burst_waiter_releases_the_original_carrier_for_the_head() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (epoch, mut requests) = wan_epoch();
+                let (mut original, _peer) = quiet_link(&epoch, false).await;
+                original.can_expand = true;
+                original.slow_setup = true;
+                let link = original.link.clone();
+                let pool = Pool {
+                    lossy_wan: true,
+                    wan_cold_burst: true,
+                    load_aware: true,
+                    ..Pool::default()
+                };
+                {
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(epoch);
+                    state.entries.push(original);
+                }
+                tokio::time::pause();
+                let mut first = pin!(pool.acquire(8, 8));
+                assert!(timeout(Duration::ZERO, &mut first).await.is_err());
+                {
+                    let mut cancelled = pin!(pool.acquire(8, 8));
+                    assert!(timeout(Duration::ZERO, &mut cancelled).await.is_err());
+                    tokio::time::advance(COLD_BURST_JOIN).await;
+                    assert!(timeout(Duration::ZERO, &mut first).await.is_err());
+                    assert_eq!(requests.try_recv(), Ok(()));
+                    assert_eq!(pool.waiting.load(Relaxed), 2);
+                }
+                let assigned = timeout(Duration::from_millis(5), &mut first)
+                    .await
+                    .expect("the cancelled waiter kept the head waiting for a spare")
+                    .unwrap();
+                assert!(Arc::ptr_eq(&assigned.link, &link));
+                assert_eq!(pool.waiting.load(Relaxed), 0);
             });
     }
 
