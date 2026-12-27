@@ -58,6 +58,7 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
           load_aware=False, stripe_upload=False, probe_payload=None, stripe_first=False,
           spread_routes=None, control_resume=None, control_silence=None, dial=3, probe_timeout=1, drain_seconds=None,
           drain_idle_seconds=None, queue_per_map=None, target=None, protocol="wssmux",
+          shutdown_drain_seconds=None,
           users_per_ip=None, users_per_map=None, backend_rate=None, instance=None, half=None,
           listen=None, map_sources=None, extra_maps=()):
     binary = binary or BIN
@@ -78,6 +79,8 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
         opts["drain_seconds"] = drain_seconds
     if drain_idle_seconds is not None:
         opts["drain_idle_seconds"] = drain_idle_seconds
+    if shutdown_drain_seconds is not None:
+        opts["shutdown_drain_seconds"] = shutdown_drain_seconds
     if users_per_ip is not None:
         opts["users_per_ip"] = users_per_ip
     if users_per_map is not None:
