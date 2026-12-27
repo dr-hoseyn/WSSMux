@@ -27,6 +27,9 @@ on:
         default: false
 permissions:
   contents: read
+defaults:
+  run:
+    shell: bash
 concurrency:
   group: engineering-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
@@ -107,7 +110,14 @@ jobs:
           tool: cargo-machete@0.10.1
       - name: Report potential unused dependencies
         run: |
-          cargo machete 2>&1 | tee machete.txt
+          status=0
+          cargo machete > machete.txt 2>&1 || status=$?
+          cat machete.txt
+          if [[ "$status" == 1 ]]; then
+            echo '::warning::Review the unused dependency report.'
+          elif [[ "$status" != 0 ]]; then
+            exit "$status"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
