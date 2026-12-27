@@ -186,6 +186,43 @@ async def alternate_rejects_while_owner_is_unreachable():
         print("resume survived a rejection from a backup without its ticket", flush=True)
 
 
+async def long_dial_leaves_time_for_carrier_fallback():
+    primary = lab.Route()
+    attempted_backup = a.Event()
+
+    async def accept_without_forwarding(reader, writer):
+        attempted_backup.set()
+        try:
+            await reader.read()
+        finally:
+            writer.close()
+
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(await a.start_server(lab.echo, lab.HOST, lab.TARGET))
+        await stack.enter_async_context(await a.start_server(primary.accept, lab.HOST, lab.FIRST))
+        await stack.enter_async_context(await a.start_server(accept_without_forwarding, lab.HOST, lab.SECOND))
+        server = lab.start("server", sessions=1)
+        stack.push_async_callback(lab.stop, server)
+        client = lab.start("client", sessions=1, dial=120, hub=f"{lab.HOST}:{lab.FIRST}",
+                           backups=[f"{lab.HOST}:{lab.SECOND}"])
+        stack.push_async_callback(lab.stop, client)
+        await lab.ready("long dial fallback")
+        reader, writer = await a.open_connection(lab.HOST, lab.USER)
+        stack.callback(writer.close)
+        writer.write(b"before")
+        await writer.drain()
+        assert await reader.readexactly(6) == b"before"
+        control, data = primary.links
+        data.transport.abort()
+        await a.wait_for(attempted_backup.wait(), 5)
+        writer.write(b"after")
+        await writer.drain()
+        assert await a.wait_for(reader.readexactly(5), 24) == b"after"
+        await lab.wait_for(lambda: lab.status()["carrier_resumes"] == 1)
+        assert control in primary.links and lab.status()["reconnects"] == 0
+        print("carrier recovered within the shared deadline with dial=120", flush=True)
+
+
 async def mixed(old):
     # Exercise both application roles with the released binary. Legacy
     # peers use the original WebSocket payload immediately after admission.
@@ -228,6 +265,7 @@ async def slow_progress():
 
 async def main():
     await a.wait_for(alternate_rejects_while_owner_is_unreachable(), 30)
+    await a.wait_for(long_dial_leaves_time_for_carrier_fallback(), 35)
     await slow_progress()
     for old in sys.argv[1:]:
         await mixed(old)
