@@ -6,8 +6,8 @@ hub = "192.0.2.10:8443"
 name = "tunnel.example.org"
 ca = "/etc/wssmux/ca.pem"
 token_file = "/etc/wssmux/token"
-# Verify all four loopback addresses serve the same backend before starting.
-allow = ["loopback4(9000)"]
+# Keep this entry identical to the target in the server's map.
+allow = ["127.0.0.1:9000"]
 interval = 5
 probe_timeout = 3
 improvement = 15

@@ -542,7 +542,11 @@ fn tls_versions(configured: Option<&str>) -> Result<Versions> {
 
 fn server_tls(cert: Option<&str>, key: Option<&str>, tls: Versions) -> Result<(Security, u64)> {
     let key = read_private_key(key.ok_or("missing key")?)?;
-    let chain = certs(fs::read(cert.ok_or("missing cert")?)?)?;
+    let chain = certs(read_input(
+        cert.ok_or("missing cert")?,
+        "certificate chain must be a regular file",
+        "certificate chain too large",
+    )?)?;
     let expires = leaf_expiry(&chain, unix_seconds())?;
     Ok((
         Security::Listen(Server::new(chain, key, tls, false)?),
@@ -799,7 +803,11 @@ impl Config {
             let (security, expires) = server_tls(f.cert.as_deref(), f.key.as_deref(), tls)?;
             (security, Some(expires))
         } else {
-            let store = root_store(fs::read(f.ca.ok_or("missing ca")?)?)?;
+            let store = root_store(read_input(
+                f.ca.as_deref().ok_or("missing ca")?,
+                "CA bundle must be a regular file",
+                "CA bundle too large",
+            )?)?;
             (Security::Dial(Client::new(store, tls, false)?), None)
         };
         let tuning::Plan {

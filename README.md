@@ -60,7 +60,7 @@ The installer creates the service account and installs the binary, systemd templ
 
 1. Choose a DNS identity in the server certificate SAN, such as tunnel.example.org. On the server, install a PEM certificate chain (leaf first) at /etc/wssmux/fullchain.pem and its private key at /etc/wssmux/private.key. On the client, install the issuing CA at /etc/wssmux/ca.pem. Use a securely provisioned CA or a public CA bundle. Never deploy material from `fixtures/pki` or `fixtures/lab-pki`.
 2. Generate one high-entropy token on a trusted host with `(umask 077 && openssl rand -hex 32 > token)`. Transfer the identical file privately to both machines. On each, use `sudo install -o wssmux -g wssmux -m 0400 token /etc/wssmux/token`. Apply the same owner and mode to the server private key. Certificates must be readable by the service. Keep the configuration and trust store under administrator control.
-3. Edit [server.toml](configs/server.toml) on the ingress machine and [client.toml](configs/client.toml) near the backend. Replace all example addresses and names. The example listens on TCP 8443 for WSS and exposes TCP 8080 only on server loopback. New installations rotate connections across client loopback addresses 127.0.0.1 through 127.0.0.4 on TCP 9000. Verify that every address serves the intended backend before starting either peer. Only open the intended ports in the host firewall. For IPv6, configure a listener or forwarding path that actually reaches the same server. An IPv4 wildcard alone cannot receive IPv6.
+3. Edit [server.toml](configs/server.toml) on the ingress machine and [client.toml](configs/client.toml) near the backend. Replace all example addresses and names. The example listens on TCP 8443 for WSS and exposes TCP 8080 only on server loopback. The default target is 127.0.0.1:9000 on the client. Verify that this address serves the intended backend before starting either peer. Only open the intended ports in the host firewall. For IPv6, configure a listener or forwarding path that actually reaches the same server. An IPv4 wildcard alone cannot receive IPv6.
 4. Start the server first, then the client. On each host set ROLE to the appropriate value.
 
 ```sh
@@ -82,7 +82,9 @@ the user limit.
 
 Unknown keys fail validation. Times are seconds. Server map entries use listener=target. The client must allow the exact target string. A target can be a local port, host:port, [IPv6]:port or up to 32 ordered alternatives joined with |. Only enable proxy on the server when the backend expects PROXY v2.
 
-**Loopback rotation is enabled by default in both installation templates.**
+**Optional loopback rotation.** Use `loopback4(PORT)` as the target in both
+files to select addresses 127.0.0.1 through 127.0.0.4. An equivalent explicit
+list also works.
 For each new stream the client rotates the first destination and tries
 alternatives on connection failure. Each stream stays on one socket. Using
 four destination addresses gives TCP four separate sets of connection tuples,
@@ -95,10 +97,9 @@ backend, use that exact address and port in both files. A refused connection
 can fall back to another address, but an unexpected service that accepts TCP
 cannot be detected by the rotation logic.
 
-The installer preserves existing configuration files. To migrate a pair,
-copy the target list from [server.toml](configs/server.toml) and
-[client.toml](configs/client.toml), keeping your ingress listener and backend
-port. Use `loopback4(PORT)` in both files and replace only the backend port. The shorthand expands to `127.0.0.1:PORT` through `127.0.0.4:PORT` in order. The resulting target list must match in both files, and an equivalent explicit list also works. A single explicit address still selects only that address.
+The installer preserves existing configuration files. To switch an existing
+pair to a single backend, enter the same explicit address and port in the
+server's map target and the client's allow entry.
 Validate both files with `wssmux check --config FILE` and coordinate a restart.
 Restore both original files and restart both peers to roll back.
 
@@ -257,6 +258,18 @@ When status_file is configured, the process keeps one extra file descriptor open
 Runtime snapshots run on the blocking pool with one write in flight. Shutdown waits for that write before publishing stopped. The connection_errors counter covers errors returned by server connection tasks and client backend tasks. With logging enabled, the first failure and subsequent powers of two for each stage and reason produce a structured log. Reasons are fixed categories such as `auth_failed`, `handshake_failed`, `target_not_allowed`, `dns`, `refused`, and `timeout`. A generic HTTP rejection is logged as a handshake failure on the client. The authenticating server can identify rejected credentials.
 
 The status command reads the last regular snapshot (up to 1 MiB) and checks its role. Use `wssmux ready --config FILE` to require a running snapshot at most five seconds old, a control peer and a current carrier. Both roles reject paused admission and maintenance. On Linux readiness checks that the PID is alive and, for new snapshots, that its process start time matches. During control setup, updated peers compare normalized server map targets with the client allow list. Both roles report a mismatch in `ready`, and the server lists the affected listeners. Compatible mappings continue forwarding. With older peers this comparison is unavailable. Client `ready` opens and immediately closes a TCP connection to each mapped backend group, or to every allow group with an older server. It checks up to 16 groups concurrently, using ordered alternatives and a separate budget of min(dial, 3) seconds per group, and reports failed groups and reasons. This can create backend logs. Use `tunnel-ready` for passive checks. Both roles compare the parsed configuration and reloadable policy to the running snapshot and reject exhausted user or assignment limits. The server can only account for a remote limit if it was negotiated. The comparison excludes secret file contents. Status updates are sampled, so readiness cannot reserve the next slot. Client readiness uses an independent probe rate of 2048 starts/s. Server readiness covers local admission, including available lanes on current data carriers, the assignment queue and each mapping’s admission and queue limits. Use `tunnel-ready` for connectivity during configuration changes or saturation. Verify application responses separately. Server `assignment_limit` is the negotiated or local user ceiling capped by session count times per. Paired transfers can take two assignments. Server `live_lanes` includes assignments still draining across control generations. Both readiness and new assignments check this count against the negotiated client limit. Client `route_load` counts connected carriers and streams by address, including retiring carriers. Check state, timestamp and PID for staleness. Linux CPU ticks are cumulative user plus system, memory is RSS in KiB. Traffic counts successful relay writes in each direction and excludes framing. Optional GNU build `--features profile-alloc` enables allocation counters. SIGINT and SIGTERM close admissions and allow admitted connections up to `shutdown_drain_seconds` to finish before cancellation and task cleanup.
+
+For end-to-end monitoring, send an application request through each mapped
+server listener that needs monitoring. Check the expected response within an
+explicit timeout. For example, if the default mapping forwards an HTTP health
+endpoint that returns a body of `ok`:
+
+```sh
+test "$(curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:8080/healthz)" = ok
+```
+
+The TLS server chain and client CA bundle must resolve to regular files of
+at most 1 MiB. Symlinks to regular files are supported for renewal.
 
 For a TLS server, check, startup and reload validate the time bounds of the first certificate in the configured chain against the host clock. Expired and future-dated leaves fail validation. A rejected reload preserves the active credentials and reports the event reason `certificate_validity_failed`. A warning appears when the leaf expires within 30 days. Monitor `tls_leaf_seconds_remaining` and `tls_leaf_days_remaining` in the status snapshot for the loaded leaf. Negative values indicate expiration. The renewal hook should reload after installing both files. Clients still verify the chain and hostname at handshake time.
 
