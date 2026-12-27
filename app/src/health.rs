@@ -410,9 +410,13 @@ async fn rounds(app: &Arc<App>, stop: Stop) {
         let current = app.metrics.preferred.load(Relaxed);
         let next = choice.choose(&scores, current, policy.improvement, policy.streak);
         prefer(app, next, "health");
-        let snapshot = health_snapshot(&cfg.hubs, &scores);
-        let previous = std::mem::replace(&mut *app.metrics.health.lock().unwrap(), snapshot);
-        drop(previous);
+        // Rotation and route selection consume scores directly. Only the
+        // status file needs a JSON copy of every probe result.
+        if cfg.status_file.is_some() {
+            let snapshot = health_snapshot(&cfg.hubs, &scores);
+            let previous = std::mem::replace(&mut *app.metrics.health.lock().unwrap(), snapshot);
+            drop(previous);
+        }
         if matches!(
             either(
                 updates.changed(),

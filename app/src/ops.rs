@@ -267,7 +267,7 @@ impl Metrics {
             );
         }
     }
-    fn snapshot(&self, app: &App, state: &str) -> Value {
+    fn snapshot(&self, app: &App, state: &str, details: bool) -> Value {
         let sessions: Vec<_> = app
             .sessions
             .lock()
@@ -276,9 +276,8 @@ impl Metrics {
             .filter_map(|v| {
                 Some((
                     v.session.upgrade()?,
-                    v.path.clone(),
                     v.generation.upgrade()?,
-                    v.route.as_ref().map(|r| r.load(Relaxed)),
+                    details.then(|| (v.path.clone(), v.route.as_ref().map(|r| r.load(Relaxed)))),
                 ))
             })
             .collect();
@@ -297,7 +296,7 @@ impl Metrics {
         let mut generations = std::collections::HashSet::new();
         let mut routes = std::collections::BTreeMap::<SocketAddr, (usize, usize)>::new();
         let mut congestion = std::collections::BTreeMap::new();
-        for (session, path, generation, route) in sessions {
+        for (session, generation, route_info) in sessions {
             let status = session.status();
             if status.error.is_none() {
                 // A retained session still owns its streams and memory,
@@ -312,11 +311,13 @@ impl Metrics {
                     continue;
                 }
                 carriers += 1;
-                count_congestion(&mut congestion, path.congestion.lock().unwrap().as_deref());
-                if let Some(i) = route {
-                    let counts = routes.entry(app.cfg.hubs[i]).or_default();
-                    counts.0 += 1;
-                    counts.1 += status.active;
+                if let Some((path, route)) = route_info {
+                    count_congestion(&mut congestion, path.congestion.lock().unwrap().as_deref());
+                    if let Some(i) = route {
+                        let counts = routes.entry(app.cfg.hubs[i]).or_default();
+                        counts.0 += 1;
+                        counts.1 += status.active;
+                    }
                 }
                 if generation.deadline.get().is_some() {
                     retiring += 1;
@@ -346,16 +347,21 @@ impl Metrics {
           "fd_accept_errors":self.fd_errors.load(Relaxed),"rejected_users":capacity_rejected.saturating_add(map_source_rejected),
           "connections":connections,"sent":self.sent.load(Relaxed),
           "received":self.received.load(Relaxed),"reconnects":self.established.load(Relaxed).saturating_sub(1),
-          "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),
+          "data_fallbacks":self.data_fallbacks.load(Relaxed),
           "switches":self.switches.load(Relaxed)});
-        status["health"] = self.health.lock().unwrap().clone();
-        status["control_maps"] = json!(*self.control_maps.lock().unwrap());
+        // Prometheus uses aggregate counters only. Avoid locking and
+        // serializing per-route state when no status file is configured.
+        if details {
+            status["attempts"] = json!(*self.routes.lock().unwrap());
+            status["health"] = self.health.lock().unwrap().clone();
+            status["control_maps"] = json!(*self.control_maps.lock().unwrap());
+            status["carrier_congestion"] = json!(congestion);
+        }
         status["map_source_rejected"] = json!(map_source_rejected);
         #[cfg(target_os = "linux")]
         if let Some(ticks) = process.start {
             status["process_start_ticks"] = json!(ticks);
         }
-        status["carrier_congestion"] = json!(congestion);
         let credentials = app.cfg.credentials();
         if let Some(left) = credentials.leaf_seconds_left() {
             status["tls_leaf_seconds_remaining"] = json!(left);
@@ -423,7 +429,7 @@ impl Metrics {
             );
             snapshot.insert("drain_seconds".into(), app.cfg.drain.as_secs().into());
             if app.cfg.role == "server" {
-                if let Some(readiness) = self.server_readiness.get() {
+                if details && let Some(readiness) = self.server_readiness.get() {
                     snapshot.insert("server_admission".into(), json!(readiness.snapshot(app)));
                 }
                 snapshot.insert(
@@ -445,7 +451,7 @@ impl Metrics {
                     "route_timeout".into(),
                     app.cfg.route_timeout.as_secs().into(),
                 );
-            } else {
+            } else if details {
                 let load = routes.into_iter().map(|(addr, (carriers, streams))| {
                     json!({"addr": addr, "carriers": carriers, "streams": streams})
                 }).collect();
@@ -581,7 +587,9 @@ fn publish(app: &App, state: &str, metrics: Option<&prometheus::Cache>) -> Resul
     if metrics.is_none() && app.cfg.status_file.is_none() {
         return Ok(());
     }
-    let snapshot = app.metrics.snapshot(app, state);
+    let snapshot = app
+        .metrics
+        .snapshot(app, state, app.cfg.status_file.is_some());
     if let Some(cache) = metrics {
         cache.send_replace(prometheus::snapshot_response(&snapshot));
     }
@@ -968,6 +976,37 @@ pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metrics_only_snapshot_preserves_prometheus_output() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (app, _up, _peer) = resume::tests::wsmux_pair("metrics-only").await;
+                let metrics = &app.metrics;
+                *metrics.health.lock().unwrap() = json!([{"addr": "127.0.0.1:8000"}]);
+                metrics.routes.lock().unwrap().insert(
+                    "127.0.0.1:8000".parse().unwrap(),
+                    Attempts {
+                        success: 12,
+                        failed: 2,
+                    },
+                );
+                let full = metrics.snapshot(&app, "running", true);
+                let mut compact = metrics.snapshot(&app, "running", false);
+                assert_eq!(full["attempts"]["127.0.0.1:8000"]["success"], 12);
+                assert_eq!(full["health"][0]["addr"], "127.0.0.1:8000");
+                for key in ["attempts", "health", "control_maps", "carrier_congestion"] {
+                    assert!(full.get(key).is_some());
+                    assert!(compact.get(key).is_none());
+                }
+                // These live readings can change between the two snapshots.
+                for key in ["unix", "rss_kib", "fd_open"] {
+                    compact[key] = full[key].clone();
+                }
+                assert_eq!(prometheus::render(&full), prometheus::render(&compact));
+            });
+    }
 
     #[test]
     fn congestion_counts_group_repeated_and_missing_names() {
