@@ -27,15 +27,19 @@ async def batch(users, blocks):
 async def main(binary, users, blocks, rounds):
     lab.BIN = binary
     pool = int(os.getenv("WSSMUX_POOL", "1"))
+    profile = os.getenv("WSSMUX_WAN_PROFILE") == "1"
+    dial = 10 if profile else 3
     async with await a.start_server(wan.serve, lab.HOST, lab.TARGET):
-        server = lab.start("server", hub=wan.HUB, version="2", sessions=max(4, pool))
+        server = lab.start("server", hub=wan.HUB, version="2", sessions=max(4, pool),
+                           lossy_wan=profile, dial=dial)
         try:
             await a.sleep(.2)
-            client = lab.start("client", hub=wan.HUB, version="2", sessions=max(4, pool), pool=pool)
+            client = lab.start("client", hub=wan.HUB, version="2", sessions=max(4, pool), pool=pool,
+                               lossy_wan=profile, dial=dial)
             try:
-                for _ in range(120):
+                for _ in range(240 if profile else 120):
                     status = lab.ROOT / "server.json"
-                    if status.exists() and json.loads(status.read_text())["carriers"] >= pool:
+                    if status.exists() and json.loads(status.read_text())["current_carriers" if profile else "carriers"] >= pool:
                         break
                     await a.sleep(.25)
                 else:
@@ -45,7 +49,11 @@ async def main(binary, users, blocks, rounds):
                 for _ in range(rounds):
                     print("carriers", json.loads(status.read_text())["carriers"], flush=True)
                     await batch(users, blocks)
-                if os.getenv("WSSMUX_STRIPE") == "1":
+                if profile:
+                    # The policy is adaptive; zero pairings are a valid result.
+                    await a.sleep(1.1)
+                    print("paired", json.loads(status.read_text())["striped"], flush=True)
+                elif os.getenv("WSSMUX_STRIPE") == "1":
                     for _ in range(50):
                         stripes = json.loads(status.read_text())["striped"]
                         if stripes >= users * (rounds + 1):

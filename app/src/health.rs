@@ -26,6 +26,16 @@ pub(super) struct Rotation {
     credit: Vec<f64>,
 }
 impl Rotation {
+    // Keep the current control route first among equally healthy paths.
+    // Failed routes remain fallbacks because a probe can be stale.
+    pub(super) fn rejoin_order(&self, active: usize, count: usize) -> Vec<usize> {
+        let mut order: Vec<_> = (0..count).map(|i| (active + i) % count).collect();
+        if self.weights.len() == count {
+            order.sort_by(|&a, &b| self.weights[b].total_cmp(&self.weights[a]));
+        }
+        order
+    }
+
     fn update(&mut self, samples: &[Sample]) {
         self.credit.resize(samples.len(), 0.);
         let best = samples
@@ -104,6 +114,10 @@ impl Sample {
 }
 
 impl History {
+    fn needs_payload(&self, round: u32, enabled: bool) -> bool {
+        enabled && (round == 0 || self.rtts.back() == Some(&None))
+    }
+
     fn probe(&mut self, result: Option<(f64, Transfer)>, payload: bool) -> Sample {
         // Keep scores comparable between payload rounds. Never reuse a
         // measurement across a failure or a change in peer capabilities.
@@ -322,9 +336,9 @@ async fn rounds(app: &Arc<App>, stop: Stop) {
     let mut updates = cfg.policy.subscribe();
     loop {
         let policy = *updates.borrow_and_update();
-        let payload = round == 0 && cfg.opts.probe_payload;
         let mut probes = JoinSet::new();
         for (i, &addr) in cfg.hubs.iter().enumerate() {
+            let payload = history[i].needs_payload(round, cfg.opts.probe_payload);
             let (app, stop) = (app.clone(), stop.clone());
             probes.spawn(async move {
                 let start = tokio::time::Instant::now();
@@ -344,7 +358,7 @@ async fn rounds(app: &Arc<App>, stop: Stop) {
                     &mut stage,
                 );
                 let Ok(Ok((up, _))) = tokio::time::timeout_at(deadline, dial).await else {
-                    return (i, None);
+                    return (i, payload, None);
                 };
                 let ms = start.elapsed().as_secs_f64() * 1000.;
                 // A slow payload uses the remaining budget without turning a
@@ -353,17 +367,17 @@ async fn rounds(app: &Arc<App>, stop: Stop) {
                 let transfer = match tokio::time::timeout_at(deadline, measurement).await {
                     Ok(Ok(Some(ms))) => Transfer::Measured(ms),
                     Ok(Ok(None)) => Transfer::Unmeasured,
-                    Ok(Err(_)) => return (i, None),
+                    Ok(Err(_)) => return (i, payload, None),
                     Err(_) => Transfer::TimedOut,
                 };
-                (i, Some((ms, transfer)))
+                (i, payload, Some((ms, transfer)))
             });
         }
-        let mut times = vec![None; cfg.hubs.len()];
+        let mut times = vec![(false, None); cfg.hubs.len()];
         let gather = async {
             while let Some(done) = probes.join_next().await {
-                if let Ok((i, ms)) = done {
-                    times[i] = ms;
+                if let Ok((i, payload, ms)) = done {
+                    times[i] = (payload, ms);
                 }
             }
         };
@@ -377,12 +391,10 @@ async fn rounds(app: &Arc<App>, stop: Stop) {
         let mut scores: Vec<_> = history
             .iter_mut()
             .zip(times)
-            .map(|(h, t)| h.probe(t, payload))
+            .map(|(h, (payload, t))| h.probe(t, payload))
             .collect();
         observe(app, &mut scores);
-        if cfg.spread_routes {
-            app.metrics.rotation.lock().unwrap().update(&scores);
-        }
+        app.metrics.rotation.lock().unwrap().update(&scores);
         let current = app.metrics.preferred.load(Relaxed);
         let next = choice.choose(&scores, current, policy.improvement, policy.streak);
         prefer(app, next, "health");
@@ -409,6 +421,40 @@ async fn rounds(app: &Arc<App>, stop: Stop) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn control_rejoin_prioritizes_healthy_routes_without_consuming_rotation_credit() {
+        let mut routes = Rotation::default();
+        assert_eq!(routes.rejoin_order(2, 4), [2, 3, 0, 1]);
+        let down = History::default().record(None);
+        routes.update(&[sample(10.), down, sample(40.), sample(10.)]);
+        assert_eq!(routes.rejoin_order(2, 4), [3, 0, 2, 1]);
+        assert_eq!(routes.pick(2, 4), 3);
+        routes.update(&[down; 4]);
+        assert_eq!(routes.rejoin_order(2, 4), [2, 3, 0, 1]);
+    }
+
+    #[test]
+    fn only_a_failed_route_refreshes_its_payload_before_the_next_full_round() {
+        let mut routes = [History::default(), History::default()];
+        for route in &mut routes {
+            route.probe(Some((10., Transfer::Measured(20.))), true);
+        }
+        routes[0].probe(None, false);
+        assert!(!routes[0].needs_payload(2, false));
+        assert!(routes[0].needs_payload(2, true));
+        assert!(!routes[1].needs_payload(2, true));
+        let mut scores = [
+            routes[0].probe(Some((10., Transfer::Measured(30.))), true),
+            routes[1].probe(Some((10., Transfer::Unmeasured)), false),
+        ];
+        assert!(scores[0].probe_transfer_fresh);
+        assert!(!scores[1].probe_transfer_fresh);
+        adjust(&mut scores);
+        assert_eq!(scores[1].score, 30.);
+        assert!(!routes[0].needs_payload(3, true));
+        assert!(routes[1].needs_payload(0, true));
+    }
+
     #[test]
     fn rotation_skips_failed_routes_and_recovers() {
         let mut routes = Rotation::default();

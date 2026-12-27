@@ -26,6 +26,10 @@ struct Carrier {
     exhausted: Notify,
 }
 impl Carrier {
+    fn ready_for(&self, epoch: &Arc<Epoch>) -> bool {
+        Arc::ptr_eq(&self.epoch, epoch) && !self.session.recovering()
+    }
+
     fn ready_to_stripe(&self) -> bool {
         self.stripe
             && !self.session.deprioritized()
@@ -485,11 +489,7 @@ fn candidate(
     let rank = |i: usize| {
         let link = &entries[i].link;
         let assigned = link.assigned.load(Relaxed);
-        (Arc::ptr_eq(&link.epoch, epoch)
-            && assigned < per
-            && lanes.allows(link, assigned)
-            && !link.session.recovering())
-        .then(|| {
+        (link.ready_for(epoch) && assigned < per && lanes.allows(link, assigned)).then(|| {
             let bulk = link.downloads.load(Relaxed);
             let queue = link.session.queue_delay_band();
             // A healthy idle carrier has no bulk queue, even when its last
@@ -570,7 +570,7 @@ impl Pool {
         // and fall back to one lane when only the primary fits.
         let epoch = state.current.as_ref()?;
         let occupied = self.live_lanes.load(Relaxed);
-        if !Arc::ptr_eq(epoch, &first.epoch)
+        if !first.ready_for(epoch)
             || first.assigned.load(Relaxed) != 1
             || epoch.agreed.is_some_and(|c| occupied >= c.users)
         {
@@ -578,8 +578,8 @@ impl Pool {
         }
         if !adaptive {
             let other = state.entries.iter_mut().find(|e| {
-                e.link.ready_to_stripe()
-                    && Arc::ptr_eq(&e.link.epoch, &first.epoch)
+                e.link.ready_for(&first.epoch)
+                    && e.link.ready_to_stripe()
                     && e.link.assigned.load(Relaxed) == 0
                     && e.slow_samples < 3
                     && first.compatible_stripe_partner(&e.link)
@@ -598,7 +598,7 @@ impl Pool {
         let mut best = None;
         for (i, entry) in state.entries.iter().enumerate() {
             let link = &entry.link;
-            if !Arc::ptr_eq(&link.epoch, &first.epoch) {
+            if !link.ready_for(&first.epoch) {
                 continue;
             }
             live += 1;
@@ -627,7 +627,15 @@ impl Pool {
                 best = Some(key);
             }
         }
-        if idle < live.div_ceil(2).max(2) || self.paired.load(Relaxed) >= (live / 4).max(1) {
+        let (idle_required, pair_limit) = if self.lossy_wan {
+            // The WAN preset provisions independent warm queues. Allow
+            // more useful pairs while keeping a healthy idle carrier for
+            // an arriving ordinary user.
+            (2, live.saturating_sub(1) / 2)
+        } else {
+            (live.div_ceil(2).max(2), (live / 4).max(1))
+        };
+        if idle < idle_required || self.paired.load(Relaxed) >= pair_limit {
             return None;
         }
         let mut assignment = self.assign(&mut state.entries[best?.2]);
@@ -947,19 +955,20 @@ impl Pool {
             {
                 return Err(Refusal::Capacity);
             }
+            // Only the first eight eligible carriers affect burst placement.
+            let eligible = entries
+                .iter()
+                .filter(|entry| entry.link.ready_for(epoch))
+                .take(8);
             let (ready, healthy_idle) = if self.lossy_wan || self.adaptive_scheduler {
-                entries
-                    .iter()
-                    .filter(|entry| Arc::ptr_eq(&entry.link.epoch, epoch))
-                    .take(8)
-                    .fold((0, 0), |(ready, idle), entry| {
-                        let available = entry.link.assigned.load(Relaxed) == 0
-                            && entry.slow_samples < 3
-                            && !entry.link.session.deprioritized();
-                        (ready + 1, idle + usize::from(available))
-                    })
+                eligible.fold((0, 0), |(ready, idle), entry| {
+                    let available = entry.link.assigned.load(Relaxed) == 0
+                        && entry.slow_samples < 3
+                        && !entry.link.session.deprioritized();
+                    (ready + 1, idle + usize::from(available))
+                })
             } else {
-                (entries.len(), 0)
+                (eligible.count(), 0)
             };
             let can_spread = ready < 8;
             if let Some(target) = epoch.growth_target
@@ -979,7 +988,7 @@ impl Pool {
             }
             // Match a burst to at most four independent TCP queues.
             // Only scan small pools and never count an older epoch.
-            let slow = |e: &Entry| e.slow_setup && Arc::ptr_eq(&e.link.epoch, epoch);
+            let slow = |e: &Entry| e.slow_setup && e.link.ready_for(epoch);
             let burst = if (2..8).contains(&ready) && active >= 2 * ready {
                 // A sustained wave can outgrow sequential setup even
                 // on low-RTT hosts. Bound speculative growth to eight.
@@ -1044,11 +1053,11 @@ impl Pool {
                 let mut best = None;
                 let mut rank = (true, usize::MAX, usize::MAX);
                 for e in entries.iter_mut() {
-                    if !Arc::ptr_eq(&e.link.epoch, epoch) {
+                    if !e.link.ready_for(epoch) {
                         continue;
                     }
                     let load = e.link.assigned.load(Relaxed);
-                    if load >= per || !lanes.allows(&e.link, load) || e.link.session.recovering() {
+                    if load >= per || !lanes.allows(&e.link, load) {
                         continue;
                     }
                     let key = (
@@ -1569,8 +1578,8 @@ async fn forward(
                 .is_none_or(|h| {
                     first_trial.is_some()
                         || slow_trial.is_some()
-                        || h.expects_bulk()
-                        || upload_history.is_some_and(|up| up.expects_bulk())
+                        || h.expects_bulk(app.cfg.lossy_wan)
+                        || upload_history.is_some_and(|up| up.expects_bulk(app.cfg.lossy_wan))
                 })
                 .then(|| pool.companion(&assignment.link, adaptive))
                 .flatten()
@@ -1816,9 +1825,7 @@ impl Readiness {
             let lanes: usize = state
                 .entries
                 .iter()
-                .filter(|entry| {
-                    Arc::ptr_eq(&entry.link.epoch, epoch) && !entry.link.session.recovering()
-                })
+                .filter(|entry| entry.link.ready_for(epoch))
                 .map(|entry| {
                     app.cfg
                         .per
@@ -2257,30 +2264,80 @@ mod tests {
         .unwrap();
         let mut cfg = MuxConfig::new(Version::V2, false);
         cfg.keepalive = timed.then_some((Duration::from_millis(40), Duration::from_secs(10)));
-        let link = Arc::new(Carrier {
-            path: TcpPath::new(None),
-            downloads: AtomicUsize::new(0),
-            stripe: false,
-            stripe_upload: false,
-            session: Arc::new(
-                Session::start_with_load_tracking(up, Role::Client, cfg, true).unwrap(),
-            ),
-            epoch: epoch.clone(),
-            assigned: AtomicUsize::new(0),
-            idle: Notify::new(),
-            exhausted: Notify::new(),
-        });
-        (
-            Entry {
-                link,
-                floor: None,
-                can_expand: false,
-                slow_setup: false,
-                slow_samples: 0,
-                idle_since: None,
-            },
-            peer.await.unwrap(),
-        )
+        let session = Session::start_with_load_tracking(up, Role::Client, cfg, true).unwrap();
+        (test_entry(epoch, session), peer.await.unwrap())
+    }
+
+    fn test_entry(epoch: &Arc<Epoch>, session: Session) -> Entry {
+        Entry {
+            link: Arc::new(Carrier {
+                path: TcpPath::new(None),
+                downloads: AtomicUsize::new(0),
+                stripe: false,
+                stripe_upload: false,
+                session: Arc::new(session),
+                epoch: epoch.clone(),
+                assigned: AtomicUsize::new(0),
+                idle: Notify::new(),
+                exhausted: Notify::new(),
+            }),
+            floor: None,
+            can_expand: false,
+            slow_setup: false,
+            slow_samples: 0,
+            idle_since: None,
+        }
+    }
+
+    #[test]
+    fn wan_adaptive_striping_uses_idle_carriers_but_preserves_one_spare() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                for (lossy_wan, expected) in [(false, 1), (true, 3)] {
+                    let (epoch, _requests) = wan_epoch();
+                    let pool = Pool {
+                        lossy_wan,
+                        ..Pool::default()
+                    };
+                    let mut entries = Vec::new();
+                    let mut peers = Vec::new();
+                    for _ in 0..8 {
+                        let (mut entry, peer) = quiet_link(&epoch, false).await;
+                        Arc::get_mut(&mut entry.link).unwrap().stripe = true;
+                        entries.push(entry);
+                        peers.push(peer);
+                    }
+                    let primaries: Vec<_> = {
+                        let mut state = pool.state.lock().unwrap();
+                        state.current = Some(epoch);
+                        state.entries = entries;
+                        state.entries[..4]
+                            .iter_mut()
+                            .map(|entry| pool.assign(entry))
+                            .collect()
+                    };
+                    let pairs: Vec<_> = primaries
+                        .iter()
+                        .filter_map(|primary| pool.companion(&primary.link, true))
+                        .collect();
+                    assert_eq!(pairs.len(), expected);
+                    assert_eq!(pool.paired.load(Relaxed), expected);
+                    assert_eq!(
+                        pool.state
+                            .lock()
+                            .unwrap()
+                            .entries
+                            .iter()
+                            .filter(|entry| entry.link.assigned.load(Relaxed) == 0)
+                            .count(),
+                        4 - expected
+                    );
+                    drop(pairs);
+                    assert_eq!(pool.paired.load(Relaxed), 0);
+                    drop((primaries, peers));
+                }
+            });
     }
 
     #[test]
@@ -2312,6 +2369,68 @@ mod tests {
                     primary.link.path.penalty.store(1, Relaxed);
                     assert!(pool.companion(&primary.link, adaptive).is_none());
                     primary.link.path.penalty.store(0, Relaxed);
+                }
+            });
+    }
+
+    #[test]
+    fn stripe_skips_recovering_carriers_in_both_scheduling_modes() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                for lossy_wan in [false, true] {
+                    let (epoch, _requests) = wan_epoch();
+                    let (mut first, _first_peer) = quiet_link(&epoch, false).await;
+                    let (mut partner, _partner_peer) = quiet_link(&epoch, false).await;
+                    let (spare, _spare_peer) = quiet_link(&epoch, false).await;
+                    Arc::get_mut(&mut first.link).unwrap().stripe = true;
+                    Arc::get_mut(&mut partner.link).unwrap().stripe = true;
+                    let partner_link = partner.link.clone();
+                    let pool = Pool {
+                        lossy_wan,
+                        ..Pool::default()
+                    };
+                    let (primary, recovering) = {
+                        let mut state = pool.state.lock().unwrap();
+                        state.current = Some(epoch.clone());
+                        state.entries.push(first);
+                        for _ in 0..2 {
+                            let session = Session::start_managed(
+                                Role::Client,
+                                MuxConfig::new(Version::V2, false),
+                                true,
+                                true,
+                                |_port| std::future::pending(),
+                            )
+                            .unwrap();
+                            assert!(session.recovering());
+                            let mut entry = test_entry(&epoch, session);
+                            Arc::get_mut(&mut entry.link).unwrap().stripe = true;
+                            state.entries.push(entry);
+                        }
+                        state.entries.extend([partner, spare]);
+                        (
+                            pool.assign(&mut state.entries[0]),
+                            state.entries[1].link.clone(),
+                        )
+                    };
+                    for adaptive in [false, true] {
+                        let companion = pool.companion(&primary.link, adaptive).unwrap();
+                        assert!(Arc::ptr_eq(&companion.link, &partner_link));
+                        assert_eq!(recovering.assigned.load(Relaxed), 0);
+                    }
+                    let recovering_primary = {
+                        let mut state = pool.state.lock().unwrap();
+                        pool.assign(&mut state.entries[1])
+                    };
+                    for adaptive in [false, true] {
+                        assert!(pool.companion(&recovering_primary.link, adaptive).is_none());
+                    }
+                    drop((primary, recovering_primary));
+                    let entries = std::mem::take(&mut pool.state.lock().unwrap().entries);
+                    for entry in entries {
+                        entry.link.session.shutdown().await.unwrap();
+                    }
                 }
             });
     }
@@ -2584,6 +2703,54 @@ mod tests {
                 slow_link.session.shutdown().await.unwrap();
                 other_link.session.shutdown().await.unwrap();
             })
+    }
+
+    #[test]
+    fn recovering_carriers_do_not_hide_demand_for_a_spare() {
+        runtime(RuntimeConfig::new(2, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (ask, mut requests) = mpsc::channel(4);
+                let epoch = Arc::new(Epoch {
+                    agreed: None,
+                    growth_target: None,
+                    assigned: AtomicUsize::new(0),
+                    ask,
+                    generation: Generation::new(),
+                    capacity: Arc::new(Semaphore::new(9)),
+                });
+                let (mut healthy, _peer) = quiet_link(&epoch, false).await;
+                healthy.can_expand = true;
+                let pool = Pool::default();
+                {
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(epoch.clone());
+                    state.entries.push(healthy);
+                    for _ in 0..7 {
+                        // A managed driver starts in recovery until it completes sync.
+                        let session = Session::start_managed(
+                            Role::Client,
+                            MuxConfig::new(Version::V2, false),
+                            true,
+                            true,
+                            |_port| std::future::pending(),
+                        )
+                        .unwrap();
+                        state.entries.push(test_entry(&epoch, session));
+                    }
+                }
+                let first = pool.acquire(8, 128).await.unwrap();
+                assert!(requests.try_recv().is_err());
+                let second = pool.acquire(8, 128).await.unwrap();
+                assert!(Arc::ptr_eq(&first.link, &second.link));
+                assert_eq!(requests.try_recv(), Ok(()));
+                assert!(requests.try_recv().is_err());
+                drop((first, second));
+                let entries = std::mem::take(&mut pool.state.lock().unwrap().entries);
+                for entry in entries {
+                    entry.link.session.shutdown().await.unwrap();
+                }
+            });
     }
 
     fn check_burst(slow_setup: bool) {

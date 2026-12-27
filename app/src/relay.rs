@@ -201,11 +201,22 @@ impl Pacer {
 
 pub(super) const READINESS_PARALLEL: usize = 16;
 
+// Older peers do not send a map selection. Probe each distinct group once
+// so repeated allow entries cannot queue behind their own per-target limit.
+fn readiness_targets(targets: &[String]) -> Vec<usize> {
+    let mut seen = std::collections::HashSet::new();
+    targets
+        .iter()
+        .enumerate()
+        .filter_map(|(i, target)| seen.insert(target).then_some(i))
+        .collect()
+}
+
 /// Probe the mapped groups, or all allow groups when the peer is older.
 pub(super) async fn check_backends(app: &Arc<App>, selected: Option<&[usize]>) -> Result<()> {
     let targets = app.cfg.allowed.as_ref().ok_or("client targets required")?;
     let mut selected = selected
-        .map_or_else(|| (0..targets.len()).collect(), |ids| ids.to_vec())
+        .map_or_else(|| readiness_targets(targets), |ids| ids.to_vec())
         .into_iter();
     let mut probes = JoinSet::new();
     let mut failures = Vec::new();
@@ -1295,6 +1306,12 @@ mod tests {
         let mut plan = [0; N];
         let ticket = pool.order(key, &mut plan);
         (plan, ticket)
+    }
+
+    #[test]
+    fn legacy_readiness_checks_each_group_once_in_allow_order() {
+        let targets = ["a:1|b:2", "a:1", "a:1|b:2", "b:2", "a:1"].map(str::to_owned);
+        assert_eq!(super::readiness_targets(&targets), [0, 1, 3]);
     }
 
     #[test]
