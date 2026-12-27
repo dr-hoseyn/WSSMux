@@ -1569,7 +1569,7 @@ async fn forward(
         Some(&assignment.link.downloads),
         side.as_ref().map(|(other, _)| &other.link.downloads),
     ];
-    let work = relay::bridge(
+    let work = pin!(relay::bridge(
         endpoint,
         &stream,
         stop.clone(),
@@ -1577,7 +1577,7 @@ async fn forward(
         extra.filter(|_| duplex),
         extra,
         lanes,
-    );
+    ));
     if let Some((other, _)) = &side {
         // A read on one carrier cannot detect loss of the idle partner.
         let lost = either(
@@ -1889,7 +1889,13 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
                 Connection::User(endpoint, addr) => cfg
                     .halt
                     .token()
-                    .until(forward(&cfg, &pool, endpoint, &addr.target, &addr.waiting))
+                    .until(pin!(forward(
+                        &cfg,
+                        &pool,
+                        endpoint,
+                        &addr.target,
+                        &addr.waiting
+                    )))
                     .await
                     .unwrap_or(Ok(())),
                 Connection::Carrier(tcp, lease) => {
