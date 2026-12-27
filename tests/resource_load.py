@@ -96,22 +96,26 @@ def run(binary, count, tmp, peers):
     with futures.ThreadPoolExecutor(32) as pool:
         c, start = cpu(), time.perf_counter()
         jobs = [pool.submit(f, i) for f in (receive, transfer) for i in range(16)]
+        ms = []
+        i = 16
+        while not all(job.done() for job in jobs):
+            t = time.perf_counter()
+            ends[i].sendall(b'x')
+            assert users[i].recv(1) == b'x'
+            ms.append((time.perf_counter() - t) * 1000)
+            i = 16 if i + 1 == count else i + 1
+            time.sleep(.002)
         for job in jobs:
             job.result()
         elapsed = time.perf_counter()-start
         cores = (cpu()-c)/elapsed
-    ms = []
-    for i in range(count):
-        start = time.perf_counter()
-        ends[i].sendall(b'x')
-        assert users[i].recv(1) == b'x'
-        ms.append((time.perf_counter()-start)*1000)
+    print("loaded samples", len(ms))
     ms.sort()
     print(json.dumps(dict(stable=count, seconds=elapsed, Mbps=8*rounds*16*len(block)/elapsed/1e6, cpu_cores=cores,
                           rss_MiB=sum(p.memory_info().rss for p in peers)/2**20,
                           handles_or_fds=sum((p.num_handles() if os.name == "nt" else p.num_fds())
                                              for p in peers),
-                          p50_ms=ms[count//2], p95_ms=ms[count*95//100], p99_ms=ms[count*99//100])), flush=True)
+                          p50_ms=ms[len(ms)//2], p95_ms=ms[len(ms)*95//100], p99_ms=ms[len(ms)*99//100])), flush=True)
 
 
 if __name__ == "__main__":
