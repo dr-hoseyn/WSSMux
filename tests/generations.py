@@ -12,14 +12,15 @@ import lab
 
 def status(role):
     path = lab.ROOT / (role + ".json")
-    try:
-        return json.loads(path.read_text())
-    except PermissionError:
-        if sys.platform != "win32":
-            raise
-        # A concurrent snapshot replacement can briefly deny a Windows open.
-        time.sleep(.01)
-        return json.loads(path.read_text())
+    deadline = time.monotonic() + .1
+    while True:
+        try:
+            return json.loads(path.read_text())
+        except PermissionError:
+            if sys.platform != "win32" or time.monotonic() >= deadline:
+                raise
+            # A concurrent snapshot replacement can briefly deny a Windows open.
+            time.sleep(.01)
 
 
 async def settled(generation, users, old=0, groups=0, current=2, after=None):
