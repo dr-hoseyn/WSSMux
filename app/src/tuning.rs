@@ -162,15 +162,25 @@ mod cgroup {
             });
             encoded = rest;
         }
-        let path = PathBuf::from(OsString::from_vec(bytes));
-        absolute(&path).then_some(path)
+        Some(PathBuf::from(OsString::from_vec(bytes)))
     }
 
-    fn absolute(path: &Path) -> bool {
-        path.is_absolute()
-            && path
-                .components()
-                .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+    // The kernel reports both paths relative to the cgroup namespace root.
+    // Only the leading components can refer to ancestors of that root.
+    fn namespace_path(path: &Path) -> Option<(usize, &Path)> {
+        let mut parts = path.components();
+        if parts.next()? != Component::RootDir {
+            return None;
+        }
+        let mut depth = 0;
+        while parts.clone().next() == Some(Component::ParentDir) {
+            parts.next();
+            depth += 1;
+        }
+        let tail = parts.as_path();
+        parts
+            .all(|part| matches!(part, Component::Normal(_)))
+            .then_some((depth, tail))
     }
 
     fn mounts(info: &[u8]) -> impl Iterator<Item = Mount> + '_ {
@@ -182,9 +192,13 @@ mod cgroup {
             if fields.next()? != b"cgroup2" {
                 return None;
             }
+            let point = mount_path(point)?;
+            let (0, _) = namespace_path(&point)? else {
+                return None;
+            };
             Some(Mount {
                 root: mount_path(root)?,
-                point: mount_path(point)?,
+                point,
             })
         })
     }
@@ -196,12 +210,17 @@ mod cgroup {
         else {
             return;
         };
-        let group = Path::new(OsStr::from_bytes(group));
-        if !absolute(group) {
+        let Some((group_depth, group)) = namespace_path(Path::new(OsStr::from_bytes(group))) else {
             return;
-        }
+        };
         for mount in mounts {
-            if let Ok(relative) = group.strip_prefix(&mount.root) {
+            let Some((root_depth, root)) = namespace_path(&mount.root) else {
+                continue;
+            };
+            if root_depth == group_depth {
+                let Ok(relative) = group.strip_prefix(root) else {
+                    continue;
+                };
                 let path = mount.point.join(relative);
                 for dir in path
                     .ancestors()
@@ -209,6 +228,10 @@ mod cgroup {
                 {
                     inspect(dir);
                 }
+            } else if root_depth > group_depth && root.as_os_str().is_empty() {
+                // This inherited mount is a known ancestor. The namespace
+                // hides the intervening names, so only its root is known here.
+                inspect(&mount.point);
             }
         }
     }
@@ -274,6 +297,36 @@ mod cgroup {
         seen.clear();
         visit(b"0::/../tenant\n", &mounts, |p| seen.push(p.to_owned()));
         assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn checks_inherited_mounts_across_cgroup_namespace_boundaries() {
+        let table = b"31 30 0:27 /.. /inherited rw - cgroup2 cgroup rw\n\
+                      32 30 0:27 /../sibling /sibling rw - cgroup2 cgroup rw\n\
+                      33 30 0:27 / /current rw - cgroup2 cgroup rw\n\
+                      34 30 0:27 / /invalid/../mount rw - cgroup2 cgroup rw\n";
+        let mounts: Vec<_> = mounts(table).collect();
+        let paths = |group: &[u8]| {
+            let mut seen = Vec::new();
+            visit(group, &mounts, |path| seen.push(path.to_owned()));
+            seen
+        };
+        assert_eq!(
+            paths(b"0::/worker\n"),
+            ["/inherited", "/current/worker", "/current"].map(PathBuf::from)
+        );
+        assert_eq!(
+            paths(b"0::/../sibling/worker\n"),
+            [
+                "/inherited/sibling/worker",
+                "/inherited/sibling",
+                "/inherited",
+                "/sibling/worker",
+                "/sibling",
+            ]
+            .map(PathBuf::from)
+        );
+        assert!(paths(b"0::/../sibling/../worker\n").is_empty());
     }
 }
 
