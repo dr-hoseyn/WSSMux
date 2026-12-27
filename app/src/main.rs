@@ -25,6 +25,7 @@ mod elastic;
 mod health;
 mod ops;
 mod relay;
+mod resolver;
 mod resume;
 mod server;
 mod settings;
@@ -221,6 +222,7 @@ struct App {
     fresh_handshakes: Semaphore,
     backend_dials: relay::BackendDials,
     backend_pacer: relay::Pacer,
+    resolver: resolver::Resolver,
     resources: descriptors::Resources,
     pressure: tokio::sync::watch::Sender<bool>,
     cfg: Config,
@@ -250,6 +252,7 @@ impl App {
             fresh_handshakes: Semaphore::new(7),
             backend_dials: relay::BackendDials::new(cfg.backend_parallel, cfg.allowed.as_deref()),
             backend_pacer: relay::Pacer::default(),
+            resolver: resolver::Resolver::default(),
             resources: Default::default(),
             pressure: tokio::sync::watch::Sender::new(false),
             carrier_changed: Arc::default(),
@@ -361,20 +364,6 @@ async fn run_role(app: Arc<App>) -> Result<()> {
         client::connect(app).await
     }
 }
-fn run_command(
-    rt: tokio::runtime::Runtime,
-    probing: bool,
-    command: impl Future<Output = Result<()>>,
-) -> Result<()> {
-    let result = rt.block_on(command);
-    if probing {
-        // A timed-out lookup_host can leave a blocking resolver running.
-        // One-shot commands exit immediately. Services still drain normally.
-        rt.shutdown_background();
-    }
-    result
-}
-
 fn main() -> Result<()> {
     #[cfg(all(target_os = "linux", target_env = "musl"))]
     if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none()
@@ -483,7 +472,7 @@ fn main() -> Result<()> {
         );
     }
     let app = App::new(cfg, budget);
-    run_command(rt, probing, async {
+    rt.block_on(async {
         if let Some((pid, start_ticks, maps)) = snapshot {
             let selection: Option<control::Maps> = serde_json::from_value(maps.clone())?;
             relay::check_backends(&app, selection.as_ref().map(|maps| maps.allowed.as_slice()))
@@ -538,22 +527,4 @@ fn logging_tolerates_failed_writes_and_preserves_line_format() {
     let mut output = Vec::new();
     log_line(&mut output, format_args!("event {}", 3));
     assert_eq!(output, b"event 3\n");
-}
-
-#[test]
-fn readiness_returns_while_blocking_lookup_is_pending() {
-    let rt = runtime(RuntimeConfig::new(1, 1).unwrap()).unwrap();
-    let (release, wait) = std::sync::mpsc::channel();
-    let (started, running) = tokio::sync::oneshot::channel();
-    let result = run_command(rt, true, async move {
-        let lookup = tokio::task::spawn_blocking(move || {
-            started.send(()).unwrap();
-            let _ = wait.recv_timeout(Duration::from_secs(5));
-        });
-        running.await.unwrap();
-        drop(lookup);
-        Err("backend not ready".into())
-    });
-    release.send(()).expect("shutdown waited for the resolver");
-    assert_eq!(result.unwrap_err().to_string(), "backend not ready");
 }

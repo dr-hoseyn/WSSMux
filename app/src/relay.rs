@@ -449,7 +449,7 @@ fn select_addresses(mut resolved: impl Iterator<Item = SocketAddr>) -> Vec<Socke
 
 async fn dial_hostname(entry: &str, stop: &Stop, budget: Deadline, app: &App) -> Result<Tcp> {
     let resolved = budget
-        .run(tokio::net::lookup_host(entry))
+        .run(app.resolver.lookup(entry, app.cfg.backend_parallel))
         .await
         .inspect_err(|_| {
             app.metrics.backend_dns_timeouts.fetch_add(1, Relaxed);
@@ -459,7 +459,7 @@ async fn dial_hostname(entry: &str, stop: &Stop, budget: Deadline, app: &App) ->
             app.metrics.dns_failures.fetch_add(1, Relaxed);
             ops::Failure::Dns
         })?;
-    let addrs = select_addresses(resolved);
+    let addrs = select_addresses(resolved.into_iter());
     let ipv4 = addrs.first().ok_or(ops::Failure::Dns)?.is_ipv4();
     let primary = dial_family(&addrs, ipv4, stop, budget, app);
     if addrs.iter().all(|addr| addr.is_ipv4() == ipv4) {
