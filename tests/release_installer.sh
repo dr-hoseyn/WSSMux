@@ -113,3 +113,55 @@ test ! -e "$INSTALLED"
 test ! -e "$EXECUTED"
 test ! -e "$GH_USED"
 printf 'Pinned releases install without gh; unpinned and modified packages are rejected.\n'
+
+# Exercise the package's root installer with its destinations redirected into a fixture.
+setup="$stage/setup"
+mkdir -p "$setup/scripts" "$setup/bin" "$setup/systemd" "$setup/config" "$setup/mocks"
+sed -e 's|/usr/local/bin/wssmux|bin/wssmux|g' \
+    -e 's|/etc/systemd/system|systemd|g' \
+    -e 's|/etc/wssmux|config|g' "$repo/scripts/install.sh" > "$setup/scripts/install.sh"
+printf 'old binary\n' > "$setup/bin/wssmux"
+printf 'new binary\n' > "$setup/payload"
+printf 'old unit\n' > "$setup/systemd/wssmux@.service"
+printf 'new unit\n' > "$setup/scripts/wssmux@.service"
+touch "$setup/config/client.toml" "$setup/config/server.toml"
+for mock in getent id; do printf '#!/bin/sh\nexit 0\n' > "$setup/mocks/$mock"; done
+printf '#!/bin/sh\ntouch reloaded\n' > "$setup/mocks/systemctl"
+cat > "$setup/mocks/install" <<'EOF'
+#!/bin/sh
+set -eu
+if [ "$1" = -d ]; then
+  test -d config
+  exit
+fi
+if [ "$2" = "${FAIL_COPY:-never}" ]; then
+  for dest do :; done
+  printf 'partial binary\n' > "$dest"
+  exit 1
+fi
+exec "$REAL_INSTALL" "$@"
+EOF
+chmod +x "$setup/mocks/"*
+REAL_INSTALL=$(command -v install)
+export REAL_INSTALL
+if PATH="$setup/mocks:$PATH" FAIL_COPY=0755 sh "$setup/scripts/install.sh" payload; then
+  echo 'The package installer ignored an interrupted binary copy' >&2
+  exit 1
+fi
+grep -qx 'old binary' "$setup/bin/wssmux"
+grep -qx 'old unit' "$setup/systemd/wssmux@.service"
+test ! -e "$setup/reloaded"
+test "$(find "$setup/bin" -type f | wc -l)" -eq 1
+if PATH="$setup/mocks:$PATH" FAIL_COPY=0644 sh "$setup/scripts/install.sh" payload; then
+  echo 'The package installer ignored an interrupted unit copy' >&2
+  exit 1
+fi
+cmp "$setup/payload" "$setup/bin/wssmux"
+grep -qx 'old unit' "$setup/systemd/wssmux@.service"
+test ! -e "$setup/reloaded"
+test "$(find "$setup/systemd" -type f | wc -l)" -eq 1
+PATH="$setup/mocks:$PATH" sh "$setup/scripts/install.sh" payload
+cmp "$setup/payload" "$setup/bin/wssmux"
+cmp "$setup/scripts/wssmux@.service" "$setup/systemd/wssmux@.service"
+test -f "$setup/reloaded"
+printf 'Interrupted upgrades preserve the installed binary and unit.\n'
