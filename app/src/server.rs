@@ -1727,38 +1727,6 @@ enum Connection {
     Carrier(Tcp, Admission),
 }
 
-async fn serve_connection<const COMPACT: bool>(
-    app: Arc<App>,
-    pool: Arc<Pool>,
-    connection: Connection,
-    _lease: (tokio::sync::OwnedSemaphorePermit, Option<Admission>),
-) {
-    let stage = match &connection {
-        Connection::User(..) => "forward",
-        Connection::Carrier(..) => "handshake",
-    };
-    let response = match connection {
-        Connection::User(endpoint, addr) => {
-            let mut stop = app.halt.token();
-            let work = forward(&app, &pool, endpoint, &addr.target, &addr.waiting);
-            let result = if COMPACT {
-                stop.until(pin!(work)).await
-            } else {
-                stop.until(work).await
-            };
-            result.unwrap_or(Ok(()))
-        }
-        Connection::Carrier(tcp, lease) => {
-            // Do not embed the entire handshake state in every forwarded user.
-            Box::pin(incoming(&app, &pool, tcp, lease)).await
-        }
-    };
-    if let Err(error) = response {
-        app.metrics
-            .connection_error(stage, error.as_ref(), app.cfg.log);
-    }
-}
-
 async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Option<Arc<Mapping>>) {
     let mut tasks = JoinSet::new();
     let mut histories = stripe::Histories::default();
@@ -1914,18 +1882,43 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
                 endpoint.upload_history = Some(uploads.get(peer.ip()));
             }
         }
-        // The lossy WAN preset keeps its existing relay task layout.
+        // Construct separate tasks so the larger WAN future does not determine
+        // the size of every forwarding task.
+        macro_rules! spawn_connection {
+            ($cfg:ident, $pool:ident, $endpoint:ident, $addr:ident => $future:expr) => {{
+                let ($cfg, $pool) = (app.clone(), pool.clone());
+                app.pool.spawn(&mut tasks, target.is_some(), async move {
+                    let _lease = (permit, user);
+                    let stage = match &connection {
+                        Connection::User(..) => "forward",
+                        Connection::Carrier(..) => "handshake",
+                    };
+                    let response = match connection {
+                        Connection::User($endpoint, $addr) => $cfg
+                            .halt
+                            .token()
+                            .until($future)
+                            .await
+                            .unwrap_or(Ok(())),
+                        Connection::Carrier(tcp, lease) => {
+                            // Keep the handshake state out of forwarding tasks.
+                            Box::pin(incoming(&$cfg, &$pool, tcp, lease)).await
+                        }
+                    };
+                    if let Err(error) = response {
+                        $cfg.metrics
+                            .connection_error(stage, error.as_ref(), $cfg.cfg.log);
+                    }
+                });
+            }};
+        }
         if app.cfg.lossy_wan {
-            app.pool.spawn(
-                &mut tasks,
-                target.is_some(),
-                serve_connection::<false>(app.clone(), pool.clone(), connection, (permit, user)),
+            spawn_connection!(cfg, pool, endpoint, addr =>
+                forward(&cfg, &pool, endpoint, &addr.target, &addr.waiting)
             );
         } else {
-            app.pool.spawn(
-                &mut tasks,
-                target.is_some(),
-                serve_connection::<true>(app.clone(), pool.clone(), connection, (permit, user)),
+            spawn_connection!(cfg, pool, endpoint, addr =>
+                pin!(forward(&cfg, &pool, endpoint, &addr.target, &addr.waiting))
             );
         }
         if halt.requested() {
