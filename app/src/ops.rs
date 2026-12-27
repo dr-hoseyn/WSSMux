@@ -78,10 +78,16 @@ pub(super) fn failure_reason(mut error: &(dyn Error + 'static)) -> &'static str 
         if let Some(failure) = error.downcast_ref::<Failure>() {
             return failure.reason();
         }
-        if error.downcast_ref::<wssmux_smux::Error>()
-            == Some(&wssmux_smux::Error::ReceiveAccounting)
-        {
-            return "receive_accounting";
+        if let Some(smux) = error.downcast_ref::<wssmux_smux::Error>() {
+            use wssmux_smux::Error::*;
+            return match smux {
+                Closed | Reset => "closed",
+                Timeout | Idle => "timeout",
+                Capacity | Exhausted => "capacity",
+                Protocol | ConsumedAhead => "protocol",
+                ReceiveAccounting => "receive_accounting",
+                Config | Carrier | Driver => "failed",
+            };
         }
         if let Some(ws) = error.downcast_ref::<ws::Error>() {
             match ws {
@@ -999,6 +1005,26 @@ mod tests {
         })();
         fs::remove_dir_all(dir)?;
         result
+    }
+
+    #[test]
+    fn smux_connection_errors_keep_their_operational_reason() {
+        use wssmux_smux::Error::*;
+        for (error, reason) in [
+            (Closed, "closed"),
+            (Reset, "closed"),
+            (Timeout, "timeout"),
+            (Idle, "timeout"),
+            (Capacity, "capacity"),
+            (Exhausted, "capacity"),
+            (Protocol, "protocol"),
+            (ConsumedAhead, "protocol"),
+            (ReceiveAccounting, "receive_accounting"),
+            (Driver, "failed"),
+        ] {
+            assert_eq!(failure_reason(&error), reason, "{error:?}");
+        }
+        assert_eq!(failure_reason(&std::io::Error::other(Reset)), "closed");
     }
 
     #[test]
