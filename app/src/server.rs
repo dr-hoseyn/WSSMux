@@ -106,29 +106,49 @@ struct Waiting<'a> {
     ticket: u64,
     turn: Arc<Notify>,
     cold: Option<Instant>,
+    queued: bool,
+}
+
+impl Waiting<'_> {
+    fn leave(&mut self, mut state: std::sync::MutexGuard<'_, State>) {
+        self.queued = false;
+        let next = if let Some(head) = state.waiters.first_entry()
+            && *head.key() == self.ticket
+        {
+            head.remove();
+            state
+                .waiters
+                .first_key_value()
+                .map(|(_, turn)| turn.notify.clone())
+        } else {
+            state.waiters.remove(&self.ticket);
+            None
+        };
+        self.pool.waiting.fetch_sub(1, Relaxed);
+        self.local.fetch_sub(1, Relaxed);
+        let burst = state
+            .cold
+            .as_mut()
+            .filter(|burst| Some(burst.started) == self.cold);
+        let wake_head = burst.is_some();
+        if let Some(burst) = burst {
+            burst.remaining += 1;
+        }
+        drop(state);
+        if wake_head {
+            // A cancelled follower can make the head eligible for the original carrier.
+            self.pool.changed.notify_waiters();
+        }
+        if let Some(next) = next {
+            next.notify_one();
+        }
+    }
 }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        let mut state = self.pool.state.lock().unwrap();
-        let first = state
-            .waiters
-            .first_key_value()
-            .is_some_and(|(&id, _)| id == self.ticket);
-        state.waiters.remove(&self.ticket);
-        self.pool.waiting.fetch_sub(1, Relaxed);
-        self.local.fetch_sub(1, Relaxed);
-        if let Some(burst) = state
-            .cold
-            .as_mut()
-            .filter(|burst| Some(burst.started) == self.cold)
-        {
-            burst.remaining += 1;
-            // A cancelled follower can make the head eligible for the original carrier.
-            self.pool.changed.notify_waiters();
-        }
-        if first && let Some((_, turn)) = state.waiters.first_key_value() {
-            turn.notify.notify_one();
+        if self.queued {
+            self.leave(self.pool.state.lock().unwrap());
         }
     }
 }
@@ -765,7 +785,7 @@ impl Pool {
             // stays visible to the head even before it starts waiting.
             let changed = self.changed.notified();
             let mut retry = Duration::from_millis(250);
-            let head = {
+            let (head, wake_burst) = {
                 let mut state = self.state.lock().unwrap();
                 let (head, head_cold) = match state.waiters.first_key_value() {
                     None => (true, None),
@@ -814,6 +834,7 @@ impl Pool {
                     None
                 };
 
+                let mut wake_burst = false;
                 if joined && assignment.is_none() {
                     let cold = cold.or_else(|| {
                         state
@@ -855,10 +876,9 @@ impl Pool {
                         ticket,
                         turn,
                         cold,
+                        queued: true,
                     });
-                    if cold.is_some() && !head {
-                        self.changed.notify_waiters();
-                    }
+                    wake_burst = cold.is_some() && !head;
                 }
                 // Only an assignment or a reserved queue slot joins the burst.
                 if let Some(burst) = state
@@ -872,6 +892,7 @@ impl Pool {
                     if let Some(waiter) = &mut waiting {
                         // The assigned connection still counts toward this burst.
                         waiter.cold = None;
+                        waiter.leave(state);
                     }
                     return Ok(assignment);
                 }
@@ -882,16 +903,20 @@ impl Pool {
                         state.cold.as_ref().map(|burst| burst.started) == Some(started)
                             && Instant::now() < cold_deadline(started)
                     });
+                let State {
+                    current, demand, ..
+                } = &mut *state;
                 if (head || joined)
                     && !waiting_for_burst
-                    && let Some(epoch) = state.current.clone()
+                    && let Some(epoch) = current
                 {
-                    state
-                        .demand
-                        .request(Instant::now(), self.waiting.load(Relaxed), per, &epoch);
+                    demand.request(Instant::now(), self.waiting.load(Relaxed), per, epoch);
                 }
-                head
+                (head, wake_burst)
             };
+            if wake_burst {
+                self.changed.notify_waiters();
+            }
             if head {
                 let _ = timeout(retry, changed).await;
             } else {
@@ -1141,7 +1166,9 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
     let link = match &credentials.security {
         Security::WsMux => ws::Link::wsmux(tcp),
         Security::Listen(tls) => {
-            let tls = authorization.until(tls.accept(tcp, &mut ctx)).await??;
+            let tls = authorization
+                .until(pin!(tls.accept(tcp, &mut ctx)))
+                .await??;
             ws::Link::secure(tls, true)?
         }
         _ => unreachable!(),
@@ -1185,7 +1212,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
         candidate = pool.state.lock().unwrap().current.clone();
         candidate.is_some()
     });
-    let pending = authorization.until(upgrade).await??;
+    let pending = authorization.until(pin!(upgrade)).await??;
     if let Some(peer) = peer {
         pool.verified.remember(peer.ip());
     }
@@ -1271,8 +1298,9 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
             }
             pool.changed.notify_waiters();
             let mut socket = socket;
+            // Only the control connection needs space for the channel loop.
             let result = authorization
-                .until(async {
+                .until(Box::pin(async {
                     loop {
                         let work = control::channel(
                             app,
@@ -1286,7 +1314,8 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                         if ticket.is_none() {
                             break work.await;
                         }
-                        let next = match either(work, replacements.recv()).await {
+                        let outcome = either(pin!(work), replacements.recv()).await;
+                        let next = match outcome {
                             Side::Second(next) => next,
                             Side::First(done) => {
                                 if done.is_ok() || app.halt.token().requested() {
@@ -1317,7 +1346,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                         app.report_peer(peer);
                         socket = next;
                     }
-                })
+                }))
                 .await
                 .unwrap_or(Ok(()));
             let mut state = pool.state.lock().unwrap();
@@ -1408,16 +1437,16 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
             }
             pool.changed.notify_waiters();
             // The physical server opens every stream. A reverse SYN retires this carrier.
-            let ended = authorization
-                .until(
-                    app.halt
-                        .token()
-                        .until(epoch.generation.end.token().until(either(
-                            carrier.session.accept(),
-                            carrier.retire_after_exhaustion(),
-                        ))),
-                )
-                .await;
+            let ended = {
+                let mut halt = app.halt.token();
+                let mut generation = epoch.generation.end.token();
+                let active = pin!(either(
+                    carrier.session.accept(),
+                    carrier.retire_after_exhaustion(),
+                ));
+                let current = pin!(generation.until(active));
+                authorization.until(pin!(halt.until(current))).await
+            };
             pool.state
                 .lock()
                 .unwrap()
@@ -1452,7 +1481,7 @@ async fn forward(
     app: &App,
     pool: &Pool,
     mut endpoint: relay::Endpoint,
-    target: &str,
+    target: &relay::TargetPrelude,
     local: &AtomicUsize,
 ) -> Result<()> {
     let deadline = Instant::now() + app.cfg.route_timeout;
@@ -1624,7 +1653,9 @@ async fn forward(
         Some(&assignment.link.downloads),
         side.as_ref().map(|(other, _)| &other.link.downloads),
     ];
-    let work = relay::bridge(
+    // Keep one bridge in the forwarding task, including while racing
+    // cancellation and the loss of either striped carrier.
+    let work = pin!(relay::bridge(
         endpoint,
         &stream,
         stop.clone(),
@@ -1632,7 +1663,7 @@ async fn forward(
         extra.filter(|_| duplex),
         extra,
         lanes,
-    );
+    ));
     if let Some((other, _)) = &side {
         // A read on one carrier cannot detect loss of the idle partner.
         let lost = either(
@@ -1655,10 +1686,13 @@ struct IpLease(IpCounts, Ip);
 impl Drop for IpLease {
     fn drop(&mut self) {
         let mut counts = self.0.lock().unwrap();
-        let count = counts.get_mut(&self.1).unwrap();
-        *count -= 1;
-        if *count == 0 {
-            counts.remove(&self.1);
+        let std::collections::hash_map::Entry::Occupied(mut entry) = counts.entry(self.1) else {
+            unreachable!("active IP lease has no counter");
+        };
+        if *entry.get() == 1 {
+            entry.remove();
+        } else {
+            *entry.get_mut() -= 1;
         }
     }
 }
@@ -1674,8 +1708,8 @@ fn admit(
     limit: Option<usize>,
 ) -> Option<Admission> {
     let slot = slots.clone().try_acquire_owned().ok()?;
-    let ip = source(peer);
     let lease = if let Some(max) = limit {
+        let ip = source(peer);
         let mut table = counts.lock().unwrap();
         let count = table.entry(ip).or_default();
         if *count >= max {
@@ -1754,6 +1788,26 @@ fn admission_releases_rejected_and_completed_slots() {
 }
 
 #[test]
+fn shared_ip_counter_survives_until_the_last_lease() {
+    let slots = Arc::new(Semaphore::new(4));
+    let counts = IpCounts::default();
+    let ip = Ip::from([192, 0, 2, 1]);
+    let mapped = "::ffff:192.0.2.1".parse().unwrap();
+    let first = admit(&slots, &counts, ip, Some(2)).unwrap();
+    let second = admit(&slots, &counts, mapped, Some(2)).unwrap();
+    assert!(admit(&slots, &counts, ip, Some(2)).is_none());
+    let exempt = admit(&slots, &counts, ip, None).unwrap();
+    assert_eq!(counts.lock().unwrap()[&ip], 2);
+    drop(second);
+    assert_eq!(counts.lock().unwrap()[&ip], 1);
+    let replacement = admit(&slots, &counts, mapped, Some(2)).unwrap();
+    drop((first, replacement));
+    assert!(counts.lock().unwrap().is_empty());
+    drop(exempt);
+    assert_eq!(slots.available_permits(), 4);
+}
+
+#[test]
 fn user_admission_shares_ipv6_prefixes_and_mapped_ipv4_addresses() {
     let counts = IpCounts::default();
     let first_map = Arc::new(Semaphore::new(4));
@@ -1773,7 +1827,7 @@ fn user_admission_shares_ipv6_prefixes_and_mapped_ipv4_addresses() {
 }
 
 struct Mapping {
-    target: String,
+    target: relay::TargetPrelude,
     waiting: AtomicUsize,
     users: Arc<Semaphore>,
 }
@@ -1918,7 +1972,7 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
             }
         };
         let Ok(peer) = tcp.peer_addr() else { continue };
-        let (resource, mut connection, user) = match target.clone() {
+        let (resource, mut connection, user) = match &target {
             Some(addr) => {
                 if !app.cfg.map_sources.is_empty()
                     && !app.cfg.map_sources.contains(&peer.ip().to_canonical())
@@ -1933,7 +1987,7 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
                 };
                 (
                     app.users.clone(),
-                    Connection::User(endpoint, addr),
+                    Connection::User(endpoint, addr.clone()),
                     Some(user),
                 )
             }
@@ -1983,42 +2037,36 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
                 endpoint.upload_history = Some(uploads.get(peer.ip()));
             }
         }
-        // Construct separate tasks so the larger WAN future does not determine
-        // the size of every forwarding task.
-        macro_rules! spawn_connection {
-            ($cfg:ident, $pool:ident, $endpoint:ident, $addr:ident => $future:expr) => {{
-                let ($cfg, $pool) = (app.clone(), pool.clone());
-                app.pool.spawn(&mut tasks, target.is_some(), async move {
-                    let _lease = (permit, user);
-                    let stage = match &connection {
-                        Connection::User(..) => "forward",
-                        Connection::Carrier(..) => "handshake",
-                    };
-                    let response = match connection {
-                        Connection::User($endpoint, $addr) => {
-                            $cfg.halt.token().until($future).await.unwrap_or(Ok(()))
-                        }
-                        Connection::Carrier(tcp, lease) => {
-                            // Keep the handshake state out of forwarding tasks.
-                            Box::pin(incoming(&$cfg, &$pool, tcp, lease)).await
-                        }
-                    };
-                    if let Err(error) = response {
-                        $cfg.metrics
-                            .connection_error(stage, error.as_ref(), $cfg.cfg.log);
-                    }
-                });
-            }};
-        }
-        if app.cfg.lossy_wan {
-            spawn_connection!(cfg, pool, endpoint, addr =>
-                forward(&cfg, &pool, endpoint, &addr.target, &addr.waiting)
-            );
-        } else {
-            spawn_connection!(cfg, pool, endpoint, addr =>
-                pin!(forward(&cfg, &pool, endpoint, &addr.target, &addr.waiting))
-            );
-        }
+        let (cfg, pool) = (app.clone(), pool.clone());
+        app.pool.spawn(&mut tasks, target.is_some(), async move {
+            let _lease = (permit, user);
+            let stage = match &connection {
+                Connection::User(..) => "forward",
+                Connection::Carrier(..) => "handshake",
+            };
+            let response = match connection {
+                Connection::User(endpoint, addr) => cfg
+                    .halt
+                    .token()
+                    .until(pin!(forward(
+                        &cfg,
+                        &pool,
+                        endpoint,
+                        &addr.target,
+                        &addr.waiting
+                    )))
+                    .await
+                    .unwrap_or(Ok(())),
+                Connection::Carrier(tcp, lease) => {
+                    // Keep the handshake state out of forwarding tasks.
+                    Box::pin(incoming(&cfg, &pool, tcp, lease)).await
+                }
+            };
+            if let Err(error) = response {
+                cfg.metrics
+                    .connection_error(stage, error.as_ref(), cfg.cfg.log);
+            }
+        });
         if halt.requested() {
             break;
         }
@@ -2067,7 +2115,7 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
     let mut maps = Vec::with_capacity(app.cfg.maps.len());
     for (addr, target) in &app.cfg.maps {
         let mapping = Arc::new(Mapping {
-            target: target.clone(),
+            target: relay::TargetPrelude::new(target)?,
             waiting: AtomicUsize::new(0),
             users: Arc::new(Semaphore::new(map_limit)),
         });
@@ -3419,10 +3467,14 @@ mod tests {
     fn ingress_releases_wake_only_the_head_and_cancellation_hands_off() {
         use std::task::{Context, Wake, Waker};
 
-        #[derive(Default)]
-        struct WakeCount(AtomicUsize);
+        struct WakeCount(AtomicUsize, Weak<Pool>);
         impl Wake for WakeCount {
             fn wake(self: Arc<Self>) {
+                // This test polls the entire queue on one thread. A wake can
+                // immediately re-enter the pool, including on cancellation.
+                let pool = self.1.upgrade().unwrap();
+                let state = pool.state.try_lock().expect("wake while holding pool lock");
+                assert_eq!(state.waiters.len(), pool.waiting.load(Relaxed));
                 self.0.fetch_add(1, Relaxed);
             }
         }
@@ -3438,7 +3490,7 @@ mod tests {
                     ask: mpsc::channel(1).0,
                     capacity: Arc::new(Semaphore::new(0)),
                 });
-                let pool = Pool::default();
+                let pool = Arc::new(Pool::default());
                 let (link, _peer) = quiet_link(&epoch, false).await;
                 {
                     let mut state = pool.state.lock().unwrap();
@@ -3446,8 +3498,9 @@ mod tests {
                     state.entries.push(link);
                 }
                 let used = pool.acquire(1, 4).await.unwrap();
-                let head_wakes = Arc::new(WakeCount::default());
-                let follower_wakes = Arc::new(WakeCount::default());
+                let head_wakes = Arc::new(WakeCount(AtomicUsize::new(0), Arc::downgrade(&pool)));
+                let follower_wakes =
+                    Arc::new(WakeCount(AtomicUsize::new(0), Arc::downgrade(&pool)));
                 let head_waker = Waker::from(head_wakes.clone());
                 let follower_waker = Waker::from(follower_wakes.clone());
                 let mut head_cx = Context::from_waker(&head_waker);
@@ -3468,6 +3521,7 @@ mod tests {
                 assert_eq!(follower_wakes.0.load(Relaxed), 1);
                 drop(first);
                 drop(follower);
+                assert_eq!(follower_wakes.0.load(Relaxed), 2);
                 let Poll::Ready(Ok(_next)) = newcomer.as_mut().poll(&mut follower_cx) else {
                     panic!("cancelling the head must hand off the free slot");
                 };

@@ -43,18 +43,16 @@ impl Rotation {
             .filter(|s| s.reachable)
             .map(|s| s.score.max(1.))
             .fold(f64::INFINITY, f64::min);
-        self.weights = samples
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                if s.reachable {
-                    (best / s.score.max(1.)).max(0.125)
-                } else {
-                    self.credit[i] = 0.;
-                    0.
-                }
-            })
-            .collect();
+        self.weights.resize(samples.len(), 0.);
+        for ((weight, credit), sample) in self.weights.iter_mut().zip(&mut self.credit).zip(samples)
+        {
+            *weight = if sample.reachable {
+                (best / sample.score.max(1.)).max(0.125)
+            } else {
+                *credit = 0.;
+                0.
+            };
+        }
     }
 
     pub(super) fn pick(&mut self, preferred: usize, count: usize) -> usize {
@@ -328,9 +326,20 @@ pub async fn monitor(app: &Arc<App>, stop: Stop, restart: &tokio::sync::Notify) 
     while let Side::First(()) = either(restart.notified(), rounds(app, stop.clone())).await {}
 }
 
+fn health_snapshot(hubs: &[std::net::SocketAddr], scores: &[Sample]) -> serde_json::Value {
+    serde_json::Value::Array(
+        hubs.iter()
+            .zip(scores)
+            .map(|(ip, s)| json!({"addr": ip, "sample": s}))
+            .collect(),
+    )
+}
+
 async fn rounds(app: &Arc<App>, stop: Stop) {
     let cfg = &app.cfg;
     let mut history: Vec<_> = cfg.hubs.iter().map(|_| History::default()).collect();
+    let mut times = vec![(false, None); cfg.hubs.len()];
+    let mut scores = Vec::with_capacity(cfg.hubs.len());
     let mut choice = Choice::default();
     let mut round = 0;
     let mut updates = cfg.policy.subscribe();
@@ -373,7 +382,8 @@ async fn rounds(app: &Arc<App>, stop: Stop) {
                 (i, payload, Some((ms, transfer)))
             });
         }
-        let mut times = vec![(false, None); cfg.hubs.len()];
+        // A cancelled round or failed task must not leave a stale sample.
+        times.fill((false, None));
         let gather = async {
             while let Some(done) = probes.join_next().await {
                 if let Ok((i, payload, ms)) = done {
@@ -388,23 +398,21 @@ async fn rounds(app: &Arc<App>, stop: Stop) {
             continue;
         }
         round = (round + 1) % PAYLOAD_ROUNDS;
-        let mut scores: Vec<_> = history
-            .iter_mut()
-            .zip(times)
-            .map(|(h, (payload, t))| h.probe(t, payload))
-            .collect();
+        scores.clear();
+        scores.extend(
+            history
+                .iter_mut()
+                .zip(&times)
+                .map(|(h, &(payload, t))| h.probe(t, payload)),
+        );
         observe(app, &mut scores);
         app.metrics.rotation.lock().unwrap().update(&scores);
         let current = app.metrics.preferred.load(Relaxed);
         let next = choice.choose(&scores, current, policy.improvement, policy.streak);
         prefer(app, next, "health");
-        *app.metrics.health.lock().unwrap() = json!(
-            cfg.hubs
-                .iter()
-                .zip(scores)
-                .map(|(ip, s)| json!({"addr":ip,"sample":s}))
-                .collect::<Vec<_>>()
-        );
+        let snapshot = health_snapshot(&cfg.hubs, &scores);
+        let previous = std::mem::replace(&mut *app.metrics.health.lock().unwrap(), snapshot);
+        drop(previous);
         if matches!(
             either(
                 updates.changed(),
@@ -421,6 +429,23 @@ async fn rounds(app: &Arc<App>, stop: Stop) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn published_health_preserves_address_order_and_sample_fields() {
+        let hubs = [
+            "127.0.0.1:8000".parse().unwrap(),
+            "[::1]:8001".parse().unwrap(),
+        ];
+        let scores = [sample(5.), History::default().record(None)];
+        assert_eq!(
+            health_snapshot(&hubs, &scores),
+            json!([
+                {"addr": "127.0.0.1:8000", "sample": scores[0]},
+                {"addr": "[::1]:8001", "sample": scores[1]}
+            ])
+        );
+        assert_eq!(health_snapshot(&[], &[]), json!([]));
+    }
+
     #[test]
     fn control_rejoin_prioritizes_healthy_routes_without_consuming_rotation_credit() {
         let mut routes = Rotation::default();
@@ -480,7 +505,10 @@ mod tests {
             counts[r.pick(0, 3)] += 1;
         }
         assert_eq!(counts, [40, 10, 0]);
+        let storage = r.weights.as_ptr();
         r.update(&[down, down, down]);
+        assert_eq!(r.weights.as_ptr(), storage);
+        assert_eq!(r.credit, [0.; 3]);
         assert_eq!(r.pick(2, 3), 2);
     }
 

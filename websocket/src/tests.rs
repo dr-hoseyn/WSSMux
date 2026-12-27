@@ -25,7 +25,7 @@ async fn fixture(tail: &[u8], limits: Limits, s: &mut Scope) -> (Socket, Rx, Tx)
     let (a, b) = pair(s).await;
     let (r, w) = a.split();
     let (rx, tx) = b.split();
-    (Socket::open(Input::new(r, tail), w, false, limits), rx, tx)
+    (Socket::open(r, tail, w, false, limits), rx, tx)
 }
 #[test]
 fn fragmentation_utf8_controls_and_eof() {
@@ -288,14 +288,97 @@ fn masked_copy_preserves_offsets_and_tail() {
     let src: Vec<_> = (0..32769).map(|i| i as u8).collect();
     let key = [73, 128, 0, 255];
     for n in [0, 1, 2, 3, 4, 5, 125, 126, 16383, 16384, 32769] {
-        for offset in 0..8 {
+        for offset in (0..8).chain([u64::MAX - 1, u64::MAX]) {
             let mut dst = vec![0; n];
             frame::copy_masked(&mut dst, &src[..n], key, offset);
             for (i, &v) in dst.iter().enumerate() {
-                assert_eq!(v, src[i] ^ key[(offset as usize + i) % 4]);
+                assert_eq!(v, src[i] ^ key[((offset % 4) as usize + i) % 4]);
             }
+            xor(&mut dst, key, offset);
+            assert_eq!(dst, src[..n]);
         }
     }
+}
+
+#[test]
+fn buffered_mask_continues_across_direct_reads() {
+    run(async {
+        let g = Supervisor::new(cfg());
+        let mut s = scope(&g, 3000);
+        let (a, b) = pair(&mut s).await;
+        let (rx, tx) = a.split();
+        let (_peer_rx, mut peer) = b.split();
+        let payload: Vec<_> = (0..512).map(|i| i as u8).collect();
+        let mut wire = vec![0x82, 0xfe, 2, 0, 7, 11, 13, 17];
+        for (i, &v) in payload.iter().enumerate() {
+            wire.push(v ^ [7, 11, 13, 17][i % 4]);
+        }
+        let (prefix, rest) = wire.split_at(8 + 259);
+        let mut socket = Socket::open(rx, prefix, tx, true, Limits::DATA);
+        let mut buf = [0; 125];
+        for (start, n) in [(0, 125), (125, 125), (250, 9)] {
+            let part = socket.reader.receive(&mut buf, &mut s).await.unwrap();
+            assert_eq!(part.len, n);
+            assert!(!part.frame_end);
+            assert_eq!(buf[..n], payload[start..start + n]);
+        }
+        all(&mut peer, rest, &mut s).await.unwrap();
+        peer.flush(&mut s).await.unwrap();
+        let mut pos = 259;
+        while pos < payload.len() {
+            let part = socket.reader.receive(&mut buf, &mut s).await.unwrap();
+            assert!(part.len > 0);
+            assert_eq!(buf[..part.len], payload[pos..pos + part.len]);
+            pos += part.len;
+            assert_eq!(part.message_end, pos == payload.len());
+        }
+    })
+}
+
+async fn socket_pair(s: &mut Scope, limits: Limits) -> (Socket, Socket) {
+    let (a, b) = pair(s).await;
+    let socket = |tcp: Tcp, server| {
+        let (rx, tx) = tcp.split();
+        Socket::open(rx, &[], tx, server, limits)
+    };
+    (socket(a, false), socket(b, true))
+}
+
+#[test]
+fn control_buffers_fit_maximum_messages_and_pipelined_upgrade_bytes() {
+    run(async {
+        let g = Supervisor::new(cfg());
+        let mut s = scope(&g, 3000);
+        let (mut client, mut server) = socket_pair(&mut s, Limits::CONTROL).await;
+        let mut buf = [0; 1024];
+        for (src, dst) in [
+            (&mut client.writer, &mut server.reader),
+            (&mut server.writer, &mut client.reader),
+        ] {
+            assert_eq!(dst.input.buf.len(), 2048);
+            src.send(Kind::Binary, true, &[99; 1024], &mut s)
+                .await
+                .unwrap();
+            assert!(src.scratch.len() <= 2048);
+            let mut n = 0;
+            loop {
+                let part = dst.receive(&mut buf, &mut s).await.unwrap();
+                assert!(buf[..part.len].iter().all(|&b| b == 99));
+                n += part.len;
+                if part.message_end {
+                    break;
+                }
+            }
+            assert_eq!(n, 1024);
+        }
+        let tail = [0x82, 1, 42].repeat(800);
+        let (mut socket, _r, _w) = fixture(&tail, Limits::CONTROL, &mut s).await;
+        for _ in 0..800 {
+            let part = socket.next(&mut buf, &mut s).await.unwrap();
+            assert!(part.message_end);
+            assert_eq!(&buf[..part.len], &[42]);
+        }
+    })
 }
 
 #[test]
@@ -303,13 +386,7 @@ fn packed_buffers_grow_only_for_payloads() {
     run(async {
         let g = Supervisor::new(cfg());
         let mut s = scope(&g, 3000);
-        let (a, b) = pair(&mut s).await;
-        let socket = |tcp: Tcp, server| {
-            let (rx, tx) = tcp.split();
-            Socket::open(Input::new(rx, &[]), tx, server, Limits::DATA)
-        };
-        let mut client = socket(a, false);
-        let mut server = socket(b, true);
+        let (mut client, mut server) = socket_pair(&mut s, Limits::DATA).await;
         for (src, dst) in [
             (&mut client.writer, &mut server.reader),
             (&mut server.writer, &mut client.reader),
@@ -363,6 +440,50 @@ fn packed_buffers_grow_only_for_payloads() {
             assert!(src.scratch.len() > STEP);
             src.trim_idle_scratch();
             assert_eq!(src.scratch.len(), STEP);
+        }
+    })
+}
+
+#[test]
+fn binary_batches_validate_lengths_and_preserve_frame_boundaries() {
+    run(async {
+        let g = Supervisor::new(cfg());
+        let mut s = scope(&g, 3000);
+        let (mut client, mut server) = socket_pair(&mut s, Limits::DATA).await;
+        for (src, dst) in [
+            (&mut client.writer, &mut server.reader),
+            (&mut server.writer, &mut client.reader),
+        ] {
+            src.pack_prefix();
+            for len in [2, 4] {
+                assert!(matches!(
+                    src.send_binary_parts(len, [b"abc".as_slice()], &mut s)
+                        .await,
+                    Err(Error::InvalidBuffer)
+                ));
+            }
+            assert!(matches!(
+                src.send_binary_parts(65537, [], &mut s).await,
+                Err(Error::Protocol(1009))
+            ));
+            for (n, chunk) in [(0, 1), (125, 9), (126, 11), (32736, 8185), (65536, 8192)] {
+                let payload: Vec<_> = (0..n).map(|i| i as u8).collect();
+                src.send_binary_parts(n, payload.chunks(chunk), &mut s)
+                    .await
+                    .unwrap();
+                let mut buf = [0; 4096];
+                let mut got = Vec::new();
+                loop {
+                    let part = dst.receive(&mut buf, &mut s).await.unwrap();
+                    assert_eq!(part.kind, Kind::Binary);
+                    got.extend_from_slice(&buf[..part.len]);
+                    if part.frame_end {
+                        assert!(part.message_end);
+                        break;
+                    }
+                }
+                assert_eq!(got, payload);
+            }
         }
     })
 }

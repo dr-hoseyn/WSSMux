@@ -31,19 +31,26 @@ pub(super) struct Maps {
     pub allowed: Vec<usize>,
 }
 
-async fn map_message(socket: &mut ws::Socket, ctx: &mut Scope) -> Result<Vec<u8>> {
-    let mut buffer = [0; MAP_CHUNK_BYTES];
-    let mut message = Vec::new();
+// Reader::receive needs room for an interleaved control frame even
+// after a full chunk if the final continuation is empty.
+const MAP_BUFFER_BYTES: usize = MAP_CHUNK_BYTES + 125;
+
+async fn map_message<'a>(
+    socket: &mut ws::Socket,
+    ctx: &mut Scope,
+    buffer: &'a mut [u8; MAP_BUFFER_BYTES],
+) -> Result<&'a [u8]> {
+    let mut len = 0;
     loop {
-        let part = socket.next(&mut buffer, ctx).await?;
+        let part = socket.next(&mut buffer[len..], ctx).await?;
         match part.kind {
             Kind::Binary => {
-                if message.len() + part.len > MAP_CHUNK_BYTES {
+                len += part.len;
+                if len > MAP_CHUNK_BYTES {
                     return Err("control map message too large".into());
                 }
-                message.extend_from_slice(&buffer[..part.len]);
                 if part.message_end {
-                    return Ok(message);
+                    return Ok(&buffer[..len]);
                 }
             }
             Kind::Ping | Kind::Pong => {}
@@ -64,16 +71,17 @@ pub(super) async fn offer_maps(
     maps: &[(SocketAddr, String)],
     ctx: &mut Scope,
 ) -> Result<Maps> {
-    let mut buffer = Vec::with_capacity(MAP_CHUNK_BYTES);
+    let mut buffer = [0; MAP_BUFFER_BYTES];
     for chunk in maps.chunks(MAP_CHUNK_BYTES / MAP_DIGEST_BYTES) {
-        buffer.clear();
-        for (_, target) in chunk {
-            buffer.extend_from_slice(&target_digest(target));
+        let payload = &mut buffer[..chunk.len() * MAP_DIGEST_BYTES];
+        let (digests, _) = payload.as_chunks_mut::<MAP_DIGEST_BYTES>();
+        for (dst, (_, target)) in digests.iter_mut().zip(chunk) {
+            *dst = target_digest(target);
         }
-        socket.writer.send(Kind::Binary, true, &buffer, ctx).await?;
+        socket.writer.send(Kind::Binary, true, payload, ctx).await?;
     }
     socket.writer.send(Kind::Binary, true, &[], ctx).await?;
-    let reply = map_message(socket, ctx).await?;
+    let reply = map_message(socket, ctx, &mut buffer).await?;
     if reply.len() != maps.len() || reply.iter().any(|&matched| matched > 1) {
         return Err("invalid control map reply".into());
     }
@@ -99,8 +107,9 @@ pub(super) async fn match_maps(
         .collect();
     let mut result = Maps::default();
     let mut reply = Vec::new();
+    let mut buffer = [0; MAP_BUFFER_BYTES];
     loop {
-        let message = map_message(socket, ctx).await?;
+        let message = map_message(socket, ctx, &mut buffer).await?;
         if message.is_empty() {
             break;
         }
@@ -244,7 +253,81 @@ pub async fn channel(
 
 #[cfg(test)]
 mod tests {
-    use super::Peer;
+    use super::*;
+
+    #[test]
+    fn map_chunks_preserve_payload_across_controls_and_enforce_bounds() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (app, server, client) = resume::tests::wsmux_pair("control-chunks").await;
+                let mut socket = server.framed().unwrap();
+                let mut peer = client.framed().unwrap();
+                let mut ctx = scope(app.halt.token(), 5);
+                let mut buffer = [0; MAP_BUFFER_BYTES];
+                for (kind, fin, payload) in [
+                    (Kind::Binary, false, &[7; MAP_CHUNK_BYTES][..]),
+                    (Kind::Ping, true, &[9; 125][..]),
+                    (Kind::Continuation, true, &[][..]),
+                    (Kind::Binary, true, &[4, 5][..]),
+                    (Kind::Binary, true, &[1; MAP_CHUNK_BYTES + 1][..]),
+                ] {
+                    peer.writer
+                        .send(kind, fin, payload, &mut ctx)
+                        .await
+                        .unwrap();
+                }
+                assert_eq!(
+                    map_message(&mut socket, &mut ctx, &mut buffer)
+                        .await
+                        .unwrap(),
+                    &[7; MAP_CHUNK_BYTES]
+                );
+                assert_eq!(
+                    map_message(&mut socket, &mut ctx, &mut buffer)
+                        .await
+                        .unwrap(),
+                    &[4, 5]
+                );
+                assert!(
+                    map_message(&mut socket, &mut ctx, &mut buffer)
+                        .await
+                        .is_err()
+                );
+            });
+    }
+
+    #[test]
+    fn map_exchange_preserves_indices_across_full_and_partial_chunks() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (app, server, client) = resume::tests::wsmux_pair("control-maps").await;
+                let mut server = server.framed().unwrap();
+                let mut client = client.framed().unwrap();
+                let addr = "127.0.0.1:8000".parse().unwrap();
+                let maps: Vec<_> = (0..65)
+                    .map(|i| (addr, format!("127.0.0.1:{}", 9000 + i % 64)))
+                    .collect();
+                let allowed = [maps[32].1.clone(), maps[0].1.clone()];
+                let mut ctx = scope(app.halt.token(), 5);
+                let mut peer_ctx = scope(app.halt.token(), 5);
+                let task = tokio::spawn(async move {
+                    match_maps(&mut client, &allowed, &mut peer_ctx)
+                        .await
+                        .unwrap()
+                });
+                let offered = offer_maps(&mut server, &maps, &mut ctx).await.unwrap();
+                let matched = task.await.unwrap();
+                assert_eq!(matched.allowed, [0, 1]);
+                assert_eq!(offered.unmatched, matched.unmatched);
+                assert_eq!(
+                    matched.unmatched,
+                    (1..64).filter(|&i| i != 32).collect::<Vec<_>>()
+                );
+            });
+    }
+
     #[test]
     fn managed_control_deadlines() {
         let client = |heartbeat_3s| Peer::Client { heartbeat_3s };

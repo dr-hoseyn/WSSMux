@@ -12,13 +12,16 @@ fn proc_fields(stat: &str) -> Option<impl Iterator<Item = &str>> {
 }
 
 pub(super) fn cpu_ticks() -> Option<u64> {
-    let stat = fs::read_to_string("/proc/self/stat").ok()?;
-    let mut fields = proc_fields(&stat)?;
+    parse_cpu_ticks(&fs::read_to_string("/proc/self/stat").ok()?)
+}
+
+fn parse_cpu_ticks(stat: &str) -> Option<u64> {
+    let mut fields = proc_fields(stat)?;
     let user = fields.nth(11)?.parse::<u64>().ok()?;
     user.checked_add(fields.next()?.parse().ok()?)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn live_start_ticks(stat: &str) -> Option<u64> {
     let mut fields = proc_fields(stat)?;
     if matches!(fields.next()?, "Z" | "X" | "x") {
@@ -26,6 +29,44 @@ fn live_start_ticks(stat: &str) -> Option<u64> {
     }
     // Field 22, after consuming the process state (field 3).
     fields.nth(18)?.parse().ok()
+}
+
+#[derive(Default)]
+struct ProcessSample {
+    cpu: Option<u64>,
+    rss: Option<u64>,
+    fd_limit: Option<usize>,
+    fd_open: Option<usize>,
+    #[cfg(target_os = "linux")]
+    start: Option<u64>,
+}
+
+impl ProcessSample {
+    fn read() -> Self {
+        if cfg!(windows) {
+            return Self::default();
+        }
+        // CPU and process identity come from the same observation. Read
+        // other processes separately when validating a published snapshot.
+        let stat = fs::read_to_string("/proc/self/stat").ok();
+        let rss = fs::read_to_string("/proc/self/status").ok().and_then(|s| {
+            s.lines().find_map(|line| {
+                line.strip_prefix("VmRSS:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+        });
+        Self {
+            cpu: stat.as_deref().and_then(parse_cpu_ticks),
+            rss,
+            fd_limit: descriptors::current_limit(),
+            fd_open: descriptors::open_count(),
+            #[cfg(target_os = "linux")]
+            start: stat.as_deref().and_then(live_start_ticks),
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -188,6 +229,15 @@ pub struct Metrics {
     peer: Mutex<Option<SocketAddr>>,
     established: AtomicU64,
 }
+fn count_congestion(counts: &mut std::collections::BTreeMap<Box<str>, usize>, name: Option<&str>) {
+    let name = name.unwrap_or("unknown");
+    if let Some(count) = counts.get_mut(name) {
+        *count += 1;
+    } else {
+        counts.insert(name.into(), 1);
+    }
+}
+
 impl Metrics {
     pub fn peer(&self, peer: Option<SocketAddr>, app: &App) {
         *self.peer.lock().unwrap() = peer;
@@ -246,7 +296,7 @@ impl Metrics {
         let mut retiring = 0;
         let mut generations = std::collections::HashSet::new();
         let mut routes = std::collections::BTreeMap::<SocketAddr, (usize, usize)>::new();
-        let mut congestion = std::collections::BTreeMap::<Box<str>, usize>::new();
+        let mut congestion = std::collections::BTreeMap::new();
         for (session, path, generation, route) in sessions {
             let status = session.status();
             if status.error.is_none() {
@@ -262,13 +312,7 @@ impl Metrics {
                     continue;
                 }
                 carriers += 1;
-                let name = path
-                    .congestion
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .unwrap_or_else(|| "unknown".into());
-                *congestion.entry(name).or_default() += 1;
+                count_congestion(&mut congestion, path.congestion.lock().unwrap().as_deref());
                 if let Some(i) = route {
                     let counts = routes.entry(app.cfg.hubs[i]).or_default();
                     counts.0 += 1;
@@ -281,17 +325,7 @@ impl Metrics {
             }
         }
         self.buffered_peak.fetch_max(buffered, Relaxed);
-        let cpu = cpu_ticks();
-        let rss = fs::read_to_string("/proc/self/status")
-            .unwrap_or_default()
-            .lines()
-            .find_map(|s| {
-                s.strip_prefix("VmRSS:")?
-                    .split_whitespace()
-                    .next()?
-                    .parse::<u64>()
-                    .ok()
-            });
+        let process = ProcessSample::read();
         let agreed = *self.agreed.lock().unwrap();
         let maintenance = app.in_maintenance();
         let connections = app.budget.users - app.users.available_permits();
@@ -301,9 +335,9 @@ impl Metrics {
         let mut status = json!({"wssmux":true,"state":state,"pid":std::process::id(),"role":app.cfg.role,
           "unix":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
           "peer":*self.peer.lock().unwrap(),"preferred":app.cfg.hubs[self.preferred.load(Relaxed)],
-          "policy":*app.cfg.policy.borrow(),"allocations":allocations,"cpu_ticks":cpu,"rss_kib":rss,"carriers":carriers,"streams":streams,
+          "policy":*app.cfg.policy.borrow(),"allocations":allocations,"cpu_ticks":process.cpu,"rss_kib":process.rss,"carriers":carriers,"streams":streams,
           "striped":self.striped.load(Relaxed),"duplex":self.duplex.load(Relaxed),
-          "fd_soft_limit":app.budget.soft,"fd_current_limit":descriptors::current_limit(),"fd_open":descriptors::open_count(),
+          "fd_soft_limit":app.budget.soft,"fd_current_limit":process.fd_limit,"fd_open":process.fd_open,
           "queue_full":self.queue_full.load(Relaxed),"control_timeout":self.control_timeout.load(Relaxed),
           "data_timeout":self.data_timeout.load(Relaxed),"capacity_rejected":capacity_rejected,
           "growth_target":app.cfg.growth_target,"sessions":app.cfg.sessions,"pool":app.cfg.floor,"per":app.cfg.per,
@@ -313,11 +347,12 @@ impl Metrics {
           "connections":connections,"sent":self.sent.load(Relaxed),
           "received":self.received.load(Relaxed),"reconnects":self.established.load(Relaxed).saturating_sub(1),
           "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),
-          "switches":self.switches.load(Relaxed),"health":*self.health.lock().unwrap()});
+          "switches":self.switches.load(Relaxed)});
+        status["health"] = self.health.lock().unwrap().clone();
         status["control_maps"] = json!(*self.control_maps.lock().unwrap());
         status["map_source_rejected"] = json!(map_source_rejected);
         #[cfg(target_os = "linux")]
-        if let Some(ticks) = process_start_ticks(std::process::id()) {
+        if let Some(ticks) = process.start {
             status["process_start_ticks"] = json!(ticks);
         }
         status["carrier_congestion"] = json!(congestion);
@@ -515,18 +550,49 @@ fn snapshot_file(path: &str) -> std::io::Result<(String, fs::File)> {
     Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
+fn write_snapshot(file: impl std::io::Write, snapshot: &Value) -> std::io::Result<()> {
+    use std::io::{BufWriter, Write};
+    // JSON formatting produces many short writes. Surface any buffered
+    // write error before the caller replaces the published snapshot.
+    let mut out = BufWriter::with_capacity(8192, file);
+    serde_json::to_writer(&mut out, snapshot)?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
+
+// A Windows reader can briefly prevent replacement by opening the old
+// snapshot without FILE_SHARE_DELETE. Retry only the atomic rename.
+#[cfg(windows)]
+fn replace_snapshot(mut rename: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    let mut result = rename();
+    for delay in [1, 2, 4, 8] {
+        match &result {
+            Err(error) if matches!(error.raw_os_error(), Some(5 | 32)) => {
+                std::thread::sleep(Duration::from_millis(delay));
+                result = rename();
+            }
+            _ => break,
+        }
+    }
+    result
+}
+
 fn publish(app: &App, state: &str, metrics: Option<&prometheus::Cache>) -> Result<()> {
-    use std::io::Write;
     if metrics.is_none() && app.cfg.status_file.is_none() {
         return Ok(());
     }
     let snapshot = app.metrics.snapshot(app, state);
     if let Some(cache) = metrics {
-        cache.send_replace(prometheus::render(&snapshot).into());
+        cache.send_replace(prometheus::snapshot_response(&snapshot));
     }
     if let Some(path) = &app.cfg.status_file {
-        let (tmp, mut file) = snapshot_file(path)?;
-        let result = writeln!(file, "{snapshot}").and_then(|_| fs::rename(&tmp, path));
+        let (tmp, file) = snapshot_file(path)?;
+        let result = write_snapshot(file, &snapshot).and_then(|_| {
+            #[cfg(windows)]
+            return replace_snapshot(|| fs::rename(&tmp, path));
+            #[cfg(not(windows))]
+            fs::rename(&tmp, path)
+        });
         if result.is_err() {
             let _ = fs::remove_file(tmp);
         }
@@ -815,7 +881,7 @@ pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<(
     };
     let cache = listener
         .as_ref()
-        .map(|_| tokio::sync::watch::Sender::new(Arc::from("")));
+        .map(|_| tokio::sync::watch::Sender::new(Arc::new(String::new())));
     publish(&app, "starting", cache.as_ref())?;
     let mut pending = None;
     let monitor = async {
@@ -902,6 +968,22 @@ pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn congestion_counts_group_repeated_and_missing_names() {
+        let mut counts = std::collections::BTreeMap::new();
+        for name in [
+            None,
+            Some("cubic"),
+            Some("bbr"),
+            Some("cubic"),
+            None,
+            Some("unknown"),
+        ] {
+            count_congestion(&mut counts, name);
+        }
+        assert_eq!(json!(counts), json!({"unknown": 3, "cubic": 2, "bbr": 1}));
+    }
 
     #[test]
     fn automatic_certificate_rotation_uses_only_the_active_tls_settings() -> Result<()> {
@@ -1060,6 +1142,35 @@ mod tests {
     }
 
     #[test]
+    fn process_stat_fields_are_independent_and_ignore_parentheses_in_names() {
+        let stat = "42 (worker ) 1) S 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 222 23";
+        assert_eq!(parse_cpu_ticks(stat), Some(29));
+        assert_eq!(live_start_ticks(stat), Some(222));
+        let overflow = stat.replace(" 14 ", " 18446744073709551615 ");
+        assert_eq!(parse_cpu_ticks(&overflow), None);
+        assert_eq!(live_start_ticks(&overflow), Some(222));
+        let truncated = stat.split_once(" 222").unwrap().0;
+        assert_eq!(parse_cpu_ticks(truncated), Some(29));
+        assert_eq!(live_start_ticks(truncated), None);
+        for state in ["Z", "X", "x"] {
+            assert_eq!(
+                live_start_ticks(&stat.replace(" S ", &format!(" {state} "))),
+                None
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_snapshot_has_no_procfs_counters() {
+        let sample = ProcessSample::read();
+        assert_eq!(
+            (sample.cpu, sample.rss, sample.fd_limit, sample.fd_open),
+            (None, None, None, None)
+        );
+    }
+
+    #[test]
     #[cfg(target_os = "linux")]
     fn zombie_process_stat_has_no_live_identity() -> Result<()> {
         let stat = fs::read_to_string("/proc/self/stat")?;
@@ -1068,6 +1179,91 @@ mod tests {
         let (_, tail) = fields.trim_start().split_once(' ').unwrap();
         assert_eq!(live_start_ticks(&format!("{prefix}) Z {tail}")), None);
         Ok(())
+    }
+
+    #[test]
+    fn buffered_status_preserves_bytes_and_reports_flush_errors() {
+        use std::io::{self, Write};
+        #[derive(Default)]
+        struct Sink {
+            bytes: Vec<u8>,
+            writes: usize,
+            fail_write: bool,
+            fail_flush: bool,
+        }
+        impl Write for Sink {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                if self.fail_write {
+                    return Err(io::ErrorKind::StorageFull.into());
+                }
+                self.writes += 1;
+                self.bytes.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                if self.fail_flush {
+                    Err(io::ErrorKind::StorageFull.into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        for n in [64, 4096] {
+            let snapshot = json!({"state": "running", "items": vec![123; n], "escaped": "a\\b\nc",
+                "sample": [null, true, 0.125, "مقصد", u64::MAX]});
+            let mut plain = Sink::default();
+            writeln!(plain, "{snapshot}").unwrap();
+            let mut buffered = Sink::default();
+            write_snapshot(&mut buffered, &snapshot).unwrap();
+            assert_eq!(buffered.bytes, plain.bytes);
+            assert!(buffered.writes < plain.writes);
+            if n == 64 {
+                assert_eq!(buffered.writes, 1);
+            }
+        }
+        // Force a write while serialization is still in progress.
+        let failed = Sink {
+            fail_write: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            write_snapshot(failed, &json!({"items": vec![123; 4096]}))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::StorageFull
+        );
+        let full = Sink {
+            fail_flush: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            write_snapshot(full, &json!({})).unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn snapshot_retries_only_temporary_windows_access_conflicts() {
+        use std::io::Error;
+        let mut errors = [5, 32].into_iter();
+        replace_snapshot(|| {
+            errors
+                .next()
+                .map_or(Ok(()), |code| Err(Error::from_raw_os_error(code)))
+        })
+        .unwrap();
+        assert!(errors.next().is_none());
+        for (code, expected) in [(2, 1), (5, 5), (32, 5)] {
+            let mut attempts = 0;
+            let error = replace_snapshot(|| {
+                attempts += 1;
+                Err(Error::from_raw_os_error(code))
+            })
+            .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(code));
+            assert_eq!(attempts, expected);
+        }
     }
 
     #[test]

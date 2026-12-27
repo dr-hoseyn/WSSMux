@@ -268,7 +268,7 @@ async fn heartbeat(c: Arc<Core>, ping: Duration, check: Duration) -> Result<()> 
             if now >= trim_at {
                 trim_at = now + trim_interval;
                 if h.trim_due() {
-                    retired = Some((std::mem::take(&mut h.pool), std::mem::take(&mut h.rx_pool)));
+                    retired = Some(h.take_spare_buffers());
                 }
             }
         }
@@ -841,9 +841,12 @@ impl Hub {
                 self.stats.updates_out += 1
             }
         }
-        // The sole writer is already dispatching and checks the ready
-        // queues again before sleeping. Do not leave a stale notify permit.
-        self.queue_turn(id, c);
+        // choose() unlinked this slot. Decide its next turn while we
+        // still have it, without a second lookup or waking the writer.
+        debug_assert!(st.ready_links.is_none());
+        if let Some(lane) = st.next_lane(c.cfg.policy) {
+            self.schedule(id, lane);
+        }
         Some(item)
     }
     fn complete(&mut self, item: Item, c: &Core) {
@@ -966,10 +969,7 @@ impl Outbound {
 
     /// Release only spare buffers. No in-flight batch or live slot is touched.
     pub fn trim_idle_buffers(&self) {
-        let retired = {
-            let mut h = self.core.lock();
-            (std::mem::take(&mut h.pool), std::mem::take(&mut h.rx_pool))
-        };
+        let retired = self.core.lock().take_spare_buffers();
         drop(retired);
     }
 
@@ -1027,13 +1027,21 @@ async fn send(c: Arc<Core>, mut writer: Writer) -> Result<()> {
         #[cfg(feature = "diagnostics")]
         let send_at = std::time::Instant::now();
         let mut scope = c.scope(c.cfg.write_timeout);
-        let result = match &batch[0] {
-            Item::Pong(b) => writer.respond(Kind::Ping, b, &mut scope).await,
-            Item::Close(b) => {
+        let result = match (&batch[0], &mut writer) {
+            (Item::Pong(b), writer) => writer.respond(Kind::Ping, b, &mut scope).await,
+            (Item::Close(b), writer) => {
                 let _ = writer.respond(Kind::Close, b, &mut scope).await;
                 return Ok(());
             }
-            _ => {
+            // For short batches, masking one contiguous slice can be cheaper
+            // than restarting the mask loop for every small payload.
+            (_, Writer::Framed(w))
+                if batch.len() > 1 && c.cfg.pack_prefix && (4096..=65536).contains(&size) =>
+            {
+                w.send_binary_parts(size, batch.iter().map(Item::data), &mut scope)
+                    .await
+            }
+            (_, writer) => {
                 let data = if batch.len() == 1 {
                     batch[0].data()
                 } else {
@@ -1608,6 +1616,49 @@ mod tests {
     }
 
     #[test]
+    fn stale_stream_cannot_admit_into_a_reused_id() {
+        let cfg = Config::new(Version::V2, true);
+        let core = test_core(cfg, false);
+        let sig = core.lock().register(3, cfg, false).unwrap();
+        let stale = Stream {
+            id: 3,
+            sig,
+            core: core.clone(),
+        };
+        {
+            let mut h = core.lock();
+            h.slots.remove(&3);
+            h.register(3, cfg, false).unwrap();
+            h.pool.push(Vec::with_capacity(4096));
+        }
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            std::pin::pin!(stale.admit(b"stale")).as_mut().poll(&mut cx),
+            std::task::Poll::Ready(Err(Error::Closed))
+        ));
+        let h = core.lock();
+        assert_eq!(h.pool.len(), 1);
+        assert!(h.slots[&3].packet.is_none());
+        assert_eq!((h.ready_count(), h.payloads), (0, 0));
+    }
+
+    #[test]
+    fn terminal_failure_releases_spare_storage_and_keeps_first_error() {
+        let cfg = Config::new(Version::V2, true);
+        let core = test_core(cfg, false);
+        {
+            let mut h = core.lock();
+            h.pool.push(Vec::with_capacity(32768));
+            h.rx_pool.push(VecDeque::with_capacity(65536));
+        }
+        core.fail(Error::Carrier);
+        core.fail(Error::Driver);
+        let h = core.lock();
+        assert_eq!(h.failure, Some(Error::Carrier));
+        assert_eq!((h.pool.capacity(), h.rx_pool.capacity()), (0, 0));
+    }
+
+    #[test]
     fn receive_cache_selects_fitting_storage_and_keeps_larger_local_buffer() {
         let cfg = Config::new(Version::V2, true);
         let core = test_core(cfg, false);
@@ -1835,6 +1886,45 @@ mod tests {
         let ptr = scratch.as_ptr();
         assert_eq!(pack_batch(&batch[..2], 32776, &mut scratch).len(), 32776);
         assert_eq!(scratch.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn follow_up_turns_move_between_lanes_without_duplicates() {
+        let mut cfg = Config::new(Version::V2, true);
+        cfg.policy = Policy::Short;
+        let core = test_core(cfg, false);
+        let mut h = core.lock();
+        h.register(3, cfg, true).unwrap();
+        let st = h.slots.get_mut(&3).unwrap();
+        st.packet = Some(vec![1; MEDIUM_MAX + 1]);
+        st.fin_pending = true;
+        h.enqueue(3, &core);
+        assert!(matches!(
+            h.take(&core, false),
+            Some(Item::Control(3, Command::Syn, _))
+        ));
+        assert_eq!((h.ready.len, h.bulk_ready.len), (0, 1));
+        h.slots.get_mut(&3).unwrap().update = Some(Update {
+            consumed: 1,
+            window: 4096,
+        });
+        h.enqueue(3, &core);
+        h.enqueue(3, &core);
+        assert_eq!((h.ready.len, h.bulk_ready.len), (1, 0));
+        assert!(matches!(
+            h.take(&core, false),
+            Some(Item::Control(3, Command::Update, _))
+        ));
+        assert_eq!((h.ready.len, h.bulk_ready.len), (0, 1));
+        assert!(matches!(h.take(&core, false), Some(Item::Data(3, _))));
+        assert_eq!((h.ready.len, h.bulk_ready.len), (1, 0));
+        assert!(matches!(
+            h.take(&core, false),
+            Some(Item::Control(3, Command::Fin, _))
+        ));
+        assert_eq!(h.ready_count(), 0);
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(h.stats.peak_ready, 1);
     }
 
     #[test]

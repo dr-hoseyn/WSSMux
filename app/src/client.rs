@@ -1,5 +1,7 @@
 use super::*;
 use ring::rand::{SecureRandom, SystemRandom};
+use rustls::pki_types::ServerName;
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 // Keep each data dial within a single deadline, reserving time for later
 // routes even when the first IP silently drops packets (BackPack #325).
@@ -88,7 +90,7 @@ pub(super) async fn dial_with(
                     gate,
                     &mut stage,
                 );
-                let result = tokio::time::timeout_at(end, work).await;
+                let result = tokio::time::timeout_at(end, pin!(work)).await;
                 let reason = match &result {
                     Err(_) => "timeout",
                     Ok(Err(err)) => ops::failure_reason(err.as_ref()),
@@ -128,7 +130,7 @@ pub(super) async fn dial_with(
             } else {
                 (budget / 5).min(Duration::from_millis(150))
             };
-            relay::staggered(attempt(offset), attempt(offset + 1), delay).await
+            relay::staggered(pin!(attempt(offset)), pin!(attempt(offset + 1)), delay).await
         } else {
             attempt(offset).await
         };
@@ -182,6 +184,17 @@ fn batch(left: Duration, count: usize, first: bool) -> (usize, Duration) {
     (2, budget)
 }
 
+// Keep the primary identity when a backup route supplies the TCP address.
+fn tls_identity(
+    name: Option<&str>,
+    primary: std::net::IpAddr,
+) -> Result<(Cow<'_, str>, ServerName<'static>)> {
+    match name {
+        Some(host) => Ok((Cow::Borrowed(host), ServerName::try_from(host)?.to_owned())),
+        None => Ok((Cow::Owned(primary.to_string()), primary.into())),
+    }
+}
+
 pub(super) async fn dial_peer(
     app: &App,
     path: &str,
@@ -208,16 +221,12 @@ pub(super) async fn dial_peer(
                 ),
                 None => std::net::SocketAddr::new(hub.ip(), port).to_string(),
             };
-            (ws::Link::wsmux(tcp), host)
+            (ws::Link::wsmux(tcp), Cow::Owned(host))
         }
         Security::Dial(tls) => {
             *stage = "tls";
-            let host = app
-                .cfg
-                .name
-                .clone()
-                .unwrap_or_else(|| app.cfg.hub.ip().to_string());
-            let tls = tls.connect(tcp, host.clone().try_into()?, &mut ctx).await?;
+            let (host, identity) = tls_identity(app.cfg.name.as_deref(), app.cfg.hub.ip())?;
+            let tls = tls.connect(tcp, identity, &mut ctx).await?;
             // Optional pin is additive to full chain and identity validation.
             if let Some(pin) = credentials.pin {
                 *stage = "pin";
@@ -338,12 +347,15 @@ async fn data(
     SystemRandom::new()
         .fill(&mut suffix)
         .map_err(|_| "entropy unavailable")?;
-    let name = suffix
-        .iter()
-        .map(|x| format!("{x:02x}"))
-        .collect::<String>();
     let setup = stop.until(app.handshakes.acquire()).await??;
-    let attempt = dial(&app, &format!("/tunnel/{name}"), stop.clone(), first).await;
+    // Release the two-route dial state once setup ends, even for long-lived carriers.
+    let attempt = Box::pin(dial(
+        &app,
+        &prefixed_hex("/tunnel/", &suffix),
+        stop.clone(),
+        first,
+    ))
+    .await;
     if !stop.requested() {
         let mut gate = retry.lock().unwrap();
         if attempt.is_err() {
@@ -431,9 +443,9 @@ async fn data(
             let app = relay_app;
             let token = alive.clone();
             let result = alive
-                .until(stripe::serve(
+                .until(pin!(stripe::serve(
                     &app, stream, permit, token, &pairs, striped, duplex,
-                ))
+                )))
                 .await;
             if let Ok(Err(e)) = result {
                 app.metrics
@@ -514,7 +526,7 @@ async fn generation(
     carriers: &mut Carriers,
 ) -> Result<()> {
     let attempt = carriers
-        .during(dial(&app, "/channel", app.halt.token(), *first))
+        .during(pin!(dial(&app, "/channel", app.halt.token(), *first)))
         .await;
     *first = next_start(
         *first,
@@ -632,7 +644,8 @@ async fn generation(
     };
     // Dropping the monitor cancels its pending probes with this epoch.
     let monitor = health::monitor(&app, epoch.end.token(), &restart_health);
-    let result = match either(work, either(pool, monitor)).await {
+    let background = either(pool, monitor);
+    let result = match either(pin!(work), pin!(background)).await {
         Side::First(r) => r,
         _ => Ok(()),
     };
@@ -674,6 +687,26 @@ pub async fn connect(app: Arc<App>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_host_and_certificate_identity_match_the_original_text() {
+        for primary in ["127.0.0.1", "::1", "::ffff:192.0.2.1"] {
+            let ip = primary.parse().unwrap();
+            for name in [
+                None,
+                Some("Test.local"),
+                Some("192.0.2.4"),
+                Some("2001:db8::1"),
+            ] {
+                let (host, identity) = tls_identity(name, ip).unwrap();
+                let original = name.map(str::to_owned).unwrap_or_else(|| ip.to_string());
+                assert_eq!(host, original);
+                assert_eq!(identity, ServerName::try_from(original).unwrap());
+                assert_eq!(matches!(host, Cow::Borrowed(_)), name.is_some());
+            }
+            assert!(tls_identity(Some("bad host"), ip).is_err());
+        }
+    }
     #[test]
     fn resume_rejection_requires_every_route_and_success_still_wins() {
         for reverse in [true, false] {
