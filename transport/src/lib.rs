@@ -196,8 +196,9 @@ impl CarrierCongestion {
     }
 
     #[cfg(target_os = "linux")]
-    fn configure(self, socket: &socket2::Socket, limit: u32) -> io::Result<Option<String>> {
+    fn configure(self, socket: &socket2::Socket) -> io::Result<Option<String>> {
         // Do not override a tighter host-wide limit. Zero inherits the sysctl.
+        let limit = 128 * 1024;
         let inherited = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_notsent_lowat")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok());
@@ -214,17 +215,6 @@ impl CarrierCongestion {
     /// Reunite matching TLS halves to borrow the original TCP socket, never a duplicate.
     #[cfg(target_os = "linux")]
     pub fn tune(self, rx: Rx, tx: Tx) -> io::Result<(Rx, Tx, Option<String>)> {
-        self.tune_with_lowat(rx, tx, 128 * 1024)
-    }
-
-    /// A tighter unsent queue still leaves the TCP congestion window in flight.
-    #[cfg(target_os = "linux")]
-    pub fn tune_with_lowat(
-        self,
-        rx: Rx,
-        tx: Tx,
-        limit: u32,
-    ) -> io::Result<(Rx, Tx, Option<String>)> {
         use socket2::SockRef;
         let policy = if self == Self::Auto && !bbr_available(|path| std::fs::read_to_string(path)) {
             Self::System
@@ -233,7 +223,7 @@ impl CarrierCongestion {
         };
         match (rx, tx) {
             (Rx(Input::Plain(r)), tx) => {
-                let name = policy.configure(&SockRef::from(r.as_ref()), limit)?;
+                let name = policy.configure(&SockRef::from(r.as_ref()))?;
                 Ok((Rx(Input::Plain(r)), tx, name))
             }
             (
@@ -244,7 +234,7 @@ impl CarrierCongestion {
                 },
             ) if r.is_pair_of(&w) => {
                 let tls = r.unsplit(w);
-                let name = policy.configure(&SockRef::from(tls.get_ref().0), limit)?;
+                let name = policy.configure(&SockRef::from(tls.get_ref().0))?;
                 let (rx, tx) = split_secure(tls);
                 Ok((rx, tx, name))
             }
@@ -415,7 +405,7 @@ mod congestion_tests {
         let inherited = other.tcp_congestion().unwrap();
         let target = tcp();
         let name = CarrierCongestion::System
-            .configure(&target, 128 * 1024)
+            .configure(&target)
             .unwrap()
             .unwrap();
         assert_eq!(Some(name.as_bytes()), inherited.split(|b| *b == 0).next());
@@ -432,27 +422,6 @@ mod congestion_tests {
             assert_eq!(target.tcp_congestion().unwrap(), current);
             assert_eq!(other.tcp_congestion().unwrap(), inherited);
         }
-    }
-
-    #[test]
-    fn lowat_is_local_to_the_carrier() {
-        use socket2::{Domain, Socket, Type};
-        let tcp = || Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
-        let target = tcp();
-        let other = tcp();
-        let before = other.tcp_notsent_lowat().unwrap();
-        CarrierCongestion::System
-            .configure(&target, 32 * 1024)
-            .unwrap();
-        let inherited = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_notsent_lowat")
-            .unwrap()
-            .trim()
-            .parse::<u32>()
-            .unwrap();
-        if inherited > 32 * 1024 {
-            assert_eq!(target.tcp_notsent_lowat().unwrap(), 32 * 1024);
-        }
-        assert_eq!(other.tcp_notsent_lowat().unwrap(), before);
     }
 
     #[test]

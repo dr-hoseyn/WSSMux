@@ -164,8 +164,6 @@ impl Ticket {
 pub struct Options {
     /// Local only. Never advertised to the peer.
     pub carrier_congestion: wssmux_transport::CarrierCongestion,
-    /// Optional local limit for unsent TCP bytes on data carriers.
-    pub carrier_lowat: Option<u32>,
     pub version: Option<Version>,
     pub floor: Option<u32>,
     pub capacity: Option<Capacity>,
@@ -191,7 +189,6 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             carrier_congestion: Default::default(),
-            carrier_lowat: None,
             version: None,
             floor: None,
             capacity: None,
@@ -470,11 +467,7 @@ fn carrier(
         && (info.data_heartbeat_4s
             || opts.carrier_congestion != wssmux_transport::CarrierCongestion::Auto)
     {
-        if let Some(limit) = opts.carrier_lowat {
-            opts.carrier_congestion.tune_with_lowat(rx, tx, limit)?
-        } else {
-            opts.carrier_congestion.tune(rx, tx)?
-        }
+        opts.carrier_congestion.tune(rx, tx)?
     } else {
         (rx, tx, None)
     };

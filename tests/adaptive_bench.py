@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import math
 import statistics
 import sys
 import time
@@ -124,7 +125,7 @@ async def trial(binary, mode, sessions):
             peer = json.loads((lab.ROOT / "client.json").read_text())
             return dict(mbps=statistics.mean(rates), min_1s_mbps=min(rates),
                         variation=statistics.pstdev(rates) / statistics.mean(rates) if sum(rates) else None,
-                        short_p99_ms=latency[min(len(latency)-1, int(len(latency)*.99))],
+                        short_p99_ms=latency[math.ceil(len(latency)*.99)-1],
                         short_samples=len(latency), short_successes=short_successes, short_errors=short_errors,
                         bulk_errors=bulk_errors, rates=rates,
                         short_p50_ms=statistics.median(latency),

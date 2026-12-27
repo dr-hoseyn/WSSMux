@@ -494,7 +494,9 @@ fn candidate(
             let queue = link.session.queue_delay_band();
             // A healthy idle carrier has no bulk queue, even when its last
             // sender report still reflects a previous transfer.
-            let delay = if adaptive && assigned == 0 {
+            let delay = if !adaptive {
+                queue
+            } else if assigned == 0 {
                 queue.saturating_add(link.path.adaptive_delay.load(Relaxed).min(2))
             } else {
                 queue.saturating_add(link.path.adaptive_delay.load(Relaxed))

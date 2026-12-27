@@ -19,7 +19,7 @@ jobs:
           cargo build --release --locked -p wssmux
           mkdir pair
           cp target/release/wssmux pair/candidate
-          git worktree add --detach ../baseline 5566a59fbd68a9e9ffc684c68074ece686b3c5b5
+          git worktree add --detach ../baseline 2d8a4a098395682cb366ca86e86da152107a9892
           cargo build --manifest-path ../baseline/Cargo.toml --release --locked -p wssmux
           cp ../baseline/target/release/wssmux pair/baseline
           if cmp -s pair/baseline pair/candidate; then exit 1; fi

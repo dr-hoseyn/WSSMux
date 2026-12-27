@@ -45,7 +45,9 @@ impl Sample {
             0
         };
         if self.unsent < 32768 || prev.unsent < 16384 {
-            return (quality, 0, lossy);
+            // Loss alone is a placement hint. Keep full-size writes when
+            // TCP is not carrying a persistent backlog.
+            return (quality, 0, false);
         }
         let ack_rate = ((u128::from(self.acked - prev.acked) * 1000) / ms) as u64;
         let drain_ms = u64::from(self.unsent) * 1000 / ack_rate.max(1);
@@ -274,9 +276,14 @@ mod linux {
                         continue;
                     }
                     let mut remote = prior.map_or(0, |(_, _, peer)| peer / 2);
-                    let (delay, rate, lossy) = current
-                        .zip(prior)
-                        .map_or((0, 0, false), |(s, (old, _, _))| s.adaptive(old));
+                    let (delay, rate, lossy) =
+                        if owner.cfg.adaptive_pacing || owner.cfg.adaptive_scheduler {
+                            current
+                                .zip(prior)
+                                .map_or((0, 0, false), |(s, (old, _, _))| s.adaptive(old))
+                        } else {
+                            (0, 0, false)
+                        };
                     if owner.cfg.adaptive_pacing {
                         let old = path.loss_pressure.load(Relaxed);
                         let pressure = if lossy {
@@ -426,7 +433,7 @@ fn adaptive_feedback_distinguishes_loss_from_queue_inflation() {
     };
     assert_eq!(loss.adaptive(old), (delay + 1, 0, true));
     assert_eq!(Sample { cookie: 2, ..next }.adaptive(old), (0, 0, false));
-    assert_eq!(Sample { unsent: 0, ..loss }.adaptive(old), (2, 0, true));
+    assert_eq!(Sample { unsent: 0, ..loss }.adaptive(old), (2, 0, false));
     let fast = Sample {
         acked: 100 + 16 * 1024 * 1024,
         rtt_us: 30000,
