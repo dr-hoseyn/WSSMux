@@ -215,6 +215,14 @@ dial = 3
         for addr in ("0.0.0.0:9090", "127.0.0.1:0", f"127.0.0.1:{hub}", f"127.0.0.1:{port}"):
             (root / "invalid").write_text(server + f'metrics_bind = "{addr}"\n')
             run("check", "invalid", False)
+        for config in (
+            client.replace(f'metrics_bind = "127.0.0.1:{metrics}"', f'metrics_bind = "127.0.0.1:{hub}"'),
+            client + f'backups = ["127.0.0.1:{metrics}"]\n',
+            client + f'backups = ["[::ffff:127.0.0.1]:{metrics}"]\n',
+            client.replace(f'127.0.0.1:{metrics}', f'[::1]:{hub}') + 'backups = ["::1"]\n',
+        ):
+            (root / "invalid").write_text(config)
+            assert b"metrics_bind" in run("check", "invalid", False).stderr
         (root / "wrong").write_text(client.replace('"token"', '"bad"'))
         peers = []
         try:

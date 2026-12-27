@@ -1,6 +1,7 @@
 use super::*;
 use crate::settings::MAX_BACKEND_MEMBERS;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use tokio::time::Instant;
 
@@ -17,12 +18,15 @@ pub(super) async fn exact(stream: &Stream, mut buf: &mut [u8]) -> Result<()> {
 // Bound both the number of
 // peer-supplied lists and the number of members, as in the Go client.
 #[derive(Default)]
-pub(super) struct Backends(Mutex<std::collections::HashMap<String, Group>>);
+pub(super) struct Backends {
+    groups: Mutex<std::collections::HashMap<String, Group>>,
+    next_attempt: AtomicU64,
+}
 #[derive(Default)]
 struct Group {
     next: usize,
     ticket: u8,
-    members: Vec<Member>,
+    members: Vec<(u64, Member)>,
 }
 #[derive(Clone, Copy)]
 enum Member {
@@ -30,9 +34,29 @@ enum Member {
     Connected,
     RetryAt(Instant),
 }
+// The order stays in the dial future across every fallback attempt.
+const _: () = assert!(MAX_BACKEND_MEMBERS <= u8::MAX as usize + 1);
+impl Group {
+    fn refresh(&self, remaining: &mut [u8], now: Instant) {
+        // Other streams can discover both working and cooling members
+        // while this dial is pending. Preserve rotation within each class
+        // and keep cooling members available as a last resort.
+        remaining.sort_by_key(|&i| match self.members[usize::from(i)].1 {
+            Member::Connected => 0,
+            Member::RetryAt(due) if due > now => 2,
+            _ => 1,
+        });
+    }
+}
+
 impl Backends {
-    fn order(&self, key: &str, order: &mut [usize]) -> u8 {
-        let mut groups = self.0.lock().unwrap();
+    fn order(&self, key: &str, order: &mut [u8], budget: Deadline) -> Option<u8> {
+        let mut groups = self.groups.lock().unwrap();
+        // The budget may expire while waiting for the group lock. Leave
+        // both the rotation cursor and the cache untouched in that case.
+        if budget.remaining().is_zero() {
+            return None;
+        }
         let group = if let Some(group) = groups.get_mut(key) {
             group
         } else {
@@ -43,42 +67,55 @@ impl Backends {
             groups.entry(key.to_owned()).or_default()
         };
         let count = order.len();
-        group.members.resize(count, Member::Unknown);
+        group.members.resize(count, (0, Member::Unknown));
         let now = Instant::now();
         let next = group.next % count;
         let (mut ready, mut cooling) = (0, count);
         // Keep failed members as last-resort choices during cooldown.
         for i in (next..count).chain(0..next) {
-            if matches!(group.members[i], Member::RetryAt(t) if t > now) {
+            if matches!(group.members[i].1, Member::RetryAt(t) if t > now) {
                 cooling -= 1;
-                order[cooling] = i;
+                order[cooling] = i as u8;
             } else {
-                order[ready] = i;
+                order[ready] = i as u8;
                 ready += 1;
             }
         }
         order[cooling..].reverse();
-        group.next = (order[0] + 1) % count;
+        group.next = (usize::from(order[0]) + 1) % count;
         let ticket = group.ticket;
         group.ticket = ticket.wrapping_add(1);
-        ticket
+        Some(ticket)
     }
-    fn record(&self, key: &str, index: usize, ok: bool, remaining: &mut [usize]) {
-        if let Some(group) = self.0.lock().unwrap().get_mut(key) {
-            if ok {
-                group.members[index] = Member::Connected;
-                return;
+    fn record(&self, key: &str, index: usize, attempt: u64, ok: bool, remaining: &mut [u8]) {
+        if let Some(group) = self.groups.lock().unwrap().get_mut(key) {
+            let now = Instant::now();
+            let (last, member) = &mut group.members[index];
+            // Only completed attempts compete for the cached result. A slow
+            // predecessor still returns its own outcome to the original stream.
+            if attempt >= *last {
+                *last = attempt;
+                *member = if ok {
+                    Member::Connected
+                } else {
+                    Member::RetryAt(now + Duration::from_secs(10))
+                };
             }
-            group.members[index] = Member::RetryAt(Instant::now() + Duration::from_secs(10));
-            // Another stream may have found a working member during our dial.
-            // Reorder only untried choices. Leave initial rotation untouched.
-            if let Some(pos) = remaining
-                .iter()
-                .position(|&i| matches!(group.members[i], Member::Connected))
-            {
-                remaining[..=pos].rotate_right(1);
+            if !ok {
+                group.refresh(remaining, now);
             }
         }
+    }
+
+    #[cfg(test)]
+    fn observe(&self, key: &str, index: usize, ok: bool, remaining: &mut [u8]) {
+        self.record(
+            key,
+            index,
+            self.next_attempt.fetch_add(1, Relaxed),
+            ok,
+            remaining,
+        );
     }
 }
 
@@ -86,7 +123,7 @@ impl Backends {
 // A clean FIN leaves the opposite direction usable.
 pub(super) async fn aborted(stream: &Stream, second: Option<&Stream>) -> wssmux_smux::Error {
     match second {
-        Some(side) => match either(stream.aborted(), side.aborted()).await {
+        Some(side) => match either(pin!(stream.aborted()), pin!(side.aborted())).await {
             Side::First(e) | Side::Second(e) => e,
         },
         None => stream.aborted().await,
@@ -114,6 +151,10 @@ pub async fn backend(
             &mut large[..]
         };
         exact(stream, bytes).await?;
+        // Buffered bytes can win the timer race on a delayed poll.
+        if Instant::now() >= limit {
+            return Err(ops::Failure::Timeout.into());
+        }
         app.backend_dials.allowed_target(bytes)
     }));
     let target = if let Some(side) = second {
@@ -172,6 +213,10 @@ impl Pacer {
         };
         if due > now {
             tokio::time::sleep_until(due).await;
+            // A late wake can refill the entire burst. Charge this start
+            // against that burst while retaining any outstanding pacing debt.
+            let earliest = Instant::now() + Self::interval(rate);
+            proposed = proposed.map(|slot| slot.max(earliest));
         }
         // A late timer wake must not start a TCP dial after the shared deadline.
         if budget.remaining().is_zero() {
@@ -181,13 +226,17 @@ impl Pacer {
         true
     }
 
+    fn interval(rate: u32) -> Duration {
+        Duration::from_nanos(1_000_000_000u64.div_ceil(u64::from(rate)))
+    }
+
     fn reserve(
         next: &mut Option<Instant>,
         rate: u32,
         now: Instant,
         remaining: Duration,
     ) -> Option<Instant> {
-        let interval = Duration::from_nanos(1_000_000_000u64.div_ceil(u64::from(rate)));
+        let interval = Self::interval(rate);
         let burst = interval * (rate.min(32) - 1);
         let slot = next.unwrap_or(now).max(now);
         let due = slot.checked_sub(burst).unwrap_or(now).max(now);
@@ -213,24 +262,28 @@ fn readiness_targets(targets: &[String]) -> Vec<usize> {
 }
 
 /// Probe the mapped groups, or all allow groups when the peer is older.
-pub(super) async fn check_backends(app: &Arc<App>, selected: Option<&[usize]>) -> Result<()> {
+pub(super) async fn check_backends(app: &Arc<App>, selected: Option<Vec<usize>>) -> Result<()> {
     let targets = app.cfg.allowed.as_ref().ok_or("client targets required")?;
     let mut selected = selected
-        .map_or_else(|| readiness_targets(targets), |ids| ids.to_vec())
+        .unwrap_or_else(|| readiness_targets(targets))
         .into_iter();
     let mut probes = JoinSet::new();
     let mut failures = Vec::new();
     loop {
         while probes.len() < READINESS_PARALLEL {
             let Some(index) = selected.next() else { break };
-            let target = targets
-                .get(index)
-                .ok_or("invalid readiness target")?
-                .clone();
+            if index >= targets.len() {
+                return Err("invalid readiness target".into());
+            }
             let app = app.clone();
             probes.spawn(async move {
+                // The task owns an Arc to the same immutable allow list.
+                let target = &app.cfg.allowed.as_ref().unwrap()[index];
                 let budget = Deadline::after(Duration::from_secs(app.cfg.dial.min(3))).unwrap();
-                let result = connect_target(&app, &target, &app.halt.token(), budget).await;
+                let result = match app.backend_dials.target(target) {
+                    Ok(target) => connect_target(&app, target, &app.halt.token(), budget).await,
+                    Err(error) => Err(error),
+                };
                 (
                     index,
                     result
@@ -260,7 +313,35 @@ pub(super) async fn check_backends(app: &Arc<App>, selected: Option<&[usize]>) -
 
 pub(super) struct BackendDials {
     global: Semaphore,
-    targets: std::collections::HashMap<String, Option<Semaphore>>,
+    targets: std::collections::HashMap<String, DialPlan>,
+}
+
+struct DialPlan {
+    limit: Option<Semaphore>,
+    members: Box<[Destination]>,
+}
+
+enum Destination {
+    Address(SocketAddr),
+    Host(Arc<str>),
+}
+
+impl Destination {
+    fn parse(entry: &str) -> Self {
+        let literal = entry
+            .parse::<u16>()
+            .map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
+            .or_else(|_| entry.parse::<SocketAddr>());
+        match literal {
+            Ok(dst) => Self::Address(settings::dial_address(dst)),
+            Err(_) => Self::Host(entry.into()),
+        }
+    }
+}
+
+struct AllowedTarget<'a> {
+    name: &'a str,
+    plan: &'a DialPlan,
 }
 
 struct BackendDialPermit<'a> {
@@ -275,7 +356,26 @@ impl BackendDials {
             (parallel > 1 && unique.len() > 1).then(|| parallel.div_ceil(unique.len().min(4)));
         let targets = unique
             .into_iter()
-            .map(|target| (target.clone(), per_target.map(Semaphore::new)))
+            // Validate each immutable key once. Incoming targets must match it exactly.
+            .filter(|target| {
+                !target.is_empty()
+                    && !target.contains("://")
+                    && !target.chars().any(char::is_control)
+            })
+            .map(|target| {
+                let members = target
+                    .split('|')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .take(MAX_BACKEND_MEMBERS)
+                    .map(Destination::parse)
+                    .collect();
+                let plan = DialPlan {
+                    limit: per_target.map(Semaphore::new),
+                    members,
+                };
+                (target.clone(), plan)
+            })
             .collect();
         Self {
             global: Semaphore::new(parallel),
@@ -283,59 +383,69 @@ impl BackendDials {
         }
     }
 
-    fn allowed_target(&self, bytes: &[u8]) -> Result<&str> {
-        let target = std::str::from_utf8(bytes)?;
-        let Some((known, _)) = self.targets.get_key_value(target) else {
-            return Err(ops::Failure::TargetNotAllowed.into());
-        };
-        if target.contains("://") || target.is_empty() || target.chars().any(char::is_control) {
-            return Err(ops::Failure::TargetNotAllowed.into());
-        }
-        Ok(known)
+    fn allowed_target(&self, bytes: &[u8]) -> Result<AllowedTarget<'_>> {
+        self.target(std::str::from_utf8(bytes)?)
     }
 
-    async fn acquire(&self, target: &str) -> Result<BackendDialPermit<'_>> {
+    fn target(&self, target: &str) -> Result<AllowedTarget<'_>> {
+        let Some((name, plan)) = self.targets.get_key_value(target) else {
+            return Err(ops::Failure::TargetNotAllowed.into());
+        };
+        Ok(AllowedTarget { name, plan })
+    }
+
+    async fn acquire<'a>(&'a self, plan: &'a DialPlan) -> Result<BackendDialPermit<'a>> {
         // A waiter for a busy target must not hold any shared capacity.
-        let local = match self.targets.get(target) {
-            Some(Some(limit)) => Some(limit.acquire().await?),
-            Some(None) => None,
-            None => return Err(ops::Failure::TargetNotAllowed.into()),
+        let local = match &plan.limit {
+            Some(limit) => Some(limit.acquire().await?),
+            None => None,
         };
         Ok(BackendDialPermit {
             _global: self.global.acquire().await?,
             _target: local,
         })
     }
+
+    async fn acquire_until<'a>(
+        &'a self,
+        target: &'a DialPlan,
+        budget: Deadline,
+        metrics: &ops::Metrics,
+    ) -> Result<BackendDialPermit<'a>> {
+        // Tokio can poll a newly available permit before its expired timer.
+        // Do not start DNS or rotate a backend group after the queue deadline.
+        if let Ok(result) = budget.run(self.acquire(target)).await {
+            let permit = result?;
+            if !budget.remaining().is_zero() {
+                return Ok(permit);
+            }
+        }
+        metrics.backend_queue_timeouts.fetch_add(1, Relaxed);
+        metrics.backend_timeouts.fetch_add(1, Relaxed);
+        Err(ops::Failure::Timeout.into())
+    }
 }
 
-async fn connect_target(app: &App, target: &str, stop: &Stop, budget: Deadline) -> Result<Tcp> {
-    let Ok(permit) = budget.run(app.backend_dials.acquire(target)).await else {
-        app.metrics.backend_queue_timeouts.fetch_add(1, Relaxed);
-        app.metrics.backend_timeouts.fetch_add(1, Relaxed);
-        return Err(ops::Failure::Timeout.into());
-    };
-    let _permit = permit?;
-    let mut choices = target
-        .split('|')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .take(MAX_BACKEND_MEMBERS);
-    let first = choices.next().ok_or("empty backend list")?;
-    if let Some(second) = choices.next() {
-        let mut entries = [first; MAX_BACKEND_MEMBERS];
-        entries[1] = second;
-        let mut count = 2;
-        for entry in choices {
-            entries[count] = entry;
-            count += 1;
+async fn connect_target(
+    app: &App,
+    target: AllowedTarget<'_>,
+    stop: &Stop,
+    budget: Deadline,
+) -> Result<Tcp> {
+    let _permit = app
+        .backend_dials
+        .acquire_until(target.plan, budget, &app.metrics)
+        .await?;
+    match target.plan.members.as_ref() {
+        [] => Err("empty backend list".into()),
+        [only] => dial_backend(only, stop, budget, app).await,
+        entries => {
+            app.backends
+                .connect(target.name, entries.len(), budget, |index, limit| {
+                    dial_backend(&entries[index], stop, limit, app)
+                })
+                .await
         }
-        app.backends
-            .connect(target, count, budget, |index, limit| {
-                dial_backend(entries[index], stop, limit, app)
-            })
-            .await
-    } else {
-        dial_backend(first, stop, budget, app).await
     }
 }
 
@@ -369,9 +479,12 @@ impl Backends {
     ) -> Result<T> {
         let mut order = [0; MAX_BACKEND_MEMBERS];
         let order = &mut order[..count];
-        let ticket = self.order(key, order);
+        let ticket = self
+            .order(key, order, budget)
+            .ok_or(ops::Failure::BackendConnectNotStarted)?;
+        let mut failure = None;
         for pos in 0..count {
-            let index = order[pos];
+            let index = usize::from(order[pos]);
             let mut share = attempt(budget.remaining(), count - pos);
             if pos == 0 && count > 1 {
                 share = first_share(share, ticket);
@@ -382,36 +495,42 @@ impl Backends {
             let limit = budget.capped(share);
             // The dial bounds DNS, pacing and TCP with this deadline. Let
             // those stages report their own errors before updating cooldown.
+            let attempt_id = self.next_attempt.fetch_add(1, Relaxed);
             match dial(index, limit).await {
                 Ok(tcp) => {
-                    self.record(key, index, true, &mut order[pos + 1..]);
+                    self.record(key, index, attempt_id, true, &mut order[pos + 1..]);
                     return Ok(tcp);
                 }
+                // A locally paced attempt says nothing about the destination.
+                Err(error) if connect_not_started(error.as_ref()) => {
+                    let remaining = &mut order[pos + 1..];
+                    if remaining.len() > 1
+                        && let Some(group) = self.groups.lock().unwrap().get(key)
+                    {
+                        group.refresh(remaining, Instant::now());
+                    }
+                }
                 Err(error) => {
-                    if !connect_not_started(error.as_ref()) {
-                        self.record(key, index, false, &mut order[pos + 1..]);
-                    }
-                    if pos + 1 == count || budget.remaining().is_zero() {
-                        return Err(error);
-                    }
+                    self.record(key, index, attempt_id, false, &mut order[pos + 1..]);
+                    failure = Some(error);
                 }
             }
         }
-        Err(ops::Failure::Timeout.into())
+        Err(failure.unwrap_or_else(|| ops::Failure::BackendConnectNotStarted.into()))
     }
 }
 
-async fn dial_backend(entry: &str, stop: &Stop, budget: Deadline, app: &App) -> Result<Tcp> {
-    // The usual single IP or local port needs neither DNS nor a String.
-    let literal = entry
-        .parse::<u16>()
-        .map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
-        .or_else(|_| entry.parse::<SocketAddr>());
-    if let Ok(dst) = literal {
-        return connect_address(dst, stop, budget, app).await;
+async fn dial_backend(
+    entry: &Destination,
+    stop: &Stop,
+    budget: Deadline,
+    app: &App,
+) -> Result<Tcp> {
+    match entry {
+        Destination::Address(dst) => connect_address(*dst, stop, budget, app).await,
+        // Share the configured name, never the DNS response.
+        Destination::Host(host) => Box::pin(dial_hostname(host, stop, budget, app)).await,
     }
-    // Keep resolver and dual-stack state off numeric connections.
-    Box::pin(dial_hostname(entry, stop, budget, app)).await
 }
 
 async fn connect_address(dst: SocketAddr, stop: &Stop, limit: Deadline, app: &App) -> Result<Tcp> {
@@ -425,6 +544,15 @@ async fn connect_address(dst: SocketAddr, stop: &Stop, limit: Deadline, app: &Ap
     let limit = limit.capped(Duration::from_secs(3));
     Ok(Tcp::connect(dst, &mut Scope::new(stop.clone(), limit))
         .await
+        .and_then(|tcp| {
+            // The socket and timer may both be ready after a delayed poll.
+            // No user bytes have been sent yet, so fallback is still safe.
+            if limit.remaining().is_zero() {
+                Err(std::io::ErrorKind::TimedOut.into())
+            } else {
+                Ok(tcp)
+            }
+        })
         .inspect_err(|e| match e.kind() {
             std::io::ErrorKind::ConnectionRefused => {
                 app.metrics.backend_refused.fetch_add(1, Relaxed);
@@ -437,43 +565,41 @@ async fn connect_address(dst: SocketAddr, stop: &Stop, limit: Deadline, app: &Ap
         })?)
 }
 
-// Keep distinct resolver answers in order, reserving the last slot for
-// a late second family.
-fn select_addresses(mut resolved: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
-    let mut addrs = Vec::with_capacity(8);
-    for addr in resolved.by_ref() {
-        if !addrs.contains(&addr) {
-            addrs.push(addr);
-            if addrs.len() == 8 {
-                break;
-            }
-        }
-    }
-    if addrs.len() == 8 {
-        let v4 = addrs[0].is_ipv4();
-        if addrs.iter().all(|a| a.is_ipv4() == v4)
-            && let Some(other) = resolved.find(|a| a.is_ipv4() != v4)
-        {
-            addrs[7] = other;
-        }
-    }
-    addrs
+fn backend_addresses(
+    resolved: std::io::Result<Vec<SocketAddr>>,
+    metrics: &ops::Metrics,
+) -> Result<(Vec<SocketAddr>, bool)> {
+    let addrs = resolved.unwrap_or_default();
+    let Some(first) = addrs.first() else {
+        metrics.dns_failures.fetch_add(1, Relaxed);
+        return Err(ops::Failure::Dns.into());
+    };
+    let ipv4 = first.is_ipv4();
+    Ok((addrs, ipv4))
 }
 
-async fn dial_hostname(entry: &str, stop: &Stop, budget: Deadline, app: &App) -> Result<Tcp> {
-    let resolved = budget
-        .run(app.resolver.lookup(entry, app.cfg.backend_parallel))
-        .await
-        .inspect_err(|_| {
-            app.metrics.backend_dns_timeouts.fetch_add(1, Relaxed);
-            app.metrics.backend_timeouts.fetch_add(1, Relaxed);
-        })?
-        .map_err(|_| {
-            app.metrics.dns_failures.fetch_add(1, Relaxed);
-            ops::Failure::Dns
-        })?;
-    let addrs = select_addresses(resolved.into_iter());
-    let ipv4 = addrs.first().ok_or(ops::Failure::Dns)?.is_ipv4();
+async fn resolve_backend(
+    lookup: impl Future<Output = std::io::Result<Vec<SocketAddr>>>,
+    budget: Deadline,
+    metrics: &ops::Metrics,
+) -> Result<(Vec<SocketAddr>, bool)> {
+    // The resolver reply and the timer can both be ready after a delayed poll.
+    if !budget.remaining().is_zero()
+        && let Ok(resolved) = budget.run(lookup).await
+        && !budget.remaining().is_zero()
+    {
+        return backend_addresses(resolved, metrics);
+    }
+    metrics.backend_dns_timeouts.fetch_add(1, Relaxed);
+    metrics.backend_timeouts.fetch_add(1, Relaxed);
+    Err(ops::Failure::Timeout.into())
+}
+
+async fn dial_hostname(entry: &Arc<str>, stop: &Stop, budget: Deadline, app: &App) -> Result<Tcp> {
+    let lookup = app
+        .resolver
+        .lookup(entry.clone(), app.cfg.backend_parallel, budget);
+    let (addrs, ipv4) = resolve_backend(lookup, budget, &app.metrics).await?;
     let connect = |addr, limit| connect_address(addr, stop, limit, app);
     let primary = dial_family(&addrs, ipv4, stop, budget, connect);
     if addrs.iter().all(|addr| addr.is_ipv4() == ipv4) {
@@ -542,7 +668,7 @@ async fn dial_family<T, F: Future<Output = Result<T>>>(
 ) -> Result<T> {
     let choices = addrs.iter().filter(|addr| addr.is_ipv4() == ipv4);
     let count = choices.clone().count();
-    let mut failure = ops::Failure::BackendConnectNotStarted.into();
+    let mut failure = None;
     for (pos, &dst) in choices.enumerate() {
         let share = attempt(budget.remaining(), count - pos);
         if share.is_zero() || stop.requested() {
@@ -550,10 +676,11 @@ async fn dial_family<T, F: Future<Output = Result<T>>>(
         }
         match connect(dst, budget.capped(share)).await {
             Ok(tcp) => return Ok(tcp),
-            Err(error) => failure = prefer_dial_error(failure, error),
+            Err(error) if failure.is_some() && connect_not_started(error.as_ref()) => {}
+            Err(error) => failure = Some(error),
         }
     }
-    Err(failure)
+    Err(failure.unwrap_or_else(|| ops::Failure::BackendConnectNotStarted.into()))
 }
 const MAX_PROXY_HEADER: usize = 52;
 const COMPACT_PRELUDE: usize = 512;
@@ -579,15 +706,33 @@ fn proxy(src: SocketAddr, dst: SocketAddr, out: &mut [u8]) -> Result<usize> {
     out[ports + 2..ports + 4].copy_from_slice(&dst.port().to_be_bytes());
     Ok(ports + 4)
 }
-pub async fn prelude(
+
+// The length and target are identical for every stream on a mapping.
+pub(super) struct TargetPrelude(Box<[u8]>);
+
+impl TargetPrelude {
+    pub(super) fn new(target: &str) -> Result<Self> {
+        let len = u16::try_from(target.len())?;
+        let mut bytes = Vec::with_capacity(2 + target.len());
+        bytes.extend_from_slice(&len.to_be_bytes());
+        bytes.extend_from_slice(target.as_bytes());
+        Ok(Self(bytes.into_boxed_slice()))
+    }
+}
+
+pub(super) async fn prelude(
     st: &Stream,
     tcp: &mut Tcp,
-    target: &str,
+    target: &TargetPrelude,
     with_proxy: bool,
     compact: bool,
 ) -> Result<(usize, usize)> {
-    let len = u16::try_from(target.len())?;
-    let target_end = 2 + target.len();
+    let target = &target.0[..];
+    let target_end = target.len();
+    if !with_proxy && (!compact || target_end >= COMPACT_PRELUDE) {
+        st.write_relay(target).await?;
+        return Ok((0, 0));
+    }
     let capacity = target_end + if with_proxy { MAX_PROXY_HEADER } else { 0 };
     let mut inline = [0; COMPACT_PRELUDE];
     let mut large;
@@ -597,8 +742,6 @@ pub async fn prelude(
         large = vec![0; capacity];
         &mut large[..]
     };
-    bytes[..2].copy_from_slice(&len.to_be_bytes());
-    bytes[2..target_end].copy_from_slice(target.as_bytes());
     let mut header = target_end;
     if with_proxy {
         header += proxy(
@@ -624,7 +767,13 @@ pub async fn prelude(
         0
     };
     let end = header + early;
-    st.write_relay(&bytes[..end]).await?;
+    let payload = if end == target_end {
+        target
+    } else {
+        bytes[..target_end].copy_from_slice(target);
+        &bytes[..end]
+    };
+    st.write_relay(payload).await?;
     Ok((early, end - target_end))
 }
 // No parked stream owns a scratch buffer. Cache only one per worker
@@ -836,8 +985,12 @@ impl Drop for BulkDownload<'_> {
     }
 }
 
-async fn expire_bulk<F: Future>(io: F, bulk: &mut Option<BulkDownload<'_>>) -> F::Output {
-    let mut io = pin!(io);
+// Pin each I/O future at its call site. The nested timeout and timing
+// helpers only need a reference while the relay is suspended.
+async fn expire_bulk<F: Future>(
+    mut io: Pin<&mut F>,
+    bulk: &mut Option<BulkDownload<'_>>,
+) -> F::Output {
     if let Some(mark) = bulk {
         match tokio::time::timeout_at(mark.expires, &mut io).await {
             Ok(result) => return result,
@@ -928,7 +1081,7 @@ async fn write_or_abort(
     stream: &Stream,
     second: Option<&Stream>,
 ) -> std::io::Result<usize> {
-    match either(write, aborted(stream, second)).await {
+    match either(pin!(write), pin!(aborted(stream, second))).await {
         Side::First(result) => result,
         Side::Second(e) => Err(std::io::Error::other(e)),
     }
@@ -938,12 +1091,11 @@ async fn write_or_abort(
 // A paused reader is legitimate while the carrier still has room for others.
 // Keepalive releases dead peers. Shed a live one only for holding up the carrier.
 async fn write_progress(
-    write: impl Future<Output = std::io::Result<usize>>,
+    mut write: Pin<&mut impl Future<Output = std::io::Result<usize>>>,
     interval: Duration,
     slow: &mut SlowWriter,
     pressure: impl Fn() -> ReceivePressure,
 ) -> Result<usize> {
-    let mut write = pin!(write);
     if let Side::First(result) = either(&mut write, std::future::ready(())).await {
         let sent = result?;
         if sent != 0 && !slow.waiting.is_zero() && slow.sample(pressure()) {
@@ -980,7 +1132,7 @@ fn stalled_write_checks_its_own_receive_pressure() {
             for pressured_at in [1, 20] {
                 let polls = std::cell::Cell::new(0);
                 let result = write_progress(
-                    std::future::pending(),
+                    pin!(std::future::pending()),
                     Duration::from_millis(1),
                     &mut SlowWriter::default(),
                     || {
@@ -1021,8 +1173,9 @@ fn bulk_mark_expires_without_cancelling_a_pending_write() {
                 Poll::Ready(Ok(1))
             });
             let mut slow = SlowWriter::default();
+            let write = pin!(write);
             let write = write_progress(write, Duration::from_secs(5), &mut slow, || [None, None]);
-            let sent = timeout(Duration::from_secs(1), expire_bulk(write, &mut bulk))
+            let sent = timeout(Duration::from_secs(1), expire_bulk(pin!(write), &mut bulk))
                 .await
                 .unwrap()
                 .unwrap();
@@ -1031,17 +1184,15 @@ fn bulk_mark_expires_without_cancelling_a_pending_write() {
         });
 }
 
-/// Poll both directions independently. EOF seals only that half.
-/// Drop on error cancels the opposite future and the owner resets this stream.
+/// Record only time spent waiting after the initial poll.
 async fn measure_pending<F: Future>(
-    io: F,
+    mut io: Pin<&mut F>,
     elapsed: Option<&mut Duration>,
     mut on_wait: impl FnMut(),
 ) -> F::Output {
     let Some(elapsed) = elapsed else {
         return io.await;
     };
-    let mut io = pin!(io);
     let mut started = None;
     let result = poll_fn(|cx| {
         let result = io.as_mut().poll(cx);
@@ -1059,6 +1210,53 @@ async fn measure_pending<F: Future>(
     result
 }
 
+#[test]
+fn timing_preserves_the_pending_operation_and_releases_it_on_cancellation() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut elapsed = Duration::ZERO;
+            let mut waits = 0;
+            let ready = measure_pending(pin!(std::future::ready(7)), Some(&mut elapsed), || {
+                waits += 1;
+            })
+            .await;
+            assert_eq!((ready, waits, elapsed), (7, 0, Duration::ZERO));
+
+            let mut starts = 0;
+            let delayed = async {
+                starts += 1;
+                sleep(Duration::from_millis(50)).await;
+                42
+            };
+            let result = measure_pending(pin!(delayed), Some(&mut elapsed), || waits += 1).await;
+            assert_eq!((result, starts), (42, 1));
+            assert!(waits >= 2);
+            assert_eq!(elapsed, Duration::from_millis(50));
+
+            let grants = Grants::new();
+            let blocked = async {
+                let _buffer = grants.take(true);
+                std::future::pending::<()>().await;
+            };
+            let cancelled = timeout(
+                Duration::from_millis(1),
+                measure_pending(pin!(blocked), Some(&mut elapsed), || {
+                    assert_eq!(grants.bulk.available_permits(), 7)
+                }),
+            )
+            .await;
+            assert!(cancelled.is_err());
+            assert_eq!(grants.bulk.available_permits(), 8);
+            assert_eq!(elapsed, Duration::from_millis(50));
+        });
+}
+
+/// Poll both directions independently. EOF seals only that half.
+/// Drop on error cancels the opposite future and the owner resets this stream.
 pub(super) async fn bridge(
     mut endpoint: Endpoint,
     stream: &Stream,
@@ -1139,7 +1337,7 @@ pub(super) async fn bridge(
                 uploaded = uploaded.saturating_add(n as u64);
             }
             measure_pending(
-                tx.current().write_buffer_with_progress(b, payload_progress),
+                pin!(tx.current().write_buffer_with_progress(b, payload_progress)),
                 endpoint
                     .upload_history
                     .is_some()
@@ -1157,7 +1355,7 @@ pub(super) async fn bridge(
             progress()
         }
     });
-    let mut down = pin!(async {
+    let receive = async {
         let mut download_bytes = 0u64;
         let mut bulk_guard = None;
         let mut slow = SlowWriter::default();
@@ -1179,15 +1377,15 @@ pub(super) async fn bridge(
                     b
                 });
                 let mut read = pin!(read);
-                let read = poll_fn(|cx| {
+                let read = pin!(poll_fn(|cx| {
                     let result = read.as_mut().poll(cx);
                     if result.is_pending() {
                         slow = SlowWriter::default();
                     }
                     result
-                });
+                }));
                 measure_pending(
-                    expire_bulk(read, &mut bulk_guard),
+                    pin!(expire_bulk(read, &mut bulk_guard)),
                     first_byte.is_some().then_some(&mut timing.read_wait),
                     || {
                         saw_congestion |= endpoint
@@ -1226,18 +1424,19 @@ pub(super) async fn bridge(
             let mut off = 0;
             while off < n {
                 check()?;
-                let sent = write_progress(
-                    write_or_abort(
-                        writer.write(&b.as_ref()[off..n]),
-                        stream,
-                        extra_rx.or(extra_tx),
-                    ),
+                let write = pin!(write_or_abort(
+                    writer.write(&b.as_ref()[off..n]),
+                    stream,
+                    extra_rx.or(extra_tx),
+                ));
+                let sent = pin!(write_progress(
+                    write,
                     Duration::from_secs(5),
                     &mut slow,
-                    pressure,
-                );
+                    pressure
+                ));
                 let sent = measure_pending(
-                    expire_bulk(sent, &mut bulk_guard),
+                    pin!(expire_bulk(sent, &mut bulk_guard)),
                     first_byte.is_some().then_some(&mut timing.write_wait),
                     || {},
                 )
@@ -1257,12 +1456,24 @@ pub(super) async fn bridge(
                 payload_progress()
             }
         }
+    };
+    // A read on one lane cannot see a reset on its idle partner. Keep the
+    // watcher alive through TCP half-close, including the wait for both FINs.
+    let second = extra_rx.or(extra_tx);
+    let mut down = pin!(async {
+        if second.is_none() {
+            return receive.await;
+        }
+        match either(aborted(stream, second), receive).await {
+            Side::First(error) => Err(error.into()),
+            Side::Second(result) => result,
+        }
     });
     let first = either(&mut up, &mut down).await;
     // After mux EOF there is no reader left to observe a later reset.
     // Wake even when the TCP source is idle and half expiry is disabled.
     let mut send_rest = pin!(async {
-        match either(up, aborted(stream, extra_tx)).await {
+        match either(up, pin!(aborted(stream, second))).await {
             Side::First(done) => done,
             Side::Second(e) => Err(e.into()),
         }
@@ -1289,22 +1500,273 @@ pub(super) async fn bridge(
         return rest.await;
     }
     progress();
+    let expires = || start + Duration::from_millis(last.load(Relaxed)) + half;
     loop {
-        let due = start + Duration::from_millis(last.load(Relaxed)) + half;
-        if let Ok(done) = tokio::time::timeout_at(due, &mut *rest).await {
-            return done;
-        }
-        if start + Duration::from_millis(last.load(Relaxed)) + half <= Instant::now() {
+        // Check the timer before polling I/O. Otherwise buffered data can
+        // renew an already expired relay after a delayed wake. Earlier
+        // progress may have moved the deadline while this timer was armed.
+        let due = expires();
+        if due <= Instant::now() {
             app.metrics.half_expired.fetch_add(1, Relaxed);
-            return Err("half-close inactivity".into());
+            return Err(ops::Failure::Timeout.into());
+        }
+        if let Side::Second(done) = either(tokio::time::sleep_until(due), &mut *rest).await {
+            return done;
         }
     }
 }
 #[cfg(test)]
 mod tests {
-    fn order<const N: usize>(pool: &super::Backends, key: &str) -> ([usize; N], u8) {
+    #[derive(Clone, Copy)]
+    enum StripeEnd {
+        Reset,
+        ResetDuringWrite,
+        ResetAfterFin,
+        CarrierLoss,
+        Clean,
+    }
+
+    #[test]
+    fn late_reply_does_not_restart_half_closed_relay() {
+        use super::*;
+        use tokio::io::AsyncWriteExt;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (mut app, server, client) = resume::tests::wsmux_pair("half-expiry").await;
+                Arc::get_mut(&mut app).unwrap().cfg.half = Duration::from_secs(2);
+                let generation = Generation::new();
+                let tx = app
+                    .start(server, Role::Client, &generation, None, TcpPath::new(None))
+                    .unwrap();
+                let rx = app
+                    .start(
+                        client,
+                        Role::Server,
+                        &generation,
+                        Some(0),
+                        TcpPath::new(None),
+                    )
+                    .unwrap();
+                let local = tx.open().await.unwrap();
+                let remote = rx.accept().await.unwrap();
+                let listener = Listener::bind("127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap();
+                let mut ctx = scope(app.halt.token(), 5);
+                let tcp = Tcp::connect(listener.local_addr().unwrap(), &mut ctx)
+                    .await
+                    .unwrap();
+                let mut peer = listener.accept(&mut ctx).await.unwrap();
+                peer.relay_halves().1.shutdown().await.unwrap();
+                let mut work = pin!(bridge(
+                    Endpoint::new(tcp, true),
+                    &local,
+                    app.halt.token(),
+                    &app,
+                    None,
+                    None,
+                    [None; 2],
+                ));
+                let half_closed = async {
+                    assert_eq!(remote.read(&mut [0]).await.unwrap(), 0);
+                    while app.metrics.half_open.load(Relaxed) == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                };
+                assert!(matches!(
+                    timeout(Duration::from_secs(1), either(&mut work, half_closed))
+                        .await
+                        .unwrap(),
+                    Side::Second(())
+                ));
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(3)).await;
+                tokio::time::resume();
+                remote.write_relay(b"late").await.unwrap();
+                remote.close_write().await.unwrap();
+                timeout(Duration::from_secs(1), async {
+                    while tx.status().buffered < 4 {
+                        sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let result = timeout(Duration::from_secs(1), work).await.unwrap();
+                assert_eq!(app.metrics.received.load(Relaxed), 0);
+                assert_eq!(app.metrics.half_expired.load(Relaxed), 1);
+                assert_eq!(app.metrics.half_open.load(Relaxed), 0);
+                assert_eq!(ops::failure_reason(result.unwrap_err().as_ref()), "timeout");
+                tx.shutdown().await.unwrap();
+                rx.shutdown().await.unwrap();
+            });
+    }
+
+    #[test]
+    fn idle_stripe_reset_interrupts_primary_read() {
+        check_idle_stripe("idle-stripe", StripeEnd::Reset);
+    }
+
+    #[test]
+    fn idle_stripe_reset_interrupts_blocked_upload_after_remote_fin() {
+        check_idle_stripe("blocked-stripe", StripeEnd::ResetDuringWrite);
+    }
+
+    #[test]
+    fn idle_stripe_reset_interrupts_half_closed_relay() {
+        check_idle_stripe("half-closed-stripe", StripeEnd::ResetAfterFin);
+    }
+
+    #[test]
+    fn idle_stripe_carrier_loss_interrupts_primary_read() {
+        check_idle_stripe("lost-stripe", StripeEnd::CarrierLoss);
+    }
+
+    #[test]
+    fn idle_stripe_fin_allows_primary_reply_after_half_close() {
+        check_idle_stripe("clean-stripe", StripeEnd::Clean);
+    }
+
+    fn check_idle_stripe(label: &str, end: StripeEnd) {
+        use super::*;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (app, server, client) = resume::tests::wsmux_pair(label).await;
+                let generation = Generation::new();
+                let tx = app
+                    .start(server, Role::Client, &generation, None, TcpPath::new(None))
+                    .unwrap();
+                let rx = app
+                    .start(
+                        client,
+                        Role::Server,
+                        &generation,
+                        Some(0),
+                        TcpPath::new(None),
+                    )
+                    .unwrap();
+                let primary = tx.open().await.unwrap();
+                let remote = rx.accept().await.unwrap();
+                let (_, side_server, side_client) =
+                    resume::tests::wsmux_pair(&format!("{label}-other")).await;
+                let side_tx = app
+                    .start(
+                        side_server,
+                        Role::Client,
+                        &generation,
+                        None,
+                        TcpPath::new(None),
+                    )
+                    .unwrap();
+                let side_rx = app
+                    .start(
+                        side_client,
+                        Role::Server,
+                        &generation,
+                        Some(1),
+                        TcpPath::new(None),
+                    )
+                    .unwrap();
+                let side = side_tx.open().await.unwrap();
+                let remote_side = side_rx.accept().await.unwrap();
+                let listener = Listener::bind("127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap();
+                let mut ctx = scope(app.halt.token(), 5);
+                let tcp = Tcp::connect(listener.local_addr().unwrap(), &mut ctx)
+                    .await
+                    .unwrap();
+                let mut peer = listener.accept(&mut ctx).await.unwrap();
+                let mut work = pin!(bridge(
+                    Endpoint::new(tcp, true),
+                    &primary,
+                    app.halt.token(),
+                    &app,
+                    Some(&side),
+                    Some(&side),
+                    [None; 2],
+                ));
+                let finish = async {
+                    if matches!(end, StripeEnd::ResetDuringWrite) {
+                        // Learn the tiny fixture window before filling it.
+                        peer.relay_halves().1.write_all(&[1; 8]).await.unwrap();
+                        exact(&remote, &mut [0; 8]).await.unwrap();
+                        while primary.available().unwrap() != 8 {
+                            sleep(Duration::from_millis(1)).await;
+                        }
+                        remote_side.close_write().await.unwrap();
+                        remote.close_write().await.unwrap();
+                        assert_eq!(peer.relay_halves().0.read(&mut [0]).await.unwrap(), 0);
+                        peer.relay_halves().1.write_all(&[2; 128]).await.unwrap();
+                        while rx.status().buffered != 8 || primary.available().unwrap() != 0 {
+                            sleep(Duration::from_millis(1)).await;
+                        }
+                    }
+                    if matches!(end, StripeEnd::ResetAfterFin | StripeEnd::Clean) {
+                        peer.relay_halves().1.shutdown().await.unwrap();
+                        assert_eq!(remote.read(&mut [0]).await.unwrap(), 0);
+                        assert_eq!(remote_side.read(&mut [0]).await.unwrap(), 0);
+                    }
+                    if matches!(end, StripeEnd::Clean) {
+                        remote_side.close_write().await.unwrap();
+                        remote.write_relay(b"ok").await.unwrap();
+                        remote.close_write().await.unwrap();
+                    } else if matches!(end, StripeEnd::CarrierLoss) {
+                        side_tx.close();
+                    } else {
+                        remote_side.reset();
+                    }
+                };
+                let limit = Duration::from_secs(2);
+                let result = timeout(limit, async {
+                    match either(&mut work, finish).await {
+                        Side::First(result) => result,
+                        Side::Second(()) => work.await,
+                    }
+                })
+                .await
+                .expect("idle lane left the relay waiting");
+                if matches!(end, StripeEnd::Clean) {
+                    result.unwrap();
+                    let mut reply = Vec::new();
+                    timeout(limit, peer.relay_halves().0.read_to_end(&mut reply))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(reply, b"ok");
+                } else if matches!(end, StripeEnd::CarrierLoss) {
+                    assert_eq!(
+                        result.unwrap_err().downcast_ref(),
+                        Some(&wssmux_smux::Error::Closed)
+                    );
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().downcast_ref(),
+                        Some(&wssmux_smux::Error::Reset)
+                    );
+                }
+                assert_eq!(app.metrics.half_open.load(Relaxed), 0);
+                assert!(!tx.is_closed());
+                side_tx.shutdown().await.unwrap();
+                side_rx.shutdown().await.unwrap();
+                tx.shutdown().await.unwrap();
+                rx.shutdown().await.unwrap();
+            });
+    }
+
+    fn order<const N: usize>(pool: &super::Backends, key: &str) -> ([u8; N], u8) {
         let mut plan = [0; N];
-        let ticket = pool.order(key, &mut plan);
+        let ticket = pool
+            .order(
+                key,
+                &mut plan,
+                super::Deadline::after(std::time::Duration::from_secs(2)).unwrap(),
+            )
+            .unwrap();
         (plan, ticket)
     }
 
@@ -1315,6 +1777,46 @@ mod tests {
     }
 
     #[test]
+    fn late_backend_permit_is_counted_as_a_queue_timeout() {
+        use super::*;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let targets = ["localhost:80".to_owned(), "81|82".to_owned()];
+                let metrics = ops::Metrics::default();
+                for parallel in [1, 2] {
+                    let pool = BackendDials::new(parallel, Some(&targets));
+                    let held = pool
+                        .acquire(pool.target(&targets[0]).unwrap().plan)
+                        .await
+                        .unwrap();
+                    let deadline = Deadline::after(Duration::from_secs(1)).unwrap();
+                    let mut waiting = pin!(pool.acquire_until(
+                        pool.target(&targets[0]).unwrap().plan,
+                        deadline,
+                        &metrics
+                    ));
+                    assert!(timeout(Duration::ZERO, &mut waiting).await.is_err());
+                    tokio::time::advance(Duration::from_secs(2)).await;
+                    drop(held);
+                    assert!(waiting.await.is_err());
+                    assert_eq!(pool.global.available_permits(), parallel);
+                    let fresh = Deadline::after(Duration::from_secs(1)).unwrap();
+                    assert!(
+                        pool.acquire_until(pool.target(&targets[0]).unwrap().plan, fresh, &metrics)
+                            .await
+                            .is_ok()
+                    );
+                }
+                assert_eq!(metrics.backend_queue_timeouts.load(Relaxed), 2);
+                assert_eq!(metrics.backend_timeouts.load(Relaxed), 2);
+            });
+    }
+
+    #[test]
     fn busy_backend_dials_leave_shared_capacity_for_other_targets() {
         use super::*;
         runtime(RuntimeConfig::new(1, 2).unwrap())
@@ -1322,15 +1824,17 @@ mod tests {
             .block_on(async {
                 let targets = ["slow", "ready", "third", "fourth"].map(str::to_owned);
                 let pool = BackendDials::new(64, Some(&targets));
+                let slow_plan = pool.target("slow").unwrap().plan;
+                let ready_plan = pool.target("ready").unwrap().plan;
                 let mut slow = Vec::new();
                 for _ in 0..16 {
-                    slow.push(pool.acquire("slow").await.unwrap());
+                    slow.push(pool.acquire(slow_plan).await.unwrap());
                 }
-                let mut waiting = pin!(pool.acquire("slow"));
+                let mut waiting = pin!(pool.acquire(slow_plan));
                 assert!(timeout(Duration::ZERO, &mut waiting).await.is_err());
                 assert_eq!(pool.global.available_permits(), 48);
 
-                let ready = timeout(Duration::from_secs(1), pool.acquire("ready"))
+                let ready = timeout(Duration::from_secs(1), pool.acquire(ready_plan))
                     .await
                     .unwrap()
                     .unwrap();
@@ -1354,14 +1858,60 @@ mod tests {
                 let targets = ["only".to_owned(), "only".to_owned()];
                 let pool = BackendDials::new(2, Some(&targets));
                 assert_eq!(pool.targets.len(), 1);
-                assert!(pool.targets["only"].is_none());
-                assert!(pool.acquire("not allowed").await.is_err());
-                let _first = pool.acquire("only").await.unwrap();
-                let _second = timeout(Duration::from_secs(1), pool.acquire("only"))
+                assert!(pool.targets["only"].limit.is_none());
+                assert!(pool.target("not allowed").is_err());
+                let plan = pool.target("only").unwrap().plan;
+                let _first = pool.acquire(plan).await.unwrap();
+                let _second = timeout(Duration::from_secs(1), pool.acquire(plan))
                     .await
                     .unwrap()
                     .unwrap();
                 assert_eq!(pool.global.available_permits(), 0);
+            });
+    }
+
+    #[test]
+    fn configured_destinations_preserve_order_duplicates_and_address_families() {
+        use super::*;
+        let group = "8000|example.test:81|[::1]:82|127.0.0.2:83|8000";
+        let targets = [group.to_owned(), group.to_owned()];
+        let pool = BackendDials::new(2, Some(&targets));
+        let from_wire = pool.allowed_target(group.as_bytes()).unwrap();
+        let from_probe = pool.target(group).unwrap();
+        assert!(std::ptr::eq(from_wire.plan, from_probe.plan));
+        let members = &from_wire.plan.members;
+        assert_eq!(members.len(), 5);
+        for (index, addr) in [
+            (0, "127.0.0.1:8000"),
+            (2, "[::1]:82"),
+            (3, "127.0.0.2:83"),
+            (4, "127.0.0.1:8000"),
+        ] {
+            assert!(
+                matches!(members[index], Destination::Address(a) if a == addr.parse().unwrap())
+            );
+        }
+        assert!(matches!(&members[1], Destination::Host(host) if &**host == "example.test:81"));
+        assert!(pool.allowed_target(b"8000").is_err());
+    }
+
+    #[test]
+    fn cancelled_global_wait_returns_the_target_permit() {
+        use super::*;
+        runtime(RuntimeConfig::new(1, 2).unwrap())
+            .unwrap()
+            .block_on(async {
+                let targets = ["a:1".to_owned(), "b:2".to_owned()];
+                let pool = BackendDials::new(2, Some(&targets));
+                let plan = pool.target("a:1").unwrap().plan;
+                let limit = plan.limit.as_ref().unwrap();
+                let _busy = pool.global.acquire_many(2).await.unwrap();
+                {
+                    let mut pending = pin!(pool.acquire(plan));
+                    assert!(timeout(Duration::ZERO, &mut pending).await.is_err());
+                    assert_eq!(limit.available_permits(), 0);
+                }
+                assert_eq!(limit.available_permits(), 1);
             });
     }
 
@@ -1374,13 +1924,16 @@ mod tests {
             String::new(),
             "a\nb".to_owned(),
             "http://host".to_owned(),
+            "host\u{85}:80".to_owned(),
         ];
         let pool = super::BackendDials::new(4, Some(&targets));
+        assert_eq!(pool.targets.len(), 2);
+        assert!(pool.allowed_target("host\u{85}:80".as_bytes()).is_err());
         for target in &targets[..2] {
             let resolved = pool.allowed_target(target.as_bytes()).unwrap();
-            assert_eq!(resolved, target);
+            assert_eq!(resolved.name, target);
             assert_eq!(
-                resolved.as_ptr(),
+                resolved.name.as_ptr(),
                 pool.targets.get_key_value(target).unwrap().0.as_ptr()
             );
         }
@@ -1395,37 +1948,124 @@ mod tests {
         let targets = ["a".to_owned(), "b".to_owned(), "a".to_owned()];
         let pool = BackendDials::new(1, Some(&targets));
         assert_eq!(pool.targets.len(), 2);
-        assert!(pool.targets["a"].is_none() && pool.targets["b"].is_none());
+        assert!(pool.targets["a"].limit.is_none() && pool.targets["b"].limit.is_none());
         assert!(!pool.targets.contains_key("A"));
     }
 
     #[test]
-    fn late_dns_family_survives_address_cap() {
-        use super::{SocketAddr, select_addresses};
-        let v4: SocketAddr = "127.0.0.1:80".parse().unwrap();
-        let v6: SocketAddr = "[::1]:80".parse().unwrap();
-        for (first, last) in [(v4, v6), (v6, v4)] {
-            let same_family: Vec<_> = (80..89)
-                .map(|port| SocketAddr::new(first.ip(), port))
-                .collect();
-            let answers = same_family.iter().copied();
-            assert_eq!(select_addresses(answers.clone()), same_family[..8]);
-            let picked = select_addresses(answers.chain([last]));
-            assert_eq!(&picked[..7], &same_family[..7]);
-            assert_eq!(picked[7], last);
+    fn late_tcp_success_is_discarded_before_backend_relay() {
+        use super::*;
+        use tokio::io::AsyncReadExt;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (app, _, _) = resume::tests::wsmux_pair("late-backend-connect").await;
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let dst = listener.local_addr().unwrap();
+                let stop = app.halt.token();
+                let budget = Deadline::after(Duration::from_secs(10)).unwrap();
+                let mut dial = pin!(connect_address(dst, &stop, budget, &app));
+                std::future::poll_fn(|cx| {
+                    assert!(dial.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                let (mut peer, _) = timeout(Duration::from_secs(2), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                // Delay the next poll beyond the handshake cap but not the dial budget.
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(4)).await;
+                let error = dial.await.err().expect("late backend connection accepted");
+                assert_eq!(ops::failure_reason(error.as_ref()), "timeout");
+                assert_eq!(app.metrics.backend_connect_timeouts.load(Relaxed), 1);
+                assert_eq!(app.metrics.backend_timeouts.load(Relaxed), 1);
+                assert_eq!(app.metrics.backend_refused.load(Relaxed), 0);
+                tokio::time::resume();
+                assert_eq!(
+                    timeout(Duration::from_secs(2), peer.read(&mut [0]))
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    0
+                );
+                assert!(connect_address(dst, &stop, budget, &app).await.is_ok());
+            });
+    }
+
+    #[test]
+    fn late_dns_replies_count_as_timeouts_even_when_ready_to_poll() {
+        use super::*;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let metrics = ops::Metrics::default();
+                let addr = "127.0.0.1:80".parse().unwrap();
+                for reply in [Ok(vec![addr]), Err(std::io::Error::other("late error"))] {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let budget = Deadline::after(Duration::from_secs(1)).unwrap();
+                    let mut lookup = pin!(resolve_backend(
+                        async { rx.await.unwrap() },
+                        budget,
+                        &metrics
+                    ));
+                    assert!(timeout(Duration::ZERO, &mut lookup).await.is_err());
+                    tokio::time::advance(Duration::from_secs(2)).await;
+                    tx.send(reply).unwrap();
+                    let error = lookup.await.unwrap_err();
+                    assert_eq!(ops::failure_reason(error.as_ref()), "timeout");
+                }
+                let expired = Deadline::after(Duration::ZERO).unwrap();
+                let never = async { panic!("expired DNS lookup started") };
+                assert!(resolve_backend(never, expired, &metrics).await.is_err());
+                assert_eq!(metrics.dns_failures.load(Relaxed), 0);
+                assert_eq!(metrics.backend_dns_timeouts.load(Relaxed), 3);
+                assert_eq!(metrics.backend_timeouts.load(Relaxed), 3);
+            });
+    }
+
+    #[test]
+    fn backend_reporting_counts_empty_dns_answers_once() {
+        use super::*;
+        let metrics = ops::Metrics::default();
+        let addr = "[::1]:80".parse().unwrap();
+        assert_eq!(
+            backend_addresses(Ok(vec![addr]), &metrics).unwrap(),
+            (vec![addr], false)
+        );
+        assert_eq!(metrics.dns_failures.load(Relaxed), 0);
+        for reply in [Err(std::io::Error::other("lookup failed")), Ok(vec![])] {
+            let before = metrics.dns_failures.load(Relaxed);
+            let error = backend_addresses(reply, &metrics).unwrap_err();
+            assert_eq!(ops::failure_reason(error.as_ref()), "dns");
+            assert_eq!(metrics.dns_failures.load(Relaxed), before + 1);
         }
     }
 
     #[test]
-    fn duplicate_dns_answers_leave_room_for_same_family_fallback() {
-        use super::{SocketAddr, select_addresses};
-        let first = SocketAddr::from(([127, 0, 0, 1], 80));
-        let next = SocketAddr::from(([127, 0, 0, 2], 80));
-        let answers = std::iter::repeat_n(first, 12).chain([next, first, next]);
-        assert_eq!(select_addresses(answers), [first, next]);
+    fn mapped_dns_answers_use_ipv4_without_displacing_native_ipv6() {
+        use super::*;
+        let mapped = "[::ffff:127.0.0.1]:80".parse().unwrap();
+        let ipv4 = "127.0.0.1:80".parse().unwrap();
+        let ipv6 = "[::1]:80".parse().unwrap();
+        let metrics = ops::Metrics::default();
+        use crate::resolver::select_addresses;
+        let answers = select_addresses([mapped, ipv4, ipv6].into_iter());
+        assert_eq!(
+            backend_addresses(Ok(answers), &metrics).unwrap(),
+            (vec![ipv4, ipv6], true)
+        );
+        let many = (80..88).map(|port| SocketAddr::new(ipv4.ip(), port));
+        let selected = select_addresses(many.chain([mapped, ipv6]));
+        assert_eq!(selected[7], ipv6);
     }
 
-    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn rejected_managed_user_observes_reset_even_before_a_carrier_is_assigned() {
         use super::*;
@@ -1550,6 +2190,35 @@ mod tests {
     }
 
     #[test]
+    fn late_pacing_wakeup_counts_toward_the_refilled_burst() {
+        use super::*;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                for rate in [1u32, 4, 100] {
+                    let pacer = Pacer::default();
+                    let budget = Deadline::after(Duration::from_secs(10)).unwrap();
+                    for _ in 0..rate.min(32) {
+                        assert!(pacer.wait(rate, budget).await);
+                    }
+                    let mut queued = pin!(pacer.wait(rate, budget));
+                    assert!(timeout(Duration::ZERO, &mut queued).await.is_err());
+                    // Simulate a worker resuming after the entire burst refills.
+                    tokio::time::advance(Duration::from_secs(3)).await;
+                    assert!(queued.await);
+                    let short = Deadline::after(Duration::from_millis(2)).unwrap();
+                    for _ in 1..rate.min(32) {
+                        assert!(pacer.wait(rate, short).await);
+                    }
+                    assert!(!pacer.wait(rate, short).await, "rate {rate}");
+                }
+            });
+    }
+
+    #[test]
     fn pacing_allows_a_burst_and_skips_expired_reservations() {
         use super::{Duration, Instant, Pacer};
         let mut next = None;
@@ -1570,6 +2239,26 @@ mod tests {
             Pacer::reserve(&mut next, 100, now + second, second),
             Some(now + second)
         );
+    }
+
+    #[test]
+    fn expired_backend_request_does_not_consume_a_rotation_slot() {
+        use super::*;
+        runtime(RuntimeConfig::new(1, 2).unwrap())
+            .unwrap()
+            .block_on(async {
+                let pool = Backends::default();
+                let key = "a|b|c";
+                assert_eq!(order::<3>(&pool, key), ([0, 1, 2], 0));
+                let expired = Deadline::after(Duration::ZERO).unwrap();
+                let result = pool
+                    .connect(key, 3, expired, |_, _| std::future::ready(Ok(())))
+                    .await;
+                assert!(connect_not_started(result.unwrap_err().as_ref()));
+                assert_eq!(order::<3>(&pool, key), ([1, 2, 0], 1));
+                assert!(pool.order("unused|target", &mut [0; 2], expired).is_none());
+                assert!(!pool.groups.lock().unwrap().contains_key("unused|target"));
+            });
     }
 
     #[test]
@@ -1610,6 +2299,24 @@ mod tests {
                     .await
                     .is_err()
                 );
+            });
+    }
+
+    #[test]
+    fn address_family_without_a_candidate_never_starts_a_dial() {
+        use super::*;
+        runtime(RuntimeConfig::new(1, 2).unwrap())
+            .unwrap()
+            .block_on(async {
+                let supervisor = owner();
+                let stop = supervisor.token();
+                let budget = Deadline::after(Duration::from_secs(2)).unwrap();
+                let addrs = [SocketAddr::from(([127, 0, 0, 1], 80))];
+                let result = dial_family::<(), _>(&addrs, false, &stop, budget, |_, _| async {
+                    panic!("unexpected IPv4 dial");
+                })
+                .await;
+                assert!(connect_not_started(result.unwrap_err().as_ref()));
             });
     }
 
@@ -1683,12 +2390,24 @@ mod tests {
     }
 
     #[test]
+    fn full_backend_group_rotates_every_position_before_wrapping() {
+        use super::*;
+        let pool = Backends::default();
+        for start in 0..=MAX_BACKEND_MEMBERS {
+            let (plan, _) = order::<MAX_BACKEND_MEMBERS>(&pool, "full");
+            for (offset, index) in plan.into_iter().enumerate() {
+                assert_eq!(usize::from(index), (start + offset) % MAX_BACKEND_MEMBERS);
+            }
+        }
+    }
+
+    #[test]
     fn first_attempt_spreads_across_a_bounded_window() {
         use super::*;
         let pool = Backends::default();
         for n in 0..=u8::MAX {
             let (plan, ticket) = order::<2>(&pool, "a|b");
-            assert_eq!(plan[0], usize::from(n % 2));
+            assert_eq!(plan[0], n % 2);
             assert_eq!(ticket, n);
             let d = first_share(Duration::from_millis(250), ticket);
             assert!((Duration::from_millis(200)..=Duration::from_millis(250)).contains(&d));
@@ -1698,6 +2417,33 @@ mod tests {
             first_share(Duration::from_secs(3), 7),
             Duration::from_millis(2950)
         );
+    }
+
+    #[test]
+    fn backend_reporting_preserves_refusal_across_paced_members() {
+        use super::*;
+        runtime(RuntimeConfig::new(1, 2).unwrap())
+            .unwrap()
+            .block_on(async {
+                let backends = Backends::default();
+                let key = "a|b|c";
+                let budget = Deadline::after(Duration::from_secs(2)).unwrap();
+                let error = backends
+                    .connect(key, 3, budget, |index, _| async move {
+                        if index == 0 {
+                            return Err(std::io::Error::from(
+                                std::io::ErrorKind::ConnectionRefused,
+                            )
+                            .into());
+                        }
+                        Err::<(), _>(ops::Failure::BackendConnectNotStarted.into())
+                    })
+                    .await
+                    .unwrap_err();
+                assert_eq!(ops::failure_reason(error.as_ref()), "refused");
+                assert_eq!(order::<3>(&backends, key).0, [1, 2, 0]);
+                assert_eq!(order::<3>(&backends, key).0, [2, 1, 0]);
+            });
     }
 
     #[test]
@@ -1722,14 +2468,129 @@ mod tests {
     }
 
     #[test]
+    fn late_timeout_does_not_demote_a_newer_success() {
+        check_late_backend_result(false);
+    }
+
+    #[test]
+    fn late_success_does_not_cancel_a_newer_cooldown() {
+        check_late_backend_result(true);
+    }
+
+    fn check_late_backend_result(old_success: bool) {
+        use super::*;
+        runtime(RuntimeConfig::new(1, 2).unwrap())
+            .unwrap()
+            .block_on(async {
+                let pool = Backends::default();
+                let key = "a|b";
+                let budget = Deadline::after(Duration::from_secs(2)).unwrap();
+                let response = |success: bool| -> Result<usize> {
+                    if success {
+                        Ok(0)
+                    } else {
+                        Err(ops::Failure::Timeout.into())
+                    }
+                };
+                let release = &tokio::sync::Notify::new();
+                let mut older = pin!(pool.connect(key, 2, budget, |index, _| async move {
+                    if index == 0 {
+                        release.notified().await;
+                        response(old_success)
+                    } else {
+                        Ok(index)
+                    }
+                }));
+                assert!(matches!(
+                    either(&mut older, std::future::ready(())).await,
+                    Side::Second(())
+                ));
+                // The second stream rotates to b, then tries a while its
+                // predecessor is still waiting for that same address.
+                let newer = pool
+                    .connect(key, 2, budget, |index, _| async move {
+                        if index == 1 {
+                            Err(ops::Failure::BackendConnectNotStarted.into())
+                        } else {
+                            response(!old_success)
+                        }
+                    })
+                    .await;
+                assert_eq!(newer.is_ok(), !old_success);
+                release.notify_one();
+                assert_eq!(older.await.unwrap(), usize::from(!old_success));
+                let expected = if old_success { [1, 0] } else { [0, 1] };
+                assert_eq!(order::<2>(&pool, key).0, expected);
+            });
+    }
+
+    #[test]
+    fn paced_attempt_uses_newly_confirmed_fallback_without_penalizing_first_choice() {
+        use super::*;
+        runtime(RuntimeConfig::new(1, 2).unwrap())
+            .unwrap()
+            .block_on(async {
+                let pool = Backends::default();
+                let key = "first|second|third";
+                let budget = Deadline::after(Duration::from_secs(2)).unwrap();
+                let chosen = pool
+                    .connect(key, 3, budget, |index, _| {
+                        std::future::ready(match index {
+                            0 => {
+                                pool.observe(key, 2, true, &mut []);
+                                Err(ops::Failure::BackendConnectNotStarted.into())
+                            }
+                            _ => Ok(index),
+                        })
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(chosen, 2, "ignored the working alternative");
+                assert_eq!(order::<3>(&pool, key).0, [1, 2, 0]);
+                assert_eq!(order::<3>(&pool, key).0, [2, 0, 1]);
+            });
+    }
+
+    #[test]
+    fn backend_retry_observes_concurrent_failure_without_losing_last_resort() {
+        use super::*;
+        runtime(RuntimeConfig::new(1, 2).unwrap())
+            .unwrap()
+            .block_on(async {
+                let pool = Backends::default();
+                let key = "first|second|third|fourth";
+                let calls = std::cell::RefCell::new(Vec::new());
+                let budget = Deadline::after(Duration::from_secs(2)).unwrap();
+                let result = pool
+                    .connect(key, 4, budget, |index, _| {
+                        calls.borrow_mut().push(index);
+                        if index == 0 {
+                            // A concurrent stream reports the second address down
+                            // after this stream has already chosen its initial order.
+                            pool.observe(key, 1, false, &mut []);
+                        }
+                        std::future::ready(if index == 1 {
+                            Ok(index)
+                        } else {
+                            Err(ops::Failure::Dns.into())
+                        })
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(result, 1);
+                assert_eq!(calls.into_inner(), [0, 2, 3, 1]);
+            });
+    }
+
+    #[test]
     fn backend_retry_uses_concurrent_success_without_replaying() {
         let pool = super::Backends::default();
         let key = "a|b|c|d";
         let mut plan = order::<4>(&pool, key).0;
-        pool.record(key, 3, true, &mut []);
-        pool.record(key, 0, false, &mut plan[1..]);
+        pool.observe(key, 3, true, &mut []);
+        pool.observe(key, 0, false, &mut plan[1..]);
         assert_eq!(plan, [0, 3, 1, 2]);
-        pool.record(key, 3, false, &mut plan[2..]);
+        pool.observe(key, 3, false, &mut plan[2..]);
         assert_eq!(plan, [0, 3, 1, 2]);
         assert_eq!(order::<4>(&pool, key).0, [1, 2, 3, 0]);
     }
@@ -1740,10 +2601,10 @@ mod tests {
         let key = "a|b|c";
         assert_eq!(order::<3>(&pool, key).0, [0, 1, 2]);
         assert_eq!(order::<3>(&pool, key).0, [1, 2, 0]);
-        pool.record(key, 2, false, &mut []);
+        pool.observe(key, 2, false, &mut []);
         assert_eq!(order::<3>(&pool, key).0, [0, 1, 2]);
         assert_eq!(order::<3>(&pool, key).0, [1, 0, 2]);
-        pool.record(key, 2, true, &mut []);
+        pool.observe(key, 2, true, &mut []);
         assert_eq!(order::<3>(&pool, key).0, [2, 0, 1]);
     }
 
@@ -1752,11 +2613,22 @@ mod tests {
         let pool = super::Backends::default();
         let key = "a|b|c|d";
         assert_eq!(order::<4>(&pool, key).0, [0, 1, 2, 3]);
-        pool.record(key, 0, false, &mut []);
-        pool.record(key, 2, false, &mut []);
+        pool.observe(key, 0, false, &mut []);
+        pool.observe(key, 2, false, &mut []);
         assert_eq!(order::<4>(&pool, key).0, [1, 3, 2, 0]);
         assert_eq!(order::<4>(&pool, key).0, [3, 1, 2, 0]);
     }
+    #[test]
+    fn target_prelude_preserves_wire_length_and_bytes() {
+        for n in [1, 255, 256, 458, 459, 509, 510, 511, u16::MAX as usize] {
+            let name = "a".repeat(n);
+            let encoded = super::TargetPrelude::new(&name).unwrap();
+            assert_eq!(&encoded.0[..2], &(n as u16).to_be_bytes());
+            assert_eq!(&encoded.0[2..], name.as_bytes());
+        }
+        assert!(super::TargetPrelude::new(&"a".repeat(u16::MAX as usize + 1)).is_err());
+    }
+
     #[test]
     fn mapped_proxy_endpoints_encode_the_same_tcp4_header_as_native_ipv4() {
         let mut native = [0; super::MAX_PROXY_HEADER];

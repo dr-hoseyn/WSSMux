@@ -5,14 +5,14 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
-pub(super) type Cache = tokio::sync::watch::Sender<Arc<str>>;
+pub(super) type Cache = tokio::sync::watch::Sender<Arc<String>>;
 const MAX_SCRAPES: usize = 8;
 const MAX_HEADER: usize = 4096;
 
 // Only export fixed, numeric fields. The status snapshot also includes
 // peer addresses, paths and configuration identifiers.
 pub(super) fn render(snapshot: &Value) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(4096);
     let role = if snapshot["role"] == "server" {
         "server"
     } else {
@@ -56,8 +56,18 @@ pub(super) fn render(snapshot: &Value) -> String {
             metric(field, "gauge", value);
         }
     }
-    for field in ["maintenance", "fd_paused", "memory_pressure"] {
-        if let Some(value) = snapshot[field].as_bool() {
+    // Resources::status publishes the recovery reserve only on platforms
+    // with an admission monitor, even when a memory sample is unavailable.
+    let monitored = snapshot["memory_recovery_bytes"].is_u64();
+    for (field, available) in [
+        ("maintenance", true),
+        ("fd_paused", monitored),
+        (
+            "memory_pressure",
+            monitored && snapshot["memory_available_bytes"].is_u64(),
+        ),
+    ] {
+        if available && let Some(value) = snapshot[field].as_bool() {
             metric(field, "gauge", u64::from(value));
         }
     }
@@ -81,8 +91,6 @@ pub(super) fn render(snapshot: &Value) -> String {
         ("backend_timeouts", "backend_timeouts_total"),
         ("backend_refused", "backend_refused_total"),
         ("dns_failures", "dns_failures_total"),
-        ("fd_rejected", "fd_rejected_total"),
-        ("memory_rejected", "memory_rejected_total"),
         ("reload_ok", "reload_successes_total"),
         ("reload_rejected", "reload_failures_total"),
     ] {
@@ -90,12 +98,38 @@ pub(super) fn render(snapshot: &Value) -> String {
             metric(name, "counter", value);
         }
     }
+    if monitored {
+        for (field, name) in [
+            ("fd_rejected", "fd_rejected_total"),
+            ("memory_rejected", "memory_rejected_total"),
+        ] {
+            if let Some(value) = snapshot[field].as_u64() {
+                metric(name, "counter", value);
+            }
+        }
+    }
     out
+}
+
+fn response(status: &str, body: &str) -> String {
+    let mut out = String::with_capacity(160 + body.len());
+    write!(
+        out,
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ).unwrap();
+    out.push_str(body);
+    out
+}
+
+// All successful scrapes of one snapshot share the same header and body.
+pub(super) fn snapshot_response(snapshot: &Value) -> Arc<String> {
+    Arc::new(response("200 OK", &render(snapshot)))
 }
 
 async fn scrape(
     mut socket: TcpStream,
-    cache: tokio::sync::watch::Receiver<Arc<str>>,
+    cache: tokio::sync::watch::Receiver<Arc<String>>,
 ) -> std::io::Result<()> {
     let mut buf = [0; MAX_HEADER];
     let mut used = 0;
@@ -117,17 +151,12 @@ async fn scrape(
             break "431 Request Header Fields Too Large";
         }
     };
-    let body = if status == "200 OK" {
-        cache.borrow().clone()
+    if status == "200 OK" {
+        let reply = cache.borrow().clone();
+        socket.write_all(reply.as_bytes()).await
     } else {
-        Arc::from("")
-    };
-    let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    socket.write_all(header.as_bytes()).await?;
-    socket.write_all(body.as_bytes()).await
+        socket.write_all(response(status, "").as_bytes()).await
+    }
 }
 
 pub(super) async fn serve(listener: TcpListener, cache: &Cache) -> Result<()> {
@@ -195,7 +224,8 @@ fn metrics_accept_retries_resource_errors_and_serves_again() {
         .block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
-            let cache = tokio::sync::watch::Sender::new(Arc::from("sample_metric 1\n"));
+            let cache =
+                tokio::sync::watch::Sender::new(Arc::new(response("200 OK", "sample_metric 1\n")));
             let attempts = std::cell::Cell::new(0);
             let accept = || async {
                 let attempt = attempts.get();
@@ -225,6 +255,52 @@ fn metrics_accept_retries_resource_errors_and_serves_again() {
             assert!(matches!(result, Side::Second(())));
             assert!(attempts.get() >= 3);
         });
+}
+
+#[test]
+fn pressure_metrics_distinguish_unavailable_samples_from_zero() {
+    let mut snapshot = json!({
+        "role":"client", "maintenance":false, "fd_paused":false, "memory_pressure":false,
+        "memory_available_bytes":null, "memory_recovery_bytes":null,
+        "fd_rejected":0, "memory_rejected":0, "capacity_rejected":0
+    });
+    let unavailable = render(&snapshot);
+    for name in [
+        "fd_paused",
+        "memory_pressure",
+        "fd_rejected_total",
+        "memory_rejected_total",
+    ] {
+        assert!(!unavailable.contains(name), "{name}");
+    }
+    assert!(unavailable.contains("wssmux_capacity_rejected_total{role=\"client\"} 0\n"));
+    snapshot["memory_recovery_bytes"] = json!(65536);
+    let unsampled = render(&snapshot);
+    assert!(!unsampled.contains("memory_pressure"));
+    assert!(unsampled.contains("wssmux_fd_paused{role=\"client\"} 0\n"));
+    assert!(unsampled.contains("wssmux_fd_rejected_total{role=\"client\"} 0\n"));
+    snapshot["memory_available_bytes"] = json!(0);
+    snapshot["memory_pressure"] = json!(true);
+    snapshot["memory_rejected"] = json!(3);
+    let exhausted = render(&snapshot);
+    assert!(exhausted.contains("wssmux_memory_pressure{role=\"client\"} 1\n"));
+    assert!(exhausted.contains("wssmux_memory_rejected_total{role=\"client\"} 3\n"));
+}
+
+#[test]
+fn cached_response_matches_metrics_length_and_contents() {
+    for value in [0, 100, u64::MAX] {
+        let snapshot = json!({"role":"client", "sent":value, "connections":value});
+        let reply = snapshot_response(&snapshot);
+        let (header, body) = reply.split_once("\r\n\r\n").unwrap();
+        assert_eq!(body, render(&snapshot));
+        assert!(
+            header
+                .lines()
+                .any(|line| line == format!("Content-Length: {}", body.len()))
+        );
+        assert!(header.ends_with("Connection: close"));
+    }
 }
 
 #[test]

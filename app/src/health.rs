@@ -23,6 +23,7 @@ enum Transfer {
 pub(super) struct Rotation {
     next: Option<usize>,
     weights: Vec<f64>,
+    rejoin_scores: Vec<f64>,
     credit: Vec<f64>,
 }
 impl Rotation {
@@ -30,31 +31,36 @@ impl Rotation {
     // Failed routes remain fallbacks because a probe can be stale.
     pub(super) fn rejoin_order(&self, active: usize, count: usize) -> Vec<usize> {
         let mut order: Vec<_> = (0..count).map(|i| (active + i) % count).collect();
-        if self.weights.len() == count {
-            order.sort_by(|&a, &b| self.weights[b].total_cmp(&self.weights[a]));
+        if self.rejoin_scores.len() == count {
+            order.sort_by(|&a, &b| self.rejoin_scores[a].total_cmp(&self.rejoin_scores[b]));
         }
         order
     }
 
     fn update(&mut self, samples: &[Sample]) {
         self.credit.resize(samples.len(), 0.);
+        // The 1 ms floor and 8:1 weight cap apply only to data placement.
+        self.rejoin_scores.clear();
+        self.rejoin_scores.extend(
+            samples
+                .iter()
+                .map(|s| if s.reachable { s.score } else { f64::INFINITY }),
+        );
         let best = samples
             .iter()
             .filter(|s| s.reachable)
             .map(|s| s.score.max(1.))
             .fold(f64::INFINITY, f64::min);
-        self.weights = samples
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                if s.reachable {
-                    (best / s.score.max(1.)).max(0.125)
-                } else {
-                    self.credit[i] = 0.;
-                    0.
-                }
-            })
-            .collect();
+        self.weights.resize(samples.len(), 0.);
+        for ((weight, credit), sample) in self.weights.iter_mut().zip(&mut self.credit).zip(samples)
+        {
+            *weight = if sample.reachable {
+                (best / sample.score.max(1.)).max(0.125)
+            } else {
+                *credit = 0.;
+                0.
+            };
+        }
     }
 
     pub(super) fn pick(&mut self, preferred: usize, count: usize) -> usize {
@@ -213,7 +219,9 @@ fn observe(app: &App, scores: &mut [Sample]) {
         ) else {
             continue;
         };
-        if generation.deadline.get().is_some() {
+        // A replacement may already have a route but cannot carry traffic
+        // until its offset exchange finishes. Its backlog belongs to recovery.
+        if generation.deadline.get().is_some() || session.recovering() {
             continue;
         }
         let status = session.status();
@@ -314,6 +322,28 @@ pub async fn measure(up: ws::Upgraded, stop: Stop, seconds: u64) -> Result<Optio
     Ok(Some(start.elapsed().as_secs_f64() * 1000.))
 }
 
+// A slow payload uses the remaining budget without turning a successful
+// authenticated upgrade into a failed dial.
+async fn background_transfer(
+    deadline: tokio::time::Instant,
+    measurement: impl Future<Output = Result<Option<f64>>>,
+) -> Option<Transfer> {
+    match within_deadline(deadline, measurement).await {
+        Ok(Ok(Some(ms))) => Some(Transfer::Measured(ms)),
+        Ok(Ok(None)) => Some(Transfer::Unmeasured),
+        // The socket's own deadline may fire in the same poll as timeout_at.
+        Ok(Err(error))
+            if matches!(error.downcast_ref::<ws::Error>(),
+                Some(ws::Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            Some(Transfer::TimedOut)
+        }
+        Ok(Err(_)) => None,
+        Err(_) => Some(Transfer::TimedOut),
+    }
+}
+
 pub(super) fn reset(app: &App, active: usize) {
     *app.metrics.rotation.lock().unwrap() = Rotation::default();
     *app.metrics.health.lock().unwrap() = serde_json::Value::Null;
@@ -328,9 +358,20 @@ pub async fn monitor(app: &Arc<App>, stop: Stop, restart: &tokio::sync::Notify) 
     while let Side::First(()) = either(restart.notified(), rounds(app, stop.clone())).await {}
 }
 
+fn health_snapshot(hubs: &[std::net::SocketAddr], scores: &[Sample]) -> serde_json::Value {
+    serde_json::Value::Array(
+        hubs.iter()
+            .zip(scores)
+            .map(|(ip, s)| json!({"addr": ip, "sample": s}))
+            .collect(),
+    )
+}
+
 async fn rounds(app: &Arc<App>, stop: Stop) {
     let cfg = &app.cfg;
     let mut history: Vec<_> = cfg.hubs.iter().map(|_| History::default()).collect();
+    let mut times = vec![(false, None); cfg.hubs.len()];
+    let mut scores = Vec::with_capacity(cfg.hubs.len());
     let mut choice = Choice::default();
     let mut round = 0;
     let mut updates = cfg.policy.subscribe();
@@ -344,7 +385,7 @@ async fn rounds(app: &Arc<App>, stop: Stop) {
                 let start = tokio::time::Instant::now();
                 let deadline = start + Duration::from_secs(policy.probe_timeout);
                 let mut stage = "tcp";
-                let gate = tokio::sync::Mutex::new(None);
+                let gate = client::UpgradeGate::default();
                 let dial = client::dial_peer(
                     &app,
                     "/probe",
@@ -357,23 +398,17 @@ async fn rounds(app: &Arc<App>, stop: Stop) {
                     &gate,
                     &mut stage,
                 );
-                let Ok(Ok((up, _))) = tokio::time::timeout_at(deadline, dial).await else {
+                let Ok(Ok((up, _))) = within_deadline(deadline, Box::pin(dial)).await else {
                     return (i, payload, None);
                 };
                 let ms = start.elapsed().as_secs_f64() * 1000.;
-                // A slow payload uses the remaining budget without turning a
-                // successful authenticated upgrade into a failed dial.
                 let measurement = measure(up, stop, policy.probe_timeout);
-                let transfer = match tokio::time::timeout_at(deadline, measurement).await {
-                    Ok(Ok(Some(ms))) => Transfer::Measured(ms),
-                    Ok(Ok(None)) => Transfer::Unmeasured,
-                    Ok(Err(_)) => return (i, payload, None),
-                    Err(_) => Transfer::TimedOut,
-                };
-                (i, payload, Some((ms, transfer)))
+                let transfer = background_transfer(deadline, measurement).await;
+                (i, payload, transfer.map(|t| (ms, t)))
             });
         }
-        let mut times = vec![(false, None); cfg.hubs.len()];
+        // A cancelled round or failed task must not leave a stale sample.
+        times.fill((false, None));
         let gather = async {
             while let Some(done) = probes.join_next().await {
                 if let Ok((i, payload, ms)) = done {
@@ -388,23 +423,25 @@ async fn rounds(app: &Arc<App>, stop: Stop) {
             continue;
         }
         round = (round + 1) % PAYLOAD_ROUNDS;
-        let mut scores: Vec<_> = history
-            .iter_mut()
-            .zip(times)
-            .map(|(h, (payload, t))| h.probe(t, payload))
-            .collect();
+        scores.clear();
+        scores.extend(
+            history
+                .iter_mut()
+                .zip(&times)
+                .map(|(h, &(payload, t))| h.probe(t, payload)),
+        );
         observe(app, &mut scores);
         app.metrics.rotation.lock().unwrap().update(&scores);
         let current = app.metrics.preferred.load(Relaxed);
         let next = choice.choose(&scores, current, policy.improvement, policy.streak);
         prefer(app, next, "health");
-        *app.metrics.health.lock().unwrap() = json!(
-            cfg.hubs
-                .iter()
-                .zip(scores)
-                .map(|(ip, s)| json!({"addr":ip,"sample":s}))
-                .collect::<Vec<_>>()
-        );
+        // Rotation and route selection consume scores directly. Only the
+        // status file needs a JSON copy of every probe result.
+        if cfg.status_file.is_some() {
+            let snapshot = health_snapshot(&cfg.hubs, &scores);
+            let previous = std::mem::replace(&mut *app.metrics.health.lock().unwrap(), snapshot);
+            drop(previous);
+        }
         if matches!(
             either(
                 updates.changed(),
@@ -421,6 +458,136 @@ async fn rounds(app: &Arc<App>, stop: Stop) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn background_probe_keeps_a_silent_websocket_reachable() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (app, _silent_peer, mut socket) =
+                    resume::tests::wsmux_pair("silent-probe").await;
+                socket.info.probe_payload = true;
+                // Give the transport deadline time to fire before the outer timer.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                let transfer =
+                    background_transfer(deadline, measure(socket, app.halt.token(), 1)).await;
+                assert!(matches!(transfer, Some(Transfer::TimedOut)));
+            });
+    }
+
+    #[test]
+    fn late_payload_is_a_timeout_even_when_the_reply_is_ready() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let end = tokio::time::Instant::now() + Duration::from_secs(1);
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let mut sample = pin!(background_transfer(end, async { Ok(Some(rx.await?)) }));
+                assert!(timeout(Duration::ZERO, &mut sample).await.is_err());
+                tokio::time::advance(Duration::from_secs(2)).await;
+                tx.send(2000.).unwrap();
+                assert!(matches!(sample.await, Some(Transfer::TimedOut)));
+            });
+    }
+
+    #[test]
+    fn background_probe_distinguishes_io_timeout_from_invalid_payload() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                use std::io::ErrorKind;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+                for error in [
+                    ws::Error::Truncated,
+                    ws::Error::Io(ErrorKind::Interrupted.into()),
+                    ws::Error::Protocol(1002),
+                ] {
+                    let failed = background_transfer(deadline, async { Err(error.into()) }).await;
+                    assert!(failed.is_none());
+                }
+                let timed_out = background_transfer(deadline, std::future::pending()).await;
+                assert!(matches!(timed_out, Some(Transfer::TimedOut)));
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+                let transport = async { Err(ws::Error::Io(ErrorKind::TimedOut.into()).into()) };
+                let result = background_transfer(deadline, transport).await;
+                let sample = History::default().probe(result.map(|t| (10., t)), true);
+                assert!(sample.reachable && sample.probe_transfer_timed_out);
+                assert_eq!(sample.loss_pct, 0.);
+            });
+    }
+
+    #[test]
+    fn route_health_rejoin_uses_scores_before_weight_clamping() {
+        let mut routes = Rotation::default();
+        let down = History::default().record(None);
+        routes.update(&[sample(900.), sample(100.), sample(10.), down]);
+        assert_eq!(routes.rejoin_order(0, 4), [2, 1, 0, 3]);
+        routes.update(&[sample(0.9), sample(0.1), down, sample(0.1)]);
+        assert_eq!(routes.rejoin_order(3, 4), [3, 1, 0, 2]);
+    }
+
+    #[test]
+    fn route_health_excludes_recovering_backlog_until_sync() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (app, _server, _client) = resume::tests::wsmux_pair("route-backlog").await;
+                let generation = Generation::new();
+                let mut recovering = None;
+                let session = Arc::new(
+                    Session::start_managed(
+                        Role::Client,
+                        MuxConfig::new(Version::V2, false),
+                        true,
+                        true,
+                        |mut port| {
+                            recovering = Some(port.recovering.clone());
+                            async move { port.stop.cancelled().await }
+                        },
+                    )
+                    .unwrap(),
+                );
+                app.sessions.lock().unwrap().push(Tracked {
+                    path: TcpPath::new(None),
+                    route: Some(Arc::new(std::sync::atomic::AtomicUsize::new(0))),
+                    session: Arc::downgrade(&session),
+                    generation: Arc::downgrade(&generation),
+                });
+                let stream = session.open_for_write().unwrap();
+                stream.admit(&vec![0; 65536]).await.unwrap();
+                assert!(session.queue_delay_band() > 0);
+                let mut scores = [sample(10.)];
+                observe(&app, &mut scores);
+                assert_eq!(scores[0].score, 10.);
+                recovering.unwrap().store(false, Relaxed);
+                observe(&app, &mut scores);
+                assert!(scores[0].score > 10.);
+                session.shutdown().await.unwrap();
+            });
+    }
+
+    #[test]
+    fn published_health_preserves_address_order_and_sample_fields() {
+        let hubs = [
+            "127.0.0.1:8000".parse().unwrap(),
+            "[::1]:8001".parse().unwrap(),
+        ];
+        let scores = [sample(5.), History::default().record(None)];
+        assert_eq!(
+            health_snapshot(&hubs, &scores),
+            json!([
+                {"addr": "127.0.0.1:8000", "sample": scores[0]},
+                {"addr": "[::1]:8001", "sample": scores[1]}
+            ])
+        );
+        assert_eq!(health_snapshot(&[], &[]), json!([]));
+    }
+
     #[test]
     fn control_rejoin_prioritizes_healthy_routes_without_consuming_rotation_credit() {
         let mut routes = Rotation::default();
@@ -480,7 +647,10 @@ mod tests {
             counts[r.pick(0, 3)] += 1;
         }
         assert_eq!(counts, [40, 10, 0]);
+        let storage = r.weights.as_ptr();
         r.update(&[down, down, down]);
+        assert_eq!(r.weights.as_ptr(), storage);
+        assert_eq!(r.credit, [0.; 3]);
         assert_eq!(r.pick(2, 3), 2);
     }
 

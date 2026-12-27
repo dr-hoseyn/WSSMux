@@ -290,10 +290,19 @@ impl Slot {
     fn has_turn(&self) -> bool {
         self.syn || self.update.is_some() || self.packet.is_some() || self.fin_pending
     }
-    fn large(&self) -> bool {
-        !self.syn
+    fn next_lane(&self, policy: Policy) -> Option<ReadyLane> {
+        if !self.has_turn() {
+            return None;
+        }
+        let bulk = policy == Policy::Short
+            && !self.syn
             && self.update.is_none()
-            && self.packet.as_ref().is_some_and(|p| p.len() > MEDIUM_MAX)
+            && self.packet.as_ref().is_some_and(|p| p.len() > MEDIUM_MAX);
+        Some(if bulk {
+            ReadyLane::Bulk
+        } else {
+            ReadyLane::Priority
+        })
     }
 }
 // Pending accepts are linked through their registered slots. A peer reset
@@ -339,6 +348,14 @@ struct Hub {
     stats: Counters,
 }
 impl Hub {
+    // Detach both caches under the lock and free their allocations outside it.
+    fn take_spare_buffers(&mut self) -> (Vec<Vec<u8>>, Vec<VecDeque<u8>>) {
+        (
+            std::mem::take(&mut self.pool),
+            std::mem::take(&mut self.rx_pool),
+        )
+    }
+
     fn take_packet_buffer(&mut self, needed: usize) -> Option<Vec<u8>> {
         // Keep the common LIFO path constant time. Only search the bounded
         // pool on a miss, before growing a buffer under the session lock.
@@ -457,6 +474,10 @@ impl Hub {
             prev,
             next: None,
         });
+        #[cfg(feature = "diagnostics")]
+        {
+            self.stats.peak_ready = self.stats.peak_ready.max(self.ready_count());
+        }
     }
     fn unschedule(&mut self, id: u32) {
         let links = self.slots.get_mut(&id).unwrap().ready_links.take().unwrap();
@@ -489,12 +510,6 @@ impl Hub {
         queue.len -= 1;
     }
     fn enqueue(&mut self, id: u32, core: &Core) {
-        if self.queue_turn(id, core) && self.ready_count() == 1 {
-            core.writer.notify_one();
-        }
-    }
-
-    fn queue_turn(&mut self, id: u32, core: &Core) -> bool {
         let st = &self.slots[&id];
         // An UPDATE can arrive while a bulk payload is already queued.
         // Promote the existing turn only once and preserve per-stream order.
@@ -503,22 +518,14 @@ impl Hub {
                 self.unschedule(id);
                 self.schedule(id, ReadyLane::Priority);
             }
-            return false;
+            return;
         }
-        if st.has_turn() {
-            let lane = if core.cfg.policy == Policy::Short && st.large() {
-                ReadyLane::Bulk
-            } else {
-                ReadyLane::Priority
-            };
+        if let Some(lane) = st.next_lane(core.cfg.policy) {
             self.schedule(id, lane);
-            #[cfg(feature = "diagnostics")]
-            {
-                self.stats.peak_ready = self.stats.peak_ready.max(self.ready_count());
+            if self.ready_count() == 1 {
+                core.writer.notify_one();
             }
-            return true;
         }
-        false
     }
     fn reap(&mut self, id: u32) {
         let Some(mut st) = self.slots.get(&id) else {
@@ -610,6 +617,7 @@ struct Core {
     backlog: AtomicU64,
     rates: AtomicU64,
     write_stall_ms: AtomicU32,
+    closed: AtomicBool,
     deprioritized: AtomicBool,
     peer_stalled: AtomicBool,
     tcp_out: AtomicU32,
@@ -648,6 +656,7 @@ impl Core {
             return;
         }
         h.failure = Some(cause);
+        self.closed.store(true, Ordering::Relaxed);
         self.deprioritized.store(true, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         {
@@ -662,8 +671,7 @@ impl Core {
         h.ready = ReadyQueue::default();
         h.bulk_ready = ReadyQueue::default();
         h.refusal = None;
-        h.pool.clear();
-        h.rx_pool.clear();
+        let spares = h.take_spare_buffers();
         h.accept = PendingAccepts::default();
         h.payloads = 0;
         h.output_bytes = 0;
@@ -673,6 +681,7 @@ impl Core {
         h.peer_close = None;
         h.budget = Bucket::new(self.cfg.receive).unwrap();
         drop(h);
+        drop(spares);
         for slot in retired.into_values() {
             slot.sig.wake()
         }
@@ -796,6 +805,7 @@ impl Session {
             backlog: AtomicU64::new(0),
             rates: AtomicU64::new(0),
             write_stall_ms: AtomicU32::new(0),
+            closed: AtomicBool::new(false),
             deprioritized: AtomicBool::new(false),
             peer_stalled: AtomicBool::new(false),
             tcp_out: AtomicU32::new(0),
@@ -852,6 +862,11 @@ impl Session {
             .swap(0, Ordering::Relaxed)
             .checked_sub(1)
             .map(|p| p as u8)
+    }
+    /// Terminal state for lock-free pool scans. A concurrent close can still
+    /// race an open, which checks the failure under the hub lock.
+    pub fn is_closed(&self) -> bool {
+        self.core.closed.load(Ordering::Relaxed)
     }
     pub fn recovering(&self) -> bool {
         self.core.recovering.load(Ordering::Relaxed)

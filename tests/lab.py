@@ -61,7 +61,7 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
           shutdown_drain_seconds=None,
           users_per_ip=None, users_per_map=None, backend_rate=None, instance=None, half=None,
           listen=None, map_sources=None, extra_maps=(), process_env=None, lossy_wan=False,
-          adaptive_scheduler=False, adaptive_pacing=False):
+          proxy=False, extra_allow=(), adaptive_scheduler=False, adaptive_pacing=False):
     binary = binary or BIN
     target = target or TARGET_ADDR
     cfg = ROOT / ((instance or role) + ".toml")
@@ -113,6 +113,8 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
     if stripe_adaptive:
         opts["stripe_adaptive"] = True
     if role == "server":
+        if proxy:
+            opts["proxy"] = True
         listen = listen or f"{HOST}:{USER}"
         rule = f"{listen}={target}"
         env.update(W7_CERT=str(ROOT/"valid.der"), W7_KEY=str(ROOT/"valid-key.der"), W7_MAP=rule)
@@ -121,7 +123,7 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
             opts["map_sources"] = map_sources
     else:
         env.update(W7_CA=str(ROOT/"root.der"), W7_ALLOW=target)
-        opts.update(pool=pool, ca=env["W7_CA"], allow=[target], backups=backups,
+        opts.update(pool=pool, ca=env["W7_CA"], allow=[target, *extra_allow], backups=backups,
                     name="test.local", interval=interval, probe_timeout=probe_timeout,
                     leaf_sha256=hashlib.sha256((ROOT/"valid.der").read_bytes()).hexdigest())
     if protocol == "wsmux":
@@ -225,14 +227,12 @@ def status():
     return json.loads((ROOT/"client.json").read_text())
 
 
-async def rejection_tests(client):
-    path = ROOT/"client.toml"
-    original = path.read_text()
+async def probe_rejections(original):
     bad = ROOT/"bad-token"
     bad.write_text(secrets.token_hex(32))
     bad.chmod(0o600)
     pin = hashlib.sha256((ROOT/"valid.der").read_bytes()).hexdigest()
-    for before, after in [(str(KEY), str(bad)), (pin, "00"*32),
+    for before, after in [(json.dumps(str(KEY)), json.dumps(str(bad))), (pin, "00"*32),
                           ("test.local","wrong.local"), ("root.der","wrong.der")]:
         cfg = ROOT/"negative.toml"
         assert before in original
@@ -241,6 +241,15 @@ async def rejection_tests(client):
             stdout=a.subprocess.PIPE,stderr=a.subprocess.PIPE)
         out,err = await probe.communicate()
         assert probe.returncode and TOKEN.encode() not in out+err
+        if before == pin:
+            assert b"pin_mismatch" in out+err
+            assert pin.encode() not in out+err and after.encode() not in out+err
+
+
+async def rejection_tests(client):
+    path = ROOT/"client.toml"
+    original = path.read_text()
+    await probe_rejections(original)
     path.write_text(original + "streak = 4\n")
     client.send_signal(signal.SIGHUP)
     await wait_for(lambda: status()["policy"]["streak"] == 4)

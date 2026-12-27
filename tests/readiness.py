@@ -7,9 +7,11 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 
 import lab
 from generations import Route, echo, status
+from stream_capacity import expect_rejection
 
 
 async def check(name, success, role="client", errors=()):
@@ -170,6 +172,140 @@ async def map_readiness():
         print("PASS map mismatch, backend failure details and per-map capacity")
 
 
+async def mapped_backend():
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(await a.start_server(lab.echo, lab.HOST, lab.TARGET))
+        target = f"[::ffff:{lab.HOST}]:{lab.TARGET}"
+        server = lab.start("server", sessions=1, target=target)
+        stack.push_async_callback(lab.stop, server)
+        client = lab.start("client", sessions=1, target=target)
+        stack.push_async_callback(lab.stop, client)
+        await lab.wait_for(lambda: (lab.ROOT / "client.json").exists()
+                           and status("client")["current_carriers"] == 1)
+        await check("ready", True)
+        await a.wait_for(lab.transfer(65536), 6)
+        print("PASS mapped IPv4 backend readiness and transfer")
+
+
+async def source_capacity():
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(await a.start_server(lab.echo, lab.HOST, lab.TARGET))
+        server = lab.start("server", sessions=1, limit=8, per=4,
+                           map_sources=[lab.HOST, "::1"], users_per_ip=1,
+                           extra_maps=(f"[::1]:{lab.V6}={lab.TARGET_ADDR}",))
+        stack.push_async_callback(lab.stop, server)
+        client = lab.start("client", sessions=1, limit=8, per=4)
+        stack.push_async_callback(lab.stop, client)
+        await lab.wait_for(lambda: (lab.ROOT / "server.json").exists()
+                           and status("server")["current_carriers"] == 1)
+        await check("ready", True, "server")
+        pair = await a.open_connection(lab.HOST, lab.USER)
+        stack.callback(pair[1].close)
+        assert await echo(pair, b"busy")
+        await a.wait_for(expect_rejection(), 5)
+        await lab.wait_for(lambda: status("server")["capacity_rejected"] > 0)
+        assert status("server")["server_admission"]["available_lanes"] > 0
+        await check("ready", False, "server", ("mapping capacity exhausted",))
+        assert status("server")["server_admission"]["blocked_maps"] == [f"{lab.HOST}:{lab.USER}"]
+        await check("tunnel-ready", True, "server")
+        other = await a.open_connection("::1", lab.V6)
+        stack.callback(other[1].close)
+        assert await echo(other, b"ipv6")
+        pair[1].close()
+        await lab.wait_for(lambda: status("server")["server_admission"]["blocked_maps"]
+                           == [f"[::1]:{lab.V6}"])
+        await check("ready", False, "server", (f"[::1]:{lab.V6}",))
+        other[1].close()
+        await lab.wait_for(lambda: status("server")["connections"] == 0)
+        await check("ready", True, "server")
+        print("PASS allowed sources exhausted and released by address family")
+
+
+async def config_change_during_probe():
+    async with AsyncExitStack() as stack:
+        # Fill one listener's backlog so the second probe must wait for
+        # fallback while the first probe signals that config parsing finished.
+        slow = stack.enter_context(socket.socket())
+        slow.bind((lab.HOST, lab.DEAD))
+        slow.listen(1)
+        for _ in range(16):
+            try:
+                stack.enter_context(socket.create_connection(slow.getsockname(), timeout=.2))
+            except (TimeoutError, ConnectionRefusedError):
+                break
+        else:
+            raise AssertionError("could not fill listener backlog")
+
+        pending = None
+
+        def accepted(reader, writer):
+            nonlocal pending
+            writer.close()
+            if pending is not None:
+                cfg.write_text(original + pending)
+                pending = None
+
+        await stack.enter_async_context(await a.start_server(accepted, lab.HOST, lab.TARGET))
+        fallback = f"{lab.HOST}:{lab.DEAD}|{lab.TARGET_ADDR}"
+        server = lab.start("server", sessions=1,
+                           extra_maps=(f"{lab.HOST}:{lab.FIRST}={fallback}",))
+        stack.push_async_callback(lab.stop, server)
+        client = lab.start("client", sessions=1, extra_allow=(fallback,))
+        stack.push_async_callback(lab.stop, client)
+        cfg = lab.ROOT / "client.toml"
+        original = cfg.read_text()
+        await lab.wait_for(lambda: (lab.ROOT / "client.json").exists()
+                           and status("client")["pid"] == client.pid
+                           and status("client")["current_carriers"] == 1)
+        for edit, success in [("half = 30\n", False), ("# comment only\n", True)]:
+            pending = edit
+            try:
+                await check("ready", success, errors=() if success else ("configuration changed",))
+                assert pending is None
+            finally:
+                cfg.write_text(original)
+        print("PASS client config changed during backend probing")
+
+
+async def abrupt_exit():
+    async with AsyncExitStack() as stack:
+        server = lab.start("server", sessions=1)
+        try:
+            client = lab.start("client", sessions=1)
+            stack.push_async_callback(lab.stop, client)
+            await lab.wait_for(lambda: (lab.ROOT / "server.json").exists()
+                               and status("server")["current_carriers"] == 1)
+            for command in ("ready", "tunnel-ready"):
+                await check(command, True, "server")
+            server.kill()
+            await a.to_thread(server.wait, 5)
+            await check("status", True, "server")
+            snapshot = status("server")
+            assert snapshot["state"] == "running" and snapshot["current_carriers"] == 1
+            for command in ("ready", "tunnel-ready"):
+                await check(command, False, "server", ("tunnel process no longer running",))
+            if sys.platform == "win32":
+                import msvcrt
+                marker = lab.ROOT / f"server.json.{server.pid}.{snapshot['status_instance']}.owner"
+                assert not marker.exists()
+                # A replacement has claimed the shared path but has not yet
+                # published its starting snapshot. The old PID is still stale.
+                marker.touch(exist_ok=False)
+                try:
+                    with (lab.ROOT / "server.json.lock").open("r+b") as owner:
+                        msvcrt.locking(owner.fileno(), msvcrt.LK_NBLCK, 1)
+                        for command in ("ready", "tunnel-ready"):
+                            await check(command, False, "server", ("tunnel process no longer running",))
+                        await check("status", True, "server")
+                finally:
+                    marker.unlink()
+            assert 0 <= int(time.time()) - snapshot["unix"] <= 5
+            print("PASS fresh snapshot rejected after abrupt exit")
+        finally:
+            if server.poll() is None:
+                await lab.stop(server)
+
+
 async def paced_burst():
     async with AsyncExitStack() as stack:
         await stack.enter_async_context(await a.start_server(lab.echo, lab.HOST, lab.TARGET))
@@ -187,6 +323,11 @@ async def paced_burst():
 
 
 if __name__ == "__main__":
+    a.run(a.wait_for(mapped_backend(), 25))
+    a.run(a.wait_for(source_capacity(), 25))
+    a.run(a.wait_for(config_change_during_probe(), 25))
+    if sys.platform in ("linux", "win32"):
+        a.run(a.wait_for(abrupt_exit(), 25))
     a.run(a.wait_for(paced_burst(), 35))
     a.run(a.wait_for(run(), 45))
     a.run(a.wait_for(capacity_and_pacing(), 35))

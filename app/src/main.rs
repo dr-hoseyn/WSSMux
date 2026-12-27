@@ -5,6 +5,17 @@ fn log_line(mut sink: impl std::io::Write, line: std::fmt::Arguments<'_>) {
     let _ = writeln!(sink, "{line}");
 }
 
+fn prefixed_hex(prefix: &str, data: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(prefix.len() + 2 * data.len());
+    out.push_str(prefix);
+    for &byte in data {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 15) as usize] as char);
+    }
+    out
+}
+
 macro_rules! log_event {
     ($($arg:tt)*) => {
         crate::log_line(std::io::stderr(), format_args!($($arg)*))
@@ -70,12 +81,42 @@ async fn either<A: Future, B: Future>(a: A, b: B) -> Side<A::Output, B::Output> 
     })
     .await
 }
+// Tokio normally polls work before its timer. Do not start or resume an
+// expired operation, or accept a result that crossed the deadline in poll.
+async fn within_deadline<F: Future>(
+    end: tokio::time::Instant,
+    work: F,
+) -> std::io::Result<F::Output> {
+    let mut timed = pin!(tokio::time::timeout_at(end, work));
+    poll_fn(|cx| {
+        if tokio::time::Instant::now() >= end {
+            return Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()));
+        }
+        match timed.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(value)) if tokio::time::Instant::now() < end => Poll::Ready(Ok(value)),
+            Poll::Ready(_) => Poll::Ready(Err(std::io::ErrorKind::TimedOut.into())),
+        }
+    })
+    .await
+}
+
 fn owner() -> Supervisor {
     Supervisor::new(RuntimeConfig::new(1, 1).unwrap())
 }
 fn scope(stop: Stop, seconds: u64) -> Scope {
     Scope::new(stop, Deadline::after(Duration::from_secs(seconds)).unwrap())
 }
+// A peer close is final even when a partial write prevents a reply.
+async fn acknowledge_close(stop: Stop, writer: &mut ws::Writer, payload: &[u8]) {
+    let mut ctx = scope(stop, 1);
+    let _ = timeout(
+        Duration::from_millis(100),
+        writer.respond(Kind::Close, payload, &mut ctx),
+    )
+    .await;
+}
+
 async fn finish(tasks: &mut JoinSet<()>) {
     if timeout(Duration::from_secs(5), async {
         while let Some(done) = tasks.join_next().await {
@@ -114,27 +155,46 @@ impl Generation {
         self.end.request_stop();
     }
 
-    async fn drain(&self, app: &App, session: &Session, idle: impl Future<Output = ()>) {
+    async fn drain(
+        &self,
+        app: &App,
+        session: &Session,
+        path: &TcpPath,
+        idle: impl Future<Output = ()>,
+    ) {
         if let Some(&due) = self.deadline.get() {
             let drained = async {
                 idle.await;
-                // A lost peer must not pin an empty generation indefinitely.
-                let _ = timeout(Duration::from_secs(2), session.finish_drain()).await;
+                // Once the final exchange times out the local owner exits.
+                // Tell the peer that reconnecting cannot restore this session.
+                if timeout(Duration::from_secs(2), session.finish_drain())
+                    .await
+                    .is_err()
+                {
+                    session.evict();
+                }
             };
             // Zero keeps the retirement timestamp for ordering and accounting.
             // Shutdown, carrier eviction and transport failure still cancel the wait.
-            let work = either(drained, session.closed());
+            let drained = pin!(drained);
+            let work = pin!(either(drained, session.closed()));
             if app.cfg.drain.is_zero() {
                 let expiry = async {
                     let interval = app.cfg.drain_idle;
                     if interval.is_zero() {
                         return std::future::pending::<()>().await;
                     }
-                    let mut progress = session.drain_progress();
+                    // A disconnect and successful resume may both occur
+                    // between ticks, even on identical socket addresses.
+                    let sample = || {
+                        (!session.recovering())
+                            .then(|| (session.drain_progress(), path.socket.lock().unwrap().1))
+                    };
+                    let mut progress = sample();
                     loop {
                         sleep(interval).await;
-                        let next = session.drain_progress();
-                        if progress == next && !session.recovering() {
+                        let next = sample();
+                        if next.is_some() && progress == next && !session.recovering() {
                             // Expiry is intentional. Notify the peer so it
                             // does not attempt to replay a retired socket.
                             session.evict();
@@ -143,13 +203,16 @@ impl Generation {
                         progress = next;
                     }
                 };
-                let _ = app.halt.token().until(either(work, expiry)).await;
-            } else {
-                let _ = app
-                    .halt
-                    .token()
-                    .until(tokio::time::timeout_at(due, work))
-                    .await;
+                let _ = app.halt.token().until(pin!(either(work, expiry))).await;
+            } else if let Ok(Err(_)) = app
+                .halt
+                .token()
+                .until(pin!(within_deadline(due, work)))
+                .await
+            {
+                // This generation cannot resume after its deadline. Signal
+                // retirement so a peer with a longer drain releases its slot.
+                session.evict();
             }
         }
     }
@@ -296,14 +359,14 @@ impl App {
 
     fn start(
         self: &Arc<Self>,
-        up: ws::Upgraded,
+        mut up: ws::Upgraded,
         role: Role,
         generation: &Arc<Generation>,
         route: Option<usize>,
         path: Arc<TcpPath>,
     ) -> Result<Arc<Session>> {
-        if let ws::Carrier::Framed(socket) = &up.carrier {
-            *path.congestion.lock().unwrap() = socket.congestion.clone();
+        if let ws::Carrier::Framed(socket) = &mut up.carrier {
+            *path.congestion.lock().unwrap() = socket.congestion.take();
         }
         let mut cfg = MuxConfig::new(up.info.version, true);
         cfg.reset_on_receive_stall = !matches!(self.cfg.credentials().security, Security::WsMux);
@@ -347,7 +410,7 @@ impl App {
 }
 async fn run(app: Arc<App>) -> Result<()> {
     if cfg!(target_os = "linux") {
-        match either(descriptors::monitor(&app), run_role(app.clone())).await {
+        match either(descriptors::monitor(&app), pin!(run_role(app.clone()))).await {
             Side::Second(result) => result,
             Side::First(()) => unreachable!(),
         }
@@ -411,12 +474,12 @@ fn main() -> Result<()> {
             .as_deref()
             .ok_or("no status_file configured")?;
         let data = ops::read_status(path)?;
-        let v: serde_json::Value = serde_json::from_slice(&data)?;
+        let mut v: serde_json::Value = serde_json::from_slice(&data)?;
         if v["wssmux"] != true || v["role"] != f.role {
             return Err("invalid status".into());
         }
         if cmd != "status" {
-            ops::ready(&v)?;
+            ops::ready(&v, path)?;
         }
         if cmd == "ready" {
             ops::admitting(&v, &f)?;
@@ -426,9 +489,10 @@ fn main() -> Result<()> {
             return Ok(());
         }
         snapshot = Some((
-            v["pid"].clone(),
-            v["process_start_ticks"].clone(),
-            v["control_maps"].clone(),
+            v["pid"].take(),
+            v["process_start_ticks"].take(),
+            v["status_instance"].take(),
+            v["control_maps"].take(),
         ));
     }
     let mut cfg = Config::parse(f.clone())?;
@@ -485,29 +549,38 @@ fn main() -> Result<()> {
     }
     let app = App::new(cfg, budget);
     rt.block_on(async {
-        if let Some((pid, start_ticks, maps)) = snapshot {
-            let selection: Option<control::Maps> = serde_json::from_value(maps.clone())?;
-            relay::check_backends(&app, selection.as_ref().map(|maps| maps.allowed.as_slice()))
-                .await?;
+        if let Some((pid, start_ticks, instance, maps)) = snapshot {
+            // Keep the original JSON for the post-probe comparison.
+            let selection: Option<control::Maps> = serde::Deserialize::deserialize(&maps)?;
+            relay::check_backends(&app, selection.map(|maps| maps.allowed)).await?;
+            // Probes may span several dial budgets. The selected indices are
+            // meaningful only for the configuration that started this check.
+            if settings::read(path)? != f {
+                return Err("configuration changed during readiness check".into());
+            }
             let path = f.status_file.as_ref().ok_or("no status_file configured")?;
             let data = ops::read_status(path)?;
             let v: serde_json::Value = serde_json::from_slice(&data)?;
             if v["pid"] != pid
                 || v["process_start_ticks"] != start_ticks
+                || v["status_instance"] != instance
                 || v["control_maps"] != maps
                 || v["role"] != f.role
                 || v["wssmux"] != true
             {
                 return Err("service changed during readiness check".into());
             }
-            ops::ready(&v)?;
+            ops::ready(&v, path)?;
             ops::admitting(&v, &f)?;
             println!("{}", std::str::from_utf8(&data)?);
             return Ok(());
         }
         if cmd == "probe" {
-            let (index, sample) = timeout(Duration::from_secs(app.cfg.dial), async {
-                let ((up, _), index) = client::dial(&app, "/probe", app.halt.token(), 0).await?;
+            let end = tokio::time::Instant::now() + Duration::from_secs(app.cfg.dial);
+            let (index, sample) = within_deadline(end, async {
+                let ((up, _), index) =
+                    client::dial_with(&app, "/probe", app.halt.token(), 0, app.cfg.opts, end)
+                        .await?;
                 let sample = health::measure(up, app.halt.token(), app.cfg.dial).await?;
                 Result::Ok((index, sample))
             })
@@ -522,6 +595,17 @@ fn main() -> Result<()> {
         app.pool.start(Arc::downgrade(&app));
         ops::serve(app, path, &f).await
     })
+}
+
+#[test]
+fn hex_ids_preserve_leading_zeros_and_lowercase() {
+    assert_eq!(
+        prefixed_hex("/tunnel/", &[0; 12]),
+        "/tunnel/000000000000000000000000"
+    );
+    let bytes: Vec<_> = (0..=u8::MAX).collect();
+    let original = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    assert_eq!(prefixed_hex("", &bytes), original);
 }
 
 #[test]

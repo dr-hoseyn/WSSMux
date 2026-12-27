@@ -103,6 +103,14 @@ impl Limits {
         }
         Ok(Self { frame, message })
     }
+    fn buffer_size(self) -> usize {
+        // Allow a maximum control-channel message plus its masked header.
+        if self.frame <= Self::CONTROL.frame {
+            (Self::CONTROL.frame as usize + 14).next_power_of_two()
+        } else {
+            STEP
+        }
+    }
 }
 /// One application chunk. Control payloads are complete. A zero length is a real empty frame.
 #[derive(Clone, Copy, Debug)]
@@ -121,8 +129,9 @@ pub struct Input {
     hi: usize,
 }
 impl Input {
-    fn new(rx: Rx, tail: &[u8]) -> Self {
-        let mut buf = vec![0; STEP].into_boxed_slice();
+    fn new(rx: Rx, tail: &[u8], limits: Limits) -> Self {
+        // The upgrade may have read several complete frames in one go.
+        let mut buf = vec![0; limits.buffer_size().max(tail.len())].into_boxed_slice();
         buf[..tail.len()].copy_from_slice(tail);
         Self {
             rx,
@@ -132,7 +141,6 @@ impl Input {
         }
     }
     // Raw carriers read straight into the caller buffer after the HTTP tail.
-    // Only framed readers need STEP bytes for incremental frame parsing.
     fn raw(rx: Rx, tail: &[u8]) -> Self {
         Self {
             rx,
@@ -144,6 +152,11 @@ impl Input {
 
     fn pending(&self) -> &[u8] {
         &self.buf[self.lo..self.hi]
+    }
+    fn take_pending(&mut self, limit: usize) -> &[u8] {
+        let start = self.lo;
+        self.lo += limit.min(self.hi - start);
+        &self.buf[start..self.lo]
     }
     async fn more(&mut self, ctx: &mut Scope) -> Result<()> {
         if self.lo > 0 {
@@ -165,10 +178,9 @@ impl Input {
         if self.lo == self.hi {
             return Ok(self.rx.read(out, ctx).await?);
         }
-        let n = out.len().min(self.hi - self.lo);
-        out[..n].copy_from_slice(&self.pending()[..n]);
-        self.lo += n;
-        Ok(n)
+        let pending = self.take_pending(out.len());
+        out[..pending.len()].copy_from_slice(pending);
+        Ok(pending.len())
     }
 }
 const SENT: u8 = 1;
@@ -240,16 +252,27 @@ impl Reader {
         }
         let n = if want == 0 {
             0
+        } else if !self.input.pending().is_empty() {
+            // A header read often brings in payload too. Unmask it as
+            // we copy, without modifying bytes belonging to later frames.
+            let src = self.input.take_pending(want);
+            let dst = &mut out[..src.len()];
+            if let Some(key) = h.mask {
+                frame::copy_masked(dst, src, key, state.offset);
+            } else {
+                dst.copy_from_slice(src);
+            }
+            src.len()
         } else {
-            let n = self.input.read(&mut out[..want], ctx).await?;
+            let n = self.input.rx.read(&mut out[..want], ctx).await?;
             if n == 0 {
                 return Err(Error::Truncated);
             }
+            if let Some(key) = h.mask {
+                xor(&mut out[..n], key, state.offset);
+            }
             n
         };
-        if let Some(key) = h.mask {
-            xor(&mut out[..n], key, state.offset)
-        }
         state.offset += n as u64;
         let frame_end = state.offset == h.len;
         let message_end = frame_end && h.fin;
@@ -315,11 +338,27 @@ impl Writer {
     /// Gather a replay header and both ring slices into one TLS write buffer.
     /// No source bytes are modified, even on cancellation or partial writes.
     pub async fn send_parts(&mut self, parts: [&[u8]; 3], ctx: &mut Scope) -> Result<()> {
+        let len = parts
+            .iter()
+            .try_fold(0usize, |n, p| n.checked_add(p.len()))
+            .ok_or(Error::Protocol(1009))?;
+        self.send_binary_parts(len, parts, ctx).await
+    }
+
+    /// Gather a complete binary frame directly into the write buffer.
+    /// The caller's byte count is checked before any bytes reach the wire.
+    pub async fn send_binary_parts<'a>(
+        &mut self,
+        len: usize,
+        parts: impl IntoIterator<Item = &'a [u8]>,
+        ctx: &mut Scope,
+    ) -> Result<()> {
         if self.busy || self.flags.load(Ordering::Acquire) != 0 {
             return Err(Error::Closed);
         }
-        let len = parts.iter().try_fold(0usize, |n, p| n.checked_add(p.len()));
-        let len = len.filter(|&n| n <= 65536).ok_or(Error::Protocol(1009))?;
+        if len > 65536 {
+            return Err(Error::Protocol(1009));
+        }
         let mask = if self.client {
             let mut k = [0; 4];
             self.random.fill(&mut k).map_err(|_| Error::Entropy)?;
@@ -339,13 +378,17 @@ impl Writer {
         let actual = seq.start(h, self.limits)?;
         let total = size + len;
         if total > self.scratch.len() {
-            let cap = total.next_power_of_two().max(STEP);
+            let cap = total.next_power_of_two().max(self.limits.buffer_size());
             self.scratch = vec![0; cap].into_boxed_slice();
         }
         self.scratch[..size].copy_from_slice(&header[..size]);
         let mut pos = size;
-        for (i, part) in parts.iter().enumerate() {
-            seq.body(actual, part, i == 2)?;
+        // Binary messages have no incremental UTF-8 or close-code checks.
+        seq.body(actual, &[], true)?;
+        for part in parts {
+            if part.len() > total - pos {
+                return Err(Error::InvalidBuffer);
+            }
             let dst = &mut self.scratch[pos..pos + part.len()];
             if let Some(key) = mask {
                 frame::copy_masked(dst, part, key, (pos - size) as u64);
@@ -353,6 +396,9 @@ impl Writer {
                 dst.copy_from_slice(part);
             }
             pos += part.len();
+        }
+        if pos != total {
+            return Err(Error::InvalidBuffer);
         }
         self.busy = true;
         frame_all(&mut self.tx, PACKED_FRAME, &self.scratch[..total], ctx).await?;
@@ -397,7 +443,7 @@ impl Writer {
             // Grow to the next fitting tier instead of allocating the full
             // packed buffer for one medium-sized frame.
             let total = data.len().min(self.scratch_limit - size) + size;
-            let capacity = total.next_power_of_two().max(STEP);
+            let capacity = total.next_power_of_two().max(self.limits.buffer_size());
             self.scratch = vec![0; capacity].into_boxed_slice();
         }
         self.busy = true;
@@ -495,12 +541,12 @@ pub struct Socket {
     pub writer: Writer,
 }
 impl Socket {
-    fn open(input: Input, tx: Tx, server: bool, limits: Limits) -> Self {
+    fn open(rx: Rx, tail: &[u8], tx: Tx, server: bool, limits: Limits) -> Self {
         let flags = Arc::new(AtomicU8::new(0));
         Self {
             congestion: None,
             reader: Reader {
-                input,
+                input: Input::new(rx, tail, limits),
                 server,
                 limits,
                 flags: flags.clone(),

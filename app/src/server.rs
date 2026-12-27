@@ -3,7 +3,7 @@ pub(crate) mod feedback;
 use super::*;
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use tokio::{sync::Notify, time::Instant};
 
 struct Epoch {
@@ -11,7 +11,7 @@ struct Epoch {
     assigned: AtomicUsize,
     growth_target: Option<usize>,
     generation: Arc<Generation>,
-    ask: mpsc::Sender<()>,
+    ask: mpsc::Sender<Arc<CarrierRequest>>,
     capacity: Arc<Semaphore>,
 }
 struct Carrier {
@@ -27,7 +27,7 @@ struct Carrier {
 }
 impl Carrier {
     fn ready_for(&self, epoch: &Arc<Epoch>) -> bool {
-        Arc::ptr_eq(&self.epoch, epoch) && !self.session.recovering()
+        Arc::ptr_eq(&self.epoch, epoch) && !self.session.recovering() && !self.session.is_closed()
     }
 
     fn ready_to_stripe(&self) -> bool {
@@ -76,26 +76,103 @@ struct Entry {
     idle_since: Option<Instant>,
 }
 
+pub(super) struct CarrierRequest {
+    due: Instant,
+    queued: bool,
+    // Only one of dispatch, admission or queue withdrawal can claim a request.
+    pending: AtomicBool,
+}
+
+impl CarrierRequest {
+    pub(super) fn new(due: Instant, queued: bool) -> Arc<Self> {
+        Arc::new(Self {
+            due,
+            queued,
+            pending: AtomicBool::new(true),
+        })
+    }
+
+    fn claim(&self) -> bool {
+        self.pending.swap(false, Relaxed)
+    }
+
+    pub(super) fn dispatch(&self, now: Instant) -> bool {
+        now < self.due && self.claim()
+    }
+}
+
 // Requests are per control generation. One new carrier can serve many
 // waiters. Expire unanswered requests before the route deadline.
 #[derive(Default)]
-struct Demand(VecDeque<Instant>);
+struct Demand {
+    outstanding: VecDeque<Arc<CarrierRequest>>,
+    syncing: Vec<(Instant, Weak<Session>)>,
+}
 
 impl Demand {
+    fn arrived(&mut self, session: &Arc<Session>) {
+        // Admission holds a capacity permit, but the new socket cannot
+        // serve waiters until the first offset exchange completes.
+        if let Some(request) = self.outstanding.pop_front() {
+            // A new link can arrive independently while control is reconnecting.
+            request.claim();
+            if session.recovering() {
+                self.syncing.push((request.due, Arc::downgrade(session)));
+            }
+        }
+    }
+
     // Measure the shared wait from the original one-second request lease.
     fn wait_until(&self, now: Instant, route: Instant) -> Option<Instant> {
-        let until = *self.0.front()? - Duration::from_millis(750);
+        let until = self.outstanding.front()?.due - Duration::from_millis(750);
         Some(until.min(now + route.saturating_duration_since(now) / 2))
     }
     fn request(&mut self, now: Instant, waiting: usize, per: usize, epoch: &Epoch) {
-        while self.0.front().is_some_and(|due| *due <= now) {
-            self.0.pop_front();
+        self.enqueue(now, waiting, per, epoch, false);
+    }
+
+    // Queue growth and shrinkage must use the same live leases.
+    fn remaining_need(&mut self, now: Instant, waiting: usize, per: usize) -> usize {
+        while self.outstanding.front().is_some_and(|r| r.due <= now) {
+            self.outstanding.pop_front();
         }
-        let needed = waiting
-            .div_ceil(per)
+        self.syncing.retain(|(due, session)| {
+            *due > now
+                && session
+                    .upgrade()
+                    .is_some_and(|s| s.recovering() && !s.is_closed())
+        });
+        waiting.div_ceil(per).saturating_sub(self.syncing.len())
+    }
+
+    fn trim_waiters(&mut self, now: Instant, waiting: usize, per: usize) {
+        if self.outstanding.is_empty() {
+            return;
+        }
+        let needed = self.remaining_need(now, waiting, per);
+        if self.outstanding.len() <= needed {
+            return;
+        }
+        let mut kept = 0;
+        self.outstanding.retain(|request| {
+            if kept >= needed && request.queued && request.claim() {
+                return false;
+            }
+            kept += 1;
+            true
+        });
+    }
+
+    fn enqueue(&mut self, now: Instant, waiting: usize, per: usize, epoch: &Epoch, queued: bool) {
+        let needed = self
+            .remaining_need(now, waiting, per)
             .min(epoch.capacity.available_permits());
-        if self.0.len() < needed && epoch.ask.try_send(()).is_ok() {
-            self.0.push_back(now + Duration::from_secs(1));
+        let due = now + Duration::from_secs(1);
+        if self.outstanding.len() < needed {
+            let request = CarrierRequest::new(due, queued);
+            if epoch.ask.try_send(request.clone()).is_ok() {
+                self.outstanding.push_back(request);
+            }
         }
     }
 }
@@ -104,36 +181,68 @@ struct Waiting<'a> {
     pool: &'a Pool,
     local: &'a AtomicUsize,
     ticket: u64,
+    per: usize,
     turn: Arc<Notify>,
     cold: Option<Instant>,
+    queued: bool,
+}
+
+impl Waiting<'_> {
+    fn leave(&mut self, mut state: std::sync::MutexGuard<'_, State>) {
+        self.queued = false;
+        let next = if let Some(head) = state.waiters.first_entry()
+            && *head.key() == self.ticket
+        {
+            head.remove();
+            state
+                .waiters
+                .first_key_value()
+                .map(|(_, turn)| turn.notify.clone())
+        } else {
+            state.waiters.remove(&self.ticket);
+            None
+        };
+        let remaining = state.waiters.len();
+        state
+            .demand
+            .trim_waiters(Instant::now(), remaining, self.per);
+        self.pool.waiting.fetch_sub(1, Relaxed);
+        self.local.fetch_sub(1, Relaxed);
+        let burst = state
+            .cold
+            .as_mut()
+            .filter(|burst| Some(burst.started) == self.cold);
+        let wake_head = burst.is_some();
+        if let Some(burst) = burst {
+            burst.remaining += 1;
+        }
+        drop(state);
+        if wake_head {
+            // A cancelled follower can make the head eligible for the original carrier.
+            self.pool.changed.notify_waiters();
+        }
+        if let Some(next) = next {
+            next.notify_one();
+        }
+    }
 }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        let mut state = self.pool.state.lock().unwrap();
-        let first = state
-            .waiters
-            .first_key_value()
-            .is_some_and(|(&id, _)| id == self.ticket);
-        state.waiters.remove(&self.ticket);
-        self.pool.waiting.fetch_sub(1, Relaxed);
-        self.local.fetch_sub(1, Relaxed);
-        if let Some(burst) = state
-            .cold
-            .as_mut()
-            .filter(|burst| Some(burst.started) == self.cold)
-        {
-            burst.remaining += 1;
-            // A cancelled follower can make the head eligible for the original carrier.
-            self.pool.changed.notify_waiters();
-        }
-        if first && let Some((_, turn)) = state.waiters.first_key_value() {
-            turn.notify.notify_one();
+        if self.queued {
+            self.leave(self.pool.state.lock().unwrap());
         }
     }
 }
 
 type ControlReplacement = (ws::Socket, Option<std::net::SocketAddr>);
+
+async fn wait_for_control(
+    replacements: &mut mpsc::Receiver<ControlReplacement>,
+    disconnected: Instant,
+) -> std::io::Result<Option<ControlReplacement>> {
+    within_deadline(disconnected + Duration::from_secs(4), replacements.recv()).await
+}
 
 const COLD_BURST_WIDTH: usize = 4;
 const COLD_BURST_JOIN: Duration = Duration::from_millis(20);
@@ -346,10 +455,29 @@ impl Drop for Assignment<'_> {
     }
 }
 #[derive(Debug)]
-enum Refusal {
+pub(super) enum Refusal {
     Capacity,
+    Expired,
     Queue(&'static str),
 }
+
+impl Refusal {
+    pub(super) fn reason(&self) -> &'static str {
+        match self {
+            Self::Capacity => "capacity",
+            Self::Expired => "timeout",
+            Self::Queue(reason) => reason,
+        }
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(self.reason())
+    }
+}
+
+impl std::error::Error for Refusal {}
 
 // Start another carrier ahead of hard saturation. Bound speculative demand
 // even when handshakes are slow or the peer has a lower ceiling.
@@ -658,10 +786,7 @@ impl Pool {
         } = &mut *state;
         let Some(epoch) = current else { return };
         let busy = |e: &Entry| {
-            e.can_expand
-                && Arc::ptr_eq(&e.link.epoch, epoch)
-                && e.link.downloads.load(Relaxed) > 0
-                && !e.link.session.recovering()
+            e.can_expand && e.link.downloads.load(Relaxed) > 0 && e.link.ready_for(epoch)
         };
         let best = entries
             .iter()
@@ -705,13 +830,14 @@ impl Pool {
             let mut floor = 0;
             for entry in entries.iter().filter(|e| Arc::ptr_eq(&e.link.epoch, epoch)) {
                 if let Some(minimum) = entry.floor {
-                    count += 1;
+                    // A recovering or closed carrier cannot replace a warm one.
+                    count += usize::from(entry.link.ready_for(epoch));
                     floor = floor.max(minimum);
                 }
             }
             entries.retain_mut(|entry| {
                 if entry.floor.is_none()
-                    || !Arc::ptr_eq(&entry.link.epoch, epoch)
+                    || !entry.link.ready_for(epoch)
                     || entry.link.assigned.load(Relaxed) != 0
                 {
                     return true;
@@ -787,8 +913,13 @@ impl Pool {
             // stays visible to the head even before it starts waiting.
             let changed = self.changed.notified();
             let mut retry = Duration::from_millis(250);
-            let head = {
+            let (head, wake_burst) = {
                 let mut state = self.state.lock().unwrap();
+                // A capacity notification can win the poll against an expired
+                // timer. Leave the lane for the next waiter in that case.
+                if Instant::now() >= route_deadline {
+                    return Err(Refusal::Expired);
+                }
                 let (head, head_cold) = match state.waiters.first_key_value() {
                     None => (true, None),
                     Some((&ticket, turn)) => (
@@ -836,6 +967,7 @@ impl Pool {
                     None
                 };
 
+                let mut wake_burst = false;
                 if joined && assignment.is_none() {
                     let cold = cold.or_else(|| {
                         state
@@ -873,14 +1005,14 @@ impl Pool {
                     local.fetch_add(1, Relaxed);
                     waiting = Some(Waiting {
                         pool: self,
+                        per,
                         local,
                         ticket,
                         turn,
                         cold,
+                        queued: true,
                     });
-                    if cold.is_some() && !head {
-                        self.changed.notify_waiters();
-                    }
+                    wake_burst = cold.is_some() && !head;
                 }
                 // Only an assignment or a reserved queue slot joins the burst.
                 if let Some(burst) = state
@@ -894,6 +1026,7 @@ impl Pool {
                     if let Some(waiter) = &mut waiting {
                         // The assigned connection still counts toward this burst.
                         waiter.cold = None;
+                        waiter.leave(state);
                     }
                     return Ok(assignment);
                 }
@@ -904,16 +1037,20 @@ impl Pool {
                         state.cold.as_ref().map(|burst| burst.started) == Some(started)
                             && Instant::now() < cold_deadline(started)
                     });
+                let State {
+                    current, demand, ..
+                } = &mut *state;
                 if (head || joined)
                     && !waiting_for_burst
-                    && let Some(epoch) = state.current.clone()
+                    && let Some(epoch) = current
                 {
-                    state
-                        .demand
-                        .request(Instant::now(), self.waiting.load(Relaxed), per, &epoch);
+                    demand.enqueue(Instant::now(), self.waiting.load(Relaxed), per, epoch, true);
                 }
-                head
+                (head, wake_burst)
             };
+            if wake_burst {
+                self.changed.notify_waiters();
+            }
             if head {
                 let _ = timeout(retry, changed).await;
             } else {
@@ -981,7 +1118,11 @@ impl Pool {
                 // pressure alone more than double the density target.
                 let recovering = entries
                     .iter()
-                    .filter(|e| e.can_expand && Arc::ptr_eq(&e.link.epoch, epoch))
+                    .filter(|e| {
+                        e.can_expand
+                            && Arc::ptr_eq(&e.link.epoch, epoch)
+                            && !e.link.session.is_closed()
+                    })
                     .map(|e| e.link.session.recovering());
                 let extra = growth_request(active + 1, target, recovering);
                 if extra > 0 {
@@ -1133,7 +1274,7 @@ impl Pool {
                         }
                         // The client may have a lower session cap.
                         *warm_retry = Some(now + Duration::from_secs(2));
-                    } else if burst > 1 && demand.0.front().is_some_and(|due| now < *due) {
+                    } else if burst > 1 && demand.outstanding.front().is_some_and(|r| now < r.due) {
                         demand.request(now, burst, 1, epoch);
                     }
                 }
@@ -1170,7 +1311,9 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
     let link = match &credentials.security {
         Security::WsMux => ws::Link::wsmux(tcp),
         Security::Listen(tls) => {
-            let tls = authorization.until(tls.accept(tcp, &mut ctx)).await??;
+            let tls = authorization
+                .until(pin!(tls.accept(tcp, &mut ctx)))
+                .await??;
             ws::Link::secure(tls, true)?
         }
         _ => unreachable!(),
@@ -1214,7 +1357,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
         candidate = pool.state.lock().unwrap().current.clone();
         candidate.is_some()
     });
-    let pending = authorization.until(upgrade).await??;
+    let pending = authorization.until(pin!(upgrade)).await??;
     if let Some(peer) = peer {
         pool.verified.remember(peer.ip());
     }
@@ -1284,7 +1427,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                     .activate(reservation, heartbeat_3s)
                     .ok_or("control owner recovered")?;
                 state.recovery = ticket.map(|id| (id, handoff));
-                state.demand.0.clear();
+                state.demand = Demand::default();
                 state.warm_retry = None;
                 state.cold = None;
                 // Serialize reports with replacement so a retiring control
@@ -1300,8 +1443,9 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
             }
             pool.changed.notify_waiters();
             let mut socket = socket;
+            // Only the control connection needs space for the channel loop.
             let result = authorization
-                .until(async {
+                .until(Box::pin(async {
                     loop {
                         let work = control::channel(
                             app,
@@ -1315,15 +1459,28 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                         if ticket.is_none() {
                             break work.await;
                         }
-                        let next = match either(work, replacements.recv()).await {
+                        let outcome = either(pin!(work), replacements.recv()).await;
+                        let next = match outcome {
                             Side::Second(next) => next,
                             Side::First(done) => {
+                                let disconnected = Instant::now();
                                 if done.is_ok() || app.halt.token().requested() {
                                     break done;
                                 }
                                 // Keep this generation usable while the authenticated
                                 // owner reconnects. A newer control can still retire it.
-                                match timeout(Duration::from_secs(4), replacements.recv()).await {
+                                {
+                                    let state = pool.state.lock().unwrap();
+                                    if !state
+                                        .current
+                                        .as_ref()
+                                        .is_some_and(|e| Arc::ptr_eq(e, &epoch))
+                                    {
+                                        break done;
+                                    }
+                                    app.report_peer(None);
+                                }
+                                match wait_for_control(&mut replacements, disconnected).await {
                                     Ok(next) => next,
                                     Err(_) => break done,
                                 }
@@ -1346,7 +1503,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                         app.report_peer(peer);
                         socket = next;
                     }
-                })
+                }))
                 .await
                 .unwrap_or(Ok(()));
             let mut state = pool.state.lock().unwrap();
@@ -1422,7 +1579,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                 if !s.current.as_ref().is_some_and(|v| Arc::ptr_eq(v, &epoch)) {
                     return Err("stale epoch".into());
                 }
-                s.demand.0.pop_front();
+                s.demand.arrived(&carrier.session);
                 s.warm_retry = None;
                 s.entries.push(Entry {
                     link: carrier.clone(),
@@ -1437,16 +1594,16 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
             }
             pool.changed.notify_waiters();
             // The physical server opens every stream. A reverse SYN retires this carrier.
-            let ended = authorization
-                .until(
-                    app.halt
-                        .token()
-                        .until(epoch.generation.end.token().until(either(
-                            carrier.session.accept(),
-                            carrier.retire_after_exhaustion(),
-                        ))),
-                )
-                .await;
+            let ended = {
+                let mut halt = app.halt.token();
+                let mut generation = epoch.generation.end.token();
+                let active = pin!(either(
+                    carrier.session.accept(),
+                    carrier.retire_after_exhaustion(),
+                ));
+                let current = pin!(generation.until(active));
+                authorization.until(pin!(halt.until(current))).await
+            };
             pool.state
                 .lock()
                 .unwrap()
@@ -1457,11 +1614,12 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                 // Control loss removes admission immediately. Let assigned
                 // relays finish while the data socket is still healthy.
                 let _ = authorization
-                    .until(
-                        epoch
-                            .generation
-                            .drain(app, &carrier.session, carrier.wait_idle()),
-                    )
+                    .until(epoch.generation.drain(
+                        app,
+                        &carrier.session,
+                        &carrier.path,
+                        carrier.wait_idle(),
+                    ))
                     .await;
             }
             if authorization.requested() {
@@ -1481,7 +1639,7 @@ async fn forward(
     app: &App,
     pool: &Pool,
     mut endpoint: relay::Endpoint,
-    target: &str,
+    target: &relay::TargetPrelude,
     local: &AtomicUsize,
 ) -> Result<()> {
     let deadline = Instant::now() + app.cfg.route_timeout;
@@ -1520,11 +1678,11 @@ async fn forward(
         };
         let assignment = match result {
             Ok(Ok(a)) => a,
-            Ok(Err(Refusal::Capacity)) => {
+            Ok(Err(refusal @ Refusal::Capacity)) => {
                 app.metrics.capacity_rejected.fetch_add(1, Relaxed);
-                return Err("negotiated capacity reached".into());
+                return Err(refusal.into());
             }
-            Ok(Err(Refusal::Queue(reason))) => {
+            Ok(Err(refusal @ Refusal::Queue(reason))) => {
                 app.metrics.queue_full.fetch_add(1, Relaxed);
                 if app.cfg.log {
                     log_event!(
@@ -1532,15 +1690,15 @@ async fn forward(
                         serde_json::json!({"event":"user_rejected","reason":reason})
                     );
                 }
-                return Err(reason.into());
+                return Err(refusal.into());
             }
-            Err(_) => {
+            Err(_) | Ok(Err(Refusal::Expired)) => {
                 if pool.state.lock().unwrap().current.is_some() {
                     app.metrics.data_timeout.fetch_add(1, Relaxed);
                 } else {
                     app.metrics.control_timeout.fetch_add(1, Relaxed);
                 }
-                return Err("route wait expired".into());
+                return Err(ops::Failure::Timeout.into());
             }
         };
         let compact = assignment.link.session.supports_hints();
@@ -1556,6 +1714,12 @@ async fn forward(
             }
         };
         assignment.check_open(&opened);
+        // Opening a stream can complete on the same poll as the timeout.
+        // Dropping it here resets it before the target or any user bytes go out.
+        if Instant::now() >= deadline {
+            app.metrics.data_timeout.fetch_add(1, Relaxed);
+            return Err(ops::Failure::Timeout.into());
+        }
         if let Ok(st) = opened
             && pool.owns(&assignment.link.epoch)
         {
@@ -1631,7 +1795,7 @@ async fn forward(
         drop(assignment);
         if Instant::now() >= deadline {
             app.metrics.data_timeout.fetch_add(1, Relaxed);
-            return Err("data session unavailable".into());
+            return Err(ops::Failure::Timeout.into());
         }
         sleep(Duration::from_millis(5)).await;
     };
@@ -1653,7 +1817,9 @@ async fn forward(
         Some(&assignment.link.downloads),
         side.as_ref().map(|(other, _)| &other.link.downloads),
     ];
-    let work = relay::bridge(
+    // Keep one bridge in the forwarding task, including while racing
+    // cancellation and the loss of either striped carrier.
+    let work = pin!(relay::bridge(
         endpoint,
         &stream,
         stop.clone(),
@@ -1661,7 +1827,7 @@ async fn forward(
         extra.filter(|_| duplex),
         extra,
         lanes,
-    );
+    ));
     if let Some((other, _)) = &side {
         // A read on one carrier cannot detect loss of the idle partner.
         let lost = either(
@@ -1684,10 +1850,13 @@ struct IpLease(IpCounts, Ip);
 impl Drop for IpLease {
     fn drop(&mut self) {
         let mut counts = self.0.lock().unwrap();
-        let count = counts.get_mut(&self.1).unwrap();
-        *count -= 1;
-        if *count == 0 {
-            counts.remove(&self.1);
+        let std::collections::hash_map::Entry::Occupied(mut entry) = counts.entry(self.1) else {
+            unreachable!("active IP lease has no counter");
+        };
+        if *entry.get() == 1 {
+            entry.remove();
+        } else {
+            *entry.get_mut() -= 1;
         }
     }
 }
@@ -1703,8 +1872,8 @@ fn admit(
     limit: Option<usize>,
 ) -> Option<Admission> {
     let slot = slots.clone().try_acquire_owned().ok()?;
-    let ip = source(peer);
     let lease = if let Some(max) = limit {
+        let ip = source(peer);
         let mut table = counts.lock().unwrap();
         let count = table.entry(ip).or_default();
         if *count >= max {
@@ -1719,6 +1888,33 @@ fn admit(
         _slot: slot,
         _ip: lease,
     })
+}
+
+#[test]
+fn control_replacement_must_arrive_within_the_handoff_window() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (_app, first, late) = resume::tests::wsmux_pair("control-cutoff").await;
+            let (tx, mut rx) = mpsc::channel(1);
+            tokio::time::pause();
+            for (seconds, up) in [(3, first), (5, late)] {
+                let mut waiting = pin!(wait_for_control(&mut rx, Instant::now()));
+                assert!(timeout(Duration::ZERO, &mut waiting).await.is_err());
+                tokio::time::advance(Duration::from_secs(seconds)).await;
+                tx.try_send((up.framed().unwrap(), None)).unwrap();
+                if seconds == 3 {
+                    assert!(waiting.await.unwrap().is_some());
+                } else {
+                    assert!(
+                        waiting.await.is_err(),
+                        "accepted an expired control replacement"
+                    );
+                }
+            }
+        });
 }
 
 #[test]
@@ -1783,6 +1979,26 @@ fn admission_releases_rejected_and_completed_slots() {
 }
 
 #[test]
+fn shared_ip_counter_survives_until_the_last_lease() {
+    let slots = Arc::new(Semaphore::new(4));
+    let counts = IpCounts::default();
+    let ip = Ip::from([192, 0, 2, 1]);
+    let mapped = "::ffff:192.0.2.1".parse().unwrap();
+    let first = admit(&slots, &counts, ip, Some(2)).unwrap();
+    let second = admit(&slots, &counts, mapped, Some(2)).unwrap();
+    assert!(admit(&slots, &counts, ip, Some(2)).is_none());
+    let exempt = admit(&slots, &counts, ip, None).unwrap();
+    assert_eq!(counts.lock().unwrap()[&ip], 2);
+    drop(second);
+    assert_eq!(counts.lock().unwrap()[&ip], 1);
+    let replacement = admit(&slots, &counts, mapped, Some(2)).unwrap();
+    drop((first, replacement));
+    assert!(counts.lock().unwrap().is_empty());
+    drop(exempt);
+    assert_eq!(slots.available_permits(), 4);
+}
+
+#[test]
 fn user_admission_shares_ipv6_prefixes_and_mapped_ipv4_addresses() {
     let counts = IpCounts::default();
     let first_map = Arc::new(Semaphore::new(4));
@@ -1802,9 +2018,47 @@ fn user_admission_shares_ipv6_prefixes_and_mapped_ipv4_addresses() {
 }
 
 struct Mapping {
-    target: String,
+    target: relay::TargetPrelude,
     waiting: AtomicUsize,
     users: Arc<Semaphore>,
+    users_per_ip: Option<usize>,
+    dual_stack: bool,
+}
+
+struct SourceLoad {
+    v4: Option<usize>,
+    v6: Option<usize>,
+}
+
+impl SourceLoad {
+    // Sample the shared counters once, independently of the number of mappings.
+    fn snapshot(allowed: &[Ip], counts: &IpCounts) -> Option<Self> {
+        if allowed.is_empty() {
+            return None;
+        }
+        let mut load = Self { v4: None, v6: None };
+        let counts = counts.lock().unwrap();
+        for &ip in allowed {
+            let key = source(ip);
+            let used = counts.get(&key).copied().unwrap_or(0);
+            let least = if key.is_ipv4() {
+                &mut load.v4
+            } else {
+                &mut load.v6
+            };
+            *least = Some(used.min(least.unwrap_or(used)));
+        }
+        Some(load)
+    }
+
+    fn blocked(&self, listener: Ip, dual_stack: bool, cap: Option<usize>) -> bool {
+        let available = |load: Option<usize>| load.is_some_and(|used| cap.is_none_or(|n| used < n));
+        if listener.to_canonical().is_ipv4() {
+            !available(self.v4)
+        } else {
+            !(available(self.v6) || (dual_stack && available(self.v4)))
+        }
+    }
 }
 
 pub(super) struct Readiness {
@@ -1843,12 +2097,17 @@ impl Readiness {
             })
         });
         let queued = state.waiters.len();
+        drop(state);
         let queue_full = queued >= app.cfg.queue_limit.min(app.budget.users);
+        let sources = SourceLoad::snapshot(&app.cfg.map_sources, &app.user_ips);
         let blocked_maps = self
             .maps
             .iter()
             .filter_map(|(addr, map)| {
                 (map.users.available_permits() == 0
+                    || sources.as_ref().is_some_and(|load| {
+                        load.blocked(addr.ip(), map.dual_stack, map.users_per_ip)
+                    })
                     || map.waiting.load(Relaxed) >= app.cfg.queue_per_map)
                     .then_some(*addr)
             })
@@ -1885,14 +2144,6 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
     let handshakes = Arc::new(Semaphore::new(public));
     let returning = Arc::new(Semaphore::new(reserve));
     let peers = IpCounts::default();
-    let remote_mapping = target.is_some()
-        && listener
-            .local_addr()
-            .is_ok_and(|addr| !addr.ip().to_canonical().is_loopback());
-    let users_per_ip = app
-        .cfg
-        .users_per_ip
-        .or_else(|| remote_mapping.then_some(app.budget.users.div_ceil(2)));
     let halt = app.halt.token();
     let mut pressure = app.pressure.subscribe();
     loop {
@@ -1947,7 +2198,7 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
             }
         };
         let Ok(peer) = tcp.peer_addr() else { continue };
-        let (resource, mut connection, user) = match target.clone() {
+        let (resource, mut connection, user) = match &target {
             Some(addr) => {
                 if !app.cfg.map_sources.is_empty()
                     && !app.cfg.map_sources.contains(&peer.ip().to_canonical())
@@ -1956,13 +2207,14 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
                     continue;
                 }
                 let endpoint = relay::Endpoint::new(tcp, true);
-                let Some(user) = admit(&addr.users, &app.user_ips, peer.ip(), users_per_ip) else {
+                let Some(user) = admit(&addr.users, &app.user_ips, peer.ip(), addr.users_per_ip)
+                else {
                     app.metrics.capacity_rejected.fetch_add(1, Relaxed);
                     continue;
                 };
                 (
                     app.users.clone(),
-                    Connection::User(endpoint, addr),
+                    Connection::User(endpoint, addr.clone()),
                     Some(user),
                 )
             }
@@ -2012,42 +2264,36 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
                 endpoint.upload_history = Some(uploads.get(peer.ip()));
             }
         }
-        // Construct separate tasks so the larger WAN future does not determine
-        // the size of every forwarding task.
-        macro_rules! spawn_connection {
-            ($cfg:ident, $pool:ident, $endpoint:ident, $addr:ident => $future:expr) => {{
-                let ($cfg, $pool) = (app.clone(), pool.clone());
-                app.pool.spawn(&mut tasks, target.is_some(), async move {
-                    let _lease = (permit, user);
-                    let stage = match &connection {
-                        Connection::User(..) => "forward",
-                        Connection::Carrier(..) => "handshake",
-                    };
-                    let response = match connection {
-                        Connection::User($endpoint, $addr) => {
-                            $cfg.halt.token().until($future).await.unwrap_or(Ok(()))
-                        }
-                        Connection::Carrier(tcp, lease) => {
-                            // Keep the handshake state out of forwarding tasks.
-                            Box::pin(incoming(&$cfg, &$pool, tcp, lease)).await
-                        }
-                    };
-                    if let Err(error) = response {
-                        $cfg.metrics
-                            .connection_error(stage, error.as_ref(), $cfg.cfg.log);
-                    }
-                });
-            }};
-        }
-        if app.cfg.lossy_wan {
-            spawn_connection!(cfg, pool, endpoint, addr =>
-                forward(&cfg, &pool, endpoint, &addr.target, &addr.waiting)
-            );
-        } else {
-            spawn_connection!(cfg, pool, endpoint, addr =>
-                pin!(forward(&cfg, &pool, endpoint, &addr.target, &addr.waiting))
-            );
-        }
+        let (cfg, pool) = (app.clone(), pool.clone());
+        app.pool.spawn(&mut tasks, target.is_some(), async move {
+            let _lease = (permit, user);
+            let stage = match &connection {
+                Connection::User(..) => "forward",
+                Connection::Carrier(..) => "handshake",
+            };
+            let response = match connection {
+                Connection::User(endpoint, addr) => cfg
+                    .halt
+                    .token()
+                    .until(pin!(forward(
+                        &cfg,
+                        &pool,
+                        endpoint,
+                        &addr.target,
+                        &addr.waiting
+                    )))
+                    .await
+                    .unwrap_or(Ok(())),
+                Connection::Carrier(tcp, lease) => {
+                    // Keep the handshake state out of forwarding tasks.
+                    Box::pin(incoming(&cfg, &pool, tcp, lease)).await
+                }
+            };
+            if let Err(error) = response {
+                cfg.metrics
+                    .connection_error(stage, error.as_ref(), cfg.cfg.log);
+            }
+        });
         if halt.requested() {
             break;
         }
@@ -2095,12 +2341,22 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
         .min(app.budget.users);
     let mut maps = Vec::with_capacity(app.cfg.maps.len());
     for (addr, target) in &app.cfg.maps {
+        let listener = Listener::bind(*addr).await?;
         let mapping = Arc::new(Mapping {
-            target: target.clone(),
+            target: relay::TargetPrelude::new(target)?,
+            // If the OS cannot report IPV6_V6ONLY, avoid declaring an
+            // otherwise usable wildcard listener blocked on that basis.
+            dual_stack: !app.cfg.map_sources.is_empty()
+                && addr.is_ipv6()
+                && addr.ip().is_unspecified()
+                && !listener.only_v6().unwrap_or(false),
+            users_per_ip: app.cfg.users_per_ip.or_else(|| {
+                (!addr.ip().to_canonical().is_loopback()).then_some(app.budget.users.div_ceil(2))
+            }),
             waiting: AtomicUsize::new(0),
             users: Arc::new(Semaphore::new(map_limit)),
         });
-        sockets.push((Listener::bind(*addr).await?, Some(mapping.clone())));
+        sockets.push((listener, Some(mapping.clone())));
         maps.push((*addr, mapping));
     }
     let pool = Arc::new(Pool {
@@ -2135,6 +2391,35 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_capacity_uses_shared_admission_buckets() {
+        let counts = IpCounts::default();
+        let slots = Arc::new(Semaphore::new(4));
+        let v4 = "127.0.0.1".parse().unwrap();
+        let v6 = "2001:db8::1".parse().unwrap();
+        let aliases = [
+            "::ffff:127.0.0.1".parse().unwrap(),
+            "2001:db8::2".parse().unwrap(),
+        ];
+        let first = admit(&slots, &counts, v4, Some(1)).unwrap();
+        assert!(SourceLoad::snapshot(&[], &counts).is_none());
+        let load = SourceLoad::snapshot(&aliases, &counts).unwrap();
+        assert!(load.blocked(v4, false, Some(1)));
+        assert!(!load.blocked(v6, false, Some(1)));
+        let _second = admit(&slots, &counts, v6, Some(1)).unwrap();
+        let load = SourceLoad::snapshot(&aliases, &counts).unwrap();
+        assert!(load.blocked(v6, false, Some(1)));
+        drop(first);
+        let load = SourceLoad::snapshot(&aliases, &counts).unwrap();
+        assert!(!load.blocked(v4, false, Some(1)));
+        let any6 = "::".parse().unwrap();
+        assert!(load.blocked(any6, false, Some(1)));
+        assert!(!load.blocked(any6, true, Some(1)));
+        let only_v4 = SourceLoad::snapshot(&[v4], &counts).unwrap();
+        assert!(only_v4.blocked(v6, false, None));
+        assert!(!only_v4.blocked(any6, true, None));
+    }
 
     #[test]
     fn listener_failure_ends_service_but_requested_stop_is_clean() {
@@ -2376,6 +2661,38 @@ mod tests {
     }
 
     #[test]
+    fn closed_carrier_is_ineligible_before_pool_cleanup() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                for load_aware in [false, true] {
+                    let (epoch, _requests) = wan_epoch();
+                    let (entry, _peer) = quiet_link(&epoch, false).await;
+                    let pool = Pool {
+                        load_aware,
+                        ..Pool::default()
+                    };
+                    assert!(entry.link.ready_for(&epoch));
+                    entry.link.session.close();
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(epoch.clone());
+                    state.entries.push(entry);
+                    let result = pool.try_assign(
+                        &mut state,
+                        1,
+                        Instant::now() + Duration::from_secs(1),
+                        &mut None,
+                        &mut Duration::from_secs(1),
+                        Placement::Ordinary,
+                    );
+                    assert!(matches!(result, Ok(None)), "load_aware={load_aware}");
+                    assert!(!state.entries[0].link.ready_for(&epoch));
+                    assert_eq!(pool.live_lanes.load(Relaxed), 0);
+                }
+            });
+    }
+
+    #[test]
     fn stripe_skips_recovering_carriers_in_both_scheduling_modes() {
         runtime(RuntimeConfig::new(1, 8).unwrap())
             .unwrap()
@@ -2429,6 +2746,50 @@ mod tests {
                         assert!(pool.companion(&recovering_primary.link, adaptive).is_none());
                     }
                     drop((primary, recovering_primary));
+                    let entries = std::mem::take(&mut pool.state.lock().unwrap().entries);
+                    for entry in entries {
+                        entry.link.session.shutdown().await.unwrap();
+                    }
+                }
+            });
+    }
+
+    #[test]
+    fn unavailable_carrier_cannot_replace_the_last_warm_link() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                for recovering in [true, false] {
+                    let (epoch, _requests) = wan_epoch();
+                    let pool = Pool::default();
+                    let (mut warm, _peer) = quiet_link(&epoch, false).await;
+                    warm.floor = Some(1);
+                    let link = warm.link.clone();
+                    let mut other = if recovering {
+                        let session = Session::start_managed(
+                            Role::Client,
+                            MuxConfig::new(Version::V2, false),
+                            true,
+                            true,
+                            |_port| std::future::pending(),
+                        )
+                        .unwrap();
+                        test_entry(&epoch, session)
+                    } else {
+                        let (other, _peer) = quiet_link(&epoch, false).await;
+                        other.link.session.close();
+                        other
+                    };
+                    other.floor = Some(1);
+                    {
+                        let mut state = pool.state.lock().unwrap();
+                        state.current = Some(epoch);
+                        state.entries.extend([warm, other]);
+                    }
+                    let now = Instant::now();
+                    pool.retire_idle(now);
+                    pool.retire_idle(now + Duration::from_secs(61));
+                    assert!(!link.session.is_closed(), "recovering={recovering}");
                     let entries = std::mem::take(&mut pool.state.lock().unwrap().entries);
                     for entry in entries {
                         entry.link.session.shutdown().await.unwrap();
@@ -2708,6 +3069,70 @@ mod tests {
     }
 
     #[test]
+    fn admission_withdraws_only_the_request_it_fulfilled_before_dispatch() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (epoch, mut requests) = wan_epoch();
+                epoch.capacity.add_permits(1);
+                let (entry, _peer) = quiet_link(&epoch, false).await;
+                let now = Instant::now();
+                for queued in [true, false] {
+                    let mut demand = Demand::default();
+                    demand.enqueue(now, 1, 1, &epoch, queued);
+                    demand.enqueue(now, 2, 1, &epoch, queued);
+                    demand.arrived(&entry.link.session);
+                    assert!(
+                        !requests.try_recv().unwrap().dispatch(now),
+                        "fulfilled request sent"
+                    );
+                    assert!(requests.try_recv().unwrap().dispatch(now));
+                }
+                entry.link.session.shutdown().await.unwrap();
+            });
+    }
+
+    #[test]
+    fn initial_sync_does_not_duplicate_a_live_carrier_request() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (epoch, mut requests) = wan_epoch();
+                epoch.capacity.add_permits(2);
+                let mut demand = Demand::default();
+                let now = Instant::now();
+                demand.request(now, 1, 1, &epoch);
+                let due = requests.try_recv().unwrap().due;
+                let _slot = epoch.capacity.try_acquire().unwrap();
+                let session = Arc::new(
+                    Session::start_managed(
+                        Role::Client,
+                        MuxConfig::new(Version::V2, false),
+                        true,
+                        true,
+                        |mut port| async move { port.stop.cancelled().await },
+                    )
+                    .unwrap(),
+                );
+                assert!(session.recovering());
+                demand.arrived(&session);
+                demand.request(now, 1, 1, &epoch);
+                assert!(
+                    requests.try_recv().is_err(),
+                    "duplicate during initial sync"
+                );
+                demand.request(now, 2, 1, &epoch);
+                assert!(
+                    requests.try_recv().is_ok(),
+                    "additional demand was suppressed"
+                );
+                demand.request(due, 1, 1, &epoch);
+                assert!(requests.try_recv().is_ok(), "stalled sync blocked renewal");
+                session.shutdown().await.unwrap();
+            });
+    }
+
+    #[test]
     fn recovering_carriers_do_not_hide_demand_for_a_spare() {
         runtime(RuntimeConfig::new(2, 8).unwrap())
             .unwrap()
@@ -2745,7 +3170,7 @@ mod tests {
                 assert!(requests.try_recv().is_err());
                 let second = pool.acquire(8, 128).await.unwrap();
                 assert!(Arc::ptr_eq(&first.link, &second.link));
-                assert_eq!(requests.try_recv(), Ok(()));
+                assert!(requests.try_recv().is_ok());
                 assert!(requests.try_recv().is_err());
                 drop((first, second));
                 let entries = std::mem::take(&mut pool.state.lock().unwrap().entries);
@@ -2795,7 +3220,7 @@ mod tests {
                     assert!(requests.try_recv().is_err());
                     // Even when the demand queue expires, don't keep
                     // asking a client already at its own session cap.
-                    pool.state.lock().unwrap().demand.0.clear();
+                    pool.state.lock().unwrap().demand = Demand::default();
                     let _d = pool.acquire(8, 128).await.unwrap();
                     assert!(requests.try_recv().is_err());
                     assert_eq!(pool.waiting.load(Relaxed), 0);
@@ -2877,7 +3302,7 @@ mod tests {
                     assert!(Arc::ptr_eq(&b.link, &fresh_link));
 
                     // Both slots are taken and the next spare never arrives.
-                    pool.state.lock().unwrap().demand.0.clear();
+                    pool.state.lock().unwrap().demand = Demand::default();
                     let deadline = Instant::now() + Duration::from_secs(1);
                     let c = tokio::time::timeout_at(
                         deadline,
@@ -3098,7 +3523,7 @@ mod tests {
                     assert!(timeout(Duration::ZERO, &mut cancelled).await.is_err());
                     tokio::time::advance(COLD_BURST_JOIN).await;
                     assert!(timeout(Duration::ZERO, &mut first).await.is_err());
-                    assert_eq!(requests.try_recv(), Ok(()));
+                    assert!(requests.try_recv().is_ok());
                     assert_eq!(pool.waiting.load(Relaxed), 2);
                 }
                 let assigned = timeout(Duration::from_millis(5), &mut first)
@@ -3142,7 +3567,7 @@ mod tests {
                 let mut next = pin!(pool.acquire(8, 8));
                 assert!(timeout(Duration::ZERO, &mut next).await.is_err());
                 assert!(timeout(Duration::ZERO, &mut first).await.is_err());
-                assert_eq!(requests.try_recv(), Ok(()));
+                assert!(requests.try_recv().is_ok());
                 assert_eq!(pool.waiting.load(Relaxed), 2);
                 tokio::time::advance(COLD_BURST_JOIN).await;
                 let later = timeout(Duration::ZERO, pool.acquire(8, 8))
@@ -3152,10 +3577,10 @@ mod tests {
                 assert!(Arc::ptr_eq(&later.link, &original_link));
                 tokio::time::advance(Duration::from_secs(1)).await;
                 assert!(timeout(Duration::ZERO, &mut first).await.is_err());
-                assert_eq!(requests.try_recv(), Ok(()));
+                assert!(requests.try_recv().is_ok());
                 {
                     let mut state = pool.state.lock().unwrap();
-                    state.demand.0.pop_front();
+                    state.demand.outstanding.pop_front();
                     state.entries.push(spare);
                 }
                 pool.changed.notify_waiters();
@@ -3198,7 +3623,7 @@ mod tests {
                     waiters.spawn(async move { pool.acquire(1, 128).await.unwrap().link.clone() });
                 }
                 wait_for_queued(&pool, 100).await;
-                assert_eq!(requests.try_recv(), Ok(()));
+                assert!(requests.try_recv().is_ok());
                 assert!(requests.try_recv().is_err());
                 // In-flight admission holds the last permit for the spare.
                 let _in_flight = epoch.capacity.try_acquire().unwrap();
@@ -3207,7 +3632,7 @@ mod tests {
                 assert!(requests.try_recv().is_err());
                 {
                     let mut state = pool.state.lock().unwrap();
-                    state.demand.0.pop_front();
+                    state.demand.outstanding.pop_front();
                     state.entries.push(fresh);
                 }
                 pool.changed.notify_waiters();
@@ -3267,7 +3692,7 @@ mod tests {
                 };
                 let head = start();
                 wait_for_queued(&pool, 1).await;
-                assert_eq!(old_requests.try_recv(), Ok(()));
+                assert!(old_requests.try_recv().is_ok());
                 let follower = start();
                 wait_for_queued(&pool, 2).await;
                 assert!(old_requests.try_recv().is_err());
@@ -3276,17 +3701,17 @@ mod tests {
                 let new_active = {
                     let mut state = pool.state.lock().unwrap();
                     state.current = Some(new.clone());
-                    state.demand.0.clear();
+                    state.demand = Demand::default();
                     state.warm_retry = None;
                     state.entries.push(new_entry);
                     pool.assign(&mut state.entries[1])
                 };
                 pool.changed.notify_waiters();
-                assert_eq!(
+                assert!(
                     timeout(Duration::from_millis(1), new_requests.recv())
                         .await
-                        .unwrap(),
-                    Some(())
+                        .unwrap()
+                        .is_some()
                 );
                 let _in_flight = new.capacity.try_acquire().unwrap();
                 tokio::time::advance(Duration::from_millis(251)).await;
@@ -3315,7 +3740,7 @@ mod tests {
             });
     }
 
-    fn wan_epoch() -> (Arc<Epoch>, mpsc::Receiver<()>) {
+    fn wan_epoch() -> (Arc<Epoch>, mpsc::Receiver<Arc<CarrierRequest>>) {
         let (ask, requests) = mpsc::channel(4);
         let epoch = Arc::new(Epoch {
             agreed: None,
@@ -3339,10 +3764,95 @@ mod tests {
     }
 
     #[test]
+    fn trimming_demand_keeps_fresh_request_after_older_lease_expires() {
+        let (epoch, mut requests) = wan_epoch();
+        epoch.capacity.add_permits(1);
+        let mut demand = Demand::default();
+        let now = Instant::now() + Duration::from_secs(1);
+        demand.enqueue(now - Duration::from_secs(1), 1, 1, &epoch, true);
+        demand.enqueue(now - Duration::from_millis(500), 2, 1, &epoch, true);
+        demand.trim_waiters(now, 1, 1);
+        assert!(!requests.try_recv().unwrap().dispatch(now));
+        assert!(
+            requests.try_recv().unwrap().dispatch(now),
+            "fresh request cancelled"
+        );
+    }
+
+    #[test]
+    fn trimming_demand_counts_a_link_still_in_initial_sync() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (epoch, mut requests) = wan_epoch();
+                epoch.capacity.add_permits(1);
+                let session = Arc::new(
+                    Session::start_managed(
+                        Role::Client,
+                        MuxConfig::new(Version::V2, false),
+                        true,
+                        true,
+                        |mut port| async move { port.stop.cancelled().await },
+                    )
+                    .unwrap(),
+                );
+                let mut demand = Demand::default();
+                let now = Instant::now();
+                demand.enqueue(now, 1, 1, &epoch, true);
+                assert!(requests.try_recv().unwrap().dispatch(now));
+                let _slot = epoch.capacity.try_acquire().unwrap();
+                demand.arrived(&session);
+                demand.enqueue(now, 2, 1, &epoch, true);
+                demand.trim_waiters(now, 1, 1);
+                assert!(
+                    !requests.try_recv().unwrap().dispatch(now),
+                    "duplicate during sync"
+                );
+                session.shutdown().await.unwrap();
+            });
+    }
+
+    #[test]
+    fn shrinking_queue_withdraws_only_unsent_excess_requests() {
+        let (epoch, mut requests) = wan_epoch();
+        epoch.capacity.add_permits(1);
+        let now = Instant::now();
+        let mut demand = Demand::default();
+        demand.enqueue(now, 1, 2, &epoch, true);
+        demand.enqueue(now, 3, 2, &epoch, true);
+        demand.trim_waiters(now, 2, 2);
+        assert!(requests.try_recv().unwrap().dispatch(now));
+        assert!(!requests.try_recv().unwrap().dispatch(now));
+        demand.trim_waiters(now, 0, 2);
+        demand.enqueue(now, 1, 2, &epoch, true);
+        assert!(requests.try_recv().is_err(), "already sent");
+    }
+
+    #[test]
+    fn drained_queue_allows_fresh_demand_and_preserves_spares() {
+        let (epoch, mut requests) = wan_epoch();
+        let now = Instant::now();
+        let mut demand = Demand::default();
+        demand.enqueue(now, 1, 1, &epoch, true);
+        demand.trim_waiters(now, 0, 1);
+        demand.request(now, 1, 1, &epoch);
+        demand.trim_waiters(now, 0, 1);
+        assert!(!requests.try_recv().unwrap().dispatch(now));
+        assert!(requests.try_recv().unwrap().dispatch(now));
+        assert_eq!(demand.outstanding.len(), 1);
+    }
+
+    #[test]
     fn spare_wait_is_shared_by_late_arrivals() {
         let start = Instant::now();
         let route = start + Duration::from_secs(12);
-        let d = Demand(VecDeque::from([start + Duration::from_secs(1)]));
+        let d = Demand {
+            outstanding: VecDeque::from([CarrierRequest::new(
+                start + Duration::from_secs(1),
+                false,
+            )]),
+            ..Default::default()
+        };
         let end = start + Duration::from_millis(250);
         assert_eq!(d.wait_until(start, route), Some(end));
         assert_eq!(
@@ -3399,17 +3909,17 @@ mod tests {
             demand.request(now, n, 128, &epoch);
         }
         // A full control queue must not count unsent requests.
-        assert_eq!(demand.0.len(), 2);
+        assert_eq!(demand.outstanding.len(), 2);
         assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_ok());
         for _ in 0..128 {
             demand.request(now, 257, 128, &epoch);
         }
-        assert_eq!(demand.0.len(), 3);
+        assert_eq!(demand.outstanding.len(), 3);
         assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_err());
         demand.request(now + Duration::from_secs(1), 1, 128, &epoch);
-        assert_eq!(demand.0.len(), 1);
+        assert_eq!(demand.outstanding.len(), 1);
         assert!(rx.try_recv().is_ok());
     }
 
@@ -3460,13 +3970,59 @@ mod tests {
     }
 
     #[test]
+    fn expired_route_does_not_take_a_released_lane_from_the_next_waiter() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (epoch, _requests) = wan_epoch();
+                let (entry, _peer) = quiet_link(&epoch, false).await;
+                let pool = Pool::default();
+                {
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(epoch);
+                    state.entries.push(entry);
+                }
+                let held = pool.acquire(1, 4).await.unwrap();
+                tokio::time::pause();
+                let local = AtomicUsize::new(0);
+                let deadline = Instant::now() + Duration::from_secs(1);
+                let mut head = pin!(tokio::time::timeout_at(
+                    deadline,
+                    pool.acquire_for(1, 4, &local, 4, deadline)
+                ));
+                let mut next = pin!(pool.acquire(1, 4));
+                assert!(timeout(Duration::ZERO, &mut head).await.is_err());
+                assert!(timeout(Duration::ZERO, &mut next).await.is_err());
+                assert_eq!(pool.waiting.load(Relaxed), 2);
+                tokio::time::advance(Duration::from_secs(2)).await;
+                drop(held);
+                assert!(matches!(head.await, Ok(Err(Refusal::Expired))));
+                assert_eq!(local.load(Relaxed), 0);
+                assert_eq!(pool.live_lanes.load(Relaxed), 0);
+                let lane = timeout(Duration::from_millis(10), next)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(pool.waiting.load(Relaxed), 0);
+                assert_eq!(pool.live_lanes.load(Relaxed), 1);
+                drop(lane);
+            });
+    }
+
+    #[test]
     fn ingress_releases_wake_only_the_head_and_cancellation_hands_off() {
         use std::task::{Context, Wake, Waker};
 
-        #[derive(Default)]
-        struct WakeCount(AtomicUsize);
+        struct WakeCount(AtomicUsize, Weak<Pool>);
         impl Wake for WakeCount {
             fn wake(self: Arc<Self>) {
+                // This test polls the entire queue on one thread. A wake can
+                // immediately re-enter the pool, including on cancellation.
+                let pool = self.1.upgrade().unwrap();
+                let state = pool.state.try_lock().expect("wake while holding pool lock");
+                assert_eq!(state.waiters.len(), pool.waiting.load(Relaxed));
                 self.0.fetch_add(1, Relaxed);
             }
         }
@@ -3482,7 +4038,7 @@ mod tests {
                     ask: mpsc::channel(1).0,
                     capacity: Arc::new(Semaphore::new(0)),
                 });
-                let pool = Pool::default();
+                let pool = Arc::new(Pool::default());
                 let (link, _peer) = quiet_link(&epoch, false).await;
                 {
                     let mut state = pool.state.lock().unwrap();
@@ -3490,8 +4046,9 @@ mod tests {
                     state.entries.push(link);
                 }
                 let used = pool.acquire(1, 4).await.unwrap();
-                let head_wakes = Arc::new(WakeCount::default());
-                let follower_wakes = Arc::new(WakeCount::default());
+                let head_wakes = Arc::new(WakeCount(AtomicUsize::new(0), Arc::downgrade(&pool)));
+                let follower_wakes =
+                    Arc::new(WakeCount(AtomicUsize::new(0), Arc::downgrade(&pool)));
                 let head_waker = Waker::from(head_wakes.clone());
                 let follower_waker = Waker::from(follower_wakes.clone());
                 let mut head_cx = Context::from_waker(&head_waker);
@@ -3512,6 +4069,7 @@ mod tests {
                 assert_eq!(follower_wakes.0.load(Relaxed), 1);
                 drop(first);
                 drop(follower);
+                assert_eq!(follower_wakes.0.load(Relaxed), 2);
                 let Poll::Ready(Ok(_next)) = newcomer.as_mut().poll(&mut follower_cx) else {
                     panic!("cancelling the head must hand off the free slot");
                 };
