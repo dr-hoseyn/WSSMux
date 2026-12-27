@@ -2648,7 +2648,7 @@ mod tests {
     }
 
     #[test]
-    fn wan_admits_on_a_slow_first_carrier_without_waiting_by_default() {
+    fn wan_admits_immediately_when_cold_burst_wait_is_disabled() {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

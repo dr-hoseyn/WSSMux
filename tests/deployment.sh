@@ -7,6 +7,7 @@ trap 'rm -rf "$tmp"' EXIT
 sed "s|/usr/local/bin/wssmux|$PWD/target/debug/wssmux|g" scripts/wssmux@.service > "$tmp/wssmux@.service"
 grep -qx 'StartLimitIntervalSec=0' "$tmp/wssmux@.service"
 grep -qx 'LimitNOFILE=262144' "$tmp/wssmux@.service"
+grep -qx 'TimeoutStopSec=315' "$tmp/wssmux@.service"
 grep -qx 'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK' "$tmp/wssmux@.service"
 systemd-analyze verify "$tmp/wssmux@.service"
 umask 077
@@ -31,7 +32,10 @@ for role in client server; do
   done
   echo 'lossy_wan = true' >> "$tmp/$role.toml"
   echo 'drain_seconds = 180' >> "$tmp/$role.toml"
+  echo 'shutdown_drain_seconds = 300' >> "$tmp/$role.toml"
   target/debug/wssmux check --config "$tmp/$role.toml"
+  sed 's/shutdown_drain_seconds = 300/shutdown_drain_seconds = 301/' "$tmp/$role.toml" > "$tmp/bad.toml"
+  if target/debug/wssmux check --config "$tmp/bad.toml"; then exit 1; fi
   sed "s/drain_seconds = 180/drain_seconds = 0/" "$tmp/$role.toml" > "$tmp/open.toml"
   target/debug/wssmux check --config "$tmp/open.toml"
   for invalid in -1 86401; do

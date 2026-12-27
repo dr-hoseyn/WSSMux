@@ -214,6 +214,7 @@ impl File {
         if self.role == "server" {
             self.load_aware.get_or_insert(true);
             self.stripe_adaptive.get_or_insert(stripe);
+            self.wan_cold_burst.get_or_insert(true);
         } else {
             self.pool.get_or_insert(self.sessions.unwrap_or(8).min(8));
         }
@@ -1273,8 +1274,13 @@ mod tests {
             None
         );
         assert!(parse("client", "version='1'").is_err());
-        assert_eq!(parse("server", "").unwrap().wan_cold_burst, None);
-        assert!(parse("server", "wan_cold_burst=true").is_ok());
+        assert_eq!(parse("server", "").unwrap().wan_cold_burst, Some(true));
+        assert_eq!(
+            parse("server", "wan_cold_burst=false")
+                .unwrap()
+                .wan_cold_burst,
+            Some(false)
+        );
         assert!(parse("client", "wan_cold_burst=true").is_err());
     }
     #[test]
