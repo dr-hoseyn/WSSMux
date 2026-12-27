@@ -401,9 +401,9 @@ async fn data(
             let app = relay_app;
             let token = alive.clone();
             let result = alive
-                .until(stripe::serve(
+                .until(pin!(stripe::serve(
                     &app, stream, permit, token, &pairs, striped, duplex,
-                ))
+                )))
                 .await;
             if let Ok(Err(e)) = result {
                 app.metrics
