@@ -804,7 +804,7 @@ impl Config {
             (security, Some(expires))
         } else {
             let store = root_store(read_input(
-                f.ca.ok_or("missing ca")?,
+                f.ca.as_deref().ok_or("missing ca")?,
                 "CA bundle must be a regular file",
                 "CA bundle too large",
             )?)?;
