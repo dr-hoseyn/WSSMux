@@ -25,4 +25,4 @@ tokio = { workspace = true, features = ["test-util"] }
 workspace = true
 
 [target.'cfg(all(target_os = "linux", target_env = "musl"))'.dev-dependencies]
-mimalloc = { version = "=0.1.52", default-features = false }
+mimalloc = { version = "=3.7.3", default-features = false }
