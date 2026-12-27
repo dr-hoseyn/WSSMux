@@ -152,7 +152,8 @@ async def map_readiness():
         stack.push_async_callback(lab.stop, client)
         await lab.wait_for(lambda: status("client")["pid"] == client.pid
                            and status("client")["current_carriers"] == 1)
-        await lab.wait_for(lambda: not status("server")["control_maps"]["unmatched"])
+        await lab.wait_for(lambda: (status("server").get("control_maps") or {}).get("unmatched") == []
+                           and status("server")["current_carriers"] == 1)
         await check("ready", True, "server")
         await check("ready", False, errors=(missing, other, "refused"))
 

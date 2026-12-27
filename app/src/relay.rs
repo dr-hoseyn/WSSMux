@@ -199,9 +199,10 @@ impl Pacer {
     }
 }
 
+pub(super) const READINESS_PARALLEL: usize = 16;
+
 /// Probe the mapped groups, or all allow groups when the peer is older.
 pub(super) async fn check_backends(app: &Arc<App>, selected: Option<&[usize]>) -> Result<()> {
-    const PARALLEL: usize = 16;
     let targets = app.cfg.allowed.as_ref().ok_or("client targets required")?;
     let mut selected = selected
         .map_or_else(|| (0..targets.len()).collect(), |ids| ids.to_vec())
@@ -209,7 +210,7 @@ pub(super) async fn check_backends(app: &Arc<App>, selected: Option<&[usize]>) -
     let mut probes = JoinSet::new();
     let mut failures = Vec::new();
     loop {
-        while probes.len() < PARALLEL {
+        while probes.len() < READINESS_PARALLEL {
             let Some(index) = selected.next() else { break };
             let target = targets
                 .get(index)

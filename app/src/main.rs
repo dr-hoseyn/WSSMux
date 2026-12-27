@@ -445,6 +445,7 @@ fn main() -> Result<()> {
     let probing = matches!(cmd.as_str(), "ready" | "probe");
     if probing {
         cfg.backend_rate = 2048;
+        cfg.backend_parallel = relay::READINESS_PARALLEL;
         cfg.workers = 1;
     }
     let rt = runtime(RuntimeConfig::new(cfg.workers, cfg.max)?)?;
