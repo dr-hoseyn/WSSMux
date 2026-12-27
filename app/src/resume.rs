@@ -461,6 +461,7 @@ impl State {
             self.limit,
             changed,
             &heartbeats,
+            &self.path,
         );
         match either(pin!(read), pin!(write)).await {
             Side::First(r) => r,
@@ -730,6 +731,7 @@ impl WriteBudget {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send(
     app: &App,
     writer: &mut ws::Writer,
@@ -738,9 +740,12 @@ async fn send(
     limit: usize,
     mut changed: watch::Receiver<(u64, u64)>,
     heartbeats: &Heartbeats,
+    path: &TcpPath,
 ) -> Result<std::convert::Infallible> {
     let mut cursor = tx.base;
     let mut budget = WriteBudget::default();
+    let mut paced_bytes = 0usize;
+    let mut pace_start = Instant::now();
     let mut reported = changed.borrow().1;
     let mut pulse = false;
     let mut observed = reported;
@@ -778,7 +783,19 @@ async fn send(
         if pulse || cursor < tx.end() || received - reported >= CREDIT_STEP {
             pulse = false;
             let bulk = tx.end() - cursor >= 16384;
-            let parts = tx.parts(cursor, received, app.cfg.resume_record_bytes, &mut header);
+            // Short records under sustained loss reduce write monopolization
+            // and let ACK/control records run between bulk records.
+            let record_bytes = if app.cfg.adaptive_pacing
+                && app.cfg.resume_record_bytes > 32784
+                && tx.end() - cursor > 32784
+                && path.loss_pressure.load(Relaxed) >= 2
+            {
+                app.metrics.loss_record_turns.fetch_add(1, Relaxed);
+                32784
+            } else {
+                app.cfg.resume_record_bytes
+            };
+            let parts = tx.parts(cursor, received, record_bytes, &mut header);
             let size = HEADER + parts[1].len() + parts[2].len();
             // The framing header can push an otherwise small record over STEP.
             if bulk || size + 14 > 16384 {
@@ -794,6 +811,27 @@ async fn send(
             if cursor == tx.end() {
                 input.complete()?;
             }
+            if app.cfg.adaptive_pacing {
+                let rate = path.pacing_bytes_per_sec.load(Relaxed);
+                if rate == 0 || !bulk {
+                    paced_bytes = 0;
+                    pace_start = Instant::now();
+                } else {
+                    paced_bytes += size;
+                    if paced_bytes >= 32768 {
+                        let target = Duration::from_micros(
+                            (paced_bytes as u64 * 1_000_000 / rate).min(2000),
+                        );
+                        let delay = target.saturating_sub(pace_start.elapsed());
+                        if delay >= Duration::from_millis(1) {
+                            app.metrics.pacing_waits.fetch_add(1, Relaxed);
+                            sleep(delay).await;
+                        }
+                        paced_bytes = 0;
+                        pace_start = Instant::now();
+                    }
+                }
+            }
             if budget.charge(size, cursor - tx.base, limit, elapsed) {
                 tokio::task::yield_now().await;
             }
@@ -808,6 +846,8 @@ async fn send(
             last_bulk = None;
         }
         budget.reset_turn();
+        paced_bytes = 0;
+        pace_start = Instant::now();
         let next = async {
             if tx.bytes.len() >= limit {
                 sleep(PROBE_AFTER).await;
@@ -1945,7 +1985,11 @@ token_file={}"#,
         let pair = Some((addr, addr));
         let path = TcpPath::new(pair);
         path.penalty.store(4, Relaxed);
+        path.loss_pressure.store(6, Relaxed);
+        path.pacing_bytes_per_sec.store(8 << 20, Relaxed);
         path.replace(None);
+        assert_eq!(path.loss_pressure.load(Relaxed), 0);
+        assert_eq!(path.pacing_bytes_per_sec.load(Relaxed), 0);
         assert_eq!(path.penalty.load(Relaxed), 0);
         assert_eq!(path.socket.lock().unwrap().0, None);
         path.replace(pair);

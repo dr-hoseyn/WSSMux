@@ -224,6 +224,7 @@ async fn one(tcp: Tcp, is_server: bool, case: String) {
     };
     let opts = Options {
         carrier_congestion: Default::default(),
+        carrier_lowat: None,
         version: Some(Version::V2),
         floor: Some(4),
         capacity: None,

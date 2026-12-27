@@ -1,0 +1,71 @@
+name: Adaptive WAN benchmark
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: |
+          cargo fmt --all -- --check
+          sh fixtures/generate.sh
+          cargo test --workspace --locked -- --test-threads=1
+          cargo build --release --locked -p wssmux
+          mkdir pair
+          cp target/release/wssmux pair/candidate
+          git worktree add --detach ../baseline 5e9da0aa701cd4d3260d3776dea7daf4bd7278d5
+          cargo build --manifest-path ../baseline/Cargo.toml --release --locked -p wssmux
+          cp ../baseline/target/release/wssmux pair/baseline
+          if cmp -s pair/baseline pair/candidate; then exit 1; fi
+          sha256sum pair/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: adaptive-build
+          path: pair/
+  compare:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        loss: [1, 3, 5]
+        sessions: [4, 8]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: adaptive-build
+          path: pair/
+      - run: |
+          set -euo pipefail
+          tc -V
+          chmod +x pair/*
+          sh fixtures/generate.sh
+          for seed in 81 82 83 84; do
+            case "$seed" in
+              81|83) modes="baseline tuned";;
+              82|84) modes="tuned baseline";;
+            esac
+            for mode in $modes; do
+              binary=pair/candidate
+              if [[ "$mode" == baseline ]]; then binary=pair/baseline; fi
+              echo "TRIAL $seed $mode loss=${{ matrix.loss }} sessions=${{ matrix.sessions }}" | tee -a results/adaptive.log
+              sudo bash tests/adaptive_bench.sh "$binary" "$mode" '${{ matrix.loss }}' "$seed" "${{ matrix.sessions }}" 2>&1 | tee -a results/adaptive.log
+            done
+          done
+          test "$(grep -c "^RESULT " results/adaptive.log)"  = 8
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: adaptive-loss-${{ matrix.loss }}-sessions-${{ matrix.sessions }}
+          path: results/adaptive.log

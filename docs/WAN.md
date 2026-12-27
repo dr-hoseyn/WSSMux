@@ -14,6 +14,53 @@ carrier_congestion = "bbr"
 
 The setting is local to the Rust implementation and applies to new and rejoined WSSMux and WSMux data carriers. It leaves control connections, probes, application sockets and system defaults alone. No wire negotiation is required. Run `wssmux check --config <file>` as the service user and restart each changed peer. On Linux use `ss -tin` to inspect the active data sockets.
 
+## Experimental adaptive placement and pacing
+
+On both endpoints, set `adaptive_scheduler = true`. On the server it enables the load-aware scheduler
+and adds a bounded TCP queue-drain penalty to its existing placement rank.
+The Linux socket sampler considers ACK progress, unsent bytes, RTT inflation
+above the socket minimum, and new retransmissions. It uses two consecutive
+samples with persistent unsent data. The extra penalty decays when pressure
+clears and is reset on carrier replacement. The client sends its adaptive
+pressure using the existing authenticated TCP score hints, so the server can
+consider the reverse direction as well. It affects new stream placement.
+Adaptive placement discounts stale feedback on idle carriers, penalizes sharing
+a live bulk queue, and asks for up to two warm spares when eligible capacity
+exists. It never waits solely for a stalled carrier replacement.
+`adaptive_penalized` counts penalized carrier samples in status.
+
+Set `adaptive_pacing = true` on either sending endpoint to enable optional
+application-level pacing of resumable bulk data. It separates retransmission
+pressure from RTT inflation and only limits fast senders with persistent
+queue inflation. When a lossy path also has a persistent backlog, the sender
+temporarily limits record payloads to 32,784 bytes to give control and credit messages
+more frequent opportunities to run. Loss state decays and resets on rejoin.
+Pacing sets TCP_NOTSENT_LOWAT to 64 KiB on eligible Linux data sockets unless
+the host already uses a tighter limit. This leaves room for a full record.
+Adaptive scheduling also samples quiet carriers in small pools. The sender
+requests at most two milliseconds of delay per burst. Small messages
+never accrue pacing debt. TCP congestion control remains active. Both options
+default to false and use Linux TCP feedback. `pacing_waits` counts applied
+sleep delays and `loss_record_turns` counts bulk records using the temporary
+cap. Missing feedback allows normal sending. Pacing is local to each sender
+and requires resumable framing. No wire negotiation is necessary.
+
+The `Adaptive WAN benchmark` workflow compares the pinned main revision
+and tuned placement plus pacing in four alternating matched pairs on
+matched 200 Mbps netem workloads with 60 ms simulated RTT and 1%, 3%, and 5%
+random loss. Both fixed four-carrier and elastic four-to-eight-carrier cases
+use the same capacity configuration across variants. Each trial measures 30
+seconds after five seconds of warmup, verifies bulk payloads and short
+responses, and records rates, latency, failures, and carrier usage. Failed
+short probes count at a 12-second deadline in the latency distribution.
+Both options are experimental. Leave them disabled until a test on your route
+shows a benefit. The [64 KiB trial](https://github.com/dr-hoseyn/WSSMux/actions/runs/52159048982)
+compared commit `17c35bf` with `2d8a4a0`. With four carriers at 5% loss,
+the median paired change was -6.5% for short-request P99 latency and -2.4%
+for bulk throughput. With up to eight carriers the corresponding changes
+were +1.9% and +15.2%. Four pairs per case are too few to predict a gain
+on other paths. Compare both metrics and check error counts.
+
 ## Coordinated WAN preset
 
 Enable `lossy_wan = true` on both peers and restart together. The preset selects version 2 (including when set to auto), enables striped download negotiation, and requests eight warm client carriers subject to explicit session limits and peer capacity. The server enables load-aware scheduling, adaptive pairing and an initial pairing trial per source. After three sustained transfers of at least 512 KiB, a measured gain of at least 25% allows up to seven of eight new eligible transfers to pair. Existing admission limits reserve healthy spares for other users. Set `stripe_first = false` to skip the initial trial. Resumable carriers default to 16,400-byte sends including room for smux headers and a 15-second read timeout in this profile. Smaller records add framing overhead and longer timeouts delay silent-path detection. Explicit pool, load_aware, stripe, stripe_adaptive, stripe_first and resume_read_timeout settings take priority. Version 1 conflicts with the preset. Set stripe to false on both peers to keep one lane per download. Adaptive pairing needs a spare after the pair, so allow at least three carriers for trials.

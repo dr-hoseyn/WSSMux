@@ -61,7 +61,7 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
           shutdown_drain_seconds=None,
           users_per_ip=None, users_per_map=None, backend_rate=None, instance=None, half=None,
           listen=None, map_sources=None, extra_maps=(), process_env=None, lossy_wan=False,
-          proxy=False, extra_allow=()):
+          proxy=False, extra_allow=(), adaptive_scheduler=False, adaptive_pacing=False):
     binary = binary or BIN
     target = target or TARGET_ADDR
     cfg = ROOT / ((instance or role) + ".toml")
@@ -104,6 +104,10 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
         opts["stripe_upload"] = True
     if probe_payload is not None:
         opts["probe_payload"] = probe_payload
+    if adaptive_scheduler:
+        opts["adaptive_scheduler"] = True
+    if adaptive_pacing:
+        opts["adaptive_pacing"] = True
     if load_aware:
         opts["load_aware"] = True
     if stripe_adaptive:

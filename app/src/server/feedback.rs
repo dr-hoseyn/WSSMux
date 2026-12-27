@@ -1,13 +1,67 @@
-//! Advisory only. Never change capacity, move a stream or wait for feedback.
+//! Sample TCP progress for carrier placement and optional sender pacing.
 #[derive(Default, Clone, Copy)]
 struct Sample {
     cookie: u64,
     acked: u64,
     unsent: u32,
+    rtt_us: u32,
+    min_rtt_us: u32,
+    retrans: u32,
+    data_segments: u32,
     at: Option<std::time::Instant>,
 }
 
 impl Sample {
+    // Distinguish loss-limited TCP from persistent queue inflation. Retransmits
+    // alone are not evidence that an application pacing cap will help.
+    fn adaptive(self, prev: Self) -> (u64, u64, bool) {
+        let (Some(now), Some(then)) = (self.at, prev.at) else {
+            return (0, 0, false);
+        };
+        let ms = now.saturating_duration_since(then).as_millis();
+        if self.cookie != prev.cookie
+            || !(100..=2000).contains(&ms)
+            || self.acked < prev.acked
+            || self.retrans < prev.retrans
+            || self.data_segments < prev.data_segments
+        {
+            return (0, 0, false);
+        }
+        let segments = self.data_segments - prev.data_segments;
+        let retrans = self.retrans - prev.retrans;
+        let lossy =
+            retrans > 0 && (segments < 32 || u64::from(retrans) * 100 >= u64::from(segments));
+        let excess = self.rtt_us.saturating_sub(self.min_rtt_us);
+        let inflated = self.min_rtt_us > 0 && excess >= (self.min_rtt_us / 2).max(20000);
+        // Fresh small-flow samples also distinguish a recently lossy/slow lane.
+        let quality = if segments > 0 || retrans > 0 {
+            u64::from(lossy)
+                + if inflated {
+                    u64::from(excess / 32000).min(2)
+                } else {
+                    0
+                }
+        } else {
+            0
+        };
+        if self.unsent < 32768 || prev.unsent < 16384 {
+            // Loss alone is a placement hint. Keep full-size writes when
+            // TCP is not carrying a persistent backlog.
+            return (quality, 0, false);
+        }
+        let ack_rate = ((u128::from(self.acked - prev.acked) * 1000) / ms) as u64;
+        let drain_ms = u64::from(self.unsent) * 1000 / ack_rate.max(1);
+        let delay = (drain_ms / 32).min(8) + quality;
+        // Loss-limited flows need to let TCP refill its congestion window.
+        // Pace only a demonstrably fast sender with actual RTT inflation.
+        let rate = if !lossy && inflated && drain_ms >= 40 && ack_rate >= 8 << 20 {
+            (ack_rate.saturating_mul(3) / 2).clamp(8 << 20, 256 << 20)
+        } else {
+            0
+        };
+        (delay, rate, lossy)
+    }
+
     // Estimate time to drain unsent bytes at the recent TCP ACK rate.
     // Avoid charging for data merely in flight on a high-BDP link.
     fn penalty(self, prev: Self) -> u8 {
@@ -108,6 +162,18 @@ mod linux {
                     cookie: u64::from_ne_bytes(b[60..68].try_into().ok()?),
                     acked: u64::from_ne_bytes(data.get(120..128)?.try_into().ok()?),
                     unsent: u32::from_ne_bytes(data.get(144..148)?.try_into().ok()?),
+                    rtt_us: u32::from_ne_bytes(data.get(68..72)?.try_into().ok()?),
+                    min_rtt_us: data
+                        .get(148..152)
+                        .and_then(|v| v.try_into().ok())
+                        .map(u32::from_ne_bytes)
+                        .unwrap_or(0),
+                    retrans: u32::from_ne_bytes(data.get(100..104)?.try_into().ok()?),
+                    data_segments: data
+                        .get(156..160)
+                        .and_then(|v| v.try_into().ok())
+                        .map(u32::from_ne_bytes)
+                        .unwrap_or(0),
                     at: Some(std::time::Instant::now()),
                 });
             }
@@ -168,7 +234,7 @@ mod linux {
                     .iter()
                     .filter_map(|t| {
                         let session = t.session.upgrade()?;
-                        if !session.tcp_score_requested() {
+                        if !app.cfg.adaptive_pacing && !session.tcp_score_requested() {
                             return None;
                         }
                         Some((t.path.clone(), session))
@@ -184,6 +250,7 @@ mod linux {
             previous = tokio::task::spawn_blocking(move || {
                 let mut sock = None;
                 let mut next = HashMap::new();
+                let sample_quiet = owner.cfg.adaptive_scheduler && links.len() <= 8;
                 for (i, (path, session)) in links.into_iter().enumerate() {
                     let snapshot = *path.socket.lock().unwrap();
                     let (Some(pair), generation) = snapshot else {
@@ -194,6 +261,7 @@ mod linux {
                     // Idle carriers need no netlink query. Continue sampling
                     // a blocked sender even when it admits no fresh payload.
                     let active = session.take_tcp_activity()
+                        || sample_quiet
                         || prior.is_some_and(|(s, score, _)| s.unsent > 0 || score > 0);
                     let current = if active {
                         sock.get_or_insert_with(|| feedback_socket(owner.cfg.log))
@@ -208,6 +276,25 @@ mod linux {
                         continue;
                     }
                     let mut remote = prior.map_or(0, |(_, _, peer)| peer / 2);
+                    let (delay, rate, lossy) =
+                        if owner.cfg.adaptive_pacing || owner.cfg.adaptive_scheduler {
+                            current
+                                .zip(prior)
+                                .map_or((0, 0, false), |(s, (old, _, _))| s.adaptive(old))
+                        } else {
+                            (0, 0, false)
+                        };
+                    if owner.cfg.adaptive_pacing {
+                        let old = path.loss_pressure.load(Relaxed);
+                        let pressure = if lossy {
+                            old.saturating_add(2).min(6)
+                        } else {
+                            old.saturating_sub(1)
+                        };
+                        path.loss_pressure.store(pressure, Relaxed);
+                        path.pacing_bytes_per_sec
+                            .store(if pressure >= 2 { 0 } else { rate }, Relaxed);
+                    }
                     let mut local = 0;
                     if let Some(s) = current {
                         owner.metrics.tcp_samples.fetch_add(1, Relaxed);
@@ -222,6 +309,15 @@ mod linux {
                             remote = value;
                             owner.metrics.peer_scores.fetch_add(1, Relaxed);
                         }
+                        if owner.cfg.adaptive_scheduler {
+                            let old = path.adaptive_delay.load(Relaxed);
+                            let delay = delay.max(u64::from(remote).div_ceil(2));
+                            let smoothed = (old + delay * 3) / 4;
+                            path.adaptive_delay.store(smoothed, Relaxed);
+                            if smoothed > 0 {
+                                owner.metrics.adaptive_penalized.fetch_add(1, Relaxed);
+                            }
+                        }
                         let penalty = super::combined(local, remote);
                         if penalty > 0 {
                             owner.metrics.tcp_penalized.fetch_add(1, Relaxed);
@@ -229,8 +325,17 @@ mod linux {
                         path.penalty.store(penalty, Relaxed);
                         path.send_congested.store(local > 0, Relaxed);
                         path.peer_penalty.store(remote, Relaxed);
-                    } else if local > 0 {
-                        session.report_tcp_score(local);
+                    } else {
+                        // The reverse sender already has authenticated, bounded score
+                        // hints. Feed adaptive pressure into the same score range.
+                        let score = if owner.cfg.adaptive_scheduler {
+                            local.max((delay * 2).min(16) as u8)
+                        } else {
+                            local
+                        };
+                        if score > 0 {
+                            session.report_tcp_score(score);
+                        }
                     }
                     if current.is_some() || remote > 0 {
                         next.insert(key, (current.unwrap_or_default(), local, remote));
@@ -253,6 +358,7 @@ fn slow_drain_requires_persistent_unsent_bytes_and_valid_ack_progress() {
         acked: 100,
         unsent: 65536,
         at: Some(now),
+        ..Sample::default()
     };
     let mut next = Sample {
         at: Some(now + Duration::from_millis(400)),
@@ -297,4 +403,43 @@ fn sender_feedback_decays_and_is_symmetric() {
     assert_eq!(smooth(1, 0), 0);
     assert_eq!(combined(0, 12), combined(12, 0));
     assert_eq!(combined(16, 16), 4);
+}
+
+#[test]
+fn adaptive_feedback_distinguishes_loss_from_queue_inflation() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let old = Sample {
+        cookie: 1,
+        acked: 100,
+        unsent: 1048576,
+        rtt_us: 30000,
+        min_rtt_us: 30000,
+        at: Some(now),
+        ..Sample::default()
+    };
+    let next = Sample {
+        acked: 100 + 4 * 1024 * 1024,
+        data_segments: 3000,
+        rtt_us: 90000,
+        at: Some(now + Duration::from_millis(400)),
+        ..old
+    };
+    let (delay, rate, lossy) = next.adaptive(old);
+    assert!(delay > 0 && rate > 0 && !lossy);
+    let loss = Sample {
+        retrans: 60,
+        ..next
+    };
+    assert_eq!(loss.adaptive(old), (delay + 1, 0, true));
+    assert_eq!(Sample { cookie: 2, ..next }.adaptive(old), (0, 0, false));
+    assert_eq!(Sample { unsent: 0, ..loss }.adaptive(old), (2, 0, false));
+    // A single backed-up sample does not justify splitting writes.
+    assert_eq!(loss.adaptive(Sample { unsent: 0, ..old }), (2, 0, false));
+    let fast = Sample {
+        acked: 100 + 16 * 1024 * 1024,
+        rtt_us: 30000,
+        ..next
+    };
+    assert_eq!(fast.adaptive(old), (0, 0, false));
 }
