@@ -1,0 +1,81 @@
+name: Performance reports
+on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Optional full baseline commit SHA (defaults to merge base with main, or the first parent on main)
+        type: string
+      users:
+        description: Concurrent loopback connections
+        type: choice
+        options: ['128', '1024', '4096']
+        default: '1024'
+      sustained:
+        description: Pace bulk traffic at 1 Gbit/s for about 30 seconds per trial
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: performance-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build candidate and base with the same toolchain
+        env:
+          BASE: ${{ inputs.baseline }}
+        run: |
+          mkdir -p reports pair
+          if [[ -z "$BASE" ]]; then
+            BASE=$(git merge-base HEAD origin/main)
+            if [[ "$BASE" == "$GITHUB_SHA" ]]; then BASE=$(git rev-parse HEAD^); fi
+          fi
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$BASE" HEAD
+          git worktree add --detach "$RUNNER_TEMP/wssmux-base" "$BASE"
+          toolchain=$(rustup show active-toolchain | cut -d ' ' -f 1)
+          cargo +"$toolchain" build --release --locked -p wssmux
+          cp target/release/wssmux pair/candidate
+          cargo +"$toolchain" build --manifest-path "$RUNNER_TEMP/wssmux-base/Cargo.toml" --release --locked -p wssmux
+          cp "$RUNNER_TEMP/wssmux-base/target/release/wssmux" pair/base
+          {
+            git rev-parse HEAD "$BASE"
+            rustc -Vv
+            uname -a
+            lscpu
+            sha256sum pair/*
+            size pair/*
+          } > reports/environment.txt
+      - name: Run alternating matched workload trials
+        env:
+          USERS: ${{ inputs.users }}
+          SUSTAINED: ${{ inputs.sustained }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/bench-venv"
+          "$RUNNER_TEMP/bench-venv/bin/pip" install psutil==7.2.2
+          sh fixtures/generate.sh
+          ulimit -Sn 65536
+          args=()
+          if [[ "$SUSTAINED" == true ]]; then args+=(--gigabit); fi
+          "$RUNNER_TEMP/bench-venv/bin/python" -B tests/performance_report.py \
+            pair/base pair/candidate "$USERS" reports "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Measure allocations in opt-in component examples
+        run: |
+          for target in 'websocket wsalloc' 'transport allocations' 'smux muxalloc'; do
+            read -r crate example <<< "$target"
+            cargo run --release --locked -p "wssmux-$crate" --example "$example" \
+              2>&1 | tee "reports/$example.log"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: performance
+          path: reports/
+          if-no-files-found: ignore

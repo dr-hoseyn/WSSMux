@@ -1,0 +1,116 @@
+name: Engineering reports
+on:
+  pull_request:
+    paths:
+      - '**/*.rs'
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'scripts/coverage-summary.py'
+      - '.github/workflows/engineering.yml'
+  push:
+    branches: [main]
+    paths:
+      - '**/*.rs'
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'scripts/coverage-summary.py'
+      - '.github/workflows/engineering.yml'
+  schedule:
+    - cron: '43 2 * * 0'
+  workflow_dispatch:
+    inputs:
+      mutation:
+        description: Run protocol mutation tests
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: engineering-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  coverage:
+    name: Rust coverage
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: cargo-llvm-cov@0.9.4,cargo-nextest@0.9.154
+      - run: rustup component add llvm-tools-preview
+      - name: Record Rust line coverage
+        run: |
+          mkdir -p reports
+          cargo llvm-cov nextest --workspace --locked --test-threads 1 --lcov --output-path reports/lcov.info
+      - name: Compare with the PR base coverage artifact
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          baseline="$RUNNER_TEMP/coverage-baseline"
+          if run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow engineering.yml \
+            --event push --commit "$BASE_SHA" --status success --limit 1 --json databaseId -q '.[0].databaseId // empty'); then
+            if [[ -n "$run_id" ]]; then
+              gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name rust-coverage --dir "$baseline" || true
+            fi
+          fi
+          python3 scripts/coverage-summary.py reports/lcov.info "$baseline/lcov.info" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Summarize line coverage
+        if: github.event_name != 'pull_request'
+        run: python3 scripts/coverage-summary.py reports/lcov.info | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: rust-coverage
+          path: reports/
+          if-no-files-found: ignore
+  mutants:
+    name: Protocol mutation testing
+    if: github.event_name == 'schedule' || inputs.mutation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: cargo-mutants@27.1.0
+      - run: cargo mutants --package wssmux-protocol --test-package wssmux-protocol --jobs 2 --timeout 60
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: protocol-mutations
+          path: mutants.out/
+          if-no-files-found: ignore
+  unused-dependencies:
+    name: Unused dependency review
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: cargo-machete@0.10.1
+      - name: Report potential unused dependencies
+        run: |
+          cargo machete 2>&1 | tee machete.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: unused-dependencies
+          path: machete.txt
+          if-no-files-found: ignore
