@@ -58,3 +58,34 @@ Latency is application round-trip time with nearest-rank percentiles. Three inte
 Recovery starts at the controller cut and ends at each first valid replacement echo. It includes client launch and stale socket retirement. Up to 128 admissions proceed concurrently. Thirty-two background streams carry 1,024 short messages and another 32 carry larger payloads. Completion requires 5,000 distinct successful rows, restoration to 5,000 active targets and zero targets and active streams after drain.
 
 Recovery CPU uses the change in server user and kernel ticks plus new client ticks at 100 Hz. The window starts before the cut and ends at the restored snapshot, beyond P99. The terminated client's final partial second is excluded. Treat these estimates separately from ordinary CPU per GiB.
+
+## Real-route TCP echo comparison (Python 3.9+)
+
+Run a temporary echo target on the backend, reachable through the configured
+TCP map. Use a dedicated test port. For a direct baseline bind to a private
+interface reachable from the generator and restrict access to that generator.
+
+    python3 tests/route_probe.py 127.0.0.1 9000 --serve
+
+From the same generator run against the mapped listener and, if reachable,
+the direct endpoint. Substitute the actual addresses and ports.
+
+    python3 tests/route_probe.py TUNNEL_HOST 10000 --seconds 60
+    python3 tests/route_probe.py DIRECT_HOST 9000 --seconds 60
+
+Each JSON line reports one load level (0, 1, 8 persistent connections).
+Each worker waits for a 32 KiB echo before sending again. Throughput counts
+returned payload only and is RTT-sensitive. For download capacity use a
+separate one-way transfer. Probes open a fresh TCP connection and verify a
+four-byte echo. P99 includes connection setup and successful probes only.
+Failures combine bulk and probe errors. Compare sample counts and failures
+alongside latency. Record CPU at both endpoints during each run.
+
+Repeat with client frame = 16384 versus 32768, restarting the test client
+between runs. Alternate order over at least three pairs. For recovery use
+--connections 0 --seconds 120 and interrupt the primary test route mid-run
+with a working backup. Compare interval = 5 versus 3 with other settings
+fixed. Check client events for actual route switches and unwanted switches
+during stable runs. max_success_gap_s includes polling delay and only counts
+gaps bounded by two successes. An outage lasting through the end requires a
+longer run. Stop the echo server after testing.
