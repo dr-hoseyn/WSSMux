@@ -673,7 +673,15 @@ async fn send(
         if pulse || cursor < tx.end() || received - reported >= CREDIT_STEP {
             pulse = false;
             let bulk = tx.end() - cursor >= 16384;
-            let parts = tx.parts(cursor, received, app.cfg.resume_record_bytes, &mut header);
+            // Short records under sustained loss reduce write monopolization
+            // and let ACK/control records run between bulk records.
+            let record_bytes = if app.cfg.adaptive_pacing && bulk && path.loss_pressure.load(Relaxed) >= 2 {
+                app.metrics.loss_record_turns.fetch_add(1, Relaxed);
+                app.cfg.resume_record_bytes.min(16400)
+            } else {
+                app.cfg.resume_record_bytes
+            };
+            let parts = tx.parts(cursor, received, record_bytes, &mut header);
             let size = HEADER + parts[1].len() + parts[2].len();
             // The framing header can push an otherwise small record over STEP.
             if bulk || size + 14 > 16384 {
@@ -698,7 +706,7 @@ async fn send(
                     paced_bytes += size;
                     if paced_bytes >= 32768 {
                         let target = Duration::from_micros(
-                            (paced_bytes as u64 * 1_000_000 / rate).min(4000),
+                            (paced_bytes as u64 * 1_000_000 / rate).min(2000),
                         );
                         let delay = target.saturating_sub(pace_start.elapsed());
                         if delay >= Duration::from_millis(1) {
@@ -1121,7 +1129,11 @@ token_file={}"#,
         let pair = Some((addr, addr));
         let path = TcpPath::new(pair);
         path.penalty.store(4, Relaxed);
+        path.loss_pressure.store(6, Relaxed);
+        path.pacing_bytes_per_sec.store(8 << 20, Relaxed);
         path.replace(None);
+        assert_eq!(path.loss_pressure.load(Relaxed), 0);
+        assert_eq!(path.pacing_bytes_per_sec.load(Relaxed), 0);
         assert_eq!(path.penalty.load(Relaxed), 0);
         assert_eq!(path.socket.lock().unwrap().0, None);
         path.replace(pair);

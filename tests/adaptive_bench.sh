@@ -4,6 +4,7 @@ binary=$(realpath "$1")
 mode=$2
 loss=$3
 seed=$4
+sessions=$5
 exec unshare --net bash -euc '
   ip link set lo up
   ip link set lo mtu 1500
@@ -17,6 +18,6 @@ exec unshare --net bash -euc '
   for field in src_port dst_port; do
       tc filter add dev lo protocol ip parent 1: prio 1 flower ip_proto tcp "$field" 18443 flowid 1:3
   done
-  runuser -u "$5" -- python3 -u tests/adaptive_bench.py "$1" "$2"
+  runuser -u "$5" -- python3 -u tests/adaptive_bench.py "$1" "$2" "$6"
   tc -s qdisc show dev lo
-' bash "$binary" "$mode" "$loss" "$seed" "${SUDO_USER:-nobody}"
+' bash "$binary" "$mode" "$loss" "$seed" "${SUDO_USER:-nobody}" "$sessions"

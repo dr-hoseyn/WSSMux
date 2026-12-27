@@ -169,6 +169,7 @@ pub struct Metrics {
     pub peer_scores: AtomicU64,
     pub tcp_samples: AtomicU64,
     pub pacing_waits: AtomicU64,
+    pub loss_record_turns: AtomicU64,
     pub adaptive_penalized: AtomicU64,
     pub tcp_penalized: AtomicU64,
     pub queue_full: AtomicU64,
@@ -440,6 +441,7 @@ impl Metrics {
                 "pacing_waits".into(),
                 self.pacing_waits.load(Relaxed).into(),
             );
+            snapshot.insert("loss_record_turns".into(), self.loss_record_turns.load(Relaxed).into());
             snapshot.insert("stripe_adaptive".into(), app.cfg.stripe_adaptive.into());
             #[cfg(feature = "scheduler-profile")]
             snapshot.insert(

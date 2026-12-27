@@ -295,6 +295,7 @@ struct Pool {
     control: Control,
     verified: Verified,
     load_aware: bool,
+    adaptive_scheduler: bool,
     lossy_wan: bool,
     wan_cold_burst: bool,
     state: Mutex<State>,
@@ -477,6 +478,7 @@ fn candidate(
     per: usize,
     turn: usize,
     lanes: LaneChoice<'_>,
+    adaptive: bool,
 ) -> Option<usize> {
     #[cfg(feature = "scheduler-profile")]
     let started = std::time::Instant::now();
@@ -488,16 +490,20 @@ fn candidate(
             && lanes.allows(link, assigned)
             && !link.session.recovering())
         .then(|| {
+            let bulk = link.downloads.load(Relaxed);
+            let queue = link.session.queue_delay_band();
+            // A healthy idle carrier has no bulk queue, even when its last
+            // sender report still reflects a previous transfer.
+            let delay = if adaptive && assigned == 0 { queue } else { queue.saturating_add(link.path.adaptive_delay.load(Relaxed)) };
+            let isolation = if adaptive { (bulk.min(2) as u64) * 4 } else { 0 };
             (
                 entries[i].slow_samples >= 3 || link.session.deprioritized(),
-                link.session
-                    .queue_delay_band()
-                    .saturating_add(link.path.adaptive_delay.load(Relaxed)),
+                delay.saturating_add(isolation),
                 // Prefer a quiet connection even when its assignment count
                 // is slightly higher. Cap the penalty for long-lived streams.
                 assigned
-                    + bulk_cost(link.downloads.load(Relaxed))
-                    + link.path.penalty.load(Relaxed),
+                    + bulk_cost(bulk)
+                    + if adaptive && assigned == 0 { 0 } else { link.path.penalty.load(Relaxed) },
                 link.session.backlog_band(),
             )
         })
@@ -929,7 +935,7 @@ impl Pool {
             {
                 return Err(Refusal::Capacity);
             }
-            let (ready, healthy_idle) = if self.lossy_wan {
+            let (ready, healthy_idle) = if self.lossy_wan || self.adaptive_scheduler {
                 entries
                     .iter()
                     .filter(|entry| Arc::ptr_eq(&entry.link.epoch, epoch))
@@ -1016,7 +1022,7 @@ impl Pool {
             };
             let choice = if self.load_aware {
                 *turn = turn.wrapping_add(1);
-                candidate(entries, epoch, per, *turn, lanes).map(|i| {
+                candidate(entries, epoch, per, *turn, lanes, self.adaptive_scheduler).map(|i| {
                     let entry = &mut entries[i];
                     (entry.link.assigned.load(Relaxed), entry)
                 })
@@ -1077,12 +1083,12 @@ impl Pool {
                 let shared = entry.can_expand && can_spread && load != 0;
                 // Ask before the next request has to share a TCP queue.
                 // Skip speculative growth for a lone flow on a one-carrier pool.
-                let last_idle = self.lossy_wan
+                let last_idle = (self.lossy_wan || self.adaptive_scheduler)
                     && entry.can_expand
                     && can_spread
                     && ready > 1
                     && load == 0
-                    && healthy_idle == 1;
+                    && (healthy_idle == 1 || (self.adaptive_scheduler && active >= 2 && healthy_idle <= 2));
                 if !stalled && !shared && !last_idle {
                     return Ok(Some(self.assign(entry)));
                 }
@@ -1094,7 +1100,8 @@ impl Pool {
                     if warm_retry.is_none_or(|due| now >= due)
                         && epoch.capacity.available_permits() != 0
                     {
-                        demand.request(now, burst.max(1), 1, epoch);
+                        let spare = if self.adaptive_scheduler { 2 } else { 1 };
+                        demand.request(now, burst.max(spare).min(8 - ready), 1, epoch);
                         // The client may have a lower session cap.
                         *warm_retry = Some(now + Duration::from_secs(2));
                     } else if burst > 1 && demand.0.front().is_some_and(|due| now < *due) {
@@ -1103,7 +1110,7 @@ impl Pool {
                 }
                 // On lossy WANs, warm spares in the background. The FIFO head
                 // can use an eligible carrier immediately and unblock followers.
-                let wait = stalled && !self.lossy_wan;
+                let wait = stalled && !self.lossy_wan && !self.adaptive_scheduler;
                 if wait && spare_deadline.is_none() {
                     *spare_deadline = demand
                         .wait_until(now, route_deadline)
@@ -2072,6 +2079,7 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
     let pool = Arc::new(Pool {
         live_lanes: app.metrics.live_lanes.clone(),
         load_aware: app.cfg.load_aware,
+        adaptive_scheduler: app.cfg.adaptive_scheduler,
         lossy_wan: app.cfg.lossy_wan,
         wan_cold_burst: app.cfg.wan_cold_burst,
         changed: app.carrier_changed.clone(),
@@ -2405,9 +2413,16 @@ mod tests {
                             4,
                             0,
                             LaneChoice::Any,
+                            false,
                         ),
                         Some(1)
                     );
+                    busy_link.path.adaptive_delay.store(8, Relaxed);
+                    assert_eq!(
+                        candidate(&state.entries, state.current.as_ref().unwrap(), 4, 0, LaneChoice::Any, true),
+                        Some(0),
+                    );
+                    busy_link.path.adaptive_delay.store(0, Relaxed);
                     busy_link.path.penalty.store(0, Relaxed);
                 }
                 let mut users = Vec::new();

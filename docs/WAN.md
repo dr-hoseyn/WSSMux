@@ -24,25 +24,33 @@ samples with persistent unsent data. The extra penalty decays when pressure
 clears and is reset on carrier replacement. The client sends its adaptive
 pressure using the existing authenticated TCP score hints, so the server can
 consider the reverse direction as well. It affects new stream placement.
+Adaptive placement discounts stale feedback on idle carriers, penalizes sharing
+a live bulk queue, and asks for up to two warm spares when eligible capacity
+exists. It never waits solely for a stalled carrier replacement.
 `adaptive_penalized` counts penalized carrier samples in status.
 
 Set `adaptive_pacing = true` on either sending endpoint to enable optional
-application-level pacing of resumable bulk data. It estimates a rate from
-recent TCP ACK progress only during persistent congestion, and briefly spaces
-bulk record bursts. The delay is bounded to four milliseconds per pacing turn.
-Small records and heartbeat-only messages do not accrue pacing debt. TCP's own
-congestion control remains active. A replacement carrier starts with no pacing
-state. Both options default to false and use Linux TCP feedback. `pacing_waits`
-in the extended status snapshot counts applied delays. Missing TCP feedback
-allows normal sending. Pacing is local to each sender and requires resumable
-framing for effect; no new wire negotiation is necessary.
+application-level pacing of resumable bulk data. It separates retransmission
+pressure from RTT inflation and only limits fast senders with persistent
+queue inflation. On loss-limited paths it removes rate caps and temporarily
+uses records no larger than 16,400 bytes to give control and credit messages
+more frequent opportunities to run. Loss state decays and resets on rejoin.
+The optional inter-burst delay is bounded to two milliseconds. Small messages
+never accrue pacing debt. TCP congestion control remains active. Both options
+default to false and use Linux TCP feedback. `pacing_waits` counts applied
+sleep delays and `loss_record_turns` counts bulk records using the temporary
+cap. Missing feedback allows normal sending. Pacing is local to each sender
+and requires resumable framing; no wire negotiation is necessary.
 
-The `Adaptive WAN benchmark` workflow compares the pinned previous version,
-adaptive placement alone, and placement plus pacing on matched 200 Mbps
-netem workloads with 60 ms simulated RTT and 0%, 0.1%, and 1% random loss.
-Each trial measures 30 seconds after a five-second warmup, verifies bulk payloads and short responses, reports per-second
-rates and short-request latency, and records the pacing counter. This is a
-staging experiment. Start with the options disabled on production systems.
+The `Adaptive WAN benchmark` workflow compares the pinned original version,
+the previous adaptive implementation, and tuned placement plus pacing on
+matched 200 Mbps netem workloads with 60 ms simulated RTT and 1%, 3%, and 5%
+random loss. Both fixed four-carrier and elastic four-to-eight-carrier cases
+use the same capacity configuration across variants. Each trial measures 30
+seconds after five seconds of warmup, verifies bulk payloads and short
+responses, and records rates, latency, failures, and carrier usage. Failed
+short probes count at a 12-second deadline in the latency distribution.
+This is a staging experiment. Start with the options disabled on production systems.
 
 ## Coordinated WAN preset
 

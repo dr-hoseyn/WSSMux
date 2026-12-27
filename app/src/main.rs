@@ -165,6 +165,7 @@ struct TcpPath {
     peer_penalty: std::sync::atomic::AtomicU8,
     adaptive_delay: std::sync::atomic::AtomicU64,
     pacing_bytes_per_sec: std::sync::atomic::AtomicU64,
+    loss_pressure: std::sync::atomic::AtomicU8,
 }
 
 impl TcpPath {
@@ -184,6 +185,7 @@ impl TcpPath {
             .store(0, std::sync::atomic::Ordering::Relaxed);
         self.pacing_bytes_per_sec
             .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.loss_pressure.store(0, std::sync::atomic::Ordering::Relaxed);
         self.send_congested
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.peer_penalty

@@ -7,43 +7,43 @@ struct Sample {
     rtt_us: u32,
     min_rtt_us: u32,
     retrans: u32,
+    data_segments: u32,
     at: Option<std::time::Instant>,
 }
 
 impl Sample {
-    // Only react to persistent queue pressure, and discount baseline RTT.
-    fn adaptive(self, prev: Self) -> (u64, u64) {
+    // Distinguish loss-limited TCP from persistent queue inflation. Retransmits
+    // alone are not evidence that an application pacing cap will help.
+    fn adaptive(self, prev: Self) -> (u64, u64, bool) {
         let (Some(now), Some(then)) = (self.at, prev.at) else {
-            return (0, 0);
+            return (0, 0, false);
         };
         let ms = now.saturating_duration_since(then).as_millis();
-        if self.cookie != prev.cookie
-            || !(100..=2000).contains(&ms)
-            || self.unsent < 32768
-            || prev.unsent < 16384
-            || self.acked < prev.acked
-            || self.retrans < prev.retrans
+        if self.cookie != prev.cookie || !(100..=2000).contains(&ms)
+            || self.acked < prev.acked || self.retrans < prev.retrans
+            || self.data_segments < prev.data_segments
         {
-            return (0, 0);
+            return (0, 0, false);
+        }
+        let segments = self.data_segments - prev.data_segments;
+        let retrans = self.retrans - prev.retrans;
+        let lossy = retrans > 0 && (segments < 32 || u64::from(retrans) * 100 >= u64::from(segments));
+        if self.unsent < 32768 || prev.unsent < 16384 {
+            return (0, 0, lossy);
         }
         let ack_rate = ((u128::from(self.acked - prev.acked) * 1000) / ms) as u64;
         let excess = self.rtt_us.saturating_sub(self.min_rtt_us);
-        let inflated = self.min_rtt_us > 0 && excess >= 15000;
-        let loss = self.retrans > prev.retrans;
+        let inflated = self.min_rtt_us > 0 && excess >= (self.min_rtt_us / 2).max(20000);
         let drain_ms = u64::from(self.unsent) * 1000 / ack_rate.max(1);
-        let delay = (drain_ms / 32).min(16)
-            + if inflated {
-                u64::from(excess / 32000).min(8)
-            } else {
-                0
-            }
-            + u64::from(loss);
-        let rate = if drain_ms >= 40 && (inflated || loss || drain_ms >= 125) {
-            (ack_rate.saturating_mul(6) / 5).clamp(8 << 20, 256 << 20)
-        } else {
-            0
-        };
-        (delay, rate)
+        // Bound historical pressure so a clean idle carrier is usable quickly.
+        let delay = (drain_ms / 32).min(8)
+            + if inflated { u64::from(excess / 32000).min(4) } else { 0 };
+        // Loss-limited flows need to let TCP refill its congestion window.
+        // Pace only a demonstrably fast sender with actual RTT inflation.
+        let rate = if !lossy && inflated && drain_ms >= 40 && ack_rate >= 8 << 20 {
+            (ack_rate.saturating_mul(3) / 2).clamp(8 << 20, 256 << 20)
+        } else { 0 };
+        (delay, rate, lossy)
     }
 
     // Estimate time to drain unsent bytes at the recent TCP ACK rate.
@@ -153,6 +153,7 @@ mod linux {
                         .map(u32::from_ne_bytes)
                         .unwrap_or(0),
                     retrans: u32::from_ne_bytes(data.get(100..104)?.try_into().ok()?),
+                    data_segments: data.get(156..160).and_then(|v| v.try_into().ok()).map(u32::from_ne_bytes).unwrap_or(0),
                     at: Some(std::time::Instant::now()),
                 });
             }
@@ -253,11 +254,14 @@ mod linux {
                         continue;
                     }
                     let mut remote = prior.map_or(0, |(_, _, peer)| peer / 2);
-                    let (delay, rate) = current
+                    let (delay, rate, lossy) = current
                         .zip(prior)
-                        .map_or((0, 0), |(s, (old, _, _))| s.adaptive(old));
+                        .map_or((0, 0, false), |(s, (old, _, _))| s.adaptive(old));
                     if owner.cfg.adaptive_pacing {
-                        path.pacing_bytes_per_sec.store(rate, Relaxed);
+                        let old = path.loss_pressure.load(Relaxed);
+                        let pressure = if lossy { old.saturating_add(2).min(6) } else { old.saturating_sub(1) };
+                        path.loss_pressure.store(pressure, Relaxed);
+                        path.pacing_bytes_per_sec.store(if pressure >= 2 { 0 } else { rate }, Relaxed);
                     }
                     let mut local = 0;
                     if let Some(s) = current {
@@ -370,35 +374,31 @@ fn sender_feedback_decays_and_is_symmetric() {
 }
 
 #[test]
-fn adaptive_feedback_requires_persistent_queue_and_valid_samples() {
+fn adaptive_feedback_distinguishes_loss_from_queue_inflation() {
     use std::time::{Duration, Instant};
     let now = Instant::now();
     let old = Sample {
         cookie: 1,
         acked: 100,
-        unsent: 65536,
+        unsent: 1048576,
         rtt_us: 30000,
         min_rtt_us: 30000,
         at: Some(now),
         ..Sample::default()
     };
     let next = Sample {
-        acked: 100 + 65536,
+        acked: 100 + 4 * 1024 * 1024,
+        data_segments: 3000,
         rtt_us: 90000,
-        retrans: 1,
         at: Some(now + Duration::from_millis(400)),
         ..old
     };
-    let (delay, rate) = next.adaptive(old);
-    assert!(delay > 0);
-    assert_eq!(rate, 8 << 20);
-    assert_eq!(Sample { cookie: 2, ..next }.adaptive(old), (0, 0));
-    assert_eq!(Sample { unsent: 0, ..next }.adaptive(old), (0, 0));
-    let fast = Sample {
-        acked: 100 + 16 * 1024 * 1024,
-        rtt_us: 30000,
-        retrans: 0,
-        ..next
-    };
-    assert_eq!(fast.adaptive(old), (0, 0));
+    let (delay, rate, lossy) = next.adaptive(old);
+    assert!(delay > 0 && rate > 0 && !lossy);
+    let loss = Sample { retrans: 60, ..next };
+    assert_eq!(loss.adaptive(old), (delay, 0, true));
+    assert_eq!(Sample { cookie: 2, ..next }.adaptive(old), (0, 0, false));
+    assert_eq!(Sample { unsent: 0, ..loss }.adaptive(old), (0, 0, true));
+    let fast = Sample { acked: 100 + 16 * 1024 * 1024, rtt_us: 30000, ..next };
+    assert_eq!(fast.adaptive(old), (0, 0, false));
 }
