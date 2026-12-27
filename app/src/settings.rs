@@ -224,6 +224,9 @@ impl File {
         if self.role == "server" {
             self.load_aware.get_or_insert(true);
             self.stripe_adaptive.get_or_insert(stripe);
+            if self.stripe_adaptive == Some(true) && stripe {
+                self.stripe_first.get_or_insert(true);
+            }
             self.wan_cold_burst.get_or_insert(true);
         } else {
             self.pool.get_or_insert(self.sessions.unwrap_or(8).min(8));
@@ -1290,10 +1293,14 @@ mod tests {
         let server = parse("server", "version='auto'").unwrap();
         assert_eq!(server.load_aware, Some(true));
         assert_eq!(server.stripe_adaptive, Some(true));
-        assert_eq!(server.stripe_first, None);
+        assert_eq!(server.stripe_first, Some(true));
         assert_eq!(
             parse("server", "stripe_first=true").unwrap().stripe_first,
             Some(true)
+        );
+        assert_eq!(
+            parse("server", "stripe_first=false").unwrap().stripe_first,
+            Some(false)
         );
         assert_eq!(
             parse("server", "stripe=false").unwrap().stripe_adaptive,

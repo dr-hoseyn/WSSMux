@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 
-def analyze(folder, output):
+def analyze(folder, output, profile=False):
     rng = random.Random(134)
     writer = csv.writer(output, lineterminator="\n")
     writer.writerow(["rtt_ms", "loss_pct", "users", "trial", "variant", "batch",
@@ -17,9 +17,11 @@ def analyze(folder, output):
     cases = [(0, 4), (3, 1), (5, 1)]
     if extended:
         cases += [(3, 4), (5, 4)]
+        if (folder / "trials-1-1").is_dir():
+            cases += [(1, 1), (1, 4)]
     for loss, users in cases:
         times = {"before": [], "after": []}
-        delay, blocks, rounds = (80, 2, 3) if loss else (10, 64, 4)
+        delay, blocks, rounds = (80, 2, 6 if profile else 3) if loss else (10, 64, 4)
         suffix = f"-{users}" if extended else ""
         directory = folder / f"trials-{loss}{suffix}"
         ids = sorted(int(p.stem.split("-")[1]) for p in directory.glob("before-*.log"))
@@ -65,4 +67,4 @@ def analyze(folder, output):
 
 if __name__ == "__main__":
     with open(sys.argv[2], "w", newline="") as out:
-        analyze(Path(sys.argv[1]), out)
+        analyze(Path(sys.argv[1]), out, profile="--profile" in sys.argv[3:])
