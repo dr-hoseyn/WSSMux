@@ -195,6 +195,22 @@ fn tls_identity(
     }
 }
 
+fn host_with_port(name: &str, port: u16) -> String {
+    name.parse().map_or_else(
+        |_| format!("{name}:{port}"),
+        |ip| std::net::SocketAddr::new(ip, port).to_string(),
+    )
+}
+
+// Keep the TLS identity unchanged. Only the HTTP Host uses the route's port.
+fn tls_host(name: Cow<'_, str>, port: u16) -> Cow<'_, str> {
+    if port == 443 {
+        name
+    } else {
+        Cow::Owned(host_with_port(&name, port))
+    }
+}
+
 pub(super) async fn dial_peer(
     app: &App,
     path: &str,
@@ -215,10 +231,7 @@ pub(super) async fn dial_peer(
         Security::WsMux => {
             let port = hub.port();
             let host = match app.cfg.name.as_deref() {
-                Some(name) => name.parse().map_or_else(
-                    |_| format!("{name}:{port}"),
-                    |ip| std::net::SocketAddr::new(ip, port).to_string(),
-                ),
+                Some(name) => host_with_port(name, port),
                 None => std::net::SocketAddr::new(hub.ip(), port).to_string(),
             };
             (ws::Link::wsmux(tcp), Cow::Owned(host))
@@ -239,7 +252,7 @@ pub(super) async fn dial_peer(
                     return Err("server certificate pin mismatch".into());
                 }
             }
-            (ws::Link::secure(tls, true)?, host)
+            (ws::Link::secure(tls, true)?, tls_host(host, hub.port()))
         }
         _ => unreachable!(),
     };
@@ -707,6 +720,15 @@ mod tests {
             assert!(tls_identity(Some("bad host"), ip).is_err());
         }
     }
+
+    #[test]
+    fn regression_tls_host_uses_route_port() {
+        assert_eq!(tls_host("test.local".into(), 443), "test.local");
+        assert_eq!(tls_host("test.local".into(), 8443), "test.local:8443");
+        assert_eq!(tls_host("192.0.2.1".into(), 9443), "192.0.2.1:9443");
+        assert_eq!(tls_host("2001:db8::1".into(), 8443), "[2001:db8::1]:8443");
+    }
+
     #[test]
     fn resume_rejection_requires_every_route_and_success_still_wins() {
         for reverse in [true, false] {
