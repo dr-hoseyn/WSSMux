@@ -53,6 +53,21 @@ jobs:
       - run: sh fixtures/generate.sh
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/admission_reload.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/rotation_load.py 128
+      - name: Check memory admission with a relocated cgroup mount
+        run: |
+          sudo unshare --mount --propagation private bash -euc '
+            project=$PWD
+            scratch=$(mktemp -d)
+            custom="$scratch/cgroup mount"
+            mkdir "$custom" "$scratch/fixtures"
+            cp -R fixtures/lab-pki "$scratch/fixtures/"
+            trap '\''umount "$custom"; rmdir "$custom"'\'' EXIT
+            mount --bind /sys/fs/cgroup "$custom"
+            mount -t tmpfs none /sys/fs/cgroup
+            cd "$scratch"
+            WSSMUX_TEST_CGROUP="$custom" WSSMUX_BIN="$project/target/debug/wssmux" \
+              python3 -B -u "$project/tests/memory_pressure.py"
+          '
       - uses: actions/checkout@v7
         with:
           # Previous published v0.2.0, used as each role in a mixed pair.
