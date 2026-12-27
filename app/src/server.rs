@@ -132,12 +132,8 @@ struct ColdBurst {
 }
 
 impl ColdBurst {
-    fn join(&mut self, arrived: Instant) -> Option<Instant> {
-        if self.remaining == 0 || arrived >= self.started + COLD_BURST_JOIN {
-            return None;
-        }
-        self.remaining -= 1;
-        Some(self.started)
+    fn can_join(&self, arrived: Instant) -> bool {
+        self.remaining > 0 && arrived < self.started + COLD_BURST_JOIN
     }
 }
 
@@ -149,7 +145,7 @@ struct WaitTurn {
 #[derive(Clone, Copy)]
 enum Placement {
     Ordinary,
-    ColdBurst(Instant),
+    ColdBurst { deadline: Instant, joining: bool },
     BypassBurst,
 }
 
@@ -761,11 +757,12 @@ impl Pool {
                     ),
                 };
                 let joined = waiting.is_none();
-                let cold = if let Some(waiter) = &waiting {
-                    waiter.cold
-                } else {
-                    state.cold.as_mut().and_then(|burst| burst.join(arrived))
-                };
+                let joining = state
+                    .cold
+                    .as_ref()
+                    .filter(|burst| joined && burst.can_join(arrived))
+                    .map(|burst| burst.started);
+                let cold = waiting.as_ref().map_or(joining, |waiter| waiter.cold);
                 let current_burst = state.cold.as_ref().map(|burst| burst.started);
                 let cold_deadline = |started: Instant| started + COLD_BURST_WAIT;
                 let bypass = !head
@@ -779,12 +776,15 @@ impl Pool {
                 } else if let Some(started) = cold.filter(|started| Some(*started) == current_burst)
                 {
                     let route_budget = route_deadline.saturating_duration_since(arrived);
-                    Placement::ColdBurst(cold_deadline(started).min(arrived + route_budget / 2))
+                    Placement::ColdBurst {
+                        deadline: cold_deadline(started).min(arrived + route_budget / 2),
+                        joining: joining.is_some(),
+                    }
                 } else {
                     Placement::Ordinary
                 };
-                if (head || bypass)
-                    && let Some(assignment) = self.try_assign(
+                let assignment = if head || bypass {
+                    self.try_assign(
                         &mut state,
                         per,
                         route_deadline,
@@ -792,11 +792,11 @@ impl Pool {
                         &mut retry,
                         placement,
                     )?
-                {
-                    return Ok(assignment);
-                }
+                } else {
+                    None
+                };
 
-                if joined {
+                if joined && assignment.is_none() {
                     let cold = cold.or_else(|| {
                         state
                             .cold
@@ -841,6 +841,17 @@ impl Pool {
                     if cold.is_some() && !head {
                         self.changed.notify_waiters();
                     }
+                }
+                // Only an assignment or a reserved queue slot joins the burst.
+                if let Some(burst) = state
+                    .cold
+                    .as_mut()
+                    .filter(|burst| Some(burst.started) == joining)
+                {
+                    burst.remaining -= 1;
+                }
+                if let Some(assignment) = assignment {
+                    return Ok(assignment);
                 }
                 let waiting_for_burst = waiting
                     .as_ref()
@@ -959,8 +970,10 @@ impl Pool {
             let mut spread_until = None;
             let lanes = match (placement, cold.as_ref(), original.as_deref()) {
                 (Placement::BypassBurst, _, Some(original)) => LaneChoice::Original(original),
-                (Placement::ColdBurst(deadline), Some(burst), Some(original)) if now < deadline => {
-                    let size = COLD_BURST_WIDTH - burst.remaining;
+                (Placement::ColdBurst { deadline, joining }, Some(burst), Some(original))
+                    if now < deadline =>
+                {
+                    let size = COLD_BURST_WIDTH - burst.remaining + usize::from(joining);
                     if size == 1 && now < burst.started + COLD_BURST_JOIN {
                         *retry = (*retry).min(burst.started + COLD_BURST_JOIN - now);
                         return Ok(None);
@@ -2686,6 +2699,55 @@ mod tests {
                 assert!(Arc::ptr_eq(&first.link, &link));
                 assert!(Arc::ptr_eq(&next.link, &link));
                 assert_eq!(pool.waiting.load(Relaxed), 0);
+            });
+    }
+
+    #[test]
+    fn refused_waiter_does_not_make_a_lone_wan_connection_wait_for_a_spare() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                for (global_limit, map_limit, reason) in
+                    [(1, 8, "data_queue_full"), (8, 1, "mapping_queue_full")]
+                {
+                    let (epoch, _requests) = wan_epoch();
+                    let (mut original, _peer) = quiet_link(&epoch, false).await;
+                    original.can_expand = true;
+                    original.slow_setup = true;
+                    let link = original.link.clone();
+                    let pool = Pool {
+                        lossy_wan: true,
+                        wan_cold_burst: true,
+                        load_aware: true,
+                        ..Pool::default()
+                    };
+                    {
+                        let mut state = pool.state.lock().unwrap();
+                        state.current = Some(epoch);
+                        state.entries.push(original);
+                    }
+                    tokio::time::pause();
+                    let local = AtomicUsize::new(0);
+                    let due = Instant::now() + Duration::from_secs(12);
+                    let acquire = || pool.acquire_for(8, global_limit, &local, map_limit, due);
+                    let mut first = pin!(acquire());
+                    assert!(timeout(Duration::ZERO, &mut first).await.is_err());
+                    assert_eq!(local.load(Relaxed), 1);
+                    assert!(matches!(
+                        timeout(Duration::ZERO, acquire()).await,
+                        Ok(Err(Refusal::Queue(rejected))) if rejected == reason
+                    ));
+                    tokio::time::advance(COLD_BURST_JOIN).await;
+                    let assigned = timeout(Duration::from_millis(5), &mut first)
+                        .await
+                        .expect("an accepted connection waited for a spare after a queue refusal")
+                        .unwrap();
+                    assert!(Arc::ptr_eq(&assigned.link, &link));
+                    assert_eq!(local.load(Relaxed), 0);
+                    tokio::time::resume();
+                }
             });
     }
 
