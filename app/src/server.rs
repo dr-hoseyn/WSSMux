@@ -1754,7 +1754,8 @@ async fn serve_connection<const COMPACT: bool>(
         }
     };
     if let Err(error) = response {
-        app.metrics.connection_error(stage, error.as_ref(), app.cfg.log);
+        app.metrics
+            .connection_error(stage, error.as_ref(), app.cfg.log);
     }
 }
 
