@@ -1101,7 +1101,12 @@ impl Pool {
                         && epoch.capacity.available_permits() != 0
                     {
                         let spare = if self.adaptive_scheduler { 2 } else { 1 };
-                        demand.request(now, burst.max(spare).min(8 - ready), 1, epoch);
+                        let needed = burst.max(spare).min(8 - ready);
+                        // Each request sends at most one control message. Reserve
+                        // the second adaptive spare before the next admission.
+                        for _ in 0..spare {
+                            demand.request(now, needed, 1, epoch);
+                        }
                         // The client may have a lower session cap.
                         *warm_retry = Some(now + Duration::from_secs(2));
                     } else if burst > 1 && demand.0.front().is_some_and(|due| now < *due) {

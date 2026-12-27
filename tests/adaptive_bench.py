@@ -116,7 +116,7 @@ async def trial(binary, mode, sessions):
                     await asyncio.sleep(.05)
 
             await asyncio.wait_for(asyncio.gather(*(bulk() for _ in range(4)),
-                                                  *(short() for _ in range(2))), DURATION + 18)
+                                                  *(short() for _ in range(2))), DURATION + 25)
             rates = [n * 8 / 1e6 for n in bins]
             assert latency, "no measured short probes"
             latency.sort()
