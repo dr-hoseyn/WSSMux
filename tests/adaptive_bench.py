@@ -119,7 +119,8 @@ async def trial(binary, mode, sessions):
             await asyncio.wait_for(asyncio.gather(*(bulk() for _ in range(4)),
                                                   *(short() for _ in range(2))), DURATION + 25)
             rates = [n * 8 / 1e6 for n in bins]
-            assert latency, "no measured short probes"
+            assert latency and short_successes, "no successful measured short probes"
+            assert sum(bins), "no measured bulk payload"
             latency.sort()
             final = json.loads(status.read_text())
             peer = json.loads((lab.ROOT / "client.json").read_text())

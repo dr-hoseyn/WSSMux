@@ -32,17 +32,18 @@ exists. It never waits solely for a stalled carrier replacement.
 Set `adaptive_pacing = true` on either sending endpoint to enable optional
 application-level pacing of resumable bulk data. It separates retransmission
 pressure from RTT inflation and only limits fast senders with persistent
-queue inflation. On loss-limited paths it removes rate caps. When unsent data persists, it temporarily
-uses records no larger than 32,784 bytes to give control and credit messages
+queue inflation. When a lossy path also has a persistent backlog, the sender
+temporarily limits record payloads to 32,784 bytes to give control and credit messages
 more frequent opportunities to run. Loss state decays and resets on rejoin.
 Pacing sets TCP_NOTSENT_LOWAT to 64 KiB on eligible Linux data sockets unless
-the host already uses a tighter limit. This leaves room for a full record. Small pools also sample quiet carriers for
-recent RTT and loss evidence. The optional inter-burst delay is bounded to two milliseconds. Small messages
+the host already uses a tighter limit. This leaves room for a full record.
+Adaptive scheduling also samples quiet carriers in small pools. The sender
+requests at most two milliseconds of delay per burst. Small messages
 never accrue pacing debt. TCP congestion control remains active. Both options
 default to false and use Linux TCP feedback. `pacing_waits` counts applied
 sleep delays and `loss_record_turns` counts bulk records using the temporary
 cap. Missing feedback allows normal sending. Pacing is local to each sender
-and requires resumable framing; no wire negotiation is necessary.
+and requires resumable framing. No wire negotiation is necessary.
 
 The `Adaptive WAN benchmark` workflow compares the pinned main revision
 and tuned placement plus pacing in four alternating matched pairs on
@@ -52,7 +53,13 @@ use the same capacity configuration across variants. Each trial measures 30
 seconds after five seconds of warmup, verifies bulk payloads and short
 responses, and records rates, latency, failures, and carrier usage. Failed
 short probes count at a 12-second deadline in the latency distribution.
-This is a staging experiment. Start with the options disabled on production systems.
+Both options are experimental. Leave them disabled until a test on your route
+shows a benefit. The [64 KiB trial](https://github.com/dr-hoseyn/WSSMux/actions/runs/52159048982)
+compared commit `17c35bf` with `2d8a4a0`. With four carriers at 5% loss,
+the median paired change was -6.5% for short-request P99 latency and -2.4%
+for bulk throughput. With up to eight carriers the corresponding changes
+were +1.9% and +15.2%. Four pairs per case are too few to predict a gain
+on other paths. Compare both metrics and check error counts.
 
 ## Coordinated WAN preset
 

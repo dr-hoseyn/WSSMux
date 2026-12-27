@@ -434,6 +434,8 @@ fn adaptive_feedback_distinguishes_loss_from_queue_inflation() {
     assert_eq!(loss.adaptive(old), (delay + 1, 0, true));
     assert_eq!(Sample { cookie: 2, ..next }.adaptive(old), (0, 0, false));
     assert_eq!(Sample { unsent: 0, ..loss }.adaptive(old), (2, 0, false));
+    // A single backed-up sample does not justify splitting writes.
+    assert_eq!(loss.adaptive(Sample { unsent: 0, ..old }), (2, 0, false));
     let fast = Sample {
         acked: 100 + 16 * 1024 * 1024,
         rtt_us: 30000,
