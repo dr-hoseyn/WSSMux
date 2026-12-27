@@ -163,6 +163,8 @@ struct TcpPath {
     penalty: std::sync::atomic::AtomicUsize,
     send_congested: std::sync::atomic::AtomicBool,
     peer_penalty: std::sync::atomic::AtomicU8,
+    adaptive_delay: std::sync::atomic::AtomicU64,
+    pacing_bytes_per_sec: std::sync::atomic::AtomicU64,
 }
 
 impl TcpPath {
@@ -178,6 +180,8 @@ impl TcpPath {
         current.0 = pair;
         current.1 = current.1.wrapping_add(1);
         self.penalty.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.adaptive_delay.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.pacing_bytes_per_sec.store(0, std::sync::atomic::Ordering::Relaxed);
         self.send_congested
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.peer_penalty
@@ -308,7 +312,7 @@ impl App {
         cfg.policy = wssmux_smux::Policy::Short;
         let route = route.map(|i| Arc::new(std::sync::atomic::AtomicUsize::new(i)));
         let track =
-            route.is_none() || self.cfg.load_aware || self.cfg.stripe_adaptive || self.cfg.health;
+            route.is_none() || self.cfg.load_aware || self.cfg.stripe_adaptive || self.cfg.health || self.cfg.adaptive_pacing;
         let s = Arc::new(if up.info.ticket.is_some() {
             resume::start(
                 self.clone(),

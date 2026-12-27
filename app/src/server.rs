@@ -490,7 +490,7 @@ fn candidate(
         .then(|| {
             (
                 entries[i].slow_samples >= 3 || link.session.deprioritized(),
-                link.session.queue_delay_band(),
+                link.session.queue_delay_band().saturating_add(link.path.adaptive_delay.load(Relaxed)),
                 // Prefer a quiet connection even when its assignment count
                 // is slightly higher. Cap the penalty for long-lived streams.
                 assigned
@@ -2081,7 +2081,7 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
     });
     let mut tasks = JoinSet::new();
     #[cfg(target_os = "linux")]
-    if pool.load_aware || app.cfg.stripe_adaptive {
+    if pool.load_aware || app.cfg.stripe_adaptive || app.cfg.adaptive_pacing {
         tasks.spawn(feedback::run(app.clone(), pool.clone()));
     }
     for (socket, target) in sockets {

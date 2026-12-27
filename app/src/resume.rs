@@ -397,6 +397,7 @@ impl State {
             self.limit,
             changed,
             &heartbeats,
+            &self.path,
         );
         match either(read, write).await {
             Side::First(r) | Side::Second(r) => r,
@@ -620,6 +621,7 @@ impl WriteBudget {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send(
     app: &App,
     writer: &mut ws::Writer,
@@ -628,9 +630,12 @@ async fn send(
     limit: usize,
     mut changed: watch::Receiver<(u64, u64)>,
     heartbeats: &Heartbeats,
+    path: &TcpPath,
 ) -> Result<()> {
     let mut cursor = tx.base;
     let mut budget = WriteBudget::default();
+    let mut paced_bytes = 0usize;
+    let mut pace_start = Instant::now();
     let mut reported = changed.borrow().1;
     let mut pulse = false;
     let mut observed = reported;
@@ -684,6 +689,25 @@ async fn send(
             if cursor == tx.end() {
                 input.complete()?;
             }
+            if app.cfg.adaptive_pacing {
+                let rate = path.pacing_bytes_per_sec.load(Relaxed);
+                if rate == 0 || !bulk {
+                    paced_bytes = 0;
+                    pace_start = Instant::now();
+                } else {
+                    paced_bytes += size;
+                    if paced_bytes >= 32768 {
+                        let target = Duration::from_micros((paced_bytes as u64 * 1_000_000 / rate).min(4000));
+                        let delay = target.saturating_sub(pace_start.elapsed());
+                        if delay >= Duration::from_millis(1) {
+                            app.metrics.pacing_waits.fetch_add(1, Relaxed);
+                            sleep(delay).await;
+                        }
+                        paced_bytes = 0;
+                        pace_start = Instant::now();
+                    }
+                }
+            }
             if budget.charge(size, cursor - tx.base, limit, elapsed) {
                 tokio::task::yield_now().await;
             }
@@ -698,6 +722,8 @@ async fn send(
             last_bulk = None;
         }
         budget.reset_turn();
+        paced_bytes = 0;
+        pace_start = Instant::now();
         let next = async {
             if tx.bytes.len() >= limit {
                 sleep(PROBE_AFTER).await;

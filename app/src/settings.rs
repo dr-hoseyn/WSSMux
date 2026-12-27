@@ -85,6 +85,10 @@ pub struct File {
     stripe_adaptive: Option<bool>,
     stripe_first: Option<bool>,
     load_aware: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adaptive_scheduler: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adaptive_pacing: Option<bool>,
     limit: Option<usize>,
     per: Option<usize>,
     workers: Option<tuning::Setting>,
@@ -648,6 +652,8 @@ pub struct Config {
     pub lossy_wan: bool,
     pub wan_cold_burst: bool,
     pub load_aware: bool,
+    pub adaptive_scheduler: bool,
+    pub adaptive_pacing: bool,
     pub maps: Vec<(SocketAddr, String)>,
     pub map_sources: Vec<IpAddr>,
     #[cfg(unix)]
@@ -925,6 +931,9 @@ impl Config {
                     .collect::<Result<Vec<_>>>()?,
             )
         };
+        if !server && f.adaptive_scheduler.is_some() {
+            return Err("adaptive_scheduler is a server option".into());
+        }
         if !server && f.load_aware.is_some() {
             return Err("load_aware is a server option".into());
         }
@@ -1049,7 +1058,9 @@ impl Config {
             stripe_first,
             lossy_wan: f.lossy_wan.unwrap_or(false),
             wan_cold_burst: f.wan_cold_burst.unwrap_or(false),
-            load_aware: f.load_aware.unwrap_or(false),
+            load_aware: f.load_aware.unwrap_or(false) || f.adaptive_scheduler.unwrap_or(false),
+            adaptive_scheduler: f.adaptive_scheduler.unwrap_or(false),
+            adaptive_pacing: f.adaptive_pacing.unwrap_or(false),
             maps,
             map_sources,
             #[cfg(unix)]
