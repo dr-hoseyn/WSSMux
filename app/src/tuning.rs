@@ -68,10 +68,12 @@ pub struct Memory {
     pub available: Option<u64>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn constrain(bound: &mut Option<u64>, value: u64) {
     *bound = Some(bound.map_or(value, |old| old.min(value)));
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl Memory {
     fn group(&mut self, limit: u64, current: Option<u64>) {
         constrain(&mut self.limit, limit);
@@ -81,6 +83,7 @@ impl Memory {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn cgroup_working_set(current: u64, stat: &str) -> u64 {
     let (mut inactive, mut dirty, mut writeback) = (None::<u64>, None, None);
     for line in stat.lines() {
@@ -121,46 +124,210 @@ pub fn memory() -> Memory {
                 .and_then(|kb| kb.checked_mul(1024));
         }
     }
-    // Consider the service and its ancestors, including a namespaced cgroup root.
-    if let Ok(groups) = fs::read_to_string("/proc/self/cgroup") {
-        for line in groups.lines() {
-            let Some(path) = line.strip_prefix("0::/") else {
+    #[cfg(target_os = "linux")]
+    cgroup::sample(&mut sample);
+    sample
+}
+
+#[cfg(target_os = "linux")]
+mod cgroup {
+    use super::*;
+    use std::{
+        ffi::{OsStr, OsString},
+        os::unix::ffi::{OsStrExt, OsStringExt},
+        path::{Component, Path, PathBuf},
+        sync::OnceLock,
+    };
+
+    struct Mount {
+        root: PathBuf,
+        point: PathBuf,
+    }
+
+    fn mount_path(mut encoded: &[u8]) -> Option<PathBuf> {
+        let mut bytes = Vec::with_capacity(encoded.len());
+        while let Some((&byte, rest)) = encoded.split_first() {
+            encoded = rest;
+            if byte != b'\\' {
+                bytes.push(byte);
+                continue;
+            }
+            let (escape, rest) = encoded.split_at_checked(3)?;
+            bytes.push(match escape {
+                b"040" => b' ',
+                b"011" => b'\t',
+                b"012" => b'\n',
+                b"134" => b'\\',
+                _ => return None,
+            });
+            encoded = rest;
+        }
+        Some(PathBuf::from(OsString::from_vec(bytes)))
+    }
+
+    // The kernel reports both paths relative to the cgroup namespace root.
+    // Only the leading components can refer to ancestors of that root.
+    fn namespace_path(path: &Path) -> Option<(usize, &Path)> {
+        let mut parts = path.components();
+        if parts.next()? != Component::RootDir {
+            return None;
+        }
+        let mut depth = 0;
+        while parts.clone().next() == Some(Component::ParentDir) {
+            parts.next();
+            depth += 1;
+        }
+        let tail = parts.as_path();
+        parts
+            .all(|part| matches!(part, Component::Normal(_)))
+            .then_some((depth, tail))
+    }
+
+    fn mounts(info: &[u8]) -> impl Iterator<Item = Mount> + '_ {
+        info.split(|&b| b == b'\n').filter_map(|line| {
+            let mut fields = line.split(|&b| b == b' ');
+            let root = fields.nth(3)?;
+            let point = fields.next()?;
+            fields.find(|f| *f == b"-")?;
+            if fields.next()? != b"cgroup2" {
+                return None;
+            }
+            let point = mount_path(point)?;
+            let (0, _) = namespace_path(&point)? else {
+                return None;
+            };
+            Some(Mount {
+                root: mount_path(root)?,
+                point,
+            })
+        })
+    }
+
+    fn visit(groups: &[u8], mounts: &[Mount], mut inspect: impl FnMut(&Path)) {
+        let Some(group) = groups
+            .split(|&b| b == b'\n')
+            .find_map(|line| line.strip_prefix(b"0::"))
+        else {
+            return;
+        };
+        let Some((group_depth, group)) = namespace_path(Path::new(OsStr::from_bytes(group))) else {
+            return;
+        };
+        for mount in mounts {
+            let Some((root_depth, root)) = namespace_path(&mount.root) else {
                 continue;
             };
-            let mut dir = std::path::PathBuf::from("/sys/fs/cgroup");
-            let mut visit = |p: &std::path::Path| {
-                if let Some(n) = fs::read_to_string(p.join("memory.max"))
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u64>().ok())
+            if root_depth == group_depth {
+                let Ok(relative) = group.strip_prefix(root) else {
+                    continue;
+                };
+                let path = mount.point.join(relative);
+                for dir in path
+                    .ancestors()
+                    .take_while(|dir| dir.starts_with(&mount.point))
                 {
-                    let current = fs::read_to_string(p.join("memory.current"))
-                        .ok()
-                        .and_then(|s| s.trim().parse().ok())
-                        .map(|used| {
-                            // Reclaimable cache can only increase headroom.
-                            // Skip memory.stat if this group cannot be tighter.
-                            if sample
-                                .available
-                                .is_some_and(|available| available <= n.saturating_sub(used))
-                            {
-                                return used;
-                            }
-                            fs::read_to_string(p.join("memory.stat"))
-                                .map_or(used, |stat| cgroup_working_set(used, &stat))
-                        });
-                    sample.group(n, current);
+                    inspect(dir);
                 }
-            };
-            visit(&dir);
-            for part in std::path::Path::new(path).components() {
-                if let std::path::Component::Normal(name) = part {
-                    dir.push(name);
-                    visit(&dir);
-                }
+            } else if root_depth > group_depth && root.as_os_str().is_empty() {
+                // This inherited mount is a known ancestor. The namespace
+                // hides the intervening names, so only its root is known here.
+                inspect(&mount.point);
             }
         }
     }
-    sample
+
+    pub(super) fn sample(sample: &mut Memory) {
+        // Mounts are fixed for the service lifetime. Membership can change live.
+        static MOUNTS: OnceLock<Vec<Mount>> = OnceLock::new();
+        let Ok(groups) = fs::read("/proc/self/cgroup") else {
+            return;
+        };
+        let mounts = MOUNTS.get_or_init(|| match fs::read("/proc/self/mountinfo") {
+            Ok(info) => mounts(&info).collect(),
+            Err(_) => vec![Mount {
+                root: PathBuf::from("/"),
+                point: PathBuf::from("/sys/fs/cgroup"),
+            }],
+        });
+        visit(&groups, mounts, |p| {
+            if let Some(n) = fs::read_to_string(p.join("memory.max"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+            {
+                let current = fs::read_to_string(p.join("memory.current"))
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+                    .map(|used| {
+                        // Reclaimable cache can only increase headroom.
+                        // Skip memory.stat if this group cannot be tighter.
+                        if sample
+                            .available
+                            .is_some_and(|available| available <= n.saturating_sub(used))
+                        {
+                            return used;
+                        }
+                        fs::read_to_string(p.join("memory.stat"))
+                            .map_or(used, |stat| cgroup_working_set(used, &stat))
+                    });
+                sample.group(n, current);
+            }
+        });
+    }
+
+    #[test]
+    fn finds_visible_ancestors_under_custom_cgroup_mounts() {
+        let table = b"31 30 0:27 /tenant /run/tenant\\040cgroup rw - cgroup2 cgroup rw\n\
+                      32 30 0:27 /other /run/unrelated rw - cgroup2 cgroup rw\n\
+                      33 30 0:28 / /sys/fs/cgroup rw - tmpfs tmpfs rw\n\
+                      34 30 0:27 / /custom rw shared:3 - cgroup2 cgroup rw\n";
+        let mounts: Vec<_> = mounts(table).collect();
+        let mut seen = Vec::new();
+        visit(b"0::/tenant/worker\n", &mounts, |p| seen.push(p.to_owned()));
+        assert_eq!(
+            seen,
+            [
+                "/run/tenant cgroup/worker",
+                "/run/tenant cgroup",
+                "/custom/tenant/worker",
+                "/custom/tenant",
+                "/custom"
+            ]
+            .map(PathBuf::from)
+        );
+        seen.clear();
+        visit(b"0::/../tenant\n", &mounts, |p| seen.push(p.to_owned()));
+        assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn checks_inherited_mounts_across_cgroup_namespace_boundaries() {
+        let table = b"31 30 0:27 /.. /inherited rw - cgroup2 cgroup rw\n\
+                      32 30 0:27 /../sibling /sibling rw - cgroup2 cgroup rw\n\
+                      33 30 0:27 / /current rw - cgroup2 cgroup rw\n\
+                      34 30 0:27 / /invalid/../mount rw - cgroup2 cgroup rw\n";
+        let mounts: Vec<_> = mounts(table).collect();
+        let paths = |group: &[u8]| {
+            let mut seen = Vec::new();
+            visit(group, &mounts, |path| seen.push(path.to_owned()));
+            seen
+        };
+        assert_eq!(
+            paths(b"0::/worker\n"),
+            ["/inherited", "/current/worker", "/current"].map(PathBuf::from)
+        );
+        assert_eq!(
+            paths(b"0::/../sibling/worker\n"),
+            [
+                "/inherited/sibling/worker",
+                "/inherited/sibling",
+                "/inherited",
+                "/sibling/worker",
+                "/sibling",
+            ]
+            .map(PathBuf::from)
+        );
+        assert!(paths(b"0::/../sibling/../worker\n").is_empty());
+    }
 }
 
 impl Settings {
