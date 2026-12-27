@@ -704,7 +704,7 @@ async fn send(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -721,7 +721,7 @@ mod tests {
         let empty = heartbeats.take();
         assert!(!empty.ping && !empty.pulse && empty.pong.is_none());
     }
-    async fn wsmux_pair(label: &str) -> (Arc<App>, ws::Upgraded, ws::Upgraded) {
+    pub(crate) async fn wsmux_pair(label: &str) -> (Arc<App>, ws::Upgraded, ws::Upgraded) {
         let token = std::env::temp_dir().join(format!("wssmux-{label}-{}", std::process::id()));
         let mut file = std::fs::OpenOptions::new();
         file.write(true).create_new(true);
