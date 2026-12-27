@@ -173,6 +173,51 @@ fn managed_session_waits_for_driver_sync() {
 }
 
 #[test]
+fn pending_fin_survives_recovery_but_still_has_a_deadline() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            for (recovering, complete) in [(false, false), (true, true), (true, false)] {
+                let (send, recv) = tokio::sync::oneshot::channel();
+                let session = Session::start_managed(Role::Client, config(), true, false, |port| {
+                    assert!(send.send(port).is_ok());
+                    std::future::pending()
+                })
+                .unwrap();
+                let mut port = recv.await.unwrap();
+                let set_recovering = |value| {
+                    port.recovering
+                        .store(value, std::sync::atomic::Ordering::Release);
+                };
+                set_recovering(false);
+                let stream = session.open_for_write().unwrap();
+                let mut fin = std::pin::pin!(stream.close_write());
+                assert!(timeout(Duration::from_secs(5), &mut fin).await.is_err());
+                assert!(port.outbound.try_batch().unwrap());
+                set_recovering(recovering);
+                if complete {
+                    assert!(timeout(Duration::from_secs(26), &mut fin).await.is_err());
+                    set_recovering(false);
+                    while port.outbound.try_batch().unwrap() {
+                        port.outbound.complete().unwrap();
+                    }
+                    fin.await.unwrap();
+                } else {
+                    let remaining = if recovering { 56 } else { 26 };
+                    assert_eq!(
+                        timeout(Duration::from_secs(remaining), fin).await.unwrap(),
+                        Err(Error::Timeout)
+                    );
+                }
+                session.shutdown().await.unwrap();
+            }
+        })
+}
+
+#[test]
 fn frame_alignment_and_limits() {
     for (n, result) in [
         (16384, 16368),

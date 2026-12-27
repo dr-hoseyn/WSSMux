@@ -78,7 +78,9 @@ logical server's routes. Failed replacement rounds share a jittered retry delay 
 A round ends recovery early when every configured route rejects the ticket.
 A rejection from one route leaves recovery active if another route could
 not be reached or timed out.
-A failed offset exchange does not reset this deadline. Idle trimming sends WebSocket close code 4430 when possible so the peer can release its slot immediately. During a normal generation drain, both sides instead send a DONE smux NOP after local relays finish. They allow up to two seconds for this final exchange within the existing drain deadline so a peer can consume a queued FIN. The dialer closes first after both DONE markers, using code 4430 to prevent a redundant recovery attempt. The logical smux
+Each peer must send exactly eight bytes for its offset. A failed offset exchange does not reset the recovery deadline. If a stream is still waiting for its FIN after 30 seconds and the carrier is recovering, the stream gets one extension of up to 30 seconds. Carrier failure or stream reset ends the wait immediately.
+
+Idle trimming sends WebSocket close code 4430 when possible so the peer can release its slot immediately. During a normal generation drain, both sides instead send a DONE smux NOP after local relays finish. They allow up to two seconds for this final exchange within the existing drain deadline so a peer can consume a queued FIN. The dialer closes first after both DONE markers, using code 4430 to prevent a redundant recovery attempt. The logical smux
 heartbeat allows 60 seconds, and the existing generation drain deadline,
 half-close rules, application timeouts, shutdown and capacity limits still
 apply. Fresh assignments skip a carrier while it is reconnecting.

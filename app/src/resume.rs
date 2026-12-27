@@ -426,6 +426,9 @@ async fn sync(stop: Stop, r: &mut ws::Reader, w: &mut ws::Writer, rx: u64) -> Re
         buf[n..n + chunk.len].copy_from_slice(&part[..chunk.len]);
         n += chunk.len;
         if chunk.message_end {
+            if n != buf.len() {
+                return Err("short resume header".into());
+            }
             return Ok(u64::from_be_bytes(buf[..n].try_into()?));
         }
     }
@@ -789,6 +792,37 @@ token_file={}"#,
             .unwrap();
         assert!(up.info.ticket.is_some());
         (app, up, peer.await.unwrap())
+    }
+
+    #[test]
+    fn sync_requires_exactly_eight_bytes() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (app, up, peer) = wsmux_pair("sync-length").await;
+                let (mut reader, mut writer) = up.framed().unwrap().split();
+                let (mut peer_reader, mut peer_writer) = peer.framed().unwrap().split();
+                let mut ctx = scope(app.halt.token(), 5);
+                for len in [0, 7, 8, 9] {
+                    peer_writer
+                        .send(Kind::Binary, true, &[0; 9][..len], &mut ctx)
+                        .await
+                        .unwrap();
+                    let result = sync(app.halt.token(), &mut reader, &mut writer, 0).await;
+                    if len == 8 {
+                        assert_eq!(result.unwrap(), 0);
+                    } else {
+                        assert!(result.is_err());
+                    }
+                    let mut buf = [0; 125];
+                    loop {
+                        let part = peer_reader.receive(&mut buf, &mut ctx).await.unwrap();
+                        if part.message_end {
+                            break;
+                        }
+                    }
+                }
+            })
     }
 
     #[test]
