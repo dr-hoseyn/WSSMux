@@ -31,20 +31,18 @@ impl Sample {
         let retrans = self.retrans - prev.retrans;
         let lossy =
             retrans > 0 && (segments < 32 || u64::from(retrans) * 100 >= u64::from(segments));
-        if self.unsent < 32768 || prev.unsent < 16384 {
-            return (0, 0, lossy);
-        }
-        let ack_rate = ((u128::from(self.acked - prev.acked) * 1000) / ms) as u64;
         let excess = self.rtt_us.saturating_sub(self.min_rtt_us);
         let inflated = self.min_rtt_us > 0 && excess >= (self.min_rtt_us / 2).max(20000);
+        // Fresh small-flow samples also distinguish a recently lossy/slow lane.
+        let quality = if segments > 0 || retrans > 0 {
+            u64::from(lossy) + if inflated { u64::from(excess / 32000).min(2) } else { 0 }
+        } else { 0 };
+        if self.unsent < 32768 || prev.unsent < 16384 {
+            return (quality, 0, lossy);
+        }
+        let ack_rate = ((u128::from(self.acked - prev.acked) * 1000) / ms) as u64;
         let drain_ms = u64::from(self.unsent) * 1000 / ack_rate.max(1);
-        // Bound historical pressure so a clean idle carrier is usable quickly.
-        let delay = (drain_ms / 32).min(8)
-            + if inflated {
-                u64::from(excess / 32000).min(4)
-            } else {
-                0
-            };
+        let delay = (drain_ms / 32).min(8) + quality;
         // Loss-limited flows need to let TCP refill its congestion window.
         // Pace only a demonstrably fast sender with actual RTT inflation.
         let rate = if !lossy && inflated && drain_ms >= 40 && ack_rate >= 8 << 20 {
@@ -243,6 +241,7 @@ mod linux {
             previous = tokio::task::spawn_blocking(move || {
                 let mut sock = None;
                 let mut next = HashMap::new();
+                let sample_quiet = owner.cfg.adaptive_scheduler && links.len() <= 8;
                 for (i, (path, session)) in links.into_iter().enumerate() {
                     let snapshot = *path.socket.lock().unwrap();
                     let (Some(pair), generation) = snapshot else {
@@ -253,6 +252,7 @@ mod linux {
                     // Idle carriers need no netlink query. Continue sampling
                     // a blocked sender even when it admits no fresh payload.
                     let active = session.take_tcp_activity()
+                        || sample_quiet
                         || prior.is_some_and(|(s, score, _)| s.unsent > 0 || score > 0);
                     let current = if active {
                         sock.get_or_insert_with(|| feedback_socket(owner.cfg.log))
@@ -417,9 +417,9 @@ fn adaptive_feedback_distinguishes_loss_from_queue_inflation() {
         retrans: 60,
         ..next
     };
-    assert_eq!(loss.adaptive(old), (delay, 0, true));
+    assert_eq!(loss.adaptive(old), (delay + 1, 0, true));
     assert_eq!(Sample { cookie: 2, ..next }.adaptive(old), (0, 0, false));
-    assert_eq!(Sample { unsent: 0, ..loss }.adaptive(old), (0, 0, true));
+    assert_eq!(Sample { unsent: 0, ..loss }.adaptive(old), (2, 0, true));
     let fast = Sample {
         acked: 100 + 16 * 1024 * 1024,
         rtt_us: 30000,

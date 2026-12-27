@@ -495,7 +495,7 @@ fn candidate(
             // A healthy idle carrier has no bulk queue, even when its last
             // sender report still reflects a previous transfer.
             let delay = if adaptive && assigned == 0 {
-                queue
+                queue.saturating_add(link.path.adaptive_delay.load(Relaxed).min(2))
             } else {
                 queue.saturating_add(link.path.adaptive_delay.load(Relaxed))
             };
@@ -2445,7 +2445,7 @@ mod tests {
                             LaneChoice::Any,
                             true
                         ),
-                        Some(0),
+                        Some(1),
                     );
                     busy_link.path.adaptive_delay.store(0, Relaxed);
                     busy_link.path.penalty.store(0, Relaxed);

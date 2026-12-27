@@ -25,9 +25,6 @@ jobs:
           git worktree add --detach ../baseline 5566a59fbd68a9e9ffc684c68074ece686b3c5b5
           CARGO_TARGET_DIR="$PWD/target" cargo build --manifest-path ../baseline/Cargo.toml --release --locked -p wssmux
           cp target/release/wssmux pair/baseline
-          git worktree add --detach ../prior 73351656614dab6fc73f713bbc83c33bc961ebdc
-          CARGO_TARGET_DIR="$PWD/target" cargo build --manifest-path ../prior/Cargo.toml --release --locked -p wssmux
-          cp target/release/wssmux pair/prior
           sha256sum pair/*
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
@@ -57,23 +54,21 @@ jobs:
           tc -V
           chmod +x pair/*
           sh fixtures/generate.sh
-          for seed in 81 82 83; do
+          for seed in 81 82 83 84; do
             case "$seed" in
-              81) modes="baseline prior tuned";;
-              82) modes="prior tuned baseline";;
-              83) modes="tuned baseline prior";;
+              81|83) modes="baseline tuned";;
+              82|84) modes="tuned baseline";;
             esac
             for mode in $modes; do
               binary=pair/candidate
-              if [[ "$mode" == baseline ]]; then binary=pair/baseline; elif [[ "$mode" == prior ]]; then binary=pair/prior; fi
+              if [[ "$mode" == baseline ]]; then binary=pair/baseline; fi
               echo "TRIAL $seed $mode loss=${{ matrix.loss }} sessions=${{ matrix.sessions }}" | tee -a results/adaptive.log
               sudo bash tests/adaptive_bench.sh "$binary" "$mode" '${{ matrix.loss }}' "$seed" "${{ matrix.sessions }}" 2>&1 | tee -a results/adaptive.log
             done
           done
-          test "$(grep -c "^RESULT " results/adaptive.log)" = 9
+          test "$(grep -c "^RESULT " results/adaptive.log)"  = 8
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
           name: adaptive-loss-${{ matrix.loss }}-sessions-${{ matrix.sessions }}
           path: results/adaptive.log
-

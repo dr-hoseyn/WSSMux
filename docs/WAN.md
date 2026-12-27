@@ -33,9 +33,12 @@ Set `adaptive_pacing = true` on either sending endpoint to enable optional
 application-level pacing of resumable bulk data. It separates retransmission
 pressure from RTT inflation and only limits fast senders with persistent
 queue inflation. On loss-limited paths it removes rate caps and temporarily
-uses records no larger than 16,400 bytes to give control and credit messages
+uses records no larger than 32,784 bytes to give control and credit messages
 more frequent opportunities to run. Loss state decays and resets on rejoin.
-The optional inter-burst delay is bounded to two milliseconds. Small messages
+The adaptive option also sets a per-data-socket 32 KiB TCP_NOTSENT_LOWAT
+when the host-wide limit is higher, reducing unsent queue pressure without
+limiting bytes already in flight. Small pools also sample quiet carriers for
+recent RTT and loss evidence. The optional inter-burst delay is bounded to two milliseconds. Small messages
 never accrue pacing debt. TCP congestion control remains active. Both options
 default to false and use Linux TCP feedback. `pacing_waits` counts applied
 sleep delays and `loss_record_turns` counts bulk records using the temporary
@@ -43,7 +46,7 @@ cap. Missing feedback allows normal sending. Pacing is local to each sender
 and requires resumable framing; no wire negotiation is necessary.
 
 The `Adaptive WAN benchmark` workflow compares the pinned original version,
-the previous adaptive implementation, and tuned placement plus pacing on
+and tuned placement plus pacing in four alternating matched pairs on
 matched 200 Mbps netem workloads with 60 ms simulated RTT and 1%, 3%, and 5%
 random loss. Both fixed four-carrier and elastic four-to-eight-carrier cases
 use the same capacity configuration across variants. Each trial measures 30

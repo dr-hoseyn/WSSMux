@@ -678,7 +678,7 @@ async fn send(
             let record_bytes =
                 if app.cfg.adaptive_pacing && bulk && path.loss_pressure.load(Relaxed) >= 2 {
                     app.metrics.loss_record_turns.fetch_add(1, Relaxed);
-                    app.cfg.resume_record_bytes.min(16400)
+                    app.cfg.resume_record_bytes.min(32784)
                 } else {
                     app.cfg.resume_record_bytes
                 };
