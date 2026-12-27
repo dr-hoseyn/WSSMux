@@ -116,7 +116,7 @@ printf 'Pinned releases install without gh; unpinned and modified packages are r
 
 # Exercise the package's root installer with its destinations redirected into a fixture.
 setup="$stage/setup"
-mkdir -p "$setup/scripts" "$setup/bin" "$setup/systemd" "$setup/config" "$setup/mocks"
+mkdir -p "$setup/scripts" "$setup/bin" "$setup/systemd" "$setup/config" "$setup/configs" "$setup/mocks"
 sed -e 's|/usr/local/bin/wssmux|bin/wssmux|g' \
     -e 's|/etc/systemd/system|systemd|g' \
     -e 's|/etc/wssmux|config|g' "$repo/scripts/install.sh" > "$setup/scripts/install.sh"
@@ -124,7 +124,9 @@ printf 'old binary\n' > "$setup/bin/wssmux"
 printf 'new binary\n' > "$setup/payload"
 printf 'old unit\n' > "$setup/systemd/wssmux@.service"
 printf 'new unit\n' > "$setup/scripts/wssmux@.service"
-touch "$setup/config/client.toml" "$setup/config/server.toml"
+printf 'default client config\n' > "$setup/configs/client.toml"
+printf 'default server config\n' > "$setup/configs/server.toml"
+printf 'custom server config\n' > "$setup/config/server.toml"
 for mock in getent id; do printf '#!/bin/sh\nexit 0\n' > "$setup/mocks/$mock"; done
 printf '#!/bin/sh\ntouch reloaded\n' > "$setup/mocks/systemctl"
 cat > "$setup/mocks/install" <<'EOF'
@@ -134,10 +136,18 @@ if [ "$1" = -d ]; then
   test -d config
   exit
 fi
+# The fixture runs without the system service account.
+if [ "$1" = -o ]; then
+  test "$2" = root && test "$3" = -g && test "$4" = wssmux
+  shift 4
+fi
 if [ "$2" = "${FAIL_COPY:-never}" ]; then
   for dest do :; done
-  printf 'partial binary\n' > "$dest"
+  printf 'partial file\n' > "$dest"
   exit 1
+fi
+if [ "$2" = 0640 ] && [ "${CREATE_CONFIG_DURING_COPY:-0}" = 1 ]; then
+  printf 'custom client config\n' > config/client.toml
 fi
 exec "$REAL_INSTALL" "$@"
 EOF
@@ -160,8 +170,22 @@ cmp "$setup/payload" "$setup/bin/wssmux"
 grep -qx 'old unit' "$setup/systemd/wssmux@.service"
 test ! -e "$setup/reloaded"
 test "$(find "$setup/systemd" -type f | wc -l)" -eq 1
+if PATH="$setup/mocks:$PATH" FAIL_COPY=0640 sh "$setup/scripts/install.sh" payload; then
+  echo 'The package installer ignored an interrupted config copy' >&2
+  exit 1
+fi
+test ! -e "$setup/config/client.toml"
+grep -qx 'custom server config' "$setup/config/server.toml"
+test ! -e "$setup/reloaded"
+test "$(find "$setup/config" -type f | wc -l)" -eq 1
 PATH="$setup/mocks:$PATH" sh "$setup/scripts/install.sh" payload
 cmp "$setup/payload" "$setup/bin/wssmux"
 cmp "$setup/scripts/wssmux@.service" "$setup/systemd/wssmux@.service"
+cmp "$setup/configs/client.toml" "$setup/config/client.toml"
+grep -qx 'custom server config' "$setup/config/server.toml"
 test -f "$setup/reloaded"
-printf 'Interrupted upgrades preserve the installed binary and unit.\n'
+rm "$setup/config/client.toml"
+PATH="$setup/mocks:$PATH" CREATE_CONFIG_DURING_COPY=1 sh "$setup/scripts/install.sh" payload
+grep -qx 'custom client config' "$setup/config/client.toml"
+test "$(find "$setup/config" -type f | wc -l)" -eq 2
+printf 'Interrupted copies preserve installed files and leave missing defaults retryable.\n'
