@@ -21,7 +21,7 @@ def status(role):
         return json.loads(path.read_text())
 
 
-async def settled(generation, users, old=0, groups=0, current=2):
+async def settled(generation, users, old=0, groups=0, current=2, after=None):
     states = []
     for _ in range(260):
         states = [status(role) for role in ("server", "client")]
@@ -30,7 +30,8 @@ async def settled(generation, users, old=0, groups=0, current=2):
                 assert s["carrier_limit"] == 6
                 assert max(s["carriers"], s["carrier_slots_used"], s["carrier_slots_peak"]) <= 6
                 assert s["fd_accept_errors"] == s["fd_pauses"] == 0
-        if (states[1]["reconnects"] == generation - 1
+        if ((after is None or all(s["unix"] > stamp for s, stamp in zip(states, after)))
+                and states[1]["reconnects"] == generation - 1
                 and all(s["carriers"] == current + old and s["connections"] == users
                         and s["streams"] == users for s in states)
                 and all(s["current_carriers"] == current and s["retiring_carriers"] == old
@@ -260,8 +261,15 @@ async def churn(profile=False):
             idle = await settled(gen, 0)
             history.append(sample(idle))
             if profile:
-                heap.append([s["live_heap_bytes"] for s in idle])
-                print("server/client idle live heap bytes", heap[-1], flush=True)
+                # Idle snapshots can overlap short-lived work. A live
+                # allocation retained across the window raises its floor.
+                samples = [[s["live_heap_bytes"] for s in idle]]
+                for _ in range(2):
+                    idle = await settled(gen, 0, after=[s["unix"] for s in idle])
+                    samples.append([s["live_heap_bytes"] for s in idle])
+                heap.append([min(peer) for peer in zip(*samples)])
+                print("server/client idle live heap bytes", samples,
+                      "minimum", heap[-1], flush=True)
         for live in zip(*heap):
             assert max(live) - min(live) < 65536, live
             assert not all(x < y for x, y in zip(live, live[1:])), live
