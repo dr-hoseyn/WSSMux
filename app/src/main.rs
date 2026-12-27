@@ -185,7 +185,8 @@ impl TcpPath {
             .store(0, std::sync::atomic::Ordering::Relaxed);
         self.pacing_bytes_per_sec
             .store(0, std::sync::atomic::Ordering::Relaxed);
-        self.loss_pressure.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.loss_pressure
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         self.send_congested
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.peer_penalty

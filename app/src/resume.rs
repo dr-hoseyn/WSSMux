@@ -675,12 +675,13 @@ async fn send(
             let bulk = tx.end() - cursor >= 16384;
             // Short records under sustained loss reduce write monopolization
             // and let ACK/control records run between bulk records.
-            let record_bytes = if app.cfg.adaptive_pacing && bulk && path.loss_pressure.load(Relaxed) >= 2 {
-                app.metrics.loss_record_turns.fetch_add(1, Relaxed);
-                app.cfg.resume_record_bytes.min(16400)
-            } else {
-                app.cfg.resume_record_bytes
-            };
+            let record_bytes =
+                if app.cfg.adaptive_pacing && bulk && path.loss_pressure.load(Relaxed) >= 2 {
+                    app.metrics.loss_record_turns.fetch_add(1, Relaxed);
+                    app.cfg.resume_record_bytes.min(16400)
+                } else {
+                    app.cfg.resume_record_bytes
+                };
             let parts = tx.parts(cursor, received, record_bytes, &mut header);
             let size = HEADER + parts[1].len() + parts[2].len();
             // The framing header can push an otherwise small record over STEP.

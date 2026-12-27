@@ -494,8 +494,16 @@ fn candidate(
             let queue = link.session.queue_delay_band();
             // A healthy idle carrier has no bulk queue, even when its last
             // sender report still reflects a previous transfer.
-            let delay = if adaptive && assigned == 0 { queue } else { queue.saturating_add(link.path.adaptive_delay.load(Relaxed)) };
-            let isolation = if adaptive { (bulk.min(2) as u64) * 4 } else { 0 };
+            let delay = if adaptive && assigned == 0 {
+                queue
+            } else {
+                queue.saturating_add(link.path.adaptive_delay.load(Relaxed))
+            };
+            let isolation = if adaptive {
+                (bulk.min(2) as u64) * 4
+            } else {
+                0
+            };
             (
                 entries[i].slow_samples >= 3 || link.session.deprioritized(),
                 delay.saturating_add(isolation),
@@ -503,7 +511,11 @@ fn candidate(
                 // is slightly higher. Cap the penalty for long-lived streams.
                 assigned
                     + bulk_cost(bulk)
-                    + if adaptive && assigned == 0 { 0 } else { link.path.penalty.load(Relaxed) },
+                    + if adaptive && assigned == 0 {
+                        0
+                    } else {
+                        link.path.penalty.load(Relaxed)
+                    },
                 link.session.backlog_band(),
             )
         })
@@ -1088,7 +1100,8 @@ impl Pool {
                     && can_spread
                     && ready > 1
                     && load == 0
-                    && (healthy_idle == 1 || (self.adaptive_scheduler && active >= 2 && healthy_idle <= 2));
+                    && (healthy_idle == 1
+                        || (self.adaptive_scheduler && active >= 2 && healthy_idle <= 2));
                 if !stalled && !shared && !last_idle {
                     return Ok(Some(self.assign(entry)));
                 }
@@ -2424,7 +2437,14 @@ mod tests {
                     );
                     busy_link.path.adaptive_delay.store(8, Relaxed);
                     assert_eq!(
-                        candidate(&state.entries, state.current.as_ref().unwrap(), 4, 0, LaneChoice::Any, true),
+                        candidate(
+                            &state.entries,
+                            state.current.as_ref().unwrap(),
+                            4,
+                            0,
+                            LaneChoice::Any,
+                            true
+                        ),
                         Some(0),
                     );
                     busy_link.path.adaptive_delay.store(0, Relaxed);

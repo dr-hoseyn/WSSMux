@@ -441,7 +441,10 @@ impl Metrics {
                 "pacing_waits".into(),
                 self.pacing_waits.load(Relaxed).into(),
             );
-            snapshot.insert("loss_record_turns".into(), self.loss_record_turns.load(Relaxed).into());
+            snapshot.insert(
+                "loss_record_turns".into(),
+                self.loss_record_turns.load(Relaxed).into(),
+            );
             snapshot.insert("stripe_adaptive".into(), app.cfg.stripe_adaptive.into());
             #[cfg(feature = "scheduler-profile")]
             snapshot.insert(

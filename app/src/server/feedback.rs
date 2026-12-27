@@ -19,15 +19,18 @@ impl Sample {
             return (0, 0, false);
         };
         let ms = now.saturating_duration_since(then).as_millis();
-        if self.cookie != prev.cookie || !(100..=2000).contains(&ms)
-            || self.acked < prev.acked || self.retrans < prev.retrans
+        if self.cookie != prev.cookie
+            || !(100..=2000).contains(&ms)
+            || self.acked < prev.acked
+            || self.retrans < prev.retrans
             || self.data_segments < prev.data_segments
         {
             return (0, 0, false);
         }
         let segments = self.data_segments - prev.data_segments;
         let retrans = self.retrans - prev.retrans;
-        let lossy = retrans > 0 && (segments < 32 || u64::from(retrans) * 100 >= u64::from(segments));
+        let lossy =
+            retrans > 0 && (segments < 32 || u64::from(retrans) * 100 >= u64::from(segments));
         if self.unsent < 32768 || prev.unsent < 16384 {
             return (0, 0, lossy);
         }
@@ -37,12 +40,18 @@ impl Sample {
         let drain_ms = u64::from(self.unsent) * 1000 / ack_rate.max(1);
         // Bound historical pressure so a clean idle carrier is usable quickly.
         let delay = (drain_ms / 32).min(8)
-            + if inflated { u64::from(excess / 32000).min(4) } else { 0 };
+            + if inflated {
+                u64::from(excess / 32000).min(4)
+            } else {
+                0
+            };
         // Loss-limited flows need to let TCP refill its congestion window.
         // Pace only a demonstrably fast sender with actual RTT inflation.
         let rate = if !lossy && inflated && drain_ms >= 40 && ack_rate >= 8 << 20 {
             (ack_rate.saturating_mul(3) / 2).clamp(8 << 20, 256 << 20)
-        } else { 0 };
+        } else {
+            0
+        };
         (delay, rate, lossy)
     }
 
@@ -153,7 +162,11 @@ mod linux {
                         .map(u32::from_ne_bytes)
                         .unwrap_or(0),
                     retrans: u32::from_ne_bytes(data.get(100..104)?.try_into().ok()?),
-                    data_segments: data.get(156..160).and_then(|v| v.try_into().ok()).map(u32::from_ne_bytes).unwrap_or(0),
+                    data_segments: data
+                        .get(156..160)
+                        .and_then(|v| v.try_into().ok())
+                        .map(u32::from_ne_bytes)
+                        .unwrap_or(0),
                     at: Some(std::time::Instant::now()),
                 });
             }
@@ -259,9 +272,14 @@ mod linux {
                         .map_or((0, 0, false), |(s, (old, _, _))| s.adaptive(old));
                     if owner.cfg.adaptive_pacing {
                         let old = path.loss_pressure.load(Relaxed);
-                        let pressure = if lossy { old.saturating_add(2).min(6) } else { old.saturating_sub(1) };
+                        let pressure = if lossy {
+                            old.saturating_add(2).min(6)
+                        } else {
+                            old.saturating_sub(1)
+                        };
                         path.loss_pressure.store(pressure, Relaxed);
-                        path.pacing_bytes_per_sec.store(if pressure >= 2 { 0 } else { rate }, Relaxed);
+                        path.pacing_bytes_per_sec
+                            .store(if pressure >= 2 { 0 } else { rate }, Relaxed);
                     }
                     let mut local = 0;
                     if let Some(s) = current {
@@ -395,10 +413,17 @@ fn adaptive_feedback_distinguishes_loss_from_queue_inflation() {
     };
     let (delay, rate, lossy) = next.adaptive(old);
     assert!(delay > 0 && rate > 0 && !lossy);
-    let loss = Sample { retrans: 60, ..next };
+    let loss = Sample {
+        retrans: 60,
+        ..next
+    };
     assert_eq!(loss.adaptive(old), (delay, 0, true));
     assert_eq!(Sample { cookie: 2, ..next }.adaptive(old), (0, 0, false));
     assert_eq!(Sample { unsent: 0, ..loss }.adaptive(old), (0, 0, true));
-    let fast = Sample { acked: 100 + 16 * 1024 * 1024, rtt_us: 30000, ..next };
+    let fast = Sample {
+        acked: 100 + 16 * 1024 * 1024,
+        rtt_us: 30000,
+        ..next
+    };
     assert_eq!(fast.adaptive(old), (0, 0, false));
 }

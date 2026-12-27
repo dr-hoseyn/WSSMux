@@ -18,7 +18,7 @@ jobs:
           cargo fmt --all
           git diff > formatting.patch
           sh fixtures/generate.sh
-          cargo test --workspace --locked
+          cargo test --workspace --locked -- --test-threads=1
           cargo build --release --locked -p wssmux
           mkdir pair
           cp target/release/wssmux pair/candidate
@@ -76,3 +76,4 @@ jobs:
         with:
           name: adaptive-loss-${{ matrix.loss }}-sessions-${{ matrix.sessions }}
           path: results/adaptive.log
+
