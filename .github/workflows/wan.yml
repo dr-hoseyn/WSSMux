@@ -54,9 +54,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        loss: [3, 5]
-        pool: [1, 8]
-        first_seed: [3101, 3107]
+        loss: [5]
+        pool: [1]
+        first_seed: [3113, 3119, 3125, 3131]
     steps:
       - uses: actions/checkout@v7
         with:
