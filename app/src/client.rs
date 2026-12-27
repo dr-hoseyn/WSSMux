@@ -9,7 +9,8 @@ pub async fn dial(
     stop: Stop,
     first: usize,
 ) -> Result<((ws::Upgraded, Endpoints), usize)> {
-    dial_with(app, path, stop, first, app.cfg.opts, app.cfg.dial).await
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(app.cfg.dial);
+    dial_with(app, path, stop, first, app.cfg.opts, deadline).await
 }
 #[derive(Default)]
 struct ResumeRejections(AtomicUsize);
@@ -37,10 +38,9 @@ pub(super) async fn dial_with(
     stop: Stop,
     first: usize,
     opts: ws::Options,
-    seconds: u64,
+    deadline: tokio::time::Instant,
 ) -> Result<((ws::Upgraded, Endpoints), usize)> {
     let hubs = &app.cfg.hubs;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
     let mut offset = 0;
     let mut last = None;
     // A backup may connect to a different process. Its rejection cannot
@@ -66,7 +66,7 @@ pub(super) async fn dial_with(
                 let work = dial_peer(
                     app,
                     path,
-                    scope(stop.clone(), seconds),
+                    scope(stop.clone(), app.cfg.dial),
                     addr,
                     opts,
                     gate,
@@ -564,15 +564,9 @@ async fn generation(
                 rejoin: Some(id),
                 ..app.cfg.opts
             };
-            let Ok(((next, _), index)) = dial_with(
-                &app,
-                "/channel",
-                app.halt.token(),
-                active,
-                opts,
-                app.cfg.dial.min(3),
-            )
-            .await
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(app.cfg.dial.min(3));
+            let Ok(((next, _), index)) =
+                dial_with(&app, "/channel", app.halt.token(), active, opts, deadline).await
             else {
                 return result;
             };
