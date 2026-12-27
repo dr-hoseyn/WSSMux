@@ -617,13 +617,37 @@ pub fn reload_service(cfg: &Config) -> Result<()> {
     Err("reload acknowledgment timed out".into())
 }
 
+#[cfg(any(unix, test))]
+async fn reload_certificate(app: &App, file: &settings::File) -> Result<bool> {
+    let file = file.clone();
+    let next = tokio::task::spawn_blocking(move || file.reload_certificate()).await?;
+    let (accepted, reason) = match next {
+        Ok((security, expires)) => {
+            let mut active = app.cfg.credentials.write().unwrap();
+            let next = Arc::new(settings::Credentials {
+                leaf_expires_at: Some(expires),
+                restart_id: active.restart_id.clone(),
+                pin: active.pin,
+                token: active.token.clone(),
+                security,
+                authorization: active.authorization.clone(),
+            });
+            *active = next.clone();
+            drop(active);
+            next.warn_if_expiring();
+            (true, "applied")
+        }
+        Err(error) => (false, error.reason()),
+    };
+    log_event!(
+        "{}",
+        json!({"event":"certificate_reload","accepted":accepted,"reason":reason})
+    );
+    Ok(accepted)
+}
+
 #[cfg(unix)]
-async fn reload_credentials(
-    app: &App,
-    path: &str,
-    file: &settings::File,
-    automatic: bool,
-) -> Result<bool> {
+async fn reload_credentials(app: &App, path: &str, file: &settings::File) -> Result<bool> {
     let file = file.clone();
     let path = path.to_owned();
     let next = tokio::task::spawn_blocking(move || file.reload(&path)).await?;
@@ -632,15 +656,7 @@ async fn reload_credentials(
             credentials.warn_if_expiring();
             let mut active = app.cfg.credentials.write().unwrap();
             let next = Arc::get_mut(&mut credentials).expect("new credentials");
-            if automatic {
-                // Only rotate TLS on a file-triggered reload. Pending token
-                // and policy edits retain their explicit SIGHUP boundary.
-                next.token.clone_from(&active.token);
-                next.pin = active.pin;
-                next.restart_id.clone_from(&active.restart_id);
-            } else {
-                next.warn_if_short();
-            }
+            next.warn_if_short();
             if app.cfg.role == "server"
                 && app.cfg.revoke_on_token_reload
                 && next.token != active.token
@@ -651,29 +667,24 @@ async fn reload_credentials(
             }
             *active = credentials;
             drop(active);
-            if !automatic {
-                app.cfg.policy.send_if_modified(|old| {
-                    let changed = *old != policy;
-                    *old = policy;
-                    changed
-                });
-            }
+            app.cfg.policy.send_if_modified(|old| {
+                let changed = *old != policy;
+                *old = policy;
+                changed
+            });
             (true, "applied")
         }
         Err(error) => (false, error.reason()),
     };
-    if !automatic {
-        // Only a SIGHUP may acknowledge a verified systemd reload.
-        let counter = if accepted {
-            &app.metrics.reload_ok
-        } else {
-            &app.metrics.reload_rejected
-        };
-        counter.fetch_add(1, Relaxed);
-    }
+    let counter = if accepted {
+        &app.metrics.reload_ok
+    } else {
+        &app.metrics.reload_rejected
+    };
+    counter.fetch_add(1, Relaxed);
     log_event!(
         "{}",
-        json!({"event": if automatic {"certificate_reload"} else {"reload"}, "accepted":accepted,"reason":reason})
+        json!({"event":"reload","accepted":accepted,"reason":reason})
     );
     Ok(accepted)
 }
@@ -701,7 +712,7 @@ async fn signal(_app: &App, _path: &str, _file: &settings::File) -> Result<()> {
                         tokio::task::spawn_blocking(move || file.certificate_stamp()).await?;
                     if let Some(Ok(observed)) = observed
                         && stamp != Some(observed)
-                        && reload_credentials(_app, _path, _file, true).await?
+                        && reload_certificate(_app, _file).await?
                     {
                         stamp = Some(observed);
                     }
@@ -730,7 +741,7 @@ async fn signal(_app: &App, _path: &str, _file: &settings::File) -> Result<()> {
                     let file = _file.clone();
                     let observed =
                         tokio::task::spawn_blocking(move || file.certificate_stamp()).await?;
-                    if reload_credentials(_app, _path, _file, false).await? {
+                    if reload_credentials(_app, _path, _file).await? {
                         stamp = observed.and_then(std::result::Result::ok);
                     }
                 }
@@ -841,6 +852,111 @@ pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_certificate_rotation_uses_only_the_active_tls_settings() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "wssmux-renewal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        fs::create_dir(&dir)?;
+        let cert = dir.join("cert.der");
+        let key = dir.join("key.der");
+        let token = dir.join("token");
+        let config = dir.join("server.toml");
+        let save = |path: &std::path::Path, contents: &[u8]| -> Result<()> {
+            use std::io::Write;
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options.open(path)?.write_all(contents)?;
+            Ok(())
+        };
+        let result = (|| {
+            save(&cert, include_bytes!("../../fixtures/pki/valid.der"))?;
+            save(&key, include_bytes!("../../fixtures/pki/valid-key.der"))?;
+            save(&token, b"test-token-rotation")?;
+            let original = format!(
+                "role='server'\nhub='127.0.0.1:8443'\nmap=['127.0.0.1:8080=9000']\ntls='12'\ncert={}\nkey={}\ntoken_file={}\n",
+                json!(cert),
+                json!(key),
+                json!(token)
+            );
+            let path = config.to_str().unwrap();
+            save(&config, original.as_bytes())?;
+            let file = settings::read(path)?;
+            let app = App::new(
+                Config::parse(file.clone())?,
+                descriptors::Budget {
+                    soft: None,
+                    users: 8,
+                    pending: 1,
+                },
+            );
+            let before = app.cfg.credentials();
+            let policy = *app.cfg.policy.borrow();
+            save(&config, b"staged configuration is unfinished")?;
+            fs::remove_file(&token)?;
+            save(&cert, include_bytes!("../../fixtures/pki/renewed.der"))?;
+            save(&key, include_bytes!("../../fixtures/pki/renewed-key.der"))?;
+            runtime(RuntimeConfig::new(1, 8).unwrap())?.block_on(async {
+                let accepted = reload_certificate(&app, &file).await?;
+                assert!(
+                    accepted,
+                    "staged configuration prevented certificate renewal"
+                );
+                let updated = app.cfg.credentials();
+                assert!(!Arc::ptr_eq(&before, &updated));
+                assert_eq!(before.token, updated.token);
+                assert!(Arc::ptr_eq(&before.authorization, &updated.authorization));
+                assert_eq!(before.restart_id, updated.restart_id);
+                assert!(*app.cfg.policy.borrow() == policy);
+                assert_eq!(app.metrics.reload_ok.load(Relaxed), 0);
+
+                let Security::Listen(server) = &updated.security else {
+                    panic!("expected TLS server credentials");
+                };
+                let listener = Listener::bind("127.0.0.1:0".parse()?).await?;
+                let addr = listener.local_addr()?;
+                let mut roots = rustls::RootCertStore::empty();
+                roots.add(rustls::pki_types::CertificateDer::from(
+                    include_bytes!("../../fixtures/pki/root.der").as_slice(),
+                ))?;
+                use wssmux_transport::tls::{Client, Versions};
+                let client = Client::new(roots, Versions::V12, false)?;
+                let server = server.clone();
+                let mut ctx = scope(app.halt.token(), 3);
+                let accept = tokio::spawn(async move {
+                    let socket = listener.accept(&mut ctx).await?;
+                    server.accept(socket, &mut ctx).await
+                });
+                let mut ctx = scope(app.halt.token(), 3);
+                let socket = Tcp::connect(addr, &mut ctx).await?;
+                let tls = client
+                    .connect(socket, "test.local".try_into()?, &mut ctx)
+                    .await?;
+                let _server_socket = accept.await??;
+                assert_eq!(
+                    tls.state().peer_certificates().unwrap()[0].as_ref(),
+                    include_bytes!("../../fixtures/pki/renewed.der")
+                );
+
+                save(&key, include_bytes!("../../fixtures/pki/valid-key.der"))?;
+                assert!(!reload_certificate(&app, &file).await?);
+                assert!(Arc::ptr_eq(&updated, &app.cfg.credentials()));
+                Result::Ok(())
+            })
+        })();
+        fs::remove_dir_all(dir)?;
+        result
+    }
 
     #[test]
     fn failure_reason_uses_types_and_never_error_text() {

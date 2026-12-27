@@ -25,6 +25,16 @@ pub(super) enum ReloadFailure {
 
 #[cfg(any(unix, test))]
 impl ReloadFailure {
+    fn credentials(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        match error.downcast_ref::<KeyFailure>() {
+            Some(KeyFailure::Read) => Self::KeyRead,
+            Some(KeyFailure::Permissions) => Self::KeyPermissions,
+            Some(KeyFailure::Invalid) => Self::KeyInvalid,
+            None if error.is::<LeafDateError>() => Self::CertificateValidity,
+            None => Self::InvalidConfig,
+        }
+    }
+
     pub(super) fn reason(&self) -> &'static str {
         match self {
             Self::Read => "config_read_failed",
@@ -268,15 +278,16 @@ impl File {
             return Err(ReloadFailure::RestartRequired);
         }
         let credentials = Config::parse(candidate)
-            .map_err(|error| match error.downcast_ref::<KeyFailure>() {
-                Some(KeyFailure::Read) => ReloadFailure::KeyRead,
-                Some(KeyFailure::Permissions) => ReloadFailure::KeyPermissions,
-                Some(KeyFailure::Invalid) => ReloadFailure::KeyInvalid,
-                None if error.is::<LeafDateError>() => ReloadFailure::CertificateValidity,
-                None => ReloadFailure::InvalidConfig,
-            })?
+            .map_err(ReloadFailure::credentials)?
             .credentials();
         Ok((policy, credentials))
+    }
+
+    #[cfg(any(unix, test))]
+    pub(super) fn reload_certificate(&self) -> std::result::Result<(Security, u64), ReloadFailure> {
+        tls_versions(self.tls.as_deref())
+            .and_then(|tls| server_tls(self.cert.as_deref(), self.key.as_deref(), tls))
+            .map_err(ReloadFailure::credentials)
     }
 }
 pub fn read(path: &str) -> Result<File> {
@@ -517,6 +528,25 @@ pub enum Security {
     WsMux,
     Listen(Server),
     Dial(Client),
+}
+
+fn tls_versions(configured: Option<&str>) -> Result<Versions> {
+    match configured.unwrap_or("both") {
+        "12" => Ok(Versions::V12),
+        "13" => Ok(Versions::V13),
+        "both" => Ok(Versions::Both),
+        _ => Err("bad TLS version".into()),
+    }
+}
+
+fn server_tls(cert: Option<&str>, key: Option<&str>, tls: Versions) -> Result<(Security, u64)> {
+    let key = read_private_key(key.ok_or("missing key")?)?;
+    let chain = certs(fs::read(cert.ok_or("missing cert")?)?)?;
+    let expires = leaf_expiry(&chain, unix_seconds())?;
+    Ok((
+        Security::Listen(Server::new(chain, key, tls, false)?),
+        expires,
+    ))
 }
 const RENEW_SOON: u64 = 30 * 86400;
 
@@ -761,23 +791,15 @@ impl Config {
             "auto" => None,
             _ => return Err("bad mux version".into()),
         };
-        let tls = match f.tls.as_deref().unwrap_or("both") {
-            "12" => Versions::V12,
-            "13" => Versions::V13,
-            "both" => Versions::Both,
-            _ => return Err("bad TLS version".into()),
-        };
-        let mut leaf_expires_at = None;
-        let security = if plain {
-            Security::WsMux
+        let tls = tls_versions(f.tls.as_deref())?;
+        let (security, leaf_expires_at) = if plain {
+            (Security::WsMux, None)
         } else if server {
-            let key = read_private_key(&f.key.ok_or("missing key")?)?;
-            let chain = certs(fs::read(f.cert.ok_or("missing cert")?)?)?;
-            leaf_expires_at = Some(leaf_expiry(&chain, unix_seconds())?);
-            Security::Listen(Server::new(chain, key, tls, false)?)
+            let (security, expires) = server_tls(f.cert.as_deref(), f.key.as_deref(), tls)?;
+            (security, Some(expires))
         } else {
             let store = root_store(fs::read(f.ca.ok_or("missing ca")?)?)?;
-            Security::Dial(Client::new(store, tls, false)?)
+            (Security::Dial(Client::new(store, tls, false)?), None)
         };
         let tuning::Plan {
             default_receive_total,
