@@ -1,0 +1,90 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "enabledManagers": [
+    "cargo",
+    "github-actions"
+  ],
+  "timezone": "Etc/UTC",
+  "schedule": [
+    "* 0-5 * * 1"
+  ],
+  "prConcurrentLimit": 5,
+  "prHourlyLimit": 2,
+  "rangeStrategy": "bump",
+  "automerge": false,
+  "separateMajorMinor": true,
+  "separateMinorPatch": true,
+  "constraints": {
+    "rust": "1.100.0"
+  },
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "schedule": [
+      "at any time"
+    ]
+  },
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": [
+      "* 0-5 * * 3"
+    ],
+    "automerge": false
+  },
+  "packageRules": [
+    {
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchUpdateTypes": [
+        "patch"
+      ],
+      "groupName": "Cargo patch updates",
+      "groupSlug": "cargo-patch"
+    },
+    {
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchUpdateTypes": [
+        "minor"
+      ],
+      "groupName": "Cargo minor updates",
+      "groupSlug": "cargo-minor"
+    },
+    {
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchDepNames": [
+        "rustls",
+        "tokio-rustls",
+        "ring",
+        "tokio",
+        "x509-cert"
+      ],
+      "groupName": null,
+      "groupSlug": null
+    },
+    {
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchUpdateTypes": [
+        "patch",
+        "minor",
+        "digest"
+      ],
+      "groupName": "GitHub Actions compatible updates"
+    },
+    {
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "dependencyDashboardApproval": true
+    }
+  ]
+}

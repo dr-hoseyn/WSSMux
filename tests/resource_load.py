@@ -106,11 +106,12 @@ def run(binary, count, tmp, peers):
         ends[i].sendall(b'x')
         assert users[i].recv(1) == b'x'
         ms.append((time.perf_counter()-start)*1000)
-    print(json.dumps(dict(stable=count, seconds=elapsed, Mbps=8*rounds*2**20/elapsed/1e6, cpu_cores=cores,
+    ms.sort()
+    print(json.dumps(dict(stable=count, seconds=elapsed, Mbps=8*rounds*16*len(block)/elapsed/1e6, cpu_cores=cores,
                           rss_MiB=sum(p.memory_info().rss for p in peers)/2**20,
                           handles_or_fds=sum((p.num_handles() if os.name == "nt" else p.num_fds())
                                              for p in peers),
-                          p50_ms=sorted(ms)[count//2], p99_ms=sorted(ms)[count*99//100])), flush=True)
+                          p50_ms=ms[count//2], p95_ms=ms[count*95//100], p99_ms=ms[count*99//100])), flush=True)
 
 
 if __name__ == "__main__":

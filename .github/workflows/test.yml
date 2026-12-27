@@ -1,25 +1,114 @@
 name: Rust
-on: [push, pull_request, workflow_call]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+  workflow_call:
+  schedule:
+    - cron: '21 4 * * 1'
 permissions:
   contents: read
+concurrency:
+  group: rust-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  audit:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+  scope:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      full: ${{ steps.scope.outputs.full }}
+      workflows: ${{ steps.scope.outputs.workflows }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: scope
+        run: bash scripts/ci-scope.sh
+  format:
+    name: Rust formatting
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: cargo install cargo-audit --locked
-      - run: cargo audit
+      - run: cargo fmt --all -- --check
+  lint:
+    name: Rust compilation and Clippy
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: registry-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.lock') }}
+          restore-keys: registry-${{ runner.os }}-
+      - run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - name: Check the declared MSRV
+        run: |
+          msrv=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["rust-version"])')
+          if [[ "$msrv" =~ ^[0-9]+\.[0-9]+$ ]]; then msrv="$msrv.0"; fi
+          rustup toolchain install "$msrv" --profile minimal
+          cargo +"$msrv" check --workspace --locked --all-targets
+  dependency-policy:
+    name: Cargo security and license policy
+    needs: scope
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || needs.scope.outputs.full == 'true') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: cargo-deny@0.22.3
+      - name: Check both locked Rust workspaces
+        run: |
+          cargo deny --locked --all-features check
+          cargo deny --locked --manifest-path fuzz/Cargo.toml --config deny.toml check
+  workflow-security:
+    name: GitHub Actions validation
+    needs: scope
+    if: needs.scope.outputs.workflows == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Validate GitHub Actions syntax
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLo actionlint.tar.gz https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz' | sha256sum -c
+          tar -xzf actionlint.tar.gz actionlint
+          cd "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/actionlint" -color -shellcheck=
+      - run: pipx run --spec zizmor==1.33.1 zizmor --offline --min-severity medium .github/workflows
   wsmux-interop:
+    name: WSMux interoperability
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           # WSMux before the remote opt-in and token format checks.
           ref: eb41692c6a541b391bbfd84b1674553c69ef7b21
@@ -43,17 +132,33 @@ jobs:
               previous-wsmux/target/debug/wssmux wsmux-peer
           '
   test:
+    name: Linux integration and Rust tests
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v7
-      - run: cargo fmt --all -- --check
-      - run: cargo test --workspace --locked -- --test-threads=1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: cargo-nextest@0.9.154
+      - name: Run Rust tests and doctests
+        run: |
+          cargo nextest run --workspace --locked --profile ci --test-threads 1
+          cargo test --workspace --locked --doc -- --test-threads=1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: rust-tests
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
       - run: cargo build --locked
       - run: sh fixtures/generate.sh
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/admission_reload.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/rotation_load.py 128 --cycles 2 --idle-seconds 1
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           # Previous published v0.2.0, used as each role in a mixed pair.
           ref: db0db7d6f0a4c8243a5aee7cb60ff5a1ebc5c7fe
@@ -94,6 +199,37 @@ jobs:
       - run: WSSMUX_SLOW_FIRST=1 WSSMUX_BIN=target/debug/wssmux python3 -u tests/lab.py
       - run: SILENT=1 WSSMUX_BIN=target/debug/wssmux python3 -u tests/lab.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -u tests/stripe.py
-      - run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - run: cargo build --locked -p wssmux --features profile-alloc
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/generations.py --heap-churn
+  required:
+    name: Required checks
+    if: ${{ !cancelled() && github.event_name != 'schedule' }}
+    needs: [scope, format, lint, dependency-policy, workflow-security, wsmux-interop, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      SCOPE: ${{ needs.scope.result }}
+      FULL: ${{ needs.scope.outputs.full }}
+      WORKFLOWS: ${{ needs.scope.outputs.workflows }}
+      FORMAT: ${{ needs.format.result }}
+      LINT: ${{ needs.lint.result }}
+      POLICY: ${{ needs.dependency-policy.result }}
+      INTEROP: ${{ needs.wsmux-interop.result }}
+      TEST: ${{ needs.test.result }}
+      WORKFLOW_RESULT: ${{ needs.workflow-security.result }}
+    steps:
+      - name: Require each applicable check to succeed
+        run: |
+          [[ "$SCOPE" == success ]] || exit 1
+          if [[ "$FULL" == true ]]; then
+            for result in "$FORMAT" "$LINT" "$POLICY" "$INTEROP" "$TEST"; do
+              [[ "$result" == success ]] || exit 1
+            done
+          else
+            [[ "$FULL" == false ]] || exit 1
+          fi
+          if [[ "$WORKFLOWS" == true ]]; then
+            [[ "$WORKFLOW_RESULT" == success ]]
+          else
+            [[ "$WORKFLOWS" == false ]]
+          fi
