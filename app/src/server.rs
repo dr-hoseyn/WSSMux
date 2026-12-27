@@ -1894,12 +1894,9 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
                         Connection::Carrier(..) => "handshake",
                     };
                     let response = match connection {
-                        Connection::User($endpoint, $addr) => $cfg
-                            .halt
-                            .token()
-                            .until($future)
-                            .await
-                            .unwrap_or(Ok(())),
+                        Connection::User($endpoint, $addr) => {
+                            $cfg.halt.token().until($future).await.unwrap_or(Ok(()))
+                        }
                         Connection::Carrier(tcp, lease) => {
                             // Keep the handshake state out of forwarding tasks.
                             Box::pin(incoming(&$cfg, &$pool, tcp, lease)).await
