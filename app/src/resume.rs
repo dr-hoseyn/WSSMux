@@ -286,7 +286,11 @@ impl State {
             let (mut reader, mut writer) = socket.split();
             writer.pack_prefix();
             let due = deadline.unwrap_or_else(|| Instant::now() + GRACE);
-            let exchange = timeout_at(due, sync(app, &mut reader, &mut writer, self.rx)).await?;
+            let exchange = timeout_at(
+                due,
+                sync(self.port.stop.clone(), &mut reader, &mut writer, self.rx),
+            )
+            .await?;
             let mut incoming = None;
             if let Ok(ack) = exchange {
                 self.tx.accept(ack)?;
@@ -402,8 +406,8 @@ impl State {
 
 // Offset exchange precedes every attachment. A peer cannot request bytes
 // that were already discarded, nor acknowledge beyond the buffered tail.
-async fn sync(app: &App, r: &mut ws::Reader, w: &mut ws::Writer, rx: u64) -> Result<u64> {
-    let mut ctx = scope(app.halt.token(), 5);
+async fn sync(stop: Stop, r: &mut ws::Reader, w: &mut ws::Writer, rx: u64) -> Result<u64> {
+    let mut ctx = scope(stop, 5);
     w.send(Kind::Binary, true, &rx.to_be_bytes(), &mut ctx)
         .await?;
     let mut buf = [0; 8];
@@ -830,6 +834,49 @@ token_file={}"#,
                 assert!(!session.recovering());
                 session.shutdown().await.unwrap();
             })
+    }
+
+    #[test]
+    fn shutdown_cancels_a_carrier_waiting_for_the_peer_offset() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (app, up, peer) = wsmux_pair("sync-shutdown").await;
+                let session = app
+                    .start(
+                        up,
+                        Role::Client,
+                        &Generation::new(),
+                        None,
+                        TcpPath::new(None),
+                    )
+                    .unwrap();
+                let (mut reader, _writer) = peer.framed().unwrap().split();
+                let mut ctx = scope(app.halt.token(), 5);
+                let mut buf = [0; 125];
+                let mut offset = Vec::new();
+                loop {
+                    let part = reader.receive(&mut buf, &mut ctx).await.unwrap();
+                    offset.extend_from_slice(&buf[..part.len]);
+                    if part.message_end {
+                        break;
+                    }
+                }
+                assert_eq!(offset, [0; 8]);
+                assert!(session.recovering());
+
+                // Keep the peer open without sending its offset. Shutdown
+                // must finish before the managed driver's 150 ms fallback.
+                tokio::time::pause();
+                timeout(Duration::from_millis(75), session.shutdown())
+                    .await
+                    .expect("shutdown waited for the stalled offset exchange")
+                    .unwrap();
+                assert!(app.registry.0.lock().unwrap().is_empty());
+                assert_eq!(app.metrics.resume_failed.load(Relaxed), 0);
+            });
     }
 
     #[test]
