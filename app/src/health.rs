@@ -6,7 +6,15 @@ use std::sync::atomic::Ordering::Relaxed;
 #[derive(Default)]
 struct History {
     rtts: VecDeque<Option<f64>>,
-    transfer: Option<f64>,
+    transfer: Transfer,
+}
+
+#[derive(Clone, Copy, Default)]
+enum Transfer {
+    #[default]
+    Unmeasured,
+    Measured(f64),
+    TimedOut,
 }
 
 // Before the first probe, spread warm-up dials across configured routes.
@@ -18,6 +26,16 @@ pub(super) struct Rotation {
     credit: Vec<f64>,
 }
 impl Rotation {
+    // Keep the current control route first among equally healthy paths.
+    // Failed routes remain fallbacks because a probe can be stale.
+    pub(super) fn rejoin_order(&self, active: usize, count: usize) -> Vec<usize> {
+        let mut order: Vec<_> = (0..count).map(|i| (active + i) % count).collect();
+        if self.weights.len() == count {
+            order.sort_by(|&a, &b| self.weights[b].total_cmp(&self.weights[a]));
+        }
+        order
+    }
+
     fn update(&mut self, samples: &[Sample]) {
         self.credit.resize(samples.len(), 0.);
         let best = samples
@@ -80,6 +98,7 @@ struct Sample {
     queue_ms: u64,
     probe_transfer_ms: Option<f64>,
     probe_transfer_fresh: bool,
+    probe_transfer_timed_out: bool,
     rtt_ms: f64,
     jitter_ms: f64,
     loss_pct: f64,
@@ -95,14 +114,18 @@ impl Sample {
 }
 
 impl History {
-    fn probe(&mut self, result: Option<(f64, Option<f64>)>, payload: bool) -> Sample {
+    fn needs_payload(&self, round: u32, enabled: bool) -> bool {
+        enabled && (round == 0 || self.rtts.back() == Some(&None))
+    }
+
+    fn probe(&mut self, result: Option<(f64, Transfer)>, payload: bool) -> Sample {
         // Keep scores comparable between payload rounds. Never reuse a
         // measurement across a failure or a change in peer capabilities.
         if payload || result.is_none() {
-            self.transfer = result.and_then(|(_, transfer)| transfer);
+            self.transfer = result.map_or(Transfer::Unmeasured, |(_, transfer)| transfer);
         }
         let mut sample = self.record(result.map(|(ms, _)| ms));
-        sample.probe_transfer_fresh = payload && self.transfer.is_some();
+        sample.probe_transfer_fresh = payload && sample.probe_transfer_ms.is_some();
         sample
     }
 
@@ -129,8 +152,12 @@ impl History {
             tx_bytes_per_sec: 0,
             rx_bytes_per_sec: 0,
             queue_ms: 0,
-            probe_transfer_ms: self.transfer,
+            probe_transfer_ms: match self.transfer {
+                Transfer::Measured(ms) => Some(ms),
+                _ => None,
+            },
             probe_transfer_fresh: false,
+            probe_transfer_timed_out: matches!(self.transfer, Transfer::TimedOut),
             rtt_ms,
             jitter_ms,
             loss_pct,
@@ -167,10 +194,10 @@ fn adjust(scores: &mut [Sample]) {
     let comparable = scores
         .iter()
         .filter(|s| s.reachable)
-        .all(|s| s.probe_transfer_ms.is_some());
+        .all(|s| s.probe_transfer_ms.is_some() || s.probe_transfer_timed_out);
     for s in scores {
-        if comparable && let Some(ms) = s.probe_transfer_ms {
-            s.score += ms.min(250.);
+        if comparable && s.reachable {
+            s.score += s.probe_transfer_ms.unwrap_or(250.).min(250.);
         }
         s.score += s.queue_ms.min(250) as f64;
     }
@@ -287,51 +314,70 @@ pub async fn measure(up: ws::Upgraded, stop: Stop, seconds: u64) -> Result<Optio
     Ok(Some(start.elapsed().as_secs_f64() * 1000.))
 }
 
-pub async fn monitor(app: &Arc<App>, stop: Stop) {
-    let cfg = &app.cfg;
-    if !cfg.health {
+pub(super) fn reset(app: &App, active: usize) {
+    *app.metrics.rotation.lock().unwrap() = Rotation::default();
+    *app.metrics.health.lock().unwrap() = serde_json::Value::Null;
+    prefer(app, active, "control");
+}
+
+pub async fn monitor(app: &Arc<App>, stop: Stop, restart: &tokio::sync::Notify) {
+    if !app.cfg.health {
         return std::future::pending().await;
     }
+    // Cancel in-flight probes before they can publish results from the old control.
+    while let Side::First(()) = either(restart.notified(), rounds(app, stop.clone())).await {}
+}
+
+async fn rounds(app: &Arc<App>, stop: Stop) {
+    let cfg = &app.cfg;
     let mut history: Vec<_> = cfg.hubs.iter().map(|_| History::default()).collect();
     let mut choice = Choice::default();
     let mut round = 0;
     let mut updates = cfg.policy.subscribe();
     loop {
         let policy = *updates.borrow_and_update();
-        let payload = round == 0 && cfg.opts.probe_payload;
         let mut probes = JoinSet::new();
         for (i, &addr) in cfg.hubs.iter().enumerate() {
+            let payload = history[i].needs_payload(round, cfg.opts.probe_payload);
             let (app, stop) = (app.clone(), stop.clone());
             probes.spawn(async move {
                 let start = tokio::time::Instant::now();
-                let result = timeout(Duration::from_secs(policy.probe_timeout), async {
-                    let mut stage = "tcp";
-                    let (up, _) = client::dial_peer(
-                        &app,
-                        "/probe",
-                        scope(stop.clone(), policy.probe_timeout),
-                        addr,
-                        ws::Options {
-                            probe_payload: payload,
-                            ..app.cfg.opts
-                        },
-                        &tokio::sync::Mutex::new(None),
-                        &mut stage,
-                    )
-                    .await?;
-                    let ms = start.elapsed().as_secs_f64() * 1000.;
-                    let sample = measure(up, stop, policy.probe_timeout).await?;
-                    Result::Ok((ms, sample))
-                })
-                .await;
-                (i, result.ok().and_then(Result::ok))
+                let deadline = start + Duration::from_secs(policy.probe_timeout);
+                let mut stage = "tcp";
+                let gate = tokio::sync::Mutex::new(None);
+                let dial = client::dial_peer(
+                    &app,
+                    "/probe",
+                    scope(stop.clone(), policy.probe_timeout),
+                    addr,
+                    ws::Options {
+                        probe_payload: payload,
+                        ..app.cfg.opts
+                    },
+                    &gate,
+                    &mut stage,
+                );
+                let Ok(Ok((up, _))) = tokio::time::timeout_at(deadline, dial).await else {
+                    return (i, payload, None);
+                };
+                let ms = start.elapsed().as_secs_f64() * 1000.;
+                // A slow payload uses the remaining budget without turning a
+                // successful authenticated upgrade into a failed dial.
+                let measurement = measure(up, stop, policy.probe_timeout);
+                let transfer = match tokio::time::timeout_at(deadline, measurement).await {
+                    Ok(Ok(Some(ms))) => Transfer::Measured(ms),
+                    Ok(Ok(None)) => Transfer::Unmeasured,
+                    Ok(Err(_)) => return (i, payload, None),
+                    Err(_) => Transfer::TimedOut,
+                };
+                (i, payload, Some((ms, transfer)))
             });
         }
-        let mut times = vec![None; cfg.hubs.len()];
+        let mut times = vec![(false, None); cfg.hubs.len()];
         let gather = async {
             while let Some(done) = probes.join_next().await {
-                if let Ok((i, ms)) = done {
-                    times[i] = ms;
+                if let Ok((i, payload, ms)) = done {
+                    times[i] = (payload, ms);
                 }
             }
         };
@@ -345,12 +391,10 @@ pub async fn monitor(app: &Arc<App>, stop: Stop) {
         let mut scores: Vec<_> = history
             .iter_mut()
             .zip(times)
-            .map(|(h, t)| h.probe(t, payload))
+            .map(|(h, (payload, t))| h.probe(t, payload))
             .collect();
         observe(app, &mut scores);
-        if cfg.spread_routes {
-            app.metrics.rotation.lock().unwrap().update(&scores);
-        }
+        app.metrics.rotation.lock().unwrap().update(&scores);
         let current = app.metrics.preferred.load(Relaxed);
         let next = choice.choose(&scores, current, policy.improvement, policy.streak);
         prefer(app, next, "health");
@@ -377,6 +421,40 @@ pub async fn monitor(app: &Arc<App>, stop: Stop) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn control_rejoin_prioritizes_healthy_routes_without_consuming_rotation_credit() {
+        let mut routes = Rotation::default();
+        assert_eq!(routes.rejoin_order(2, 4), [2, 3, 0, 1]);
+        let down = History::default().record(None);
+        routes.update(&[sample(10.), down, sample(40.), sample(10.)]);
+        assert_eq!(routes.rejoin_order(2, 4), [3, 0, 2, 1]);
+        assert_eq!(routes.pick(2, 4), 3);
+        routes.update(&[down; 4]);
+        assert_eq!(routes.rejoin_order(2, 4), [2, 3, 0, 1]);
+    }
+
+    #[test]
+    fn only_a_failed_route_refreshes_its_payload_before_the_next_full_round() {
+        let mut routes = [History::default(), History::default()];
+        for route in &mut routes {
+            route.probe(Some((10., Transfer::Measured(20.))), true);
+        }
+        routes[0].probe(None, false);
+        assert!(!routes[0].needs_payload(2, false));
+        assert!(routes[0].needs_payload(2, true));
+        assert!(!routes[1].needs_payload(2, true));
+        let mut scores = [
+            routes[0].probe(Some((10., Transfer::Measured(30.))), true),
+            routes[1].probe(Some((10., Transfer::Unmeasured)), false),
+        ];
+        assert!(scores[0].probe_transfer_fresh);
+        assert!(!scores[1].probe_transfer_fresh);
+        adjust(&mut scores);
+        assert_eq!(scores[1].score, 30.);
+        assert!(!routes[0].needs_payload(3, true));
+        assert!(routes[1].needs_payload(0, true));
+    }
+
     #[test]
     fn rotation_skips_failed_routes_and_recovers() {
         let mut routes = Rotation::default();
@@ -419,8 +497,8 @@ mod tests {
     #[test]
     fn transfer_survives_light_probes_but_clears_on_failure_or_legacy_peer() {
         let mut h = History::default();
-        let full = Some((10., Some(20.)));
-        let light = Some((10., None));
+        let full = Some((10., Transfer::Measured(20.)));
+        let light = Some((10., Transfer::Unmeasured));
         assert!(h.probe(full, true).probe_transfer_fresh);
         let cached = h.probe(light, false);
         assert_eq!(cached.probe_transfer_ms, Some(20.));
@@ -430,6 +508,26 @@ mod tests {
         h.probe(full, true);
         assert_eq!(h.probe(light, true).probe_transfer_ms, None);
     }
+    #[test]
+    fn payload_timeout_keeps_upgrade_reachability_and_bounds_penalty() {
+        let mut h = History::default();
+        let light = Some((50., Transfer::Unmeasured));
+        for _ in 0..4 {
+            h.probe(light, false);
+        }
+        let slow = h.probe(Some((50., Transfer::TimedOut)), true);
+        assert!(slow.reachable && slow.probe_transfer_timed_out);
+        assert_eq!(slow.loss_pct, 0.);
+        assert_eq!(slow.probe_transfer_ms, None);
+        let fast = History::default().probe(Some((220., Transfer::Measured(10.))), true);
+        let mut scores = [slow, fast];
+        adjust(&mut scores);
+        assert_eq!(scores[0].score, 300.);
+        assert_eq!(scores[1].score, 230.);
+        assert!(h.probe(light, false).probe_transfer_timed_out);
+        assert!(!h.probe(light, true).probe_transfer_timed_out);
+    }
+
     #[test]
     fn history_loss_jitter_and_recovery() {
         let mut h = History::default();
