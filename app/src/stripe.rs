@@ -1,6 +1,7 @@
 //! Optional two-carrier relay. Target metadata always stays on lane zero.
 use super::*;
 use std::collections::HashMap;
+use std::sync::atomic::Ordering::Relaxed;
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use tokio::time::{Instant, timeout_at};
 
@@ -190,7 +191,30 @@ impl Drop for Pending<'_> {
     }
 }
 
-pub(super) async fn prefix(first: &Stream, second: &Stream, duplex: bool) -> Result<()> {
+pub(super) async fn send_prelude(
+    app: &App,
+    first: &Stream,
+    second: &Stream,
+    duplex: bool,
+    tcp: &mut Tcp,
+    target: &str,
+    compact: bool,
+) -> Result<(usize, usize)> {
+    let write = pin!(async {
+        prefix(first, second, duplex).await?;
+        if duplex {
+            app.metrics.duplex.fetch_add(1, Relaxed);
+        }
+        app.metrics.striped.fetch_add(1, Relaxed);
+        relay::prelude(first, tcp, target, app.cfg.proxy, compact).await
+    });
+    match either(relay::aborted(first, Some(second)), write).await {
+        Side::First(error) => Err(error.into()),
+        Side::Second(result) => result,
+    }
+}
+
+async fn prefix(first: &Stream, second: &Stream, duplex: bool) -> Result<()> {
     use ring::rand::{SecureRandom, SystemRandom};
     // A zero-length target is invalid in the legacy protocol.
     let mut header = [0; 19];
@@ -339,6 +363,114 @@ impl<'a> Cursor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn companion_reset_cancels_outbound_target_write() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (app, server, client) =
+                    resume::tests::wsmux_pair("stripe-outbound-reset").await;
+                let generation = Generation::new();
+                let sender = app
+                    .start(server, Role::Client, &generation, None, TcpPath::new(None))
+                    .unwrap();
+                let receiver = app
+                    .start(
+                        client,
+                        Role::Server,
+                        &generation,
+                        Some(0),
+                        TcpPath::new(None),
+                    )
+                    .unwrap();
+                let (_, side_server, side_client) =
+                    resume::tests::wsmux_pair("stripe-outbound-companion").await;
+                let side_sender = app
+                    .start(
+                        side_server,
+                        Role::Client,
+                        &generation,
+                        None,
+                        TcpPath::new(None),
+                    )
+                    .unwrap();
+                let side_receiver = app
+                    .start(
+                        side_client,
+                        Role::Server,
+                        &generation,
+                        Some(1),
+                        TcpPath::new(None),
+                    )
+                    .unwrap();
+                let listener = Listener::bind("127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap();
+                let mut ctx = scope(app.halt.token(), 5);
+                let mut tcp = Tcp::connect(listener.local_addr().unwrap(), &mut ctx)
+                    .await
+                    .unwrap();
+                let _peer = listener.accept(&mut ctx).await.unwrap();
+                let primary = sender.open().await.unwrap();
+                let companion = side_sender.open().await.unwrap();
+                let (remote_primary, remote_companion) = timeout(Duration::from_secs(3), async {
+                    (
+                        receiver.accept().await.unwrap(),
+                        side_receiver.accept().await.unwrap(),
+                    )
+                })
+                .await
+                .unwrap();
+                timeout(Duration::from_secs(3), async {
+                    // Let the sender receive the fixture window before writing the header.
+                    primary.write_relay(&[0; 8]).await.unwrap();
+                    relay::exact(&remote_primary, &mut [0; 8]).await.unwrap();
+                    while primary.available().unwrap() != 8 {
+                        sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("primary never received the smaller window");
+
+                // Stop reading before the primary's small receive window can
+                // admit the whole target, while the companion stays writable.
+                let target = "a".repeat(128);
+                let mut prelude = pin!(send_prelude(
+                    &app, &primary, &companion, false, &mut tcp, &target, false,
+                ));
+                let reset = async {
+                    let mut primary_header = [0; 19];
+                    let mut companion_header = [0; 19];
+                    relay::exact(&remote_primary, &mut primary_header)
+                        .await
+                        .unwrap();
+                    relay::exact(&remote_companion, &mut companion_header)
+                        .await
+                        .unwrap();
+                    assert_eq!(primary_header[2], 0);
+                    assert_eq!(companion_header[2], 1);
+                    assert_eq!(remote_companion.read(&mut [0]).await.unwrap(), 0);
+                    let mut len = [0; 2];
+                    relay::exact(&remote_primary, &mut len).await.unwrap();
+                    assert_eq!(usize::from(u16::from_be_bytes(len)), target.len());
+                    remote_companion.reset();
+                };
+                let reset = pin!(reset);
+                match timeout(Duration::from_secs(3), either(&mut prelude, reset))
+                    .await
+                    .expect("sender never began writing the target")
+                {
+                    Side::First(result) => panic!("prelude completed before reset: {result:?}"),
+                    Side::Second(()) => {}
+                }
+                let error = timeout(Duration::from_secs(1), prelude)
+                    .await
+                    .expect("companion reset left the outbound prelude pending")
+                    .unwrap_err();
+                assert_eq!(error.downcast_ref(), Some(&wssmux_smux::Error::Reset));
+            });
+    }
 
     #[test]
     fn reset_releases_an_unpaired_lane_after_clean_fin() {
