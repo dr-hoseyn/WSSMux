@@ -550,7 +550,7 @@ impl Pool {
         // and fall back to one lane when only the primary fits.
         let epoch = state.current.as_ref()?;
         let occupied = self.live_lanes.load(Relaxed);
-        if !Arc::ptr_eq(epoch, &first.epoch)
+        if !first.ready_for(epoch)
             || first.assigned.load(Relaxed) != 1
             || epoch.agreed.is_some_and(|c| occupied >= c.users)
         {
@@ -558,8 +558,8 @@ impl Pool {
         }
         if !adaptive {
             let other = state.entries.iter_mut().find(|e| {
-                e.link.ready_to_stripe()
-                    && Arc::ptr_eq(&e.link.epoch, &first.epoch)
+                e.link.ready_for(&first.epoch)
+                    && e.link.ready_to_stripe()
                     && e.link.assigned.load(Relaxed) == 0
                     && e.slow_samples < 3
                     && first.compatible_stripe_partner(&e.link)
@@ -578,10 +578,7 @@ impl Pool {
         let mut best = None;
         for (i, entry) in state.entries.iter().enumerate() {
             let link = &entry.link;
-            if !Arc::ptr_eq(&link.epoch, &first.epoch) {
-                continue;
-            }
-            if self.lossy_wan && link.session.recovering() {
+            if !link.ready_for(&first.epoch) {
                 continue;
             }
             live += 1;
@@ -2344,6 +2341,68 @@ mod tests {
                     primary.link.path.penalty.store(1, Relaxed);
                     assert!(pool.companion(&primary.link, adaptive).is_none());
                     primary.link.path.penalty.store(0, Relaxed);
+                }
+            });
+    }
+
+    #[test]
+    fn stripe_skips_recovering_carriers_in_both_scheduling_modes() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                for lossy_wan in [false, true] {
+                    let (epoch, _requests) = wan_epoch();
+                    let (mut first, _first_peer) = quiet_link(&epoch, false).await;
+                    let (mut partner, _partner_peer) = quiet_link(&epoch, false).await;
+                    let (spare, _spare_peer) = quiet_link(&epoch, false).await;
+                    Arc::get_mut(&mut first.link).unwrap().stripe = true;
+                    Arc::get_mut(&mut partner.link).unwrap().stripe = true;
+                    let partner_link = partner.link.clone();
+                    let pool = Pool {
+                        lossy_wan,
+                        ..Pool::default()
+                    };
+                    let (primary, recovering) = {
+                        let mut state = pool.state.lock().unwrap();
+                        state.current = Some(epoch.clone());
+                        state.entries.push(first);
+                        for _ in 0..2 {
+                            let session = Session::start_managed(
+                                Role::Client,
+                                MuxConfig::new(Version::V2, false),
+                                true,
+                                true,
+                                |_port| std::future::pending(),
+                            )
+                            .unwrap();
+                            assert!(session.recovering());
+                            let mut entry = test_entry(&epoch, session);
+                            Arc::get_mut(&mut entry.link).unwrap().stripe = true;
+                            state.entries.push(entry);
+                        }
+                        state.entries.extend([partner, spare]);
+                        (
+                            pool.assign(&mut state.entries[0]),
+                            state.entries[1].link.clone(),
+                        )
+                    };
+                    for adaptive in [false, true] {
+                        let companion = pool.companion(&primary.link, adaptive).unwrap();
+                        assert!(Arc::ptr_eq(&companion.link, &partner_link));
+                        assert_eq!(recovering.assigned.load(Relaxed), 0);
+                    }
+                    let recovering_primary = {
+                        let mut state = pool.state.lock().unwrap();
+                        pool.assign(&mut state.entries[1])
+                    };
+                    for adaptive in [false, true] {
+                        assert!(pool.companion(&recovering_primary.link, adaptive).is_none());
+                    }
+                    drop((primary, recovering_primary));
+                    let entries = std::mem::take(&mut pool.state.lock().unwrap().entries);
+                    for entry in entries {
+                        entry.link.session.shutdown().await.unwrap();
+                    }
                 }
             });
     }
