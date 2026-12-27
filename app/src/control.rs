@@ -19,6 +19,113 @@ impl Peer {
     }
 }
 
+// Only negotiated on a fresh, authenticated control connection. Compare
+// digests of the canonical target strings so the exchange has a fixed bound.
+const MAP_DIGEST_BYTES: usize = 32;
+const MAP_CHUNK_BYTES: usize = 1024;
+
+#[derive(Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(super) struct Maps {
+    pub unmatched: Vec<usize>,
+    pub allowed: Vec<usize>,
+}
+
+async fn map_message(socket: &mut ws::Socket, ctx: &mut Scope) -> Result<Vec<u8>> {
+    let mut buffer = [0; MAP_CHUNK_BYTES];
+    let mut message = Vec::new();
+    loop {
+        let part = socket.next(&mut buffer, ctx).await?;
+        match part.kind {
+            Kind::Binary => {
+                if message.len() + part.len > MAP_CHUNK_BYTES {
+                    return Err("control map message too large".into());
+                }
+                message.extend_from_slice(&buffer[..part.len]);
+                if part.message_end {
+                    return Ok(message);
+                }
+            }
+            Kind::Ping | Kind::Pong => {}
+            _ => return Err("invalid control map message".into()),
+        }
+    }
+}
+
+fn target_digest(target: &str) -> [u8; MAP_DIGEST_BYTES] {
+    ring::digest::digest(&ring::digest::SHA256, target.as_bytes())
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 digest width")
+}
+
+pub(super) async fn offer_maps(
+    socket: &mut ws::Socket,
+    maps: &[(SocketAddr, String)],
+    ctx: &mut Scope,
+) -> Result<Maps> {
+    let mut buffer = Vec::with_capacity(MAP_CHUNK_BYTES);
+    for chunk in maps.chunks(MAP_CHUNK_BYTES / MAP_DIGEST_BYTES) {
+        buffer.clear();
+        for (_, target) in chunk {
+            buffer.extend_from_slice(&target_digest(target));
+        }
+        socket.writer.send(Kind::Binary, true, &buffer, ctx).await?;
+    }
+    socket.writer.send(Kind::Binary, true, &[], ctx).await?;
+    let reply = map_message(socket, ctx).await?;
+    if reply.len() != maps.len() || reply.iter().any(|&matched| matched > 1) {
+        return Err("invalid control map reply".into());
+    }
+    Ok(Maps {
+        unmatched: reply
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| (v == 0).then_some(i))
+            .collect(),
+        allowed: Vec::new(),
+    })
+}
+
+pub(super) async fn match_maps(
+    socket: &mut ws::Socket,
+    allow: &[String],
+    ctx: &mut Scope,
+) -> Result<Maps> {
+    let allowed: std::collections::HashMap<_, _> = allow
+        .iter()
+        .enumerate()
+        .map(|(index, target)| (target_digest(target), index))
+        .collect();
+    let mut result = Maps::default();
+    let mut reply = Vec::new();
+    loop {
+        let message = map_message(socket, ctx).await?;
+        if message.is_empty() {
+            break;
+        }
+        let chunks = message.chunks_exact(MAP_DIGEST_BYTES);
+        if !chunks.remainder().is_empty() || reply.len() + chunks.len() > settings::MAX_MAPS {
+            return Err("invalid control map offer".into());
+        }
+        for digest in chunks {
+            if let Some(&index) = allowed.get(digest) {
+                result.allowed.push(index);
+                reply.push(1);
+            } else {
+                result.unmatched.push(reply.len());
+                reply.push(0);
+            }
+        }
+    }
+    if reply.is_empty() {
+        return Err("empty control map offer".into());
+    }
+    result.allowed.sort_unstable();
+    result.allowed.dedup();
+    socket.writer.send(Kind::Binary, true, &reply, ctx).await?;
+    Ok(result)
+}
+
 enum Message {
     Signal(u8),
     Pong(Vec<u8>),

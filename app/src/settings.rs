@@ -81,7 +81,7 @@ pub struct File {
     #[serde(skip_serializing_if = "Option::is_none")]
     max_workers: Option<usize>,
     #[serde(default)]
-    map: Vec<String>,
+    pub(super) map: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     map_sources: Vec<IpAddr>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -492,6 +492,7 @@ fn normalize_target(target: &str) -> Result<String> {
 }
 
 pub(super) const MAX_BACKEND_MEMBERS: usize = 32;
+pub(super) const MAX_MAPS: usize = 256;
 
 fn valid_target(t: &str) -> bool {
     !t.is_empty()
@@ -857,7 +858,7 @@ impl Config {
             && (hub.is_ipv6() || f.map.iter().any(|rule| rule.starts_with('[')))
             && dual_stack_default();
         if server {
-            if !(1..=256).contains(&f.map.len()) {
+            if !(1..=MAX_MAPS).contains(&f.map.len()) {
                 return Err("require 1 to 256 mappings".into());
             }
             for rule in f.map {
@@ -920,6 +921,7 @@ impl Config {
             resume: true,
             control_resume: !plain && f.control_resume.unwrap_or(f.lossy_wan == Some(true)),
             heartbeat_3s: true,
+            control_maps: true,
             data_heartbeat_4s: true,
             stream_reset: true,
             stripe: f.stripe.unwrap_or(false),

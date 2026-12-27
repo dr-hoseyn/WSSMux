@@ -12,10 +12,13 @@ import lab
 from generations import Route, echo, status
 
 
-async def check(name, success, role="client"):
+async def check(name, success, role="client", errors=()):
     p = await a.create_subprocess_exec(lab.BIN, name, "--config", lab.ROOT / (role + ".toml"),
-                                       stdout=a.subprocess.DEVNULL)
-    assert (await a.wait_for(p.wait(), 7) == 0) == success
+                                       stdout=a.subprocess.DEVNULL, stderr=a.subprocess.PIPE)
+    _, stderr = await a.wait_for(p.communicate(), 7)
+    assert (p.returncode == 0) == success, stderr
+    for error in errors:
+        assert error.encode() in stderr, stderr
 
 
 async def run():
@@ -81,7 +84,7 @@ async def run():
 async def capacity_and_pacing():
     async with AsyncExitStack() as stack:
         targets = []
-        for port in (lab.TARGET, 0, 0, 0):
+        for port in (lab.TARGET, 0, 0):
             listener = await stack.enter_async_context(await a.start_server(lab.echo, lab.HOST, port))
             targets.append(f"{lab.HOST}:{listener.sockets[0].getsockname()[1]}")
         server = lab.start("server", sessions=1, limit=2, per=2)
@@ -92,6 +95,8 @@ async def capacity_and_pacing():
         finally:
             await lab.stop(client)
         cfg = lab.ROOT / "client.toml"
+        # A permitted but unmapped destination must not gate readiness.
+        targets.append(f"{lab.HOST}:{lab.DEAD}")
         cfg.write_text(cfg.read_text().replace(json.dumps([lab.TARGET_ADDR]), json.dumps(targets))
                        + "backend_rate = 1\n")
         client = subprocess.Popen([lab.BIN, "client", "--config", cfg])
@@ -114,7 +119,52 @@ async def capacity_and_pacing():
         await lab.wait_for(lambda: all(status(role)["connections"] == 0 for role in ("client","server")))
         for role in ("client", "server"):
             await check("ready", True, role)
-        print("PASS four targets at rate one, capacity and release")
+        print("PASS unused allow targets ignored, capacity and release")
+
+
+async def map_readiness():
+    missing = f"{lab.HOST}:{lab.DEAD}"
+    other = f"{lab.HOST}:{lab.V4}"
+    listeners = (f"{lab.HOST}:{lab.FIRST}", f"{lab.HOST}:{lab.SECOND}")
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(await a.start_server(lab.echo, lab.HOST, lab.TARGET))
+        server = lab.start(
+            "server", sessions=1, limit=8, per=4, users_per_map=1,
+            extra_maps=(f"{listeners[0]}={missing}", f"{listeners[1]}={other}"),
+        )
+        stack.push_async_callback(lab.stop, server)
+        client = lab.start("client", sessions=1, limit=8, per=4)
+        try:
+            await lab.ready("matched map still forwards")
+            await lab.wait_for(lambda: status("server")["current_carriers"] == 1)
+            await check("ready", False, "server", listeners)
+            await check("ready", False, errors=("2 server map target(s)",))
+            await check("tunnel-ready", True, "server")
+            await check("tunnel-ready", True)
+        finally:
+            await lab.stop(client)
+
+        cfg = lab.ROOT / "client.toml"
+        cfg.write_text(cfg.read_text().replace(
+            json.dumps([lab.TARGET_ADDR]), json.dumps([lab.TARGET_ADDR, missing, other]),
+        ))
+        client = subprocess.Popen([lab.BIN, "client", "--config", cfg])
+        stack.push_async_callback(lab.stop, client)
+        await lab.wait_for(lambda: status("client")["pid"] == client.pid
+                           and status("client")["current_carriers"] == 1)
+        await lab.wait_for(lambda: not status("server")["control_maps"]["unmatched"])
+        await check("ready", True, "server")
+        await check("ready", False, errors=(missing, other, "refused"))
+
+        pair = await a.open_connection(lab.HOST, lab.USER)
+        stack.callback(pair[1].close)
+        assert await echo(pair, b"busy")
+        await lab.wait_for(lambda: bool(status("server")["server_admission"]["blocked_maps"]))
+        await check("ready", False, "server", (f"{lab.HOST}:{lab.USER}",))
+        pair[1].close()
+        await lab.wait_for(lambda: not status("server")["server_admission"]["blocked_maps"])
+        await check("ready", True, "server")
+        print("PASS map mismatch, backend failure details and per-map capacity")
 
 
 async def paced_burst():
@@ -137,3 +187,4 @@ if __name__ == "__main__":
     a.run(a.wait_for(paced_burst(), 35))
     a.run(a.wait_for(run(), 45))
     a.run(a.wait_for(capacity_and_pacing(), 35))
+    a.run(a.wait_for(map_readiness(), 45))

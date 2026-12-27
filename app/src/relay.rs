@@ -199,19 +199,51 @@ impl Pacer {
     }
 }
 
-/// A client readiness check opens one TCP connection per configured group.
-/// Reuse the normal fallback policy and a single bounded budget.
-pub(super) async fn check_backends(app: &App) -> Result<()> {
+/// Probe the mapped groups, or all allow groups when the peer is older.
+pub(super) async fn check_backends(app: &Arc<App>, selected: Option<&[usize]>) -> Result<()> {
+    const PARALLEL: usize = 16;
     let targets = app.cfg.allowed.as_ref().ok_or("client targets required")?;
-    let budget = Deadline::after(Duration::from_secs(app.cfg.dial.min(3)))
-        .ok_or("invalid readiness budget")?;
-    let stop = app.halt.token();
-    for target in targets {
-        connect_target(app, target, &stop, budget)
-            .await
-            .map_err(|_| "backend not ready")?;
+    let mut selected = selected
+        .map_or_else(|| (0..targets.len()).collect(), |ids| ids.to_vec())
+        .into_iter();
+    let mut probes = JoinSet::new();
+    let mut failures = Vec::new();
+    loop {
+        while probes.len() < PARALLEL {
+            let Some(index) = selected.next() else { break };
+            let target = targets
+                .get(index)
+                .ok_or("invalid readiness target")?
+                .clone();
+            let app = app.clone();
+            probes.spawn(async move {
+                let budget = Deadline::after(Duration::from_secs(app.cfg.dial.min(3))).unwrap();
+                let result = connect_target(&app, &target, &app.halt.token(), budget).await;
+                (
+                    index,
+                    result
+                        .err()
+                        .map(|error| ops::failure_reason(error.as_ref())),
+                )
+            });
+        }
+        let Some(result) = probes.join_next().await else {
+            break;
+        };
+        let (index, reason) = result?;
+        if let Some(reason) = reason {
+            failures.push((index, reason));
+        }
     }
-    Ok(())
+    if failures.is_empty() {
+        return Ok(());
+    }
+    failures.sort_unstable();
+    let details: Vec<_> = failures
+        .iter()
+        .map(|&(i, reason)| format!("{} ({reason})", targets[i]))
+        .collect();
+    Err(format!("backends not ready: {}", details.join(", ")).into())
 }
 
 pub(super) struct BackendDials {

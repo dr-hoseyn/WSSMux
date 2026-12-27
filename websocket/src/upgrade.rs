@@ -129,6 +129,7 @@ impl Capacity {
     }
 }
 
+const CONTROL_MAPS: &str = "X-WSSMux-Control-Maps";
 const CONTROL_RESUME: &str = "X-WSSMux-Control-Resume";
 const RESUME: &str = "X-WSSMux-Resume";
 
@@ -179,6 +180,7 @@ pub struct Options {
     pub probe_payload: bool,
     pub resume: bool,
     pub control_resume: bool,
+    pub control_maps: bool,
     pub rejoin: Option<Ticket>,
     pub allow_raw: bool,
     pub limits: Limits,
@@ -193,6 +195,7 @@ impl Default for Options {
             idle: false,
             admission: false,
             heartbeat_3s: false,
+            control_maps: false,
             data_heartbeat_4s: false,
             stream_reset: false,
             stripe: false,
@@ -216,6 +219,7 @@ pub struct Negotiated {
     pub admission: bool,
     /// A secure control server promises heartbeats at most three seconds apart.
     pub heartbeat_3s: bool,
+    pub control_maps: bool,
     /// Both framed WSS peers send a smux keepalive every four seconds.
     pub data_heartbeat_4s: bool,
     /// An empty smux PUSH signals abnormal stream termination.
@@ -569,6 +573,7 @@ fn validate_response(
         idle: false,
         admission: false,
         heartbeat_3s: false,
+        control_maps: false,
         data_heartbeat_4s: false,
         stream_reset: false,
         stripe: false,
@@ -600,6 +605,11 @@ fn validate_response(
             }
         }
     }
+    info.control_maps = path == Route::Control
+        && extensions
+        && opts.control_maps
+        && opts.rejoin.is_none()
+        && field(h, CONTROL_MAPS)? == Some("1");
     if path == Route::Data {
         if let Some(s) = field(h, "X-Backpack-Mux-Version")?.filter(|s| !s.is_empty()) {
             let v = match s.parse::<u32>() {
@@ -756,6 +766,13 @@ async fn connect_inner(
                 write!(req, "{CONTROL_RESUME}: 1\r\n").unwrap();
             }
         }
+    }
+    if purpose == Route::Control
+        && link.handshake.extensions()
+        && opts.control_maps
+        && opts.rejoin.is_none()
+    {
+        write!(req, "{CONTROL_MAPS}: 1\r\n").unwrap();
     }
     if purpose == Route::Data {
         let versions = match opts.version {
@@ -936,6 +953,7 @@ fn response(
         idle: false,
         admission: false,
         heartbeat_3s: false,
+        control_maps: false,
         data_heartbeat_4s: false,
         stream_reset: false,
         stripe: false,
@@ -987,6 +1005,15 @@ fn response(
                 write!(res, "{CONTROL_RESUME}: 1.{}\r\n", STANDARD.encode(ticket.0)).unwrap();
             }
         }
+    }
+    if path == Route::Control
+        && ctx.extensions()
+        && opts.control_maps
+        && !info.rejoining
+        && field(h, CONTROL_MAPS)? == Some("1")
+    {
+        info.control_maps = true;
+        write!(res, "{CONTROL_MAPS}: 1\r\n").unwrap();
     }
     if path == Route::Data {
         let binary = list(h, "Sec-WebSocket-Protocol", "binary", true)?;

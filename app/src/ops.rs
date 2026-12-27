@@ -134,6 +134,8 @@ pub struct Metrics {
     pub live_lanes: Arc<AtomicUsize>,
     pub saturated: tokio::sync::Notify,
     pub agreed: Mutex<Option<ws::Capacity>>,
+    pub(super) control_maps: Mutex<Option<control::Maps>>,
+    pub(super) server_readiness: std::sync::OnceLock<server::Readiness>,
     pub routes: Mutex<std::collections::BTreeMap<SocketAddr, Attempts>>,
     pub resumed: AtomicU64,
     pub resume_failed: AtomicU64,
@@ -305,6 +307,7 @@ impl Metrics {
           "received":self.received.load(Relaxed),"reconnects":self.established.load(Relaxed).saturating_sub(1),
           "data_fallbacks":self.data_fallbacks.load(Relaxed),"attempts":*self.routes.lock().unwrap(),
           "switches":self.switches.load(Relaxed),"health":*self.health.lock().unwrap()});
+        status["control_maps"] = json!(*self.control_maps.lock().unwrap());
         status["map_source_rejected"] = json!(map_source_rejected);
         #[cfg(target_os = "linux")]
         if let Some(ticks) = process_start_ticks(std::process::id()) {
@@ -378,6 +381,9 @@ impl Metrics {
             );
             snapshot.insert("drain_seconds".into(), app.cfg.drain.as_secs().into());
             if app.cfg.role == "server" {
+                if let Some(readiness) = self.server_readiness.get() {
+                    snapshot.insert("server_admission".into(), json!(readiness.snapshot(app)));
+                }
                 snapshot.insert(
                     "queue_per_map".into(),
                     app.cfg.queue_per_map.min(app.budget.users).into(),
@@ -525,6 +531,30 @@ pub fn admitting(v: &Value, file: &settings::File) -> Result<()> {
     if v["restart_id"] != file.restart_id()? || v["policy"] != json!(file.policy()?) {
         return Err("configuration differs from running service".into());
     }
+    if let Some(unmatched) = v["control_maps"]["unmatched"].as_array()
+        && !unmatched.is_empty()
+    {
+        if file.role == "server" {
+            let listeners: Vec<_> = unmatched
+                .iter()
+                .filter_map(|i| {
+                    let rule = file.map.get(usize::try_from(i.as_u64()?).ok()?)?;
+                    let (listener, _) = rule.split_once('=')?;
+                    Some(listener)
+                })
+                .collect();
+            return Err(format!(
+                "map targets missing from client allow list: {}",
+                listeners.join(", ")
+            )
+            .into());
+        }
+        return Err(format!(
+            "{} server map target(s) missing from client allow list",
+            unmatched.len()
+        )
+        .into());
+    }
     let users = v["connections"].as_u64().ok_or("missing user count")?;
     let limit = v["effective_limit"].as_u64().ok_or("missing user limit")?;
     let agreed = v["agreed_limit"].as_u64().unwrap_or(limit);
@@ -535,6 +565,19 @@ pub fn admitting(v: &Value, file: &settings::File) -> Result<()> {
     let full_peer = v["agreed_limit"]
         .as_u64()
         .is_some_and(|cap| v["live_lanes"].as_u64().is_some_and(|used| used >= cap));
+    let admission = &v["server_admission"];
+    if let Some(blocked) = admission["blocked_maps"].as_array()
+        && !blocked.is_empty()
+    {
+        let listeners: Vec<_> = blocked.iter().filter_map(Value::as_str).collect();
+        return Err(format!("mapping capacity exhausted: {}", listeners.join(", ")).into());
+    }
+    if admission["queue_full"] == true {
+        return Err("server assignment queue full".into());
+    }
+    if admission["available_lanes"] == 0 {
+        return Err("no available server carrier lanes".into());
+    }
     if full_peer || users >= limit.min(agreed) || streams >= slots || v["resource_remaining"] == 0 {
         return Err("admission capacity exhausted".into());
     }

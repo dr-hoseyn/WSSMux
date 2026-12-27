@@ -1181,10 +1181,27 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
             let heartbeat_3s = pending.info().heartbeat_3s;
             let agreed = pending.info().capacity;
             let sessions = agreed.map_or(app.cfg.sessions, |c| c.sessions);
-            let socket = authorization
+            let check_maps = pending.info().control_maps;
+            let mut socket = authorization
                 .until(pending.admit(true, &mut ctx))
                 .await??
                 .framed()?;
+            let maps = if check_maps {
+                let maps = authorization
+                    .until(control::offer_maps(&mut socket, &app.cfg.maps, &mut ctx))
+                    .await??;
+                if app.cfg.log && !maps.unmatched.is_empty() {
+                    let listeners: Vec<_> =
+                        maps.unmatched.iter().map(|&i| app.cfg.maps[i].0).collect();
+                    log_event!(
+                        "{}",
+                        serde_json::json!({"event":"map_allow_mismatch","listeners":listeners})
+                    );
+                }
+                Some(maps)
+            } else {
+                None
+            };
             let (ask, mut rx) = mpsc::channel(sessions.min(32));
             let epoch = Arc::new(Epoch {
                 generation: Generation::new(),
@@ -1209,6 +1226,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                 // cannot clear its successor's live peer.
                 let old = state.current.replace(epoch.clone());
                 *app.metrics.agreed.lock().unwrap() = agreed;
+                *app.metrics.control_maps.lock().unwrap() = maps;
                 app.report_peer(peer);
                 old
             };
@@ -1277,6 +1295,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                 state.current = None;
                 *app.metrics.agreed.lock().unwrap() = None;
                 app.report_peer(None);
+                *app.metrics.control_maps.lock().unwrap() = None;
             }
             pool.changed.notify_waiters();
             result
@@ -1720,6 +1739,65 @@ fn user_admission_shares_ipv6_prefixes_and_mapped_ipv4_addresses() {
 struct Mapping {
     target: String,
     waiting: AtomicUsize,
+    users: Arc<Semaphore>,
+}
+
+pub(super) struct Readiness {
+    pool: Arc<Pool>,
+    maps: Vec<(SocketAddr, Arc<Mapping>)>,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct AdmissionSnapshot {
+    available_lanes: usize,
+    queued: usize,
+    queue_full: bool,
+    blocked_maps: Vec<SocketAddr>,
+}
+
+impl Readiness {
+    pub(super) fn snapshot(&self, app: &App) -> AdmissionSnapshot {
+        let state = self.pool.state.lock().unwrap();
+        let available_lanes = state.current.as_ref().map_or(0, |epoch| {
+            let lanes: usize = state
+                .entries
+                .iter()
+                .filter(|entry| {
+                    Arc::ptr_eq(&entry.link.epoch, epoch) && !entry.link.session.recovering()
+                })
+                .map(|entry| {
+                    app.cfg
+                        .per
+                        .saturating_sub(entry.link.assigned.load(Relaxed))
+                })
+                .sum();
+            epoch.agreed.map_or(lanes, |capacity| {
+                lanes.min(
+                    capacity
+                        .users
+                        .saturating_sub(self.pool.live_lanes.load(Relaxed)),
+                )
+            })
+        });
+        let queued = state.waiters.len();
+        let queue_full = queued >= app.cfg.queue_limit.min(app.budget.users);
+        let blocked_maps = self
+            .maps
+            .iter()
+            .filter_map(|(addr, map)| {
+                (map.users.available_permits() == 0
+                    || map.waiting.load(Relaxed) >= app.cfg.queue_per_map)
+                    .then_some(*addr)
+            })
+            .collect();
+
+        AdmissionSnapshot {
+            available_lanes,
+            queued,
+            queue_full,
+            blocked_maps,
+        }
+    }
 }
 
 async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Option<Arc<Mapping>>) {
@@ -1739,17 +1817,6 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
     let handshakes = Arc::new(Semaphore::new(public));
     let returning = Arc::new(Semaphore::new(reserve));
     let peers = IpCounts::default();
-    let default_map_limit = if app.cfg.maps.len() > 1 {
-        app.budget.users.div_ceil(2)
-    } else {
-        app.budget.users
-    };
-    let mapping = Arc::new(Semaphore::new(
-        app.cfg
-            .users_per_map
-            .unwrap_or(default_map_limit)
-            .min(app.budget.users),
-    ));
     let remote_mapping = target.is_some()
         && listener
             .local_addr()
@@ -1825,7 +1892,7 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
                     continue;
                 }
                 let endpoint = relay::Endpoint::new(tcp, true);
-                let Some(user) = admit(&mapping, &app.user_ips, peer.ip(), users_per_ip) else {
+                let Some(user) = admit(&addr.users, &app.user_ips, peer.ip(), users_per_ip) else {
                     app.metrics.capacity_rejected.fetch_add(1, Relaxed);
                     continue;
                 };
@@ -1944,14 +2011,25 @@ async fn supervise_listeners(tasks: &mut JoinSet<()>, mut halt: Stop, pool: &Poo
 
 pub async fn serve(app: Arc<App>) -> Result<()> {
     let mut sockets = vec![(Listener::bind(app.cfg.hub).await?, None)];
+    let default_map_limit = if app.cfg.maps.len() > 1 {
+        app.budget.users.div_ceil(2)
+    } else {
+        app.budget.users
+    };
+    let map_limit = app
+        .cfg
+        .users_per_map
+        .unwrap_or(default_map_limit)
+        .min(app.budget.users);
+    let mut maps = Vec::with_capacity(app.cfg.maps.len());
     for (addr, target) in &app.cfg.maps {
-        sockets.push((
-            Listener::bind(*addr).await?,
-            Some(Arc::new(Mapping {
-                target: target.clone(),
-                waiting: AtomicUsize::new(0),
-            })),
-        ))
+        let mapping = Arc::new(Mapping {
+            target: target.clone(),
+            waiting: AtomicUsize::new(0),
+            users: Arc::new(Semaphore::new(map_limit)),
+        });
+        sockets.push((Listener::bind(*addr).await?, Some(mapping.clone())));
+        maps.push((*addr, mapping));
     }
     let pool = Arc::new(Pool {
         live_lanes: app.metrics.live_lanes.clone(),
@@ -1960,6 +2038,10 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
         wan_cold_burst: app.cfg.wan_cold_burst,
         changed: app.carrier_changed.clone(),
         ..Pool::default()
+    });
+    let _ = app.metrics.server_readiness.set(Readiness {
+        pool: pool.clone(),
+        maps,
     });
     let mut tasks = JoinSet::new();
     #[cfg(target_os = "linux")]
