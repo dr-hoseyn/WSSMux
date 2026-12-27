@@ -248,11 +248,8 @@ mod tests {
     #[test]
     fn receive_credit_uses_inclusive_headroom_thresholds() {
         const MIB: u32 = 1 << 20;
-        let mut early = ReceiveWindow::ordinary(Version::V2, 3 * MIB, 4 * MIB).unwrap();
-        assert_eq!(
-            early.early_credit(i64::from(2 * MIB)).unwrap().window,
-            2 * MIB
-        );
+        let mut early = ReceiveWindow::ordinary(Version::V2, 2 * MIB, 2 * MIB).unwrap();
+        assert_eq!(early.early_credit(i64::from(MIB)).unwrap().window, MIB);
         let mut w = ReceiveWindow::ordinary(Version::V2, 4 * MIB, 4 * MIB).unwrap();
         assert_eq!(
             w.consume(257, i64::from(2 * MIB)).unwrap().unwrap().window,
@@ -467,6 +464,20 @@ mod tests {
         let mut w = ReceiveWindow::ordinary(Version::V2, 128, 256).unwrap();
         w.consumed = u32::MAX - 63;
         assert_eq!(w.consume(64, 0).unwrap().unwrap().consumed, 0);
+    }
+
+    #[test]
+    fn small_window_updates_after_half_its_credit_is_consumed() {
+        let mut w = ReceiveWindow::ordinary(Version::V2, 64, 256).unwrap();
+        assert_eq!(w.consume(1, 0).unwrap().unwrap().window, 64);
+        assert_eq!(w.consume(31, 0), Ok(None));
+        assert_eq!(
+            w.consume(1, 0),
+            Ok(Some(Update {
+                consumed: 33,
+                window: 64
+            }))
+        );
     }
     #[test]
     fn headroom_and_half_window() {
