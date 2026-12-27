@@ -144,17 +144,33 @@ async def recover_control():
         else:
             await primary.accept(reader, writer)
 
+    async def stalled_route(reader, writer):
+        try:
+            await reader.read()
+        finally:
+            writer.close()
+
     async with AsyncExitStack() as stack:
         await stack.enter_async_context(await a.start_server(accept_primary, lab.HOST, lab.V4))
         await stack.enter_async_context(await a.start_server(backup.accept, lab.HOST, lab.SECOND))
         await stack.enter_async_context(await a.start_server(lab.echo, lab.HOST, lab.TARGET))
+        # A long list of blackholed routes must not consume the rejoin
+        # window before a previously verified backup can finish TLS.
+        backups = []
+        for _ in range(14):
+            route = await stack.enter_async_context(
+                await a.start_server(stalled_route, lab.HOST, 0)
+            )
+            backups.append(f"{lab.HOST}:{route.sockets[0].getsockname()[1]}")
+        backups.append(backup_addr)
+        backup.delay = .08
         opts = dict(control_resume=True, sessions=1, pool=1, version="2")
         server = lab.start("server", **opts)
         stack.push_async_callback(lab.stop, server)
         await lab.wait_for(lambda: (lab.ROOT / "server.json").exists()
                            and status("server")["state"] == "running")
-        client = lab.start("client", hub=f"{lab.HOST}:{lab.V4}", backups=[backup_addr],
-                           dial=10, health=True, interval=3600, **opts)
+        client = lab.start("client", hub=f"{lab.HOST}:{lab.V4}", backups=backups,
+                           dial=10, health=True, interval=3600, probe_timeout=2, **opts)
         stack.push_async_callback(lab.stop, client)
         await lab.wait_for(lambda: status("server")["current_carriers"] == 1)
         old = await a.open_connection(lab.HOST, lab.USER)
@@ -163,6 +179,7 @@ async def recover_control():
         await lab.wait_for(lambda: status("client")["health"]
                            and len(primary.links) == 2 and not backup.links)
         assert status("client")["health"][0]["sample"]["reachable"]
+        assert status("client")["health"][-1]["sample"]["reachable"]
         control = primary.control
         data, = [w for w in primary.links if w is not control]
         # A silent handshake on the old route must not use the whole rejoin window.
@@ -178,7 +195,7 @@ async def recover_control():
                 # The hour-long interval must be interrupted by control replacement.
                 await lab.wait_for(lambda: status("client")["health"]
                                    and not status("client")["health"][0]["sample"]["reachable"])
-                assert status("client")["health"][1]["sample"]["probe_transfer_fresh"]
+                assert status("client")["health"][-1]["sample"]["probe_transfer_fresh"]
             await lab.wait_for(lambda: primary.links == [data] and len(backup.links) == 1)
             control = backup.control
             assert status("client")["carrier_slots_peak"] == 1

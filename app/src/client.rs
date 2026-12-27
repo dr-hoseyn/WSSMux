@@ -41,6 +41,14 @@ pub(super) async fn dial_with(
     deadline: tokio::time::Instant,
 ) -> Result<((ws::Upgraded, Endpoints), usize)> {
     let hubs = &app.cfg.hubs;
+    let control_rejoin = path == "/channel" && opts.rejoin.is_some();
+    let order = control_rejoin.then(|| {
+        app.metrics
+            .rotation
+            .lock()
+            .unwrap()
+            .rejoin_order(first, hubs.len())
+    });
     let mut offset = 0;
     let mut last = None;
     // A backup may connect to a different process. Its rejection cannot
@@ -51,11 +59,19 @@ pub(super) async fn dial_with(
         if now >= deadline {
             break;
         }
-        let (width, budget) = batch(deadline - now, hubs.len() - offset, offset == 0);
+        let left = deadline - now;
+        let count = hubs.len() - offset;
+        let (width, budget) = if control_rejoin {
+            rejoin_batch(left, count, offset == 0)
+        } else {
+            batch(left, count, offset == 0)
+        };
         let end = now + budget;
         let gate = tokio::sync::Mutex::new((width == 2).then_some(end));
         let attempt = |pos: usize| {
-            let index = (first + pos) % hubs.len();
+            let index = order
+                .as_ref()
+                .map_or_else(|| (first + pos) % hubs.len(), |routes| routes[pos]);
             let gate = &gate;
             let rejected = &rejected;
             let stop = stop.clone();
@@ -134,6 +150,16 @@ pub(super) async fn dial_with(
         Err(last.unwrap_or_else(|| "no available WSSMux route".into())),
         hubs.len(),
     )
+}
+
+fn rejoin_batch(left: Duration, count: usize, first: bool) -> (usize, Duration) {
+    // Give the best two routes time for TCP, TLS and the upgrade.
+    // Reserve half the window for any remaining fallbacks.
+    if first && count > 1 {
+        (2, if count == 2 { left } else { left / 2 })
+    } else {
+        batch(left, count, first)
+    }
 }
 
 // When equal shares become too short, overlap at most two handshakes.
@@ -581,7 +607,9 @@ async fn generation(
                 rejoin: Some(id),
                 ..app.cfg.opts
             };
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(app.cfg.dial.min(3));
+            // Leave half a second for the server's four-second handoff.
+            let window = Duration::from_secs(app.cfg.dial).min(Duration::from_millis(3500));
+            let deadline = tokio::time::Instant::now() + window;
             let Ok(((next, _), index)) =
                 dial_with(&app, "/channel", app.halt.token(), active, opts, deadline).await
             else {
@@ -679,6 +707,20 @@ mod tests {
         let rejected = ResumeRejections::default();
         drop(rejected.record(ws::Error::Capacity.into()));
         assert!(rejected.finish(Ok(()), 2).is_ok());
+    }
+
+    #[test]
+    fn control_rejoin_reserves_time_for_the_best_pair_and_remaining_routes() {
+        let window = Duration::from_millis(3500);
+        assert_eq!(rejoin_batch(window, 1, true), (1, window));
+        assert_eq!(rejoin_batch(window, 2, true), (2, window));
+        for routes in 3..=32 {
+            let (width, budget) = rejoin_batch(window, routes, true);
+            assert_eq!(width, 2);
+            assert_eq!(budget, Duration::from_millis(1750));
+            let (width, budget) = rejoin_batch(window - budget, routes - 2, false);
+            assert!(width <= routes - 2 && budget <= window / 2);
+        }
     }
 
     #[test]
