@@ -1520,11 +1520,16 @@ async fn forward(
                     .is_some_and(|(other, _)| other.link.stripe_upload);
             let (early, body) = tokio::time::timeout(app.cfg.prelude_timeout, async {
                 if let Some((_, lane)) = &side {
-                    stripe::prefix(&st, lane, duplex).await?;
-                    if duplex {
-                        app.metrics.duplex.fetch_add(1, Relaxed);
-                    }
-                    app.metrics.striped.fetch_add(1, Relaxed);
+                    return stripe::send_prelude(
+                        app,
+                        &st,
+                        lane,
+                        duplex,
+                        &mut endpoint.tcp,
+                        target,
+                        compact,
+                    )
+                    .await;
                 }
                 relay::prelude(&st, &mut endpoint.tcp, target, app.cfg.proxy, compact).await
             })
