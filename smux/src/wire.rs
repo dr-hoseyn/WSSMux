@@ -492,6 +492,32 @@ async fn incoming(c: &Core, id: u32) -> Result<()> {
         wake.await
     }
 }
+// Search newest first so repeated frame sizes can hit the last returned
+// allocation in one comparison while the session lock is held.
+fn receive_buffer_index(pool: &[VecDeque<u8>], current: usize, needed: usize) -> Option<usize> {
+    let mut best = None;
+    let mut capacity = current;
+    for (index, buf) in pool.iter().enumerate().rev() {
+        let candidate = buf.capacity();
+        if candidate <= current {
+            continue;
+        }
+        if candidate == needed {
+            return Some(index);
+        }
+        let better = if capacity < needed {
+            candidate > capacity
+        } else {
+            candidate >= needed && candidate < capacity
+        };
+        if better {
+            best = Some(index);
+            capacity = candidate;
+        }
+    }
+    best
+}
+
 fn deliver(c: &Core, h: &mut Hub, id: u32, payload: &[u8]) -> Result<()> {
     let n = payload.len();
     let Hub { slots, rx_pool, .. } = h;
@@ -507,22 +533,7 @@ fn deliver(c: &Core, h: &mut Hub, id: u32, payload: &[u8]) -> Result<()> {
             // The pool is bounded to 16 entries. Prefer the smallest
             // sufficient allocation, or the largest undersized one that
             // improves on the stream's current buffer.
-            let best = rx_pool
-                .iter()
-                .enumerate()
-                .filter(|(_, buf)| buf.capacity() > st.rx.capacity())
-                .min_by_key(|(_, buf)| {
-                    let capacity = buf.capacity();
-                    (
-                        capacity < n,
-                        if capacity >= n {
-                            capacity
-                        } else {
-                            usize::MAX - capacity
-                        },
-                    )
-                })
-                .map(|(index, _)| index);
+            let best = receive_buffer_index(rx_pool, st.rx.capacity(), n);
             if let Some(index) = best {
                 st.rx = rx_pool.swap_remove(index);
             }
@@ -1605,6 +1616,16 @@ mod tests {
                     assert!(h.slots[&5].rx.iter().all(|&v| v == 7));
                 }
             });
+    }
+
+    #[test]
+    fn receive_pool_prefers_recent_exact_fit_and_preserves_fallbacks() {
+        let pool = [4096, 32768, 8192, 32768].map(VecDeque::with_capacity);
+        assert_eq!(receive_buffer_index(&pool, 0, 32768), Some(3));
+        assert_eq!(receive_buffer_index(&pool, 0, 6000), Some(2));
+        assert_eq!(receive_buffer_index(&pool, 8192, 65535), Some(3));
+        assert_eq!(receive_buffer_index(&pool, 32768, 65535), None);
+        assert_eq!(receive_buffer_index(&[], 0, 4096), None);
     }
 
     #[test]
