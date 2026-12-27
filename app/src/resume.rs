@@ -26,6 +26,8 @@ pub(super) const WAN_READ_TIMEOUT: u64 = DATA_WRITE_TIMEOUT + PROBE_AFTER.as_sec
 // header in four 16 KiB TLS records. Still accept full-size peer records.
 const SEND_CHUNK: usize = CHUNK - 32;
 const HEADER: usize = 16;
+const INITIAL_RECORD: usize = 2048;
+const CONTROL_ROOM: usize = 125;
 const RETIRED: u16 = 4430;
 
 type Replacement = (ws::Socket, Endpoints);
@@ -309,14 +311,17 @@ impl State {
                 }
                 let mut stop = self.port.stop.clone();
                 let drive = async {
-                    let active = self.active(app, reader, &mut writer);
+                    let active = pin!(self.active(app, reader, &mut writer));
                     if route.is_some() {
                         Side::Second(active.await)
                     } else {
                         either(replacements.recv(), active).await
                     }
                 };
-                match stop.until(drive).await {
+                // Release the active reader and the writer borrow before
+                // closing or attaching a replacement socket.
+                let result = stop.until(pin!(drive)).await;
+                match result {
                     Err(_) => {
                         // Normal drain can finish before the peer consumes the
                         // final FIN from its mux pipe. Only close explicitly after
@@ -367,8 +372,8 @@ impl State {
             let Ok(result) = self.port.stop.until(timeout_at(due, wait)).await else {
                 return Ok(());
             };
-            let (next, endpoints) = result??;
-            *self.path.congestion.lock().unwrap() = next.congestion.clone();
+            let (mut next, endpoints) = result??;
+            *self.path.congestion.lock().unwrap() = next.congestion.take();
             socket = next;
             replacement = Some(endpoints);
         }
@@ -398,7 +403,7 @@ impl State {
             changed,
             &heartbeats,
         );
-        match either(read, write).await {
+        match either(pin!(read), pin!(write)).await {
             Side::First(r) | Side::Second(r) => r,
         }
     }
@@ -493,6 +498,39 @@ impl Heartbeats {
     }
 }
 
+// Keep room for an interleaved control frame, even after a maximum-size
+// fragment. Grow once per burst, then recycle full buffers via Inbound.
+fn reserve_fragment(buf: &mut Box<[u8]>, used: usize) {
+    if buf.len() - used < CONTROL_ROOM {
+        let mut full = vec![0; CHUNK + HEADER + CONTROL_ROOM].into_boxed_slice();
+        full[..used].copy_from_slice(&buf[..used]);
+        *buf = full;
+    }
+}
+
+// Two probe intervals with only small records indicate an idle carrier.
+// A probe can arrive in the middle of a frame, so wait until the entire
+// record has been committed before releasing its replacement buffer.
+#[derive(Default)]
+struct RecordIdle {
+    probes: u8,
+}
+
+impl RecordIdle {
+    fn probe(&mut self) {
+        self.probes = self.probes.saturating_add(1);
+    }
+
+    fn completed(&mut self, buf: &mut Box<[u8]>, len: usize) {
+        if len > INITIAL_RECORD {
+            self.probes = 0;
+        } else if self.probes >= 2 && buf.len() > INITIAL_RECORD + CONTROL_ROOM {
+            *buf = vec![0; INITIAL_RECORD + CONTROL_ROOM].into_boxed_slice();
+            self.probes = 0;
+        }
+    }
+}
+
 async fn receive(
     app: &App,
     mut reader: ws::Reader,
@@ -501,7 +539,8 @@ async fn receive(
     progress: watch::Sender<(u64, u64)>,
     heartbeats: &Heartbeats,
 ) -> Result<()> {
-    let mut buf = vec![0; CHUNK + HEADER + 125].into_boxed_slice();
+    let mut buf = vec![0; INITIAL_RECORD + CONTROL_ROOM].into_boxed_slice();
+    let mut idle = RecordIdle::default();
     loop {
         let mut n = 0;
         let mut ctx = scope(app.halt.token(), app.cfg.resume_read_timeout);
@@ -513,6 +552,7 @@ async fn receive(
                 match tokio::time::timeout(PROBE_AFTER, &mut read).await {
                     Ok(result) => result?,
                     Err(_) => {
+                        idle.probe();
                         heartbeats.request(|pending| pending.ping = true);
                         read.await?
                     }
@@ -549,6 +589,7 @@ async fn receive(
             if part.message_end {
                 break;
             }
+            reserve_fragment(&mut buf, n);
         }
         if n < HEADER {
             return Err("short record".into());
@@ -579,6 +620,7 @@ async fn receive(
         } else {
             publish_ack(&progress, ack)?;
         }
+        idle.completed(&mut buf, n);
     }
 }
 
@@ -792,6 +834,100 @@ token_file={}"#,
             .unwrap();
         assert!(up.info.ticket.is_some());
         (app, up, peer.await.unwrap())
+    }
+
+    #[test]
+    fn fragmented_records_leave_room_for_controls_and_grow_once() {
+        let mut buf = vec![37; INITIAL_RECORD + CONTROL_ROOM].into_boxed_slice();
+        reserve_fragment(&mut buf, INITIAL_RECORD);
+        assert_eq!(buf.len(), INITIAL_RECORD + CONTROL_ROOM);
+        let used = buf.len() - 1;
+        reserve_fragment(&mut buf, used);
+        assert_eq!(buf.len(), CHUNK + HEADER + CONTROL_ROOM);
+        assert!(buf[..used].iter().all(|&b| b == 37));
+        let full = buf.as_ptr();
+        reserve_fragment(&mut buf, CHUNK + HEADER);
+        assert_eq!(buf.as_ptr(), full);
+        assert_eq!(buf[CHUNK + HEADER..].len(), CONTROL_ROOM);
+    }
+
+    #[test]
+    fn idle_trimming_waits_for_small_commits_and_rearms_after_growth() {
+        let mut idle = RecordIdle::default();
+        let mut buf = vec![0; INITIAL_RECORD + CONTROL_ROOM].into_boxed_slice();
+        for _ in 0..2 {
+            reserve_fragment(&mut buf, INITIAL_RECORD + 1);
+            let full = buf.as_ptr();
+            idle.probe();
+            idle.completed(&mut buf, HEADER);
+            assert_eq!(buf.as_ptr(), full);
+            idle.probe();
+            // A delayed large record cancels trimming, even after two probes.
+            idle.completed(&mut buf, CHUNK + HEADER);
+            idle.probe();
+            idle.completed(&mut buf, INITIAL_RECORD);
+            assert_eq!(buf.as_ptr(), full);
+            idle.probe();
+            idle.completed(&mut buf, HEADER + 8);
+            assert_eq!(buf.len(), INITIAL_RECORD + CONTROL_ROOM);
+        }
+    }
+
+    #[test]
+    fn maximum_record_survives_fragmentation_and_interleaved_ping() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (app, up, peer) = wsmux_pair("record-growth").await;
+                let version = up.info.version as u8;
+                let session = app
+                    .start(
+                        up,
+                        Role::Server,
+                        &Generation::new(),
+                        None,
+                        TcpPath::new(None),
+                    )
+                    .unwrap();
+                let (mut reader, mut writer) = peer.framed().unwrap().split();
+                sync(app.halt.token(), &mut reader, &mut writer, 0)
+                    .await
+                    .unwrap();
+                let mut ctx = scope(app.halt.token(), 5);
+                // Fill the record with smux NOPs and put a SYN at the very end.
+                let mut record = vec![0; HEADER + CHUNK];
+                for frame in record[HEADER..].as_chunks_mut::<8>().0 {
+                    frame[..2].copy_from_slice(&[version, 3]);
+                }
+                record[HEADER + CHUNK - 8..].copy_from_slice(&[version, 0, 0, 0, 3, 0, 0, 0]);
+                let split = INITIAL_RECORD + 1;
+                writer
+                    .send(Kind::Binary, false, &record[..split], &mut ctx)
+                    .await
+                    .unwrap();
+                writer
+                    .send(Kind::Ping, true, &[42; CONTROL_ROOM], &mut ctx)
+                    .await
+                    .unwrap();
+                writer
+                    .send(Kind::Continuation, false, &record[split..], &mut ctx)
+                    .await
+                    .unwrap();
+                writer
+                    .send(Kind::Ping, true, &[21; CONTROL_ROOM], &mut ctx)
+                    .await
+                    .unwrap();
+                writer
+                    .send(Kind::Continuation, true, &[], &mut ctx)
+                    .await
+                    .unwrap();
+                let stream = timeout(Duration::from_secs(3), session.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                drop(stream);
+                session.shutdown().await.unwrap();
+            });
     }
 
     #[test]

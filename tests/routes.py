@@ -7,6 +7,7 @@ from pathlib import Path
 import tomllib
 import json
 import signal
+import struct
 import lab
 
 
@@ -209,8 +210,85 @@ async def loopback_rotation():
         print("single listener fallback", hits)
 
 
+async def target_preludes():
+    """Verify cached targets never carry another user's PROXY header or data."""
+    async def backend(reader, writer):
+        writer.write(b"ready")
+        await lab.echo(reader, writer)
+
+    async def exchange(proxy, index):
+        reader, writer = await a.open_connection(lab.HOST, lab.USER)
+        try:
+            payload = bytes([index]) * (513 + index)
+            if index % 2:
+                writer.write(payload)
+                await writer.drain()
+            assert await reader.readexactly(5) == b"ready"
+            if proxy:
+                port = writer.get_extra_info("sockname")[1]
+                expected = (b"\r\n\r\n\0\r\nQUIT\n\x21\x11\x00\x0c"
+                            + b"\x7f\x00\x00\x01" * 2 + struct.pack("!HH", port, lab.USER))
+                assert await reader.readexactly(len(expected)) == expected
+            if not index % 2:
+                writer.write(payload)
+            writer.write_eof()
+            assert await reader.readexactly(len(payload)) == payload
+            assert await reader.read(1) == b""
+        finally:
+            writer.close()
+
+    async with await a.start_server(backend, lab.HOST, lab.TARGET):
+        for count in (1, 32):
+            target = "|".join([lab.TARGET_ADDR] * count)
+            for proxy in (False, True):
+                async with AsyncExitStack() as stack:
+                    for role in ("server", "client"):
+                        peer = lab.start(role, sessions=1, target=target, proxy=proxy)
+                        stack.push_async_callback(lab.stop, peer)
+                    await lab.wait_for(lambda: (lab.ROOT / "client.json").exists()
+                                       and lab.status()["current_carriers"] == 1)
+                    await a.gather(*(exchange(proxy, i) for i in range(8)))
+                    print("target prelude", len(target), "proxy", proxy)
+
+
+async def mixed_backend_rotation():
+    """Keep repeated ports weighted and allow fallback to a DNS member."""
+    hits = Counter()
+
+    async def backend(reader, writer):
+        hits[writer.get_extra_info("sockname")[1]] += 1
+        await lab.echo(reader, writer)
+
+    async with AsyncExitStack() as stack:
+        listeners = []
+        for _ in range(3):
+            listener = await a.start_server(backend, "127.0.0.1", 0)
+            listeners.append(await stack.enter_async_context(listener))
+        local, dns, numeric = [s.sockets[0].getsockname()[1] for s in listeners]
+        group = f"{local}|localhost:{dns}|127.0.0.1:{numeric}|{local}"
+        for role in ("server", "client"):
+            peer = lab.start(role, sessions=1, target=group)
+            stack.push_async_callback(lab.stop, peer)
+        await lab.wait_for(lambda: (lab.ROOT / "client.json").exists()
+                           and lab.status()["current_carriers"] == 1)
+        for _ in range(12):
+            await lab.transfer(8192)
+        assert hits == Counter({local: 6, dns: 3, numeric: 3}), hits
+        print("mixed backend rotation", hits)
+
+        for listener in (listeners[0], listeners[2]):
+            listener.close()
+            await listener.wait_closed()
+        hits.clear()
+        await a.gather(*(lab.transfer(32768) for _ in range(12)))
+        assert hits == Counter({dns: 12}), hits
+        print("concurrent DNS fallback", hits)
+
+
 if __name__ == "__main__":
     a.run(manual_probe())
     a.run(a.wait_for(loopback_rotation(), 30))
+    a.run(a.wait_for(mixed_backend_rotation(), 30))
+    a.run(a.wait_for(target_preludes(), 45))
     a.run(routes())
     a.run(probe())

@@ -179,7 +179,7 @@ impl File {
     pub fn restart_id(&self) -> Result<String> {
         use ring::digest::{SHA256, digest};
         let sum = digest(&SHA256, &serde_json::to_vec(self)?);
-        Ok(sum.as_ref().iter().map(|v| format!("{v:02x}")).collect())
+        Ok(prefixed_hex("", sum.as_ref()))
     }
 
     /// Follow symlinks used by certificate renewal tools. Include inode and

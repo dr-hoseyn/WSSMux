@@ -5,6 +5,17 @@ fn log_line(mut sink: impl std::io::Write, line: std::fmt::Arguments<'_>) {
     let _ = writeln!(sink, "{line}");
 }
 
+fn prefixed_hex(prefix: &str, data: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(prefix.len() + 2 * data.len());
+    out.push_str(prefix);
+    for &byte in data {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 15) as usize] as char);
+    }
+    out
+}
+
 macro_rules! log_event {
     ($($arg:tt)*) => {
         crate::log_line(std::io::stderr(), format_args!($($arg)*))
@@ -123,7 +134,8 @@ impl Generation {
             };
             // Zero keeps the retirement timestamp for ordering and accounting.
             // Shutdown, carrier eviction and transport failure still cancel the wait.
-            let work = either(drained, session.closed());
+            let drained = pin!(drained);
+            let work = pin!(either(drained, session.closed()));
             if app.cfg.drain.is_zero() {
                 let expiry = async {
                     let interval = app.cfg.drain_idle;
@@ -143,12 +155,12 @@ impl Generation {
                         progress = next;
                     }
                 };
-                let _ = app.halt.token().until(either(work, expiry)).await;
+                let _ = app.halt.token().until(pin!(either(work, expiry))).await;
             } else {
                 let _ = app
                     .halt
                     .token()
-                    .until(tokio::time::timeout_at(due, work))
+                    .until(pin!(tokio::time::timeout_at(due, work)))
                     .await;
             }
         }
@@ -287,14 +299,14 @@ impl App {
 
     fn start(
         self: &Arc<Self>,
-        up: ws::Upgraded,
+        mut up: ws::Upgraded,
         role: Role,
         generation: &Arc<Generation>,
         route: Option<usize>,
         path: Arc<TcpPath>,
     ) -> Result<Arc<Session>> {
-        if let ws::Carrier::Framed(socket) = &up.carrier {
-            *path.congestion.lock().unwrap() = socket.congestion.clone();
+        if let ws::Carrier::Framed(socket) = &mut up.carrier {
+            *path.congestion.lock().unwrap() = socket.congestion.take();
         }
         let mut cfg = MuxConfig::new(up.info.version, true);
         cfg.reset_on_receive_stall = !matches!(self.cfg.credentials().security, Security::WsMux);
@@ -335,7 +347,7 @@ impl App {
 }
 async fn run(app: Arc<App>) -> Result<()> {
     if cfg!(target_os = "linux") {
-        match either(descriptors::monitor(&app), run_role(app.clone())).await {
+        match either(descriptors::monitor(&app), pin!(run_role(app.clone()))).await {
             Side::Second(result) => result,
             Side::First(()) => unreachable!(),
         }
@@ -399,7 +411,7 @@ fn main() -> Result<()> {
             .as_deref()
             .ok_or("no status_file configured")?;
         let data = ops::read_status(path)?;
-        let v: serde_json::Value = serde_json::from_slice(&data)?;
+        let mut v: serde_json::Value = serde_json::from_slice(&data)?;
         if v["wssmux"] != true || v["role"] != f.role {
             return Err("invalid status".into());
         }
@@ -414,9 +426,9 @@ fn main() -> Result<()> {
             return Ok(());
         }
         snapshot = Some((
-            v["pid"].clone(),
-            v["process_start_ticks"].clone(),
-            v["control_maps"].clone(),
+            v["pid"].take(),
+            v["process_start_ticks"].take(),
+            v["control_maps"].take(),
         ));
     }
     let mut cfg = Config::parse(f.clone())?;
@@ -474,9 +486,9 @@ fn main() -> Result<()> {
     let app = App::new(cfg, budget);
     rt.block_on(async {
         if let Some((pid, start_ticks, maps)) = snapshot {
-            let selection: Option<control::Maps> = serde_json::from_value(maps.clone())?;
-            relay::check_backends(&app, selection.as_ref().map(|maps| maps.allowed.as_slice()))
-                .await?;
+            // Keep the original JSON for the post-probe comparison.
+            let selection: Option<control::Maps> = serde::Deserialize::deserialize(&maps)?;
+            relay::check_backends(&app, selection.map(|maps| maps.allowed)).await?;
             let path = f.status_file.as_ref().ok_or("no status_file configured")?;
             let data = ops::read_status(path)?;
             let v: serde_json::Value = serde_json::from_slice(&data)?;
@@ -510,6 +522,17 @@ fn main() -> Result<()> {
         app.pool.start(Arc::downgrade(&app));
         ops::serve(app, path, &f).await
     })
+}
+
+#[test]
+fn hex_ids_preserve_leading_zeros_and_lowercase() {
+    assert_eq!(
+        prefixed_hex("/tunnel/", &[0; 12]),
+        "/tunnel/000000000000000000000000"
+    );
+    let bytes: Vec<_> = (0..=u8::MAX).collect();
+    let original = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    assert_eq!(prefixed_hex("", &bytes), original);
 }
 
 #[test]

@@ -135,9 +135,17 @@ impl Header {
     }
 }
 
+// A byte rotation of the little-endian word preserves wire order on
+// either host endianness, including when a read splits a mask cycle.
+fn mask_at(key: [u8; 4], offset: u64) -> [u8; 4] {
+    u32::from_le_bytes(key)
+        .rotate_right((offset % 4) as u32 * 8)
+        .to_le_bytes()
+}
+
 /// Carry the mask offset across arbitrary transport reads within one frame.
-pub fn xor(data: &mut [u8], mut key: [u8; 4], offset: u64) {
-    key.rotate_left((offset % 4) as usize);
+pub fn xor(data: &mut [u8], key: [u8; 4], offset: u64) {
+    let key = mask_at(key, offset);
     let word = u32::from_ne_bytes(key);
     let (groups, tail) = data.as_chunks_mut::<4>();
     for chunk in groups {
@@ -148,10 +156,10 @@ pub fn xor(data: &mut [u8], mut key: [u8; 4], offset: u64) {
     }
 }
 
-// Apply the client mask while filling the reusable write buffer.
-pub(crate) fn copy_masked(dst: &mut [u8], src: &[u8], mut key: [u8; 4], offset: u64) {
+// Apply or remove the client mask while copying buffered bytes.
+pub(crate) fn copy_masked(dst: &mut [u8], src: &[u8], key: [u8; 4], offset: u64) {
     debug_assert_eq!(dst.len(), src.len());
-    key.rotate_left((offset % 4) as usize);
+    let key = mask_at(key, offset);
     let word = u32::from_ne_bytes(key);
     let (out, tail) = dst.as_chunks_mut::<4>();
     let (input, rest) = src.as_chunks::<4>();
