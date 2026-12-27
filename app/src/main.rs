@@ -376,6 +376,15 @@ fn run_command(
 }
 
 fn main() -> Result<()> {
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none()
+        && std::env::var_os("MIMALLOC_RESET_DELAY").is_none()
+    {
+        // Delayed arena purging can leave freed relay pages resident when
+        // allocation activity drops after a large wave of disconnects.
+        mimalloc::option_set(mimalloc::sys::mi_option_purge_delay, 0);
+    }
+
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["version"] || args == ["--version"] {
         println!("wssmux {}", env!("CARGO_PKG_VERSION"));
