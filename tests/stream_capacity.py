@@ -131,34 +131,52 @@ async def abort_after_fin():
 
 
 async def recover_control():
-    route = Route()
+    primary, backup = Route(), Route()
+    backup_addr = f"{lab.HOST}:{lab.SECOND}"
+    stall_primary = False
+
+    async def accept_primary(reader, writer):
+        if stall_primary:
+            try:
+                await reader.read()
+            finally:
+                writer.close()
+        else:
+            await primary.accept(reader, writer)
+
     async with AsyncExitStack() as stack:
-        await stack.enter_async_context(await a.start_server(route.accept, lab.HOST, lab.V4))
+        await stack.enter_async_context(await a.start_server(accept_primary, lab.HOST, lab.V4))
+        await stack.enter_async_context(await a.start_server(backup.accept, lab.HOST, lab.SECOND))
         await stack.enter_async_context(await a.start_server(lab.echo, lab.HOST, lab.TARGET))
         opts = dict(control_resume=True, sessions=1, pool=1, version="2")
         server = lab.start("server", **opts)
         stack.push_async_callback(lab.stop, server)
         await lab.wait_for(lambda: (lab.ROOT / "server.json").exists()
                            and status("server")["state"] == "running")
-        client = lab.start("client", hub=f"{lab.HOST}:{lab.V4}", **opts)
+        client = lab.start("client", hub=f"{lab.HOST}:{lab.V4}", backups=[backup_addr], dial=10, **opts)
         stack.push_async_callback(lab.stop, client)
         await lab.wait_for(lambda: status("server")["current_carriers"] == 1)
         old = await a.open_connection(lab.HOST, lab.USER)
         stack.callback(old[1].close)
         assert await echo(old, b"before")
-        control = route.control
-        data, = [w for w in route.links if w is not control]
+        control = primary.control
+        data, = [w for w in primary.links if w is not control]
+        # A silent handshake on the old route must not use the whole rejoin window.
+        stall_primary = True
         for i in range(1, 4):
             control.close()
             await lab.wait_for(lambda: all(
                 status(role)["reconnects"] >= i for role in ("server", "client")))
             assert await echo(old, b"retained")
             await lab.transfer(32768)
-            assert data in route.links and len(route.links) == 2
-            control = route.control
-            assert control is not data
+            assert status("client")["peer"] == backup_addr
+            assert primary.links == [data] and len(backup.links) == 1
+            control = backup.control
             assert status("client")["carrier_slots_peak"] == 1
-        print("three control replacements reused a single live data socket")
+            # A reachable original route must not distract the next rejoin.
+            stall_primary = False
+        assert status("client")["preferred"] == backup_addr
+        print("three control replacements kept the backup route and the original data socket")
 
 
 async def overlap(limit, idle=False):

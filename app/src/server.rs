@@ -1437,7 +1437,7 @@ async fn forward(
         let assignment = match result {
             Ok(Ok(a)) => a,
             Ok(Err(Refusal::Capacity)) => {
-                app.metrics.rejected_users.fetch_add(1, Relaxed);
+                app.metrics.capacity_rejected.fetch_add(1, Relaxed);
                 return Err("negotiated capacity reached".into());
             }
             Ok(Err(Refusal::Queue(reason))) => {
@@ -1520,11 +1520,16 @@ async fn forward(
                     .is_some_and(|(other, _)| other.link.stripe_upload);
             let (early, body) = tokio::time::timeout(app.cfg.prelude_timeout, async {
                 if let Some((_, lane)) = &side {
-                    stripe::prefix(&st, lane, duplex).await?;
-                    if duplex {
-                        app.metrics.duplex.fetch_add(1, Relaxed);
-                    }
-                    app.metrics.striped.fetch_add(1, Relaxed);
+                    return stripe::send_prelude(
+                        app,
+                        &st,
+                        lane,
+                        duplex,
+                        &mut endpoint.tcp,
+                        target,
+                        compact,
+                    )
+                    .await;
                 }
                 relay::prelude(&st, &mut endpoint.tcp, target, app.cfg.proxy, compact).await
             })
@@ -1816,12 +1821,12 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
                 if !app.cfg.map_sources.is_empty()
                     && !app.cfg.map_sources.contains(&peer.ip().to_canonical())
                 {
-                    app.metrics.rejected_users.fetch_add(1, Relaxed);
+                    app.metrics.map_source_rejected.fetch_add(1, Relaxed);
                     continue;
                 }
                 let endpoint = relay::Endpoint::new(tcp, true);
                 let Some(user) = admit(&mapping, &app.user_ips, peer.ip(), users_per_ip) else {
-                    app.metrics.rejected_users.fetch_add(1, Relaxed);
+                    app.metrics.capacity_rejected.fetch_add(1, Relaxed);
                     continue;
                 };
                 (
@@ -1851,7 +1856,7 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
         };
         let Ok(permit) = resource.try_acquire_owned() else {
             if target.is_some() {
-                app.metrics.rejected_users.fetch_add(1, Relaxed);
+                app.metrics.capacity_rejected.fetch_add(1, Relaxed);
             }
             continue;
         };
@@ -1864,7 +1869,7 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
             continue;
         }
         if target.is_some() && !app.resources.admit() {
-            app.metrics.rejected_users.fetch_add(1, Relaxed);
+            app.metrics.capacity_rejected.fetch_add(1, Relaxed);
             continue;
         }
         // Only admitted users should touch the bounded source histories.

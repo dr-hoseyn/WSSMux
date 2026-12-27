@@ -1,6 +1,7 @@
 //! Optional two-carrier relay. Target metadata always stays on lane zero.
 use super::*;
 use std::collections::HashMap;
+use std::sync::atomic::Ordering::Relaxed;
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use tokio::time::{Instant, timeout_at};
 
@@ -190,7 +191,30 @@ impl Drop for Pending<'_> {
     }
 }
 
-pub(super) async fn prefix(first: &Stream, second: &Stream, duplex: bool) -> Result<()> {
+pub(super) async fn send_prelude(
+    app: &App,
+    first: &Stream,
+    second: &Stream,
+    duplex: bool,
+    tcp: &mut Tcp,
+    target: &str,
+    compact: bool,
+) -> Result<(usize, usize)> {
+    let write = pin!(async {
+        prefix(first, second, duplex).await?;
+        if duplex {
+            app.metrics.duplex.fetch_add(1, Relaxed);
+        }
+        app.metrics.striped.fetch_add(1, Relaxed);
+        relay::prelude(first, tcp, target, app.cfg.proxy, compact).await
+    });
+    match either(relay::aborted(first, Some(second)), write).await {
+        Side::First(error) => Err(error.into()),
+        Side::Second(result) => result,
+    }
+}
+
+async fn prefix(first: &Stream, second: &Stream, duplex: bool) -> Result<()> {
     use ring::rand::{SecureRandom, SystemRandom};
     // A zero-length target is invalid in the legacy protocol.
     let mut header = [0; 19];
@@ -257,7 +281,11 @@ pub(super) async fn serve(
         rx
     };
     let _pending = Pending { pairs, key };
-    let (other, _other_permit, other_role, mut partner) = timeout_at(limit, rx).await??;
+    let (other, _other_permit, other_role, mut partner) =
+        match either(stream.aborted(), timeout_at(limit, rx)).await {
+            Side::First(error) => return Err(error.into()),
+            Side::Second(joined) => joined??,
+        };
     if role ^ other_role != 1 {
         return Err("duplicate stripe lane".into());
     }
@@ -268,11 +296,19 @@ pub(super) async fn serve(
     };
     partner
         .until(async {
-            if !duplex && timeout_at(limit, second.read(&mut [0])).await?? != 0 {
-                return Err("unexpected secondary upload".into());
-            }
-            timeout_at(limit, relay::exact(&first, &mut len)).await??;
-            relay::backend(app, &first, stop, len, Some(&second), duplex, limit).await
+            let prelude = pin!(async {
+                if !duplex && timeout_at(limit, second.read(&mut [0])).await?? != 0 {
+                    return Err("unexpected secondary upload".into());
+                }
+                let mut target_len = [0; 2];
+                timeout_at(limit, relay::exact(&first, &mut target_len)).await??;
+                Result::Ok(target_len)
+            });
+            let target_len = match either(relay::aborted(&first, Some(&second)), prelude).await {
+                Side::First(error) => return Err(error.into()),
+                Side::Second(result) => result?,
+            };
+            relay::backend(app, &first, stop, target_len, Some(&second), duplex, limit).await
         })
         .await?
 }
@@ -327,6 +363,263 @@ impl<'a> Cursor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn companion_reset_cancels_outbound_target_write() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (app, server, client) =
+                    resume::tests::wsmux_pair("stripe-outbound-reset").await;
+                let generation = Generation::new();
+                let sender = app
+                    .start(server, Role::Client, &generation, None, TcpPath::new(None))
+                    .unwrap();
+                let receiver = app
+                    .start(
+                        client,
+                        Role::Server,
+                        &generation,
+                        Some(0),
+                        TcpPath::new(None),
+                    )
+                    .unwrap();
+                let (_, side_server, side_client) =
+                    resume::tests::wsmux_pair("stripe-outbound-companion").await;
+                let side_sender = app
+                    .start(
+                        side_server,
+                        Role::Client,
+                        &generation,
+                        None,
+                        TcpPath::new(None),
+                    )
+                    .unwrap();
+                let side_receiver = app
+                    .start(
+                        side_client,
+                        Role::Server,
+                        &generation,
+                        Some(1),
+                        TcpPath::new(None),
+                    )
+                    .unwrap();
+                let listener = Listener::bind("127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap();
+                let mut ctx = scope(app.halt.token(), 5);
+                let mut tcp = Tcp::connect(listener.local_addr().unwrap(), &mut ctx)
+                    .await
+                    .unwrap();
+                let _peer = listener.accept(&mut ctx).await.unwrap();
+                let primary = sender.open().await.unwrap();
+                let companion = side_sender.open().await.unwrap();
+                let (remote_primary, remote_companion) = timeout(Duration::from_secs(3), async {
+                    (
+                        receiver.accept().await.unwrap(),
+                        side_receiver.accept().await.unwrap(),
+                    )
+                })
+                .await
+                .unwrap();
+                timeout(Duration::from_secs(3), async {
+                    // Let the sender receive the fixture window before writing the header.
+                    primary.write_relay(&[0; 8]).await.unwrap();
+                    relay::exact(&remote_primary, &mut [0; 8]).await.unwrap();
+                    while primary.available().unwrap() != 8 {
+                        sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("primary never received the smaller window");
+
+                // Stop reading before the primary's small receive window can
+                // admit the whole target, while the companion stays writable.
+                let target = "a".repeat(128);
+                let mut prelude = pin!(send_prelude(
+                    &app, &primary, &companion, false, &mut tcp, &target, false,
+                ));
+                let reset = async {
+                    let mut primary_header = [0; 19];
+                    let mut companion_header = [0; 19];
+                    relay::exact(&remote_primary, &mut primary_header)
+                        .await
+                        .unwrap();
+                    relay::exact(&remote_companion, &mut companion_header)
+                        .await
+                        .unwrap();
+                    assert_eq!(primary_header[2], 0);
+                    assert_eq!(companion_header[2], 1);
+                    assert_eq!(remote_companion.read(&mut [0]).await.unwrap(), 0);
+                    let mut len = [0; 2];
+                    relay::exact(&remote_primary, &mut len).await.unwrap();
+                    assert_eq!(usize::from(u16::from_be_bytes(len)), target.len());
+                    remote_companion.reset();
+                };
+                let reset = pin!(reset);
+                match timeout(Duration::from_secs(3), either(&mut prelude, reset))
+                    .await
+                    .expect("sender never began writing the target")
+                {
+                    Side::First(result) => panic!("prelude completed before reset: {result:?}"),
+                    Side::Second(()) => {}
+                }
+                let error = timeout(Duration::from_secs(1), prelude)
+                    .await
+                    .expect("companion reset left the outbound prelude pending")
+                    .unwrap_err();
+                assert_eq!(error.downcast_ref(), Some(&wssmux_smux::Error::Reset));
+            });
+    }
+
+    #[test]
+    fn reset_releases_an_unpaired_lane_after_clean_fin() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (app, server, client) = resume::tests::wsmux_pair("stripe-pair-reset").await;
+                let generation = Generation::new();
+                let sender = app
+                    .start(server, Role::Client, &generation, None, TcpPath::new(None))
+                    .unwrap();
+                let receiver = app
+                    .start(
+                        client,
+                        Role::Server,
+                        &generation,
+                        Some(0),
+                        TcpPath::new(None),
+                    )
+                    .unwrap();
+                let out = sender.open().await.unwrap();
+                let input = timeout(Duration::from_secs(3), receiver.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let pairs = Arc::new(Pairs::default());
+                let permit = app.users.clone().try_acquire_owned().unwrap();
+                let mut waiting = tokio::spawn({
+                    let app = app.clone();
+                    let pairs = pairs.clone();
+                    let stop = generation.end.token();
+                    async move { serve(&app, input, permit, stop, &pairs, true, false).await }
+                });
+                let mut header = [0; 19];
+                header[2] = 1; // Download companion; its upload closes before pairing.
+                timeout(Duration::from_secs(3), async {
+                    out.write_relay(&header).await.unwrap();
+                    out.close_write().await.unwrap();
+                    while pairs.0.lock().unwrap().is_empty() {
+                        sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("lane never entered pairing");
+                assert!(
+                    timeout(Duration::from_millis(30), &mut waiting)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(app.users.available_permits() + 1, app.budget.users);
+
+                out.reset();
+                let error = timeout(Duration::from_secs(1), waiting)
+                    .await
+                    .expect("reset left the lane waiting for its companion")
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(error.downcast_ref(), Some(&wssmux_smux::Error::Reset));
+                assert_eq!(app.users.available_permits(), app.budget.users);
+                assert!(pairs.0.lock().unwrap().is_empty());
+            });
+    }
+
+    #[test]
+    fn primary_reset_cancels_wait_for_companion_fin() {
+        check_paired_prelude_reset("stripe-wait-fin", false);
+    }
+
+    #[test]
+    fn companion_reset_cancels_wait_for_target_body() {
+        check_paired_prelude_reset("stripe-wait-target", true);
+    }
+
+    fn check_paired_prelude_reset(label: &str, send_length: bool) {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (app, server, client) = resume::tests::wsmux_pair(label).await;
+                let generation = Generation::new();
+                let sender = app
+                    .start(server, Role::Client, &generation, None, TcpPath::new(None))
+                    .unwrap();
+                let receiver = app
+                    .start(
+                        client,
+                        Role::Server,
+                        &generation,
+                        Some(0),
+                        TcpPath::new(None),
+                    )
+                    .unwrap();
+                let pairs = Arc::new(Pairs::default());
+                let start = |role: u8| {
+                    let app = app.clone();
+                    let pairs = pairs.clone();
+                    let stop = generation.end.token();
+                    let sender = &sender;
+                    let receiver = &receiver;
+                    async move {
+                        let out = sender.open().await.unwrap();
+                        let input = receiver.accept().await.unwrap();
+                        let permit = app.users.clone().try_acquire_owned().unwrap();
+                        let task = tokio::spawn(async move {
+                            serve(&app, input, permit, stop, &pairs, true, false).await
+                        });
+                        let mut header = [0; 19];
+                        header[2] = role;
+                        out.write_relay(&header).await.unwrap();
+                        (out, task)
+                    }
+                };
+                let (primary, waiting) = timeout(Duration::from_secs(3), start(0)).await.unwrap();
+                timeout(Duration::from_secs(3), async {
+                    while pairs.0.lock().unwrap().is_empty() {
+                        sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("primary never entered pairing");
+                let (companion, joined) = timeout(Duration::from_secs(3), start(1)).await.unwrap();
+                timeout(Duration::from_secs(3), joined)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(app.users.available_permits() + 2, app.budget.users);
+                if send_length {
+                    timeout(Duration::from_secs(3), async {
+                        companion.close_write().await.unwrap();
+                        primary.write_relay(&[0, 64]).await.unwrap();
+                        // Cross the small fixture receive window without completing the target.
+                        primary.write_relay(&[0; 16]).await.unwrap();
+                    })
+                    .await
+                    .expect("paired lane never consumed target data");
+                    companion.reset();
+                } else {
+                    primary.reset();
+                }
+                let error = timeout(Duration::from_secs(1), waiting)
+                    .await
+                    .expect("reset left paired lane setup pending")
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(error.downcast_ref(), Some(&wssmux_smux::Error::Reset));
+                assert_eq!(app.users.available_permits(), app.budget.users);
+                assert!(pairs.0.lock().unwrap().is_empty());
+            });
+    }
 
     fn record(history: &History, bytes: u64, elapsed: Duration, paired: bool) {
         history.record_download(bytes, elapsed, paired, DownloadTiming::default());

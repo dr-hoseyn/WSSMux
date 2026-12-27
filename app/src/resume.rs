@@ -219,7 +219,12 @@ struct State {
     limit: usize,
 }
 
-async fn redial(app: &App, info: ws::Negotiated, route: &AtomicUsize) -> Result<Replacement> {
+async fn redial(
+    app: &App,
+    info: ws::Negotiated,
+    route: &AtomicUsize,
+    recovery_deadline: Instant,
+) -> Result<Replacement> {
     let mut first = (route.load(Relaxed) + 1) % app.cfg.hubs.len();
     let mut opts = app.cfg.opts;
     opts.rejoin = info.ticket;
@@ -234,7 +239,18 @@ async fn redial(app: &App, info: ws::Negotiated, route: &AtomicUsize) -> Result<
         }
         let result = {
             let _permit = app.handshakes.acquire().await?;
-            client::dial_with(app, "/tunnel/resume", app.halt.token(), first, opts).await
+            // Share only the time still available after queueing and backoff.
+            let deadline =
+                recovery_deadline.min(Instant::now() + Duration::from_secs(app.cfg.dial));
+            client::dial_with(
+                app,
+                "/tunnel/resume",
+                app.halt.token(),
+                first,
+                opts,
+                deadline,
+            )
+            .await
         };
         match result {
             Ok(((up, endpoints), index)) => {
@@ -330,7 +346,7 @@ impl State {
             self.port.outbound.reset_tcp_hints();
             let wait = async {
                 if let Some(ref route) = route {
-                    Box::pin(redial(app, info, route)).await
+                    Box::pin(redial(app, info, route, due)).await
                 } else if let Some(new) = incoming {
                     Ok(new)
                 } else {
@@ -688,7 +704,7 @@ async fn send(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -705,7 +721,7 @@ mod tests {
         let empty = heartbeats.take();
         assert!(!empty.ping && !empty.pulse && empty.pong.is_none());
     }
-    async fn wsmux_pair(label: &str) -> (Arc<App>, ws::Upgraded, ws::Upgraded) {
+    pub(crate) async fn wsmux_pair(label: &str) -> (Arc<App>, ws::Upgraded, ws::Upgraded) {
         let token = std::env::temp_dir().join(format!("wssmux-{label}-{}", std::process::id()));
         let mut file = std::fs::OpenOptions::new();
         file.write(true).create_new(true);
