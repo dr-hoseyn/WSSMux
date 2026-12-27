@@ -84,7 +84,7 @@ impl Backends {
 
 // Observe both lanes even when the relay is waiting on a different socket.
 // A clean FIN leaves the opposite direction usable.
-async fn aborted(stream: &Stream, second: Option<&Stream>) -> wssmux_smux::Error {
+pub(super) async fn aborted(stream: &Stream, second: Option<&Stream>) -> wssmux_smux::Error {
     match second {
         Some(side) => match either(stream.aborted(), side.aborted()).await {
             Side::First(e) | Side::Second(e) => e,
@@ -102,7 +102,7 @@ pub async fn backend(
     duplex: bool,
     limit: Instant,
 ) -> Result<()> {
-    let target = tokio::time::timeout_at(limit, async {
+    let read_target = pin!(tokio::time::timeout_at(limit, async {
         // Keep common host:port targets inline only while reading the prelude.
         let mut inline = [0; 64];
         let mut large;
@@ -115,8 +115,15 @@ pub async fn backend(
         };
         exact(stream, bytes).await?;
         app.backend_dials.allowed_target(bytes)
-    })
-    .await??;
+    }));
+    let target = if let Some(side) = second {
+        match either(side.aborted(), read_target).await {
+            Side::First(error) => return Err(error.into()),
+            Side::Second(target) => target??,
+        }
+    } else {
+        read_target.await??
+    };
     let budget =
         Deadline::after(Duration::from_secs(app.cfg.dial)).ok_or("invalid dial deadline")?;
     // Drop queued permits, pacing waits and in-flight dials on reset. A
