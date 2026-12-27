@@ -37,7 +37,7 @@ jobs:
       matrix:
         profile: [load, 50, 100, 200]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - run: sh fixtures/generate.sh
@@ -61,7 +61,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - run: sh fixtures/generate.sh
@@ -92,7 +92,7 @@ jobs:
           if (( ROTATION_USERS == 10000 )); then cycles=3; fi
           python3 -B -u tests/rotation_load.py "$ROTATION_USERS" --cycles "$cycles" \
             --idle-seconds 75 --report rotation-resources.json
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: rotation-resources
@@ -103,10 +103,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 340
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - run: sh fixtures/generate.sh
       - run: cargo build --locked --release -p wssmux
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: wssmux-linux-x86_64
           path: target/release/wssmux
@@ -116,7 +118,7 @@ jobs:
       - run: bash tests/netem.sh
         id: loss
         continue-on-error: true
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: dr-hoseyn/BackPack
           ref: 76fa9611fe4fedd8b5ce4f5575cb9008f9440ba9

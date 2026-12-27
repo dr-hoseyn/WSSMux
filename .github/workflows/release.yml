@@ -29,7 +29,7 @@ jobs:
     env:
       ARCH: ${{ matrix.arch }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Build a static Linux binary
@@ -59,10 +59,24 @@ jobs:
           sudo test -f /etc/wssmux/client.toml
           sudo test -f /etc/wssmux/server.toml
           test "$GITHUB_REF_NAME" = "v$version"
+      - name: Install SBOM generator
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: cargo-cyclonedx@0.5.10
+      - name: Generate the release binary SBOM
+        run: |
+          cargo cyclonedx --manifest-path app/Cargo.toml --target "$ARCH-unknown-linux-musl" \
+            --format json --spec-version 1.6 --describe binaries
+          git diff --exit-code -- Cargo.lock
+          sbom=app/wssmux_bin.cdx.json
+          jq -e '.bomFormat == "CycloneDX" and (.components | length > 0)' "$sbom" > /dev/null
+          mv "$sbom" "dist/wssmux-linux-$ARCH.cdx.json"
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: dist/*.tar.gz
-      - uses: actions/upload-artifact@v7
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.cdx.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: wssmux-linux-${{ matrix.arch }}
           path: dist/
@@ -74,15 +88,18 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: main
-      - uses: actions/download-artifact@v8
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: wssmux-linux-*
           merge-multiple: true
           path: ${{ runner.temp }}/packages
       - name: Prepare installer pins for review
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
           sh scripts/pin-release.sh "$GITHUB_REF_NAME" "$RUNNER_TEMP/packages"
@@ -92,6 +109,7 @@ jobs:
           git add -- install.sh
           git commit -m "Pin Linux packages for $GITHUB_REF_NAME"
           branch="installer-pins/$GITHUB_REF_NAME-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          gh auth setup-git
           git push origin "HEAD:refs/heads/$branch"
           printf 'Review and merge the [installer pins](%s/%s/compare/main...%s?expand=1) before publishing these archives.\n' \
             "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$branch" >> "$GITHUB_STEP_SUMMARY"
