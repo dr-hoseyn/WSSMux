@@ -295,12 +295,20 @@ async def proxy_sources():
                     return writer
 
                 try:
+                    before = status()
                     await connect(lab.HOST, lab.USER, "127.0.0.3", accepted=False)
+                    denied = status()
+                    assert denied["map_source_rejected"] == before["map_source_rejected"] + 1, denied
+                    assert denied["capacity_rejected"] == before["capacity_rejected"], denied
                     first = await connect(lab.HOST, lab.V4, "127.0.0.3")
                     await connect(lab.HOST, lab.DEAD, "127.0.0.4")
                     # The proxy gives distinct clients one visible IP, as a
                     # NAT does. The budget counts that IP across both maps.
                     await connect(lab.HOST, lab.DEAD, "127.0.0.5", accepted=False)
+                    capped = status()
+                    assert capped["map_source_rejected"] == denied["map_source_rejected"], capped
+                    assert capped["capacity_rejected"] == denied["capacity_rejected"] + 1, capped
+                    assert capped["rejected_users"] == before["rejected_users"] + 2, capped
                     await connect("::1", lab.SECOND)
                     await wait_users(3)
                     first.close()

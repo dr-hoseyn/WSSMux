@@ -376,7 +376,7 @@ async fn data(
         }
         let Ok(permit) = app.users.clone().try_acquire_owned() else {
             app.metrics
-                .rejected_users
+                .capacity_rejected
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             stream.reset();
             continue;
@@ -390,7 +390,7 @@ async fn data(
             continue;
         }
         if !app.resources.admit() {
-            app.metrics.rejected_users.fetch_add(1, Relaxed);
+            app.metrics.capacity_rejected.fetch_add(1, Relaxed);
             stream.reset();
             continue;
         }
