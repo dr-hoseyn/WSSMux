@@ -764,10 +764,8 @@ impl Drop for BulkDownload<'_> {
     }
 }
 
-async fn expire_bulk<F: Future + Unpin>(
-    mut io: F,
-    bulk: &mut Option<BulkDownload<'_>>,
-) -> F::Output {
+async fn expire_bulk<F: Future>(io: F, bulk: &mut Option<BulkDownload<'_>>) -> F::Output {
+    let mut io = pin!(io);
     if let Some(mark) = bulk {
         match tokio::time::timeout_at(mark.expires, &mut io).await {
             Ok(result) => return result,
@@ -868,11 +866,12 @@ async fn write_or_abort(
 // A paused reader is legitimate while the carrier still has room for others.
 // Keepalive releases dead peers. Shed a live one only for holding up the carrier.
 async fn write_progress(
-    mut write: impl Future<Output = std::io::Result<usize>> + Unpin,
+    write: impl Future<Output = std::io::Result<usize>>,
     interval: Duration,
     slow: &mut SlowWriter,
     pressure: impl Fn() -> ReceivePressure,
 ) -> Result<usize> {
+    let mut write = pin!(write);
     if let Side::First(result) = either(&mut write, std::future::ready(())).await {
         let sent = result?;
         if sent != 0 && !slow.waiting.is_zero() && slow.sample(pressure()) {
@@ -951,7 +950,7 @@ fn bulk_mark_expires_without_cancelling_a_pending_write() {
             });
             let mut slow = SlowWriter::default();
             let write = write_progress(write, Duration::from_secs(5), &mut slow, || [None, None]);
-            let sent = timeout(Duration::from_secs(1), expire_bulk(pin!(write), &mut bulk))
+            let sent = timeout(Duration::from_secs(1), expire_bulk(write, &mut bulk))
                 .await
                 .unwrap()
                 .unwrap();
@@ -962,17 +961,18 @@ fn bulk_mark_expires_without_cancelling_a_pending_write() {
 
 /// Poll both directions independently. EOF seals only that half.
 /// Drop on error cancels the opposite future and the owner resets this stream.
-async fn measure_pending<F: Future + Unpin>(
-    mut io: F,
+async fn measure_pending<F: Future>(
+    io: F,
     elapsed: Option<&mut Duration>,
     mut on_wait: impl FnMut(),
 ) -> F::Output {
     let Some(elapsed) = elapsed else {
         return io.await;
     };
+    let mut io = pin!(io);
     let mut started = None;
     let result = poll_fn(|cx| {
-        let result = std::pin::Pin::new(&mut io).poll(cx);
+        let result = io.as_mut().poll(cx);
         if result.is_pending() {
             started.get_or_insert_with(Instant::now);
             on_wait();
@@ -1067,7 +1067,7 @@ pub(super) async fn bridge(
                 uploaded = uploaded.saturating_add(n as u64);
             }
             measure_pending(
-                pin!(tx.current().write_buffer_with_progress(b, payload_progress)),
+                tx.current().write_buffer_with_progress(b, payload_progress),
                 endpoint
                     .upload_history
                     .is_some()
@@ -1115,7 +1115,7 @@ pub(super) async fn bridge(
                     result
                 });
                 measure_pending(
-                    pin!(expire_bulk(read, &mut bulk_guard)),
+                    expire_bulk(read, &mut bulk_guard),
                     first_byte.is_some().then_some(&mut timing.read_wait),
                     || {
                         saw_congestion |= endpoint
@@ -1154,16 +1154,18 @@ pub(super) async fn bridge(
             let mut off = 0;
             while off < n {
                 check()?;
-                // Keep one copy of each future in the relay state. The nested
-                // timers and monitoring only need to poll a pinned reference.
-                let write = pin!(write_or_abort(
-                    writer.write(&b.as_ref()[off..n]),
-                    stream,
-                    extra_rx.or(extra_tx),
-                ));
-                let sent = write_progress(write, Duration::from_secs(5), &mut slow, pressure);
+                let sent = write_progress(
+                    write_or_abort(
+                        writer.write(&b.as_ref()[off..n]),
+                        stream,
+                        extra_rx.or(extra_tx),
+                    ),
+                    Duration::from_secs(5),
+                    &mut slow,
+                    pressure,
+                );
                 let sent = measure_pending(
-                    pin!(expire_bulk(pin!(sent), &mut bulk_guard)),
+                    expire_bulk(sent, &mut bulk_guard),
                     first_byte.is_some().then_some(&mut timing.write_wait),
                     || {},
                 )

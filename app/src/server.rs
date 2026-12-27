@@ -1569,7 +1569,7 @@ async fn forward(
         Some(&assignment.link.downloads),
         side.as_ref().map(|(other, _)| &other.link.downloads),
     ];
-    let work = pin!(relay::bridge(
+    let work = relay::bridge(
         endpoint,
         &stream,
         stop.clone(),
@@ -1577,7 +1577,7 @@ async fn forward(
         extra.filter(|_| duplex),
         extra,
         lanes,
-    ));
+    );
     if let Some((other, _)) = &side {
         // A read on one carrier cannot detect loss of the idle partner.
         let lost = either(
