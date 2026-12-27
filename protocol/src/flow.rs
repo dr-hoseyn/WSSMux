@@ -213,6 +213,102 @@ impl ReceiveWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receive_window_enforces_each_limit_independently() {
+        let max_bucket = i32::MAX as u32;
+        assert_eq!(
+            ReceiveWindow::ordinary(Version::V2, 0, 4).unwrap_err(),
+            Error::Limits
+        );
+        assert_eq!(
+            ReceiveWindow::ordinary(Version::V2, 5, 4).unwrap_err(),
+            Error::Limits
+        );
+        assert_eq!(
+            ReceiveWindow::ordinary(Version::V2, 4, max_bucket + 1).unwrap_err(),
+            Error::Limits
+        );
+        let mut w = ReceiveWindow::ordinary(Version::V2, max_bucket, max_bucket).unwrap();
+        let max_read = max_bucket + 65534;
+        for (read, free) in [
+            (max_read + 1, 0),
+            (1, i64::from(max_bucket) + 1),
+            (1, -65535),
+        ] {
+            assert_eq!(w.consume(read, free), Err(Error::Limits));
+        }
+        assert_eq!(
+            w.consume(max_read, -65534).unwrap().unwrap().consumed,
+            max_read
+        );
+        assert_eq!(w.consume(0, i64::from(max_bucket)), Ok(None));
+    }
+
+    #[test]
+    fn receive_credit_uses_inclusive_headroom_thresholds() {
+        const MIB: u32 = 1 << 20;
+        let mut early = ReceiveWindow::ordinary(Version::V2, 2 * MIB, 2 * MIB).unwrap();
+        assert_eq!(early.early_credit(i64::from(MIB)).unwrap().window, MIB);
+        let mut w = ReceiveWindow::ordinary(Version::V2, 4 * MIB, 4 * MIB).unwrap();
+        assert_eq!(
+            w.consume(257, i64::from(2 * MIB)).unwrap().unwrap().window,
+            2 * MIB
+        );
+        assert_eq!(
+            w.consume(MIB / 2, i64::from(3 * MIB))
+                .unwrap()
+                .unwrap()
+                .window,
+            3 * MIB
+        );
+        // Exactly one quarter free is not a low-headroom sample.
+        for free in [MIB - 1, MIB, MIB - 1] {
+            assert_eq!(
+                w.consume(3 * MIB / 4, i64::from(free))
+                    .unwrap()
+                    .unwrap()
+                    .window,
+                3 * MIB
+            );
+        }
+        assert_eq!(
+            w.consume(3 * MIB / 4, i64::from(MIB - 1))
+                .unwrap()
+                .unwrap()
+                .window,
+            9 * MIB / 4
+        );
+    }
+
+    #[test]
+    fn shared_credit_recovers_at_the_exact_quiet_bucket_boundary() {
+        const MIB: u32 = 1 << 20;
+        let mut w = ReceiveWindow::ordinary(Version::V2, 3 * MIB, 4 * MIB).unwrap();
+        assert_eq!(
+            w.consume_shared(257, i64::from(4 * MIB), 4)
+                .unwrap()
+                .unwrap()
+                .window,
+            3 * MIB / 4
+        );
+        for free in [3 * MIB - 1, 3 * MIB] {
+            let update = w
+                .consume_shared(3 * MIB / 8, i64::from(free), 4)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                update.window,
+                if free < 3 * MIB { 3 * MIB / 4 } else { 3 * MIB }
+            );
+        }
+        let mut w = ReceiveWindow::ordinary(Version::V2, 3 * MIB, 4 * MIB).unwrap();
+        assert_eq!(
+            w.consume(257, i64::from(4 * MIB)).unwrap().unwrap().window,
+            2 * MIB
+        );
+    }
+
     #[test]
     fn early_response_credit_obeys_pressure_and_stream_limits() {
         let mut v1 = ReceiveWindow::ordinary(Version::V1, 1 << 20, 2 << 20).unwrap();
@@ -369,6 +465,20 @@ mod tests {
         w.consumed = u32::MAX - 63;
         assert_eq!(w.consume(64, 0).unwrap().unwrap().consumed, 0);
     }
+
+    #[test]
+    fn small_window_updates_after_half_its_credit_is_consumed() {
+        let mut w = ReceiveWindow::ordinary(Version::V2, 64, 256).unwrap();
+        assert_eq!(w.consume(1, 0).unwrap().unwrap().window, 64);
+        assert_eq!(w.consume(31, 0), Ok(None));
+        assert_eq!(
+            w.consume(1, 0),
+            Ok(Some(Update {
+                consumed: 33,
+                window: 64
+            }))
+        );
+    }
     #[test]
     fn headroom_and_half_window() {
         let mut w = ReceiveWindow::ordinary(Version::V2, 1 << 21, 1 << 21).unwrap();
@@ -391,11 +501,14 @@ mod tests {
             Err(Error::UpdateOnV1)
         );
         let mut b = Bucket::new(1).unwrap();
+        assert_eq!(b.used(), 0);
         b.admit(u16::MAX).unwrap();
+        assert_eq!(b.used(), u32::from(u16::MAX));
         assert_eq!(b.remaining(), -65534);
         assert_eq!(b.admit(1), Err(Error::Credit));
         assert_eq!(b.release(65536), Err(Error::Credit));
         assert!(!b.release(65534).unwrap());
         assert!(b.release(1).unwrap());
+        assert_eq!(b.used(), 0);
     }
 }
