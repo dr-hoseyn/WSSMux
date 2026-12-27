@@ -32,10 +32,11 @@ exists. It never waits solely for a stalled carrier replacement.
 Set `adaptive_pacing = true` on either sending endpoint to enable optional
 application-level pacing of resumable bulk data. It separates retransmission
 pressure from RTT inflation and only limits fast senders with persistent
-queue inflation. On loss-limited paths it removes rate caps. Only with persistent unsent data it temporarily
+queue inflation. On loss-limited paths it removes rate caps. When unsent data persists, it temporarily
 uses records no larger than 32,784 bytes to give control and credit messages
 more frequent opportunities to run. Loss state decays and resets on rejoin.
-The socket retains the standard unsent queue policy so TCP can refill its congestion window. Small pools also sample quiet carriers for
+Pacing sets TCP_NOTSENT_LOWAT to 64 KiB on eligible Linux data sockets unless
+the host already uses a tighter limit. This leaves room for a full record. Small pools also sample quiet carriers for
 recent RTT and loss evidence. The optional inter-burst delay is bounded to two milliseconds. Small messages
 never accrue pacing debt. TCP congestion control remains active. Both options
 default to false and use Linux TCP feedback. `pacing_waits` counts applied
