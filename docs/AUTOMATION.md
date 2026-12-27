@@ -43,7 +43,7 @@ Coverage artifacts include LCOV and line coverage in the job summary. The PR sum
 | cargo-bloat | Deferred. The comparison already records executable bytes and ELF section sizes. Use symbol attribution when size grows. |
 | cargo-udeps | Deferred because it adds a nightly build. cargo-machete provides a scheduled, inexpensive heuristic report. Verify its candidates with feature and target-specific builds before deleting a dependency. |
 
-Licenses are allowed by an explicit SPDX list. The private-workspace exception applies to unpublished first-party crates, whose license is supplied by the repository. Registry packages still undergo license review. No RustSec advisories are ignored. Duplicate versions are review warnings because upgrades across multiple consumers can require coordination.
+Licenses are allowed by an explicit SPDX list. The private-workspace exception applies to unpublished first-party crates, whose license is supplied by the repository. Registry packages still undergo license review. The NCSA exception applies only to libfuzzer-sys, the fuzz harness dependency. No RustSec advisories are ignored. Duplicate versions are review warnings because upgrades across multiple consumers can require coordination.
 
 ## Performance interpretation and reproduction
 
