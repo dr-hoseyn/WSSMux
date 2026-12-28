@@ -6,7 +6,7 @@ Standalone reverse TCP over authenticated WebSocket and smux with TLS by default
 
 **Validation build.** See the [recovery fixes and checks](docs/RECOVERY.md). Read [current performance and limitations](docs/PERFORMANCE.md) and [initial test evidence](docs/VALIDATION.md) before considering migration. This project is derived from [BackPack](https://github.com/dr-hoseyn/BackPack/tree/76fa9611fe4fedd8b5ce4f5575cb9008f9440ba9/experimental/wssmux) under [AGPLv3](LICENSE). See [audit](docs/AUDIT.md), [compatibility](docs/COMPATIBILITY.md), [failover](docs/FAILOVER.md) and [security](docs/SECURITY.md).
 
-[Experimental striped transfers](docs/STRIPE.md) require a build from this branch on both ends. The v0.2.0 packages do not recognize the new configuration key.
+[Striped transfers](docs/STRIPE.md) require compatible versions on both ends. Upgrade both peers together when moving to v0.7.0.
 
 ## Quick start
 
@@ -29,12 +29,12 @@ Edit existing keys in place. Start with one profile on both peers.
 | Use case | Both peers | Client only |
 |---|---|---|
 | WAN 9 (default) | Upgrade and restart both peers together. | 24 warm carriers, 26 sessions. |
-| Small host, modest load | Set `workers = 1`, `sessions = 2` and `limit = 512`. | Set `pool = 1` to keep one carrier warm. |
+| Small host, modest load | Set `manual_tuning = true`, `workers = 1`, `sessions = 2` and `limit = 512`. | Set `pool = 1` to keep one carrier warm. |
 | Legacy negotiation | Set `manual_tuning = true` on both peers. | Configure individual settings as before. |
 
-**Upgrade:** This branch applies WAN 9 to existing files too. It replaces older performance settings in memory, including pinned mux versions, pool and session counts, worker counts, striping, congestion policy and replay timing. It does not rewrite files. Use `manual_tuning = true` for the small-host profile or to keep manual settings. Older binaries may reject this new key.
+**Upgrade:** WSSMux v0.7.0 applies WAN 9 when loading existing configurations as well. It replaces older performance settings in memory, including pinned mux versions, pool and session counts, worker counts, striping, congestion policy and replay timing. It does not rewrite files. Use `manual_tuning = true` for the small-host profile or to keep manual settings. Older binaries may reject this new key.
 
-The small-host profile caps concurrent users at 512 before descriptor and memory limits. The WAN profile can use more sockets and memory. See [WAN tradeoffs](docs/WAN.md) before enabling it.
+The small-host profile caps concurrent users at 512 before descriptor and memory limits. The WAN profile can use more sockets and memory. See [WAN tradeoffs](docs/WAN.md) for sizing and performance considerations.
 
 ## Linux setup
 
