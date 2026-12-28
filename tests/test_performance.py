@@ -1,5 +1,6 @@
 """Regression checks for the loopback benchmark, including python -O."""
 import asyncio
+from collections import Counter
 from contextlib import chdir
 import json
 from pathlib import Path
@@ -9,9 +10,10 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from latency_compare import ARMS, measure
 from paired import netem_stats, valid_batch
-from performance_report import read_sample
-from resource_load import probe, read_tag, receive
+from performance_report import median_interval, read_sample
+from resource_load import probe, read_tag, receive, steady_probes
 
 
 class LabTests(unittest.IsolatedAsyncioTestCase):
@@ -63,6 +65,21 @@ class WorkloadTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "probe response"):
             probe(self.sender, self.receiver)
 
+    def test_equal_coverage_and_paired_order(self):
+        users = list(range(128))
+
+        def verify(end, user):
+            self.assertEqual(end, user)
+            return user
+
+        with patch("resource_load.probe", new=verify):
+            samples = steady_probes(users, users, 42)
+            self.assertEqual(samples, steady_probes(users, users, 42))
+            self.assertNotEqual(samples, steady_probes(users, users, 43))
+        self.assertEqual(len(samples), 79 * 128)
+        for i in range(0, len(samples), 128):
+            self.assertEqual(sorted(samples[i:i+128]), users)
+
     def test_tags(self):
         batch, ends = range(64, 66), {}
         self.sender.sendall((65).to_bytes(4))
@@ -80,6 +97,42 @@ class WorkloadTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
+    def test_interleaved_probes_balance_order_and_cover_identical_streams(self):
+        links = {arm: [(i, i) for i in range(128)] for arm in ARMS}
+        with patch("latency_compare.probe", new=lambda backend, user: backend):
+            trial = measure(links, 142)
+        orders = Counter(trial["order"])
+        self.assertEqual(len(orders), 6)
+        self.assertEqual(len(set(orders.values())), 1)
+        baseline = trial["one_way_ms"]["base"]
+        self.assertGreaterEqual(len(baseline), 10_000)
+        for arm in ARMS:
+            self.assertEqual(trial["one_way_ms"][arm], baseline)
+            self.assertEqual(trial["quantiles_ms"][arm]["p99"], 126)
+
+    def test_median_interval_uses_launch_pairs(self):
+        self.assertIsNone(median_interval([1, 2, 3, 4, 5]))
+        self.assertEqual(median_interval([3, -1, 2, 7, 0, 5]), [-1, 7])
+        self.assertEqual(median_interval(list(reversed(range(10)))), [1, 8])
+
+    def test_repeated_delivery_is_separate_and_complete(self):
+        sample = dict(stable=2, seconds=4, Mbps=134.217728, cpu_cores=0.25, rss_MiB=10,
+                      handles_or_fds=9, p50_ms=9, p95_ms=9, p99_ms=9, one_way_ms=[1, 9],
+                      probe_seed=142, steady_one_way_ms=list(range(1, 10001)))
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "trial.log"
+            log.write_text(json.dumps(sample), encoding="utf-8")
+            result = read_sample(log, 2, probe_seed=142)
+            self.assertEqual(result["p99_ms"], 9)
+            self.assertEqual(result["steady_p95_ms"], 9500)
+            self.assertEqual(result["steady_p99_ms"], 9900)
+            for change in ({"probe_seed": 1}, {"steady_one_way_ms": [0] * 9999},
+                           {"steady_one_way_ms": [0] * 9999 + [float("inf")]},
+                           {"one_way_ms": []}):
+                log.write_text(json.dumps(sample | change), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    read_sample(log, 2, probe_seed=142)
+
     def test_nested_latency_allows_only_rounding_slack(self):
         batch = dict(users=1, blocks=1, seconds=1, mbps=4.194304)
         for latency, expected in [(9999, False), (1000.1, False), (1000.05, True), (999, True)]:

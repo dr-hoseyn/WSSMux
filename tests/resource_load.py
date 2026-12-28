@@ -3,6 +3,7 @@ import concurrent.futures as futures
 import json
 import os
 from pathlib import Path
+import random
 import socket
 import sys
 import tempfile
@@ -62,7 +63,18 @@ def probe(backend, user):
     return (time.perf_counter() - start) * 1000
 
 
-def run(binary, count, tmp, peers):
+def steady_probes(ends, users, seed):
+    # Round up to complete sweeps so every stream has equal weight.
+    order = list(range(len(users)))
+    rng = random.Random(seed)
+    samples = []
+    while len(samples) < 10_000:
+        rng.shuffle(order)
+        samples.extend(probe(ends[i], users[i]) for i in order)
+    return samples
+
+
+def run(binary, count, tmp, peers, probe_seed=None):
     paced = "--gigabit" in sys.argv
     producers, rounds, block_size = transfer_plan(count, paced)
     backend = listener()
@@ -130,12 +142,17 @@ def run(binary, count, tmp, peers):
     # Keep connection order without logging or sorting inside the probe loop.
     samples = [probe(ends[i], users[i]) for i in range(count)]
     ms = sorted(samples)
-    print(json.dumps(dict(stable=count, seconds=elapsed, Mbps=rounds*bits_per_round/elapsed/1e6, cpu_cores=cores,
-                          rss_MiB=sum(p.memory_info().rss for p in peers)/2**20,
-                          handles_or_fds=sum((p.num_handles() if os.name == "nt" else p.num_fds())
-                                             for p in peers),
-                          p50_ms=ms[count//2], p95_ms=ms[count*95//100], p99_ms=ms[count*99//100],
-                          one_way_ms=samples)), flush=True)
+    result = dict(stable=count, seconds=elapsed, Mbps=rounds*bits_per_round/elapsed/1e6, cpu_cores=cores,
+                  rss_MiB=sum(p.memory_info().rss for p in peers)/2**20,
+                  handles_or_fds=sum((p.num_handles() if os.name == "nt" else p.num_fds())
+                                     for p in peers),
+                  p50_ms=ms[count//2], p95_ms=ms[count*95//100], p99_ms=ms[count*99//100],
+                  one_way_ms=samples)
+    if probe_seed is not None:
+        result.update(probe_seed=probe_seed, steady_one_way_ms=steady_probes(ends, users, probe_seed))
+    print(json.dumps(result), flush=True)
+    # The interleaved comparison keeps both ends open after the warmup.
+    return [(ends[i], users[i]) for i in range(count)]
 
 
 if __name__ == "__main__":
@@ -151,7 +168,8 @@ if __name__ == "__main__":
     try:
         with tempfile.TemporaryDirectory() as d:
             try:
-                run(sys.argv[1], int(sys.argv[2]), Path(d), peers)
+                seed = int(sys.argv[sys.argv.index("--probe-seed") + 1]) if "--probe-seed" in sys.argv else None
+                run(sys.argv[1], int(sys.argv[2]), Path(d), peers, seed)
             finally:
                 stop()
                 for p in peers:
