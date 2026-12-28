@@ -318,7 +318,29 @@ mod linux {
         assert_eq!(retrans_hold(0, Some(Sample { cookie: 2, ..b }), Some(a)), 0);
         assert_eq!(retrans_hold(0, Some(b), Some(b)), 0);
     }
+    // Bound new replay reads only when several carriers are actually
+    // delivering bulk data in both directions. Idle connections do not count.
+    fn shared_limit(senders: usize, reverse: u64) -> usize {
+        if senders < 3 || reverse < 512 * 1024 {
+            return 0;
+        }
+        ((8usize << 20) / senders).clamp(768 << 10, 3 << 20)
+    }
+
+    #[test]
+    fn duplex_credit_is_bounded_and_excludes_single_pairs() {
+        assert_eq!(shared_limit(2, u64::MAX), 0);
+        assert_eq!(shared_limit(8, 1024), 0);
+        assert_eq!(shared_limit(4, 1 << 20), 2 << 20);
+        assert_eq!(shared_limit(100, 1 << 20), 768 << 10);
+    }
+
     async fn sample(app: Arc<App>, pool: Option<Arc<Pool>>) {
+        let manage = app.cfg.wan_fast
+            && app.cfg.adaptive_pacing
+            && app.cfg.adaptive_scheduler
+            && matches!(app.cfg.credentials().security, crate::Security::WsMux);
+        let mut last_rx = app.metrics.received.load(Relaxed);
         let mut previous: HashMap<(Pair, u64), (Sample, u8, u8)> = HashMap::new();
         loop {
             // Preserve the upload sender's longer sample interval. The
@@ -328,6 +350,9 @@ mod linux {
             if pool.is_some() && app.halt.token().requested() {
                 return;
             }
+            let received = app.metrics.received.load(Relaxed);
+            let reverse = received.saturating_sub(last_rx);
+            last_rx = received;
             let links: Vec<_> = if let Some(pool) = &pool {
                 pool.state
                     .lock()
@@ -359,6 +384,7 @@ mod linux {
             previous = tokio::task::spawn_blocking(move || {
                 let mut sock = None;
                 let mut next = HashMap::new();
+                let mut busy = Vec::new();
                 let sample_quiet = owner.cfg.adaptive_scheduler && links.len() <= 8;
                 let count = links.len();
                 for (i, (path, session)) in links.into_iter().enumerate() {
@@ -423,6 +449,13 @@ mod linux {
                         } else {
                             (0, 0, false)
                         };
+                    if manage
+                        && let Some((s, (old, _, _))) = current.zip(prior)
+                        && s.cookie == old.cookie
+                        && s.acked.saturating_sub(old.acked) >= 262144
+                    {
+                        busy.push((path.clone(), snapshot));
+                    }
                     let delay = delay + slowdown;
                     if owner.cfg.adaptive_pacing {
                         if owner.cfg.wan_fast {
@@ -493,6 +526,19 @@ mod linux {
                     }
                     if current.is_some() || remote > 0 {
                         next.insert(key, (current.unwrap_or_default(), local, remote));
+                    }
+                }
+                let cap = shared_limit(busy.len(), reverse);
+                if cap > 0 {
+                    for (path, snapshot) in busy {
+                        let socket = path.socket.lock().unwrap();
+                        if *socket != snapshot {
+                            continue;
+                        }
+                        let hint = path.window_hint.load(Relaxed);
+                        if hint == 0 || hint > cap {
+                            path.window_hint.store(cap, Relaxed);
+                        }
                     }
                 }
                 next

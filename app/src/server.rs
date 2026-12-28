@@ -616,6 +616,22 @@ fn extra_spares(active: usize, impaired: usize) -> usize {
     if active < 4 { 0 } else { impaired.min(2) }
 }
 
+// Only add a speculative second lane while the transfer is alone,
+// or competing with one light request. Never revoke an existing pair.
+fn allow_extra_lane(occupied: usize, paired: usize, pressure: bool) -> bool {
+    paired == 0 && (occupied <= 1 || (occupied == 2 && !pressure))
+}
+
+#[test]
+fn lone_transfer_keeps_its_pair_but_a_burst_stops_growing() {
+    assert!(allow_extra_lane(1, 0, true));
+    assert!(allow_extra_lane(2, 0, false));
+    assert!(!allow_extra_lane(2, 0, true));
+    assert!(!allow_extra_lane(2, 1, false));
+    assert!(!allow_extra_lane(3, 0, false));
+    assert!(!allow_extra_lane(32, 3, false));
+}
+
 fn weak_pair(risk: u64, peer: u8, slow: u8) -> bool {
     risk >= 12 || (risk >= 4 && (peer >= 4 || slow > 0))
 }
@@ -834,6 +850,14 @@ impl Pool {
         {
             return None;
         }
+        if self.plain_wan && self.adaptive_scheduler {
+            let pressure = first.path.loss_pressure.load(Relaxed) >= 2
+                || first.path.peer_penalty.load(Relaxed) > 0
+                || first.session.queue_delay_band() > 0;
+            if !allow_extra_lane(occupied, self.paired.load(Relaxed), pressure) {
+                return None;
+            }
+        }
         let mut idle = 0;
         let mut live = 0usize;
         let mut best = None;
@@ -881,6 +905,7 @@ impl Pool {
             // Avoid committing a large transfer to a compromised second
             // lane. A busy pool gets a single lane if no healthy pair fits.
             if self.plain_wan
+                && occupied > 1
                 && weak_pair(
                     risk,
                     link.path.peer_penalty.load(Relaxed),

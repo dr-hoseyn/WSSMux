@@ -4,10 +4,30 @@ Keep the default WSSMux on public networks. WSMux exposes both control and
 user data to observation and modification, including by an active relay.
 Use it only on a trusted network or inside an independently encrypted tunnel.
 
+## WAN N-D trial
+
+The WSMux WAN preset keeps the warm pool and session ceiling. It
+limits extra active lanes when users arrive together. One adaptive
+pair may run at a time. An isolated transfer retains WAN M partner
+selection. With two occupied lanes, adding a partner requires no
+existing pair and no primary loss pressure, peer penalty or queue
+delay. At higher occupancy new streams stay on one lane. Existing
+pairs keep both lanes until they finish. The limit affects adaptive
+pairing only and does not change user admission.
+
+Linux peers with adaptive scheduling and pacing sample aggregate
+traffic in each direction. When at least three senders each advance
+by 256 KiB and reverse traffic reaches 512 KiB during a sample, they
+share an 8 MiB target for replay reads. Each sender gets a hint
+between 768 KiB and 3 MiB. A smaller existing limit wins. The
+per-sender minimum can make the sum exceed the target. Subsequent
+samples recalculate hints. Outstanding replay data remains intact.
+This policy does not change the wire format or require a new key.
+
 ## WAN N-C trial
 
 The Linux WSMux WAN scheduler uses a temporary penalty for slow early
-responses on unpaired streams. The request must contain 1–2048 early
+responses on unpaired streams. The request must contain 1â€“2048 early
 bytes, the first reply chunk must fit in 2048 bytes and the carrier
 must have a measured RTT. A wait beyond three seconds is ignored.
 A penalty lasts four or eight feedback ticks and is cleared on socket
@@ -39,7 +59,7 @@ backpressure behavior. A blocked reader can still delay existing streams
 on that carrier.
 
 After 30 seconds of stable control, the first fresh WSMux dial waits
-20â€“25 ms instead of 80â€“100 ms. Failed attempts retain the normal
+20أ¢â‚¬â€œ25 ms instead of 80أ¢â‚¬â€œ100 ms. Failed attempts retain the normal
 backoff. Authentication and generation retirement are unchanged.
 These scheduling and retry changes use `wan_fast`. The unmasked write
 optimization is independent of tuning.
