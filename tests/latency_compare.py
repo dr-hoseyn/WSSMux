@@ -1,5 +1,6 @@
 """Compare established streams in short interleaved sweeps with an A/A control."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import hashlib
 import itertools
@@ -11,7 +12,7 @@ import statistics
 import tempfile
 
 from performance_report import median_interval
-from resource_load import probe, run
+from resource_load import probe, receive, run, transfer_plan
 
 
 ARMS = ("base", "control", "candidate")
@@ -50,7 +51,23 @@ def stop(peers):
         process.wait()
 
 
-def launch(binaries, users, order, seed):
+def repeat_transfer(pairs):
+    producers, rounds, size = transfer_plan(len(pairs), False)
+    active = pairs[:producers]
+    block = bytes(size)
+
+    def send(user):
+        for _ in range(rounds):
+            user.sendall(block)
+
+    with ThreadPoolExecutor(2 * producers) as pool:
+        jobs = [pool.submit(receive, backend, rounds * size, size) for backend, _ in active]
+        jobs.extend(pool.submit(send, user) for _, user in active)
+        for job in jobs:
+            job.result()
+
+
+def launch(binaries, users, order, seed, repeat_bulk=False):
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         links = {}
         for arm in order:
@@ -67,7 +84,18 @@ def launch(binaries, users, order, seed):
         for arm in order:
             for pair in links[arm]:
                 probe(*pair)
-        return dict(launch_order=order, **measure(links, seed))
+        group = dict(launch_order=order, **measure(links, seed))
+        if repeat_bulk:
+            # Move the most recent transfer without restarting any tunnel.
+            first = links[order[0]]
+            repeat_transfer(first)
+            for pair in first:
+                probe(*pair)
+            for arm in order:
+                for pair in links[arm]:
+                    probe(*pair)
+            group["after_bulk"] = dict(arm=order[0], **measure(links, seed))
+        return group
 
 
 def main():
@@ -78,6 +106,7 @@ def main():
     parser.add_argument("--users", type=int, default=128)
     parser.add_argument("--groups", type=int, default=12)
     parser.add_argument("--seed", type=int, default=142)
+    parser.add_argument("--repeat-bulk", action="store_true")
     args = parser.parse_args()
     if args.groups < 6 or args.groups % 6 or args.users < 1:
         parser.error("use positive users and a positive multiple of six groups")
@@ -86,7 +115,7 @@ def main():
     hashes = {arm: hashlib.sha256(path.read_bytes()).hexdigest() for arm, path in binaries.items()}
     groups = []
     for i, order in enumerate(schedule(args.groups // 6, random.Random(args.seed))):
-        groups.append(launch(binaries, args.users, order, args.seed + i))
+        groups.append(launch(binaries, args.users, order, args.seed + i, args.repeat_bulk))
     summary = {}
     for arm in ("control", "candidate"):
         summary[arm] = {}

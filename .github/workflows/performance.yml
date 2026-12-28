@@ -75,7 +75,7 @@ jobs:
         run: |
           ulimit -Sn 65536
           "$RUNNER_TEMP/bench-venv/bin/python" -B tests/latency_compare.py \
-            pair/base pair/candidate reports/latency.json --groups 30 \
+            pair/base pair/candidate reports/latency.json --groups 30 --repeat-bulk \
             > reports/latency.log 2> reports/latency.stderr
       - name: Measure allocations with the existing opt-in instrumentation
         run: |
