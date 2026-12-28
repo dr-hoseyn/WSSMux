@@ -13,16 +13,20 @@ async def exercise(version, protocol="wssmux"):
     primary.delay = backup.delay = .004
     accepted = 0
     final = a.Event()
+    user_count = 3
+    closed = 0
     half_closed = a.Event()
 
     async def backend(reader, writer):
-        nonlocal accepted
+        nonlocal accepted, closed
         accepted += 1
         try:
             while data := await reader.read(65536):
                 writer.write(data)
                 await writer.drain()
-            half_closed.set()
+            closed += 1
+            if closed == user_count:
+                half_closed.set()
             await final.wait()
             writer.write(b"trailer")
             await writer.drain()
@@ -40,14 +44,14 @@ async def exercise(version, protocol="wssmux"):
             users = []
             try:
                 await lab.wait_for(lambda: len(primary.links) == 2)
-                for _ in range(3):
+                for _ in range(user_count):
                     users.append(await a.open_connection(lab.HOST, lab.USER))
 
                 async def exchange(pair, data):
                     r, w = pair
                     w.write(data)
                     await w.drain()
-                    assert await r.readexactly(len(data)) == data
+                    await lab.expect_echo(r, data)
 
                 await a.gather(*(exchange(u, b"ready") for u in users))
                 control = primary.links[0]
@@ -55,13 +59,16 @@ async def exercise(version, protocol="wssmux"):
                     packets = [os.urandom((2 << 20) + i) for i in range(len(users))]
                     running = a.gather(*(exchange(u, data) for u, data in zip(users, packets)))
                     await a.sleep(.025)
-                    assert not running.done()
+                    if running.done():
+                        await running
+                        raise AssertionError("transfer finished before route failure")
                     old.open = False
                     old.links[-1].transport.abort()
                     await lab.wait_for(lambda: any(link != control for link in new.links))
                     await a.wait_for(running, 20)
                     old.open = True
-                    assert accepted == len(users)
+                    if accepted != len(users):
+                        raise AssertionError("backend connection count changed during resume")
                     if sys.platform == "linux" and version == "2":
                         # Only one data carrier exists. After the old socket
                         # closes, both directions must sample the new tuple.
@@ -83,8 +90,10 @@ async def exercise(version, protocol="wssmux"):
                 await lab.wait_for(lambda: len(backup.links) >= 2)
                 final.set()
                 for r, _ in users:
-                    assert await a.wait_for(r.read(), 12) == b"trailer"
-                assert accepted == len(users)
+                    if await a.wait_for(r.read(), 12) != b"trailer":
+                        raise AssertionError("incorrect trailer after half-close")
+                if accepted != len(users):
+                    raise AssertionError("backend connection count changed during resume")
                 await lab.wait_for(lambda: lab.status()["carrier_resumes"] >= 3)
                 print("resume", protocol, version, "unchanged backend connections", accepted, flush=True)
             finally:
@@ -113,17 +122,19 @@ async def silence():
                 try:
                     writer.write(b"ready")
                     await writer.drain()
-                    assert await reader.readexactly(5) == b"ready"
+                    await lab.expect_echo(reader, b"ready")
                     # Idle peers must answer probes without an unnecessary redial.
                     await a.sleep(6)
-                    assert not backup.links and lab.status()["carrier_resumes"] == 0
+                    if backup.links or lab.status()["carrier_resumes"] != 0:
+                        raise AssertionError("idle carrier was replaced")
                     primary.silent = True
                     data = os.urandom(131073)
                     writer.write(data)
                     await writer.drain()
-                    assert await a.wait_for(reader.readexactly(len(data)), 10) == data
+                    await a.wait_for(lab.expect_echo(reader, data), 10)
                     writer.write_eof()
-                    assert await a.wait_for(reader.read(), 5) == b""
+                    if await a.wait_for(reader.read(), 5):
+                        raise AssertionError("extra data after silent route recovery")
                     print("silent path recovered", flush=True)
                 finally:
                     writer.close()
@@ -162,7 +173,7 @@ async def alternate_rejects_while_owner_is_unreachable():
         stack.callback(writer.close)
         writer.write(b"before")
         await writer.drain()
-        assert await reader.readexactly(6) == b"before"
+        await lab.expect_echo(reader, b"before")
 
         # Leave the control channel healthy and make the owning data route
         # unavailable for one complete replacement dial round.
@@ -175,13 +186,16 @@ async def alternate_rejects_while_owner_is_unreachable():
                        for route in (primary_addr, alternate_addr))
 
         await a.wait_for(lab.wait_for(attempted_both_routes), 8)
-        assert lab.status()["recovering_carriers"] == 1
-        assert lab.status()["resume_failures"] == 0
+        if lab.status()["recovering_carriers"] != 1:
+            raise AssertionError("expected one recovering carrier")
+        if lab.status()["resume_failures"] != 0:
+            raise AssertionError("backup rejection ended recovery")
         primary.open = True
         writer.write(b"after")
         await writer.drain()
-        assert await a.wait_for(reader.readexactly(5), 10) == b"after"
-        assert accepted == 1
+        await a.wait_for(lab.expect_echo(reader, b"after"), 10)
+        if accepted != 1:
+            raise AssertionError("backend connection was replaced")
         await lab.wait_for(lambda: lab.status()["carrier_resumes"] == 1)
         print("resume survived a rejection from a backup without its ticket", flush=True)
 
@@ -211,15 +225,16 @@ async def long_dial_leaves_time_for_carrier_fallback():
         stack.callback(writer.close)
         writer.write(b"before")
         await writer.drain()
-        assert await reader.readexactly(6) == b"before"
+        await lab.expect_echo(reader, b"before")
         control, data = primary.links
         data.transport.abort()
         await a.wait_for(attempted_backup.wait(), 5)
         writer.write(b"after")
         await writer.drain()
-        assert await a.wait_for(reader.readexactly(5), 24) == b"after"
+        await a.wait_for(lab.expect_echo(reader, b"after"), 24)
         await lab.wait_for(lambda: lab.status()["carrier_resumes"] == 1)
-        assert control in primary.links and lab.status()["reconnects"] == 0
+        if control not in primary.links or lab.status()["reconnects"] != 0:
+            raise AssertionError("carrier replacement disturbed the control channel")
         print("carrier recovered within the shared deadline with dial=120", flush=True)
 
 
@@ -256,7 +271,8 @@ async def slow_progress():
                 await lab.wait_for(lambda: len(route.links) == 2 and lab.status()["current_carriers"] == 1)
                 original = route.links.copy()
                 await a.wait_for(lab.transfer(196608), 40)
-                assert route.links == original
+                if route.links != original:
+                    raise AssertionError("slow but active route was replaced")
             finally:
                 await lab.stop(client)
         finally:

@@ -12,7 +12,6 @@ profile-alloc = ["diagnostics", "dep:stats_alloc"]
 diagnostics = ["wssmux-smux/diagnostics"]
 
 [dependencies]
-stats_alloc = {version = "=0.1.10", optional = true}
 tokio = { workspace = true, features = ["signal"] }
 serde = { version = "1", features = ["derive"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
@@ -29,6 +28,9 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
+
+[target.'cfg(not(target_env = "musl"))'.dependencies]
+stats_alloc = {version = "=0.1.10", optional = true}
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

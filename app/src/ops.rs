@@ -4,25 +4,45 @@ use serde_json::{Value, json};
 use std::{
     fs,
     net::SocketAddr,
+    path::Path,
     sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
 };
 
-fn proc_fields(stat: &str) -> Option<impl Iterator<Item = &str>> {
-    Some(stat.rsplit_once(')')?.1.split_whitespace())
+// Linux can truncate comm in the middle of a UTF-8 character. Only the
+// fields after the final ')' are needed, and comm itself can contain ')'.
+fn proc_fields(stat: &[u8]) -> Option<impl Iterator<Item = &str>> {
+    let end = stat.iter().rposition(|&b| b == b')')?;
+    Some(
+        std::str::from_utf8(&stat[end + 1..])
+            .ok()?
+            .split_ascii_whitespace(),
+    )
+}
+
+fn parse_rss_kib(status: &[u8]) -> Option<u64> {
+    let value = status
+        .split(|&b| b == b'\n')
+        .find_map(|line| line.strip_prefix(b"VmRSS:"))?;
+    std::str::from_utf8(value)
+        .ok()?
+        .split_ascii_whitespace()
+        .next()?
+        .parse()
+        .ok()
 }
 
 pub(super) fn cpu_ticks() -> Option<u64> {
-    parse_cpu_ticks(&fs::read_to_string("/proc/self/stat").ok()?)
+    parse_cpu_ticks(&fs::read("/proc/self/stat").ok()?)
 }
 
-fn parse_cpu_ticks(stat: &str) -> Option<u64> {
+fn parse_cpu_ticks(stat: &[u8]) -> Option<u64> {
     let mut fields = proc_fields(stat)?;
     let user = fields.nth(11)?.parse::<u64>().ok()?;
     user.checked_add(fields.next()?.parse().ok()?)
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn live_start_ticks(stat: &str) -> Option<u64> {
+fn live_start_ticks(stat: &[u8]) -> Option<u64> {
     let mut fields = proc_fields(stat)?;
     if matches!(fields.next()?, "Z" | "X" | "x") {
         return None;
@@ -48,16 +68,11 @@ impl ProcessSample {
         }
         // CPU and process identity come from the same observation. Read
         // other processes separately when validating a published snapshot.
-        let stat = fs::read_to_string("/proc/self/stat").ok();
-        let rss = fs::read_to_string("/proc/self/status").ok().and_then(|s| {
-            s.lines().find_map(|line| {
-                line.strip_prefix("VmRSS:")?
-                    .split_whitespace()
-                    .next()?
-                    .parse()
-                    .ok()
-            })
-        });
+        let stat = fs::read("/proc/self/stat").ok();
+        let rss = fs::read("/proc/self/status")
+            .ok()
+            .as_deref()
+            .and_then(parse_rss_kib);
         Self {
             cpu: stat.as_deref().and_then(parse_cpu_ticks),
             rss,
@@ -71,7 +86,7 @@ impl ProcessSample {
 
 #[cfg(target_os = "linux")]
 fn process_start_ticks(pid: u32) -> Option<u64> {
-    live_start_ticks(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+    live_start_ticks(&fs::read(format!("/proc/{pid}/stat")).ok()?)
 }
 
 #[cfg(target_os = "linux")]
@@ -81,9 +96,10 @@ fn check_snapshot_process(v: &Value) -> Result<()> {
         .and_then(|pid| u32::try_from(pid).ok())
         .ok_or("missing or invalid pid")?;
     let live_start = process_start_ticks(pid).ok_or("tunnel process no longer running")?;
-    if let Some(recorded) = v.get("process_start_ticks")
-        && recorded.as_u64() != Some(live_start)
-    {
+    let recorded = v["process_start_ticks"]
+        .as_u64()
+        .ok_or("missing or invalid process_start_ticks")?;
+    if recorded != live_start {
         return Err("status belongs to a previous process".into());
     }
     Ok(())
@@ -557,6 +573,10 @@ fn open_private(path: &str, exclusive: bool) -> std::io::Result<fs::File> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
+        if !exclusive {
+            // A FIFO could replace the lock path after configuration validation.
+            options.custom_flags(libc::O_NONBLOCK);
+        }
     }
     options.open(path)
 }
@@ -577,8 +597,21 @@ pub(super) fn read_status(path: &str) -> Result<Vec<u8>> {
     )
 }
 
+fn check_lock_type(meta: fs::Metadata) -> Result<()> {
+    if !meta.is_file() {
+        return Err("status_file lock must be a regular file".into());
+    }
+    Ok(())
+}
+
 pub fn check_status_path(path: &str, role: &str) -> Result<()> {
     status_extension(path)?;
+    // Validate without creating or acquiring a lock during a live service check.
+    match fs::metadata(format!("{path}.lock")) {
+        Ok(meta) => check_lock_type(meta)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
     match fs::symlink_metadata(path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err.into()),
@@ -597,6 +630,7 @@ pub fn check_status_path(path: &str, role: &str) -> Result<()> {
 
 fn claim_status(path: &str, role: &str) -> Result<fs::File> {
     let lock = open_private(&format!("{path}.lock"), false)?;
+    check_lock_type(lock.metadata()?)?;
     lock.try_lock()
         .map_err(|e| format!("cannot lock status_file: {e}"))?;
     check_status_path(path, role)?;
@@ -796,9 +830,25 @@ fn check_ready_snapshot(v: &Value) -> Result<()> {
 }
 
 #[cfg(unix)]
+fn signal_reload(kill: &Path, pid: u32) -> std::io::Result<std::process::ExitStatus> {
+    use std::process::Command;
+    let pid = pid.to_string();
+    match Command::new(kill).args(["-HUP", &pid]).status() {
+        // Minimal Linux images may only have the shell's built-in kill.
+        // Pass the validated PID as data and never retry a delivered signal.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Command::new("/bin/sh")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .args(["-c", r#"kill -HUP "$1""#, "wssmux", &pid])
+            .status(),
+        result => result,
+    }
+}
+
+#[cfg(unix)]
 pub fn reload_service(cfg: &Config) -> Result<()> {
     let pid = std::env::var("MAINPID")?.parse::<u32>()?;
-    if pid <= 1 {
+    if pid <= 1 || pid > i32::MAX as u32 {
         return Err("invalid service pid".into());
     }
     let read = |path: &str| -> Result<Value> {
@@ -822,12 +872,7 @@ pub fn reload_service(cfg: &Config) -> Result<()> {
     if !before["reload_ok"].is_u64() || !before["reload_rejected"].is_u64() {
         return Err("service cannot confirm reload".into());
     }
-    if !std::process::Command::new("/bin/kill")
-        .arg("-HUP")
-        .arg(pid.to_string())
-        .status()?
-        .success()
-    {
+    if !signal_reload(Path::new("/bin/kill"), pid)?.success() {
         return Err("cannot signal service".into());
     }
     let expected = json!(*cfg.policy.borrow());
@@ -873,15 +918,20 @@ async fn reload_certificate(app: &App, file: &settings::File) -> Result<bool> {
         }
         Err(error) => (false, error.reason()),
     };
+    log_certificate_reload(accepted, reason);
+    Ok(accepted)
+}
+
+#[cfg(any(unix, test))]
+fn log_certificate_reload(accepted: bool, reason: &str) {
     log_event!(
         "{}",
         json!({"event":"certificate_reload","accepted":accepted,"reason":reason})
     );
-    Ok(accepted)
 }
 
 #[cfg(unix)]
-async fn reload_credentials(app: &App, path: &str, file: &settings::File) -> Result<bool> {
+async fn reload_credentials(app: &App, path: &Path, file: &settings::File) -> Result<bool> {
     let file = file.clone();
     let path = path.to_owned();
     let next = tokio::task::spawn_blocking(move || file.reload(&path)).await?;
@@ -923,7 +973,7 @@ async fn reload_credentials(app: &App, path: &str, file: &settings::File) -> Res
     Ok(accepted)
 }
 
-async fn signal(_app: &App, _path: &str, _file: &settings::File) -> Result<()> {
+async fn signal(_app: &App, _path: &Path, _file: &settings::File) -> Result<()> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -944,11 +994,15 @@ async fn signal(_app: &App, _path: &str, _file: &settings::File) -> Result<()> {
                     let file = _file.clone();
                     let observed =
                         tokio::task::spawn_blocking(move || file.certificate_stamp()).await?;
-                    if let Some(Ok(observed)) = observed
-                        && stamp != Some(observed)
-                        && reload_certificate(_app, _file).await?
-                    {
-                        stamp = Some(observed);
+                    match observed {
+                        Some(Err(error)) => log_certificate_reload(false, error.reason()),
+                        Some(Ok(current))
+                            if stamp != Some(current)
+                                && reload_certificate(_app, _file).await? =>
+                        {
+                            stamp = Some(current);
+                        }
+                        _ => {}
                     }
                     continue;
                 }
@@ -986,7 +1040,7 @@ async fn signal(_app: &App, _path: &str, _file: &settings::File) -> Result<()> {
     tokio::signal::ctrl_c().await?;
     Ok(())
 }
-pub async fn serve(app: Arc<App>, path: &str, file: &settings::File) -> Result<()> {
+pub async fn serve(app: Arc<App>, path: &Path, file: &settings::File) -> Result<()> {
     let _status_lock = app
         .cfg
         .status_file
@@ -1178,9 +1232,8 @@ mod tests {
                 json!(key),
                 json!(token)
             );
-            let path = config.to_str().unwrap();
             save(&config, original.as_bytes())?;
-            let file = settings::read(path)?;
+            let file = settings::read(&config)?;
             let app = App::new(
                 Config::parse(file.clone())?,
                 descriptors::Budget {
@@ -1325,6 +1378,18 @@ mod tests {
         );
         assert_eq!(failure_reason(&unrelated), "failed");
     }
+    #[cfg(unix)]
+    #[test]
+    fn reload_signals_a_child_when_the_external_kill_is_missing() -> Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+        let mut child = std::process::Command::new("sleep").arg("3").spawn()?;
+        let result = signal_reload(Path::new("/bin/wssmux-missing-kill"), child.id());
+        let status = child.wait()?;
+        assert!(result?.success());
+        assert_eq!(status.signal(), Some(libc::SIGHUP));
+        Ok(())
+    }
+
     #[test]
     fn paused_admission_is_not_ready() {
         let now = std::time::SystemTime::now()
@@ -1333,25 +1398,48 @@ mod tests {
             .as_secs();
         let mut v = json!({"pid":std::process::id(), "state":"running", "unix":now,
                            "peer":"localhost", "current_carriers":1, "fd_paused":false});
+        #[cfg(target_os = "linux")]
+        {
+            assert!(check_ready_snapshot(&v).is_err());
+            for bad in [Value::Null, json!("0"), json!(u64::MAX)] {
+                v["process_start_ticks"] = bad;
+                assert!(check_ready_snapshot(&v).is_err());
+            }
+            v["process_start_ticks"] = json!(process_start_ticks(std::process::id()).unwrap());
+        }
         assert!(check_ready_snapshot(&v).is_ok());
         v["fd_paused"] = true.into();
         assert!(check_ready_snapshot(&v).is_err());
     }
 
     #[test]
-    fn process_stat_fields_are_independent_and_ignore_parentheses_in_names() {
-        let stat = "42 (worker ) 1) S 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 222 23";
+    fn procfs_preserves_counters_when_name_ends_mid_character() {
+        let stat = b"42 (worker ) \xc3) S 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 222 23";
         assert_eq!(parse_cpu_ticks(stat), Some(29));
         assert_eq!(live_start_ticks(stat), Some(222));
+        assert_eq!(
+            parse_rss_kib(b"Name:\tworker \xc3\nVmRSS:\t123 kB\n"),
+            Some(123)
+        );
+        assert_eq!(parse_rss_kib(b"Name:\tVmRSS: 123 kB\n"), None);
+        assert_eq!(parse_rss_kib(b"VmRSS:\t\xff kB\n"), None);
+        assert_eq!(live_start_ticks(b"42 (missing delimiter"), None);
+    }
+
+    #[test]
+    fn process_stat_fields_are_independent_and_ignore_parentheses_in_names() {
+        let stat = "42 (worker ) 1) S 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 222 23";
+        assert_eq!(parse_cpu_ticks(stat.as_bytes()), Some(29));
+        assert_eq!(live_start_ticks(stat.as_bytes()), Some(222));
         let overflow = stat.replace(" 14 ", " 18446744073709551615 ");
-        assert_eq!(parse_cpu_ticks(&overflow), None);
-        assert_eq!(live_start_ticks(&overflow), Some(222));
+        assert_eq!(parse_cpu_ticks(overflow.as_bytes()), None);
+        assert_eq!(live_start_ticks(overflow.as_bytes()), Some(222));
         let truncated = stat.split_once(" 222").unwrap().0;
-        assert_eq!(parse_cpu_ticks(truncated), Some(29));
-        assert_eq!(live_start_ticks(truncated), None);
+        assert_eq!(parse_cpu_ticks(truncated.as_bytes()), Some(29));
+        assert_eq!(live_start_ticks(truncated.as_bytes()), None);
         for state in ["Z", "X", "x"] {
             assert_eq!(
-                live_start_ticks(&stat.replace(" S ", &format!(" {state} "))),
+                live_start_ticks(stat.replace(" S ", &format!(" {state} ")).as_bytes()),
                 None
             );
         }
@@ -1370,11 +1458,12 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn zombie_process_stat_has_no_live_identity() -> Result<()> {
-        let stat = fs::read_to_string("/proc/self/stat")?;
+        let stat = fs::read("/proc/self/stat")?;
         assert!(live_start_ticks(&stat).is_some());
-        let (prefix, fields) = stat.rsplit_once(')').unwrap();
-        let (_, tail) = fields.trim_start().split_once(' ').unwrap();
-        assert_eq!(live_start_ticks(&format!("{prefix}) Z {tail}")), None);
+        let mut zombie = stat;
+        let end = zombie.iter().rposition(|&b| b == b')').unwrap();
+        zombie[end + 2] = b'Z';
+        assert_eq!(live_start_ticks(&zombie), None);
         Ok(())
     }
 

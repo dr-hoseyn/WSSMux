@@ -172,6 +172,29 @@ async def map_readiness():
         print("PASS map mismatch, backend failure details and per-map capacity")
 
 
+async def metrics_is_not_a_backend():
+    # DNS names pass static validation. A listening exporter must not satisfy
+    # readiness, and a real second member must remain eligible for forwarding.
+    metrics = f"{lab.HOST}:{lab.DEAD}"
+    for fallback in (False, True):
+        target = f"localhost:{lab.DEAD}"
+        async with AsyncExitStack() as stack:
+            if fallback:
+                target += "|" + lab.TARGET_ADDR
+                await stack.enter_async_context(await a.start_server(lab.echo, lab.HOST, lab.TARGET))
+            server = lab.start("server", sessions=1, target=target)
+            stack.push_async_callback(lab.stop, server)
+            client = lab.start("client", sessions=1, target=target, metrics_bind=metrics)
+            stack.push_async_callback(lab.stop, client)
+            await lab.wait_for(lambda: (lab.ROOT / "client.json").exists()
+                               and status("client")["current_carriers"] == 1)
+            await check("tunnel-ready", True)
+            await check("ready", fallback, errors=() if fallback else ("backends not ready",))
+            if fallback:
+                await a.wait_for(lab.transfer(65536), 6)
+    print("PASS metrics listener excluded from backend probes and forwarding")
+
+
 async def mapped_backend():
     async with AsyncExitStack() as stack:
         await stack.enter_async_context(await a.start_server(lab.echo, lab.HOST, lab.TARGET))
@@ -323,6 +346,7 @@ async def paced_burst():
 
 
 if __name__ == "__main__":
+    a.run(a.wait_for(metrics_is_not_a_backend(), 35))
     a.run(a.wait_for(mapped_backend(), 25))
     a.run(a.wait_for(source_capacity(), 25))
     a.run(a.wait_for(config_change_during_probe(), 25))

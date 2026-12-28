@@ -171,7 +171,17 @@ dial = 3
         (root / "large").chmod(0o600)
         (root / "large-token").write_text(client.replace('"token"', '"large"'))
         assert b"invalid secret file" in run("check", "large-token", False).stderr
+        lock = root / "server.json.lock"
+        lock.mkdir()
+        for cmd in ("check", "server"):
+            assert b"status_file lock must be a regular file" in run(cmd, "server", False).stderr
+        lock.rmdir()
+        assert not (root / "server.json").exists()
         if hasattr(os, "mkfifo"):
+            os.mkfifo(lock, 0o600)
+            for cmd in ("check", "server"):
+                assert b"status_file lock must be a regular file" in run(cmd, "server", False).stderr
+            lock.unlink()
             os.mkfifo(root / "fifo", 0o600)
             assert b"configuration must be a regular file" in run("check", "fifo", False).stderr
             (root / "fifo-token").write_text(client.replace('"token"', '"fifo"'))
@@ -219,11 +229,22 @@ dial = 3
             client.replace(f'metrics_bind = "127.0.0.1:{metrics}"', f'metrics_bind = "127.0.0.1:{hub}"'),
             client + f'backups = ["127.0.0.1:{metrics}"]\n',
             client + f'backups = ["[::ffff:127.0.0.1]:{metrics}"]\n',
+            client.replace(backend, str(metrics)),
+            client.replace(backend, f"127.0.0.1:{metrics}"),
+            client.replace(backend, f"0.0.0.0:{metrics}"),
+            client.replace(backend, f"80|[::ffff:127.0.0.1]:{metrics}"),
+            client.replace(backend, f"loopback4({metrics})"),
+            client.replace(backend, f"[::1]:{metrics}").replace(
+                f'metrics_bind = "127.0.0.1:{metrics}"', f'metrics_bind = "[::1]:{metrics}"'
+            ),
             client.replace(f'127.0.0.1:{metrics}', f'[::1]:{hub}') + 'backups = ["::1"]\n',
         ):
             (root / "invalid").write_text(config)
             assert b"metrics_bind" in run("check", "invalid", False).stderr
+        (root / "distinct").write_text(client.replace(backend, f"127.0.0.2:{metrics}"))
+        run("check", "distinct")
         (root / "wrong").write_text(client.replace('"token"', '"bad"'))
+        assert not lock.exists()
         peers = []
         try:
             for role in ("server", "client"):
@@ -239,6 +260,10 @@ dial = 3
             else:
                 raise RuntimeError("no carrier pool")
             assert json.loads((root / "server.json").read_text())["protocol"] == "wsmux"
+            assert lock.is_file()
+            run("check", "server")
+            assert b"cannot lock status_file" in run("server", "server", False).stderr
+            assert json.loads((root / "server.json").read_text())["pid"] == peers[0].pid
             assert scrape(metrics, path="/", expected=404) == ""
             assert scrape(metrics, method="POST", expected=405) == ""
             if sys.platform == "linux":
@@ -248,6 +273,11 @@ dial = 3
                 (root / "stale.json").write_text(json.dumps(stale))
                 (root / "stale").write_text(server.replace('"server.json"', '"stale.json"'))
                 assert b"previous process" in run("tunnel-ready", "stale", False).stderr
+                del stale["process_start_ticks"]
+                (root / "stale.json").write_text(json.dumps(stale))
+                run("status", "stale")
+                for command in ("ready", "tunnel-ready"):
+                    assert b"process_start_ticks" in run(command, "stale", False).stderr
                 scrape_after_fd_pressure(metrics, peers[1])
             run("probe", "client")
             run("probe", "wrong", False)

@@ -21,14 +21,14 @@ async def serve(reader, writer):
 
 
 async def download(count):
-    start = time.monotonic()
+    start = time.perf_counter()
     reader, writer = await a.open_connection(lab.HOST, lab.USER)
     try:
         writer.write(bytes([count]))
         for _ in range(count):
             if await reader.readexactly(len(PAYLOAD)) != PAYLOAD:
                 raise ValueError("corrupt response")
-        elapsed = (time.monotonic() - start) * 1000
+        elapsed = (time.perf_counter() - start) * 1000
         if await reader.read(1):
             raise ValueError("extra data")
         return round(elapsed, 1)
@@ -58,8 +58,11 @@ async def trial(binary, pool, users):
 
 
 async def main():
+    pool, users = int(sys.argv[2]), int(sys.argv[3])
+    if min(pool, users) < 1:
+        raise ValueError("pool and users must be positive")
     async with await a.start_server(serve, lab.HOST, lab.TARGET):
-        await trial(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]))
+        await trial(sys.argv[1], pool, users)
 
 
 if __name__ == "__main__":

@@ -47,17 +47,36 @@ Licenses are allowed by an explicit SPDX list. The private-workspace exception a
 
 ## Performance interpretation and reproduction
 
-The manual workflow uses one Ubuntu runner for both builds, the same Rust toolchain, locked dependency graphs, and four trials with alternating execution order. It executes the existing end-to-end TLS tunnel workload through the normal server and client binaries. Configurable load holds 128–4096 connections open, with 16 active producers. Sustained mode paces bulk traffic at 1 Gbit/s for about 30 seconds per trial. The report includes bulk throughput, CPU cores used during transfer, combined RSS, open descriptors, p50/p95/p99 round-trip probes after transfer, executable size and allocation logs from the smux example and the instrumented end-to-end tunnel. The older WAN and scheduler harnesses cover impairment and latency during mixed bulk and short-request traffic.
+For smaller local checks, `tests/performance_report.py` and `tests/resource_load.py` also accept 1–15 connections. Each connection then carries bulk traffic. Unpaced trials transfer 32 MiB per active producer, while `--gigabit` shares the same aggregate target rate across all active producers. Compare runs with the same connection count and pacing setting.
 
-Timing and resource differences larger than 10% in the adverse direction in all four matched pairs are flagged for a repeat. GitHub-hosted numbers are advisory. For a dedicated Linux host, build both revisions with the same toolchain, target, flags and allocator, generate the fixtures, and run from the candidate checkout:
+The manual workflow uses one Ubuntu runner for both builds, the same Rust toolchain, locked dependency graphs, and ten matched pairs of fresh launches. A seeded shuffle balances which binary runs first. It executes the existing end-to-end TLS tunnel workload through the normal server and client binaries. Configurable load holds 128–4096 connections open, with 16 active producers. Sustained mode paces bulk traffic at 1 Gbit/s for about 30 seconds per trial. The report includes bulk throughput, average CPU cores during transfer, combined client and server CPU seconds per transfer, combined RSS, open descriptors, p50/p95/p99 one-way backend-to-user delivery times after transfer, executable size and allocation logs from the smux example and the instrumented end-to-end tunnel. The older WAN and scheduler harnesses cover impairment and latency during mixed bulk and short-request traffic.
+
+The first sweep retains the original connection order, `one_way_ms` and percentile keys. With 128 connections the second slowest probe determines p99. Keep that measurement to detect a transient slowdown. The repeated phase then collects at least 10,000 additional observations in complete sweeps. Both arms use the same seeded permutation per sweep. `steady_one_way_ms` retains these observations in time order and `steady_p*_ms` uses nearest ranks. Both phases include scheduling overhead. Neither measures latency during bulk traffic. Peer logs are separate in each trial's `.stderr` file.
+
+The report compares matched launch pairs. Its nonparametric interval for the median paired change uses binomial order statistics with at least 95% coverage assuming independent pairs. It counts each pair once, regardless of the number of probes. Fewer than six pairs cannot give finite two-sided bounds and are marked inconclusive. An interval allowing more than 10% adverse change triggers a repeat warning. Check both phases against the service's latency budget. Host contention and thermal drift can affect multiple pairs together. A clean report does not establish performance equivalence.
+
+GitHub-hosted numbers are advisory. On a dedicated Linux host build both revisions with the same toolchain, target, flags and allocator, generate the fixtures, and run from the candidate checkout. Compare the baseline against itself first to measure noise. Choose a positive even `--pairs` count and retain the seed and both report directories.
 
 ```sh
 sh fixtures/generate.sh
 ulimit -Sn 65536
-python3 -B tests/performance_report.py /path/to/base/wssmux /path/to/candidate/wssmux 1024 reports --gigabit
+python3 -B tests/performance_report.py /path/to/base/wssmux /path/to/base/wssmux 1024 control --gigabit --pairs 30 --seed 142
+python3 -B tests/performance_report.py /path/to/base/wssmux /path/to/candidate/wssmux 1024 reports --gigabit --pairs 30 --seed 142
 ```
 
 Python 3.11+ and psutil 7.2.2 are used by the workflow. Record idle host load and CPU governor for controlled trials. Use the same candidate harness for both revisions. The smux example measures component allocations. The separate instrumented tunnel run reports allocation counts across 1,000 transfers. The loopback latency probes measure warm paths after transfer and the RSS value is a sample.
+
+### Isolating tail latency from host drift
+
+The unpaced 128-connection workflow also saves this diagnostic in `latency.json`. To reproduce it locally, use the same directory and fixtures as above. Reserve enough CPU, memory and descriptors for three simultaneous tunnels.
+
+```sh
+python3 -B tests/latency_compare.py /path/to/base/wssmux /path/to/candidate/wssmux latency.json --groups 30 --seed 142
+```
+
+Each group starts two independent copies of the baseline and one candidate. Each tunnel receives the same unpaced bulk warmup. After all three are live, one untimed sweep precedes the timed probes. The runner switches tunnels after each sweep of 128 connections by default. It shuffles connection order identically across tunnels and balances all six permutations of tunnel order for both launches and sweeps. Use a positive multiple of six groups. Each group yields one paired change per percentile, based on at least 10,000 observations per tunnel.
+
+Inspect `summary.control` (baseline versus baseline) alongside `summary.candidate`. Both use the same reference. The file preserves binary hashes, launch order, probe order seeds and raw one-way measurements. Large control differences indicate that the host or experiment is too variable for attribution. Do not subtract the control estimate from the candidate estimate. This test measures established streams sharing a host. Retain the separate fresh-launch and first-sweep results to detect startup or post-transfer regressions.
 
 ## GitHub activation and maintenance
 

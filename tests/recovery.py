@@ -18,13 +18,14 @@ class CountingRoute(lab.Route):
         await super().accept(reader, writer)
 
 
-async def verify(primary, backup):
+async def verify(primary, backup, deadline):
     client = lab.start("client", hub=PRIMARY, backups=[BACKUP], health=True,
                        workers=1, interval=3600)
     try:
         await lab.ready("long-interval")
         await lab.wait_for(lambda: lab.status().get("health"))
-        assert lab.status()["health"][1]["sample"]["reachable"]
+        if not lab.status()["health"][1]["sample"]["reachable"]:
+            raise AssertionError("backup unavailable before route failure")
         backup.cut()
         cfg = lab.ROOT / "client.toml"
         cfg.write_text(cfg.read_text().replace("interval = 3600", "interval = 1"))
@@ -33,7 +34,8 @@ async def verify(primary, backup):
                                                     stderr=a.subprocess.PIPE)
         try:
             _, err = await a.wait_for(duplicate.communicate(), 3)
-            assert duplicate.returncode and b"cannot lock status_file" in err
+            if not duplicate.returncode or b"cannot lock status_file" not in err:
+                raise AssertionError("duplicate client did not report status lock contention")
         finally:
             if duplicate.returncode is None:
                 duplicate.kill()
@@ -42,7 +44,14 @@ async def verify(primary, backup):
             proc = await a.create_subprocess_exec(
                 lab.BIN, name, "--config", cfg, env={**os.environ, "MAINPID": str(client.pid)},
                 stdout=a.subprocess.DEVNULL)
-            assert (await a.wait_for(proc.wait(), 9) == 0) == success
+            try:
+                code = await a.wait_for(proc.wait(), 9)
+                if (code == 0) != success:
+                    raise AssertionError(f"unexpected {name} exit code: {code}")
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
         await command("ready", False)
         await command("systemd-reload", True)
         await command("ready", True)
@@ -55,7 +64,8 @@ async def verify(primary, backup):
         await command("systemd-reload", False)
         cfg.write_text(saved + "\ncontrol_silence = 9\n")
         await command("systemd-reload", False)
-        assert lab.status()["reload_rejected"] == 1
+        if lab.status()["reload_rejected"] != 1:
+            raise AssertionError("expected one rejected reload")
         await command("ready", False)
         cfg.write_text(saved)
         await command("ready", True)
@@ -84,15 +94,18 @@ async def verify(primary, backup):
             link.close()
         await a.sleep(4.2)
         attempts = primary.refused
-        assert len(primary.links) == 1
+        if len(primary.links) != 1:
+            raise AssertionError("expected only the primary control link")
         backup.open = True
         await lab.wait_for(lambda: len(backup.links) >= 1)
         await lab.ready("after-refusals")
-        assert lab.status()["peer"] == PRIMARY
-        assert lab.status()["reconnects"] == 0
+        state = lab.status()
+        if state["peer"] != PRIMARY or state["reconnects"] != 0:
+            raise AssertionError("refusals disturbed the primary control link")
         print("RELIABILITY", dict(refreshed=refreshed, cleared=cleared,
                                   attempts=attempts), flush=True)
-        assert refreshed and cleared and 1 <= attempts <= 7
+        if not (refreshed and cleared and 1 <= attempts <= 7):
+            raise AssertionError("unexpected health state or retry count")
         # The same client must survive repeated control replacement.
         await a.sleep(.3)
         fds = lab.sample(client)[2]
@@ -104,12 +117,33 @@ async def verify(primary, backup):
             old.cut()
             await lab.wait_for(lambda: lab.status()["peer"] == addr)
             await lab.ready(f"replacement-{count}")
-            assert lab.status()["reconnects"] == count
-        await lab.wait_for(lambda: not backup.links and len(primary.links) == 2)
+            if lab.status()["reconnects"] != count:
+                raise AssertionError(f"expected {count} control reconnects")
+        # Recovery must still finish within the normal readiness deadline.
+        # The pool is a floor: a replacement and a recovered carrier can both
+        # be healthy. The server retires surplus idle carriers after 60 s.
+        def settled():
+            state = lab.status()
+            return (not backup.links and state["peer"] == PRIMARY
+                    and state["current_carriers"] >= 1
+                    and len(primary.links) == state["current_carriers"] + 1
+                    and not state["recovering_carriers"] and not state["retiring_carriers"]
+                    and not state["streams"])
+
+        await lab.wait_for(settled)
+        if len(primary.links) > 2:
+            print("WAIT_IDLE_CARRIERS", len(primary.links) - 1, flush=True)
+            deadline.reschedule(deadline.when() + 70)
+            async with a.timeout(70):
+                while len(primary.links) != 2 or not settled():
+                    await a.sleep(.25)
+        if lab.status()["reconnects"] != count:
+            raise AssertionError("control link changed during idle retirement")
         await a.sleep(.3)
         end_fds = lab.sample(client)[2]
         print("CLIENT_FDS", fds, end_fds)
-        assert end_fds <= fds + 1
+        if end_fds > fds + 1:
+            raise AssertionError(f"open descriptors increased from {fds} to {end_fds}")
     finally:
         await lab.stop(client)
 
@@ -122,7 +156,8 @@ async def main():
         server = lab.start("server", workers=1)
         try:
             await a.sleep(.25)
-            await a.wait_for(verify(primary, backup), 60)
+            async with a.timeout(60) as deadline:
+                await verify(primary, backup, deadline)
         finally:
             await lab.stop(server)
 
