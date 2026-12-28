@@ -41,11 +41,13 @@ for role in client server; do
   for invalid in 0 3 129; do
     sed 's/^workers = "auto"/workers = 4/' "$tmp/$role.toml" > "$tmp/bad.toml"
     echo "max_workers = $invalid" >> "$tmp/bad.toml"
+    echo "manual_tuning = true" >> "$tmp/bad.toml"
     if target/debug/wssmux check --config "$tmp/bad.toml"; then exit 1; fi
   done
   for invalid in 'resume_record_bytes = 16383' 'resume_record_bytes = 65505' 'resume_read_timeout = 4' 'resume_read_timeout = 21'; do
     cp "$tmp/$role.toml" "$tmp/bad.toml"
     echo "$invalid" >> "$tmp/bad.toml"
+    echo "manual_tuning = true" >> "$tmp/bad.toml"
     if target/debug/wssmux check --config "$tmp/bad.toml"; then exit 1; fi
   done
   {

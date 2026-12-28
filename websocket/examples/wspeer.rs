@@ -164,6 +164,7 @@ async fn exchange(mut x: Socket, case: &str, g: &Supervisor) {
             println!("bytes={seen} frames={frames}");
             x = Socket {
                 congestion: None,
+                rejoin_offset: None,
                 reader: r,
                 writer: sender.await.unwrap(),
             };
@@ -240,6 +241,7 @@ async fn one(tcp: Tcp, is_server: bool, case: String) {
         control_resume: false,
         control_maps: false,
         rejoin: None,
+        rejoin_offset: None,
         allow_raw: case == "raw",
         limits: if case == "oversize" {
             ws::Limits::CONTROL

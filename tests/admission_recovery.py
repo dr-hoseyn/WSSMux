@@ -120,6 +120,8 @@ async def run(binary, baseline, pki, tmp):
             if not baseline:
                 cfg["primary_first"] = True
         config = tmp / f"{role}.toml"
+        if not baseline:
+            cfg["manual_tuning"] = True
         config.write_text("\n".join(f"{k} = {json.dumps(v)}" for k,v in cfg.items()))
         log = (tmp / f"{role}.log").open("a")
         files.append(log)

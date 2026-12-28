@@ -487,3 +487,53 @@ fn wsmux_does_not_send_token_or_accept_an_unsigned_upgrade() {
         server.await.unwrap();
     })
 }
+
+#[test]
+fn tls_rejoin_offsets_require_a_ticket_and_echo_exactly() {
+    run(async {
+        let g = Supervisor::new(cfg());
+        for pos in [None, Some(0), Some(1u64 << 40)] {
+            let mut s = scope(&g, 5000);
+            let mut t = scope(&g, 5000);
+            let (a, b) = pair(&mut s).await;
+            let bind = |mut link: Link| {
+                link.handshake.secure = true;
+                link.handshake.binding = Some([7; 32]);
+                link
+            };
+            let opts = Options {
+                version: Some(Version::V2),
+                admission: true,
+                data_heartbeat_4s: true,
+                resume: true,
+                ..Default::default()
+            };
+            let server = tokio::spawn(async move {
+                accept(bind(Link::plain(b)), "shared", opts, &mut t)
+                    .await
+                    .unwrap()
+                    .admit(true, &mut t)
+                    .await
+                    .unwrap()
+            });
+            let client = connect(
+                bind(Link::plain(a)),
+                "test.local",
+                "/tunnel/resume",
+                "shared",
+                Options {
+                    rejoin: Some(Ticket::issue().unwrap()),
+                    rejoin_offset: pos,
+                    ..opts
+                },
+                &mut s,
+            )
+            .await
+            .unwrap();
+            for side in [client, server.await.unwrap()] {
+                assert!(side.info.rejoining);
+                assert_eq!(side.framed().unwrap().rejoin_offset, pos);
+            }
+        }
+    })
+}

@@ -52,7 +52,7 @@ async def exercise():
             try:
                 start("server")
                 await snapshot("server", lambda s: s["state"] == "running")
-                client = start("client", limit=8, sessions=1, workers=1, max_workers=2)
+                client = start("client", manual_tuning=True, limit=8, sessions=1, workers=1, max_workers=2)
                 live = await snapshot("client", lambda s: s["carriers"] == 1)
                 assert (live["workers"], live["max_workers"], live["draining_workers"]) == (1, 2, 0)
                 server = await snapshot("server", lambda s: s["carriers"] == 1)
@@ -87,6 +87,7 @@ async def exercise():
                 client = start("client", single_cpu=pinned, workers="auto", resume_record_bytes=16384, resume_read_timeout=10)
                 await snapshot("server", lambda s: (s["agreed_limit"] or 0) > 8 and s["carriers"])
                 auto = await snapshot("client", lambda s: s["pid"] == client.pid and s["carriers"] > 0)
+                await snapshot("client", lambda s: s["carriers"] == 24 and s["agreed_sessions"] == 26)
                 if pinned:
                     assert (auto["base_workers"], auto["max_workers"]) == (1, 1)
                 await lab.transfer(512 * 1024)

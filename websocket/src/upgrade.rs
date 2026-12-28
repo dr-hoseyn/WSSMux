@@ -81,7 +81,7 @@ impl Handshake {
         hash.update(&nonce);
         hash.update(key.as_bytes());
         hash.update(path.as_bytes());
-        if let Some(value) = offer {
+        if let Some(ref value) = offer {
             hash.update(b"\0resume\0");
             hash.update(value.as_bytes());
         }
@@ -184,6 +184,8 @@ pub struct Options {
     pub control_resume: bool,
     pub control_maps: bool,
     pub rejoin: Option<Ticket>,
+    /// Optional client receive position for a TLS data rejoin.
+    pub rejoin_offset: Option<u64>,
     pub allow_raw: bool,
     pub limits: Limits,
 }
@@ -207,6 +209,7 @@ impl Default for Options {
             resume: false,
             control_resume: false,
             rejoin: None,
+            rejoin_offset: None,
             allow_raw: false,
             limits: Limits::DATA,
         }
@@ -232,6 +235,7 @@ pub struct Negotiated {
     pub probe_payload: bool,
     pub ticket: Option<Ticket>,
     pub rejoining: bool,
+    pub rejoin_offset: Option<u64>,
 }
 pub enum Carrier {
     Framed(Socket),
@@ -312,6 +316,25 @@ fn token_ok(token: &str) -> Result<()> {
     }
     Ok(())
 }
+const OFFSET: &str = "X-WSSMux-Rejoin-Offset";
+
+fn parse_offset(text: &str) -> Result<u64> {
+    let n = text.parse::<u64>().map_err(|_| BAD)?;
+    if n.to_string() != text {
+        return Err(BAD);
+    }
+    Ok(n)
+}
+
+#[test]
+fn rejoin_offset_is_canonical() {
+    assert_eq!(parse_offset("0").unwrap(), 0);
+    assert_eq!(parse_offset(&u64::MAX.to_string()).unwrap(), u64::MAX);
+    for value in ["", "+1", "00", "-1", "18446744073709551616"] {
+        assert!(parse_offset(value).is_err());
+    }
+}
+
 type Fields<'a> = &'a [httparse::Header<'a>];
 fn field<'a>(headers: Fields<'a>, name: &str) -> Result<Option<&'a str>> {
     let mut v = None;
@@ -486,7 +509,8 @@ fn carrier(
     let carrier = if raw {
         Carrier::Raw(Input::raw(rx, tail), tx)
     } else {
-        let socket = Socket::open(rx, tail, tx, server, limits);
+        let mut socket = Socket::open(rx, tail, tx, server, limits);
+        socket.rejoin_offset = info.rejoin_offset;
         #[cfg(target_os = "linux")]
         let socket = Socket {
             congestion: congestion.map(String::into_boxed_str),
@@ -588,6 +612,7 @@ fn validate_response(
         probe_payload: false,
         ticket: None,
         rejoining: false,
+        rejoin_offset: None,
     };
     info.probe_payload = path == Route::Probe
         && extensions
@@ -663,6 +688,16 @@ fn validate_response(
                 return Err(Error::Admission);
             }
             info.rejoining = true;
+        }
+        if let Some(value) = field(h, OFFSET)? {
+            let n = parse_offset(value)?;
+            if !info.rejoining
+                || !matches!(bound, Some(ServerProof::Expected(_)))
+                || opts.rejoin_offset != Some(n)
+            {
+                return Err(BAD);
+            }
+            info.rejoin_offset = Some(n);
         }
         if raw && info.admission {
             return Err(Error::Admission);
@@ -802,7 +837,7 @@ async fn connect_inner(
         if let Some(n) = opts.floor {
             write!(req, "{MUX}Pool: {n}\r\n").unwrap()
         }
-        if let Some(value) = offer {
+        if let Some(ref value) = offer {
             write!(req, "{RESUME}: {value}\r\n").unwrap();
         }
         if link.handshake.extensions() && binary && opts.stripe && opts.stream_reset {
@@ -819,6 +854,14 @@ async fn connect_inner(
         }
         if link.handshake.extensions() && opts.idle {
             write!(req, "{MUX}Idle: 1\r\n").unwrap()
+        }
+        if link.handshake.binding.is_some()
+            && !link.handshake.wsmux
+            && offer.is_some()
+            && opts.rejoin.is_some()
+            && let Some(n) = opts.rejoin_offset
+        {
+            write!(req, "{OFFSET}: {n}\r\n").unwrap();
         }
         if link.handshake.extensions() && opts.admission {
             write!(req, "{MUX}Admission: 1\r\n").unwrap()
@@ -968,6 +1011,7 @@ fn response(
         probe_payload: false,
         ticket: None,
         rejoining: false,
+        rejoin_offset: None,
     };
     let mut raw = false;
     if path == Route::Probe {
@@ -1086,6 +1130,15 @@ fn response(
                     Ticket::parse(offer)?
                 };
                 info.ticket = Some(ticket);
+                if info.rejoining
+                    && ctx.binding.is_some()
+                    && !ctx.wsmux
+                    && let Some(value) = field(h, OFFSET)?
+                {
+                    let n = parse_offset(value)?;
+                    info.rejoin_offset = Some(n);
+                    write!(res, "{OFFSET}: {n}\r\n").unwrap();
+                }
                 write!(res, "{RESUME}: 1.{}\r\n", STANDARD.encode(ticket.0)).unwrap();
             }
             if info.stripe {

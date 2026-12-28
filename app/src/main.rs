@@ -60,7 +60,17 @@ use wssmux_smux::{Config as MuxConfig, Role, Session, Stream, Version};
 use wssmux_transport::{Deadline, Listener, RuntimeConfig, Scope, Stop, Supervisor, Tcp, runtime};
 use wssmux_websocket::{self as ws, Kind, Route};
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
-#[cfg(all(target_os = "linux", target_env = "musl"))]
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_env = "musl",
+        all(
+            target_env = "gnu",
+            feature = "compact-heap",
+            not(feature = "profile-alloc")
+        )
+    )
+))]
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(all(feature = "profile-alloc", not(target_env = "musl")))]
@@ -228,6 +238,7 @@ struct TcpPath {
     peer_penalty: std::sync::atomic::AtomicU8,
     adaptive_delay: std::sync::atomic::AtomicU64,
     pacing_bytes_per_sec: std::sync::atomic::AtomicU64,
+    window_hint: std::sync::atomic::AtomicUsize,
     loss_pressure: std::sync::atomic::AtomicU8,
 }
 
@@ -245,6 +256,8 @@ impl TcpPath {
         current.1 = current.1.wrapping_add(1);
         self.penalty.store(0, std::sync::atomic::Ordering::Relaxed);
         self.adaptive_delay
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.window_hint
             .store(0, std::sync::atomic::Ordering::Relaxed);
         self.pacing_bytes_per_sec
             .store(0, std::sync::atomic::Ordering::Relaxed);
@@ -442,7 +455,17 @@ async fn run_role(app: Arc<App>) -> Result<()> {
 fn main() -> Result<()> {
     use std::io::{Write, stdout};
 
-    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_env = "musl",
+            all(
+                target_env = "gnu",
+                feature = "compact-heap",
+                not(feature = "profile-alloc")
+            )
+        )
+    ))]
     if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none()
         && std::env::var_os("MIMALLOC_RESET_DELAY").is_none()
     {
@@ -451,6 +474,15 @@ fn main() -> Result<()> {
         mimalloc::option_set(mimalloc::sys::mi_option_purge_delay, 0);
     }
 
+    #[cfg(all(
+        target_os = "linux",
+        feature = "compact-heap",
+        not(feature = "profile-alloc")
+    ))]
+    if std::env::var_os("MIMALLOC_ALLOW_THP").is_none() {
+        // Avoid retaining a whole huge page for a small per-worker allocation.
+        mimalloc::option_set(mimalloc::sys::mi_option_allow_thp, 0);
+    }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args == ["version"] || args == ["--version"] {
         writeln!(stdout().lock(), "wssmux {}", env!("CARGO_PKG_VERSION"))?;

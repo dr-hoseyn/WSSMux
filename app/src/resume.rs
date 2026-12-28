@@ -130,7 +130,16 @@ pub(super) fn start(
                 rx: 0,
                 tx: Replay::default(),
                 path,
-                limit: replay_limit(cfg.receive),
+                limit: if app.cfg.lossy_wan
+                    && app.cfg.adaptive_scheduler
+                    && app.cfg.adaptive_pacing
+                    && app.cfg.opts.carrier_congestion == wssmux_transport::CarrierCongestion::Bbr
+                {
+                    // Grow on demand up to the normal replay budget for high-BDP paths.
+                    bbr_window(cfg.receive)
+                } else {
+                    sender_window(cfg.receive, app.cfg.lossy_wan && app.cfg.adaptive_scheduler)
+                },
             };
             let result = app
                 .halt
@@ -159,6 +168,31 @@ fn replay_limit(receive: u32) -> usize {
     base.max((bytes / 2).min(1792 << 10)).max(extra)
 }
 
+// Keep the final grouped batch inside four MiB on
+// adaptive WAN links. Leave smaller budgets and non-adaptive links alone.
+fn sender_window(receive: u32, adaptive_wan: bool) -> usize {
+    let base = replay_limit(receive);
+    if adaptive_wan {
+        base.max(receive as usize / 2).min((4 << 20) - (132 << 10))
+    } else {
+        base
+    }
+}
+
+fn bbr_window(receive: u32) -> usize {
+    let headroom = 132 << 10;
+    sender_window(receive, true).max((receive as usize / 2).min((8 << 20) - headroom))
+}
+
+#[test]
+fn bbr_window_respects_small_budgets_and_batch_headroom() {
+    for size in [65536, 1 << 20, 4 << 20] {
+        assert_eq!(bbr_window(size), sender_window(size, true));
+    }
+    assert_eq!(bbr_window(12 << 20), 6 << 20);
+    assert_eq!(bbr_window(32 << 20) + (132 << 10), 8 << 20);
+}
+
 #[derive(Default)]
 struct Replay {
     base: u64,
@@ -182,7 +216,20 @@ impl Replay {
             .checked_add(size as u64)
             .ok_or("offset exhausted")?;
         // Reserve once before copying any part of the selected smux batch.
-        self.bytes.reserve(size);
+        let used = self.bytes.len();
+        let needed = used.checked_add(size).ok_or("replay size exhausted")?;
+        if needed > self.bytes.capacity() {
+            // Avoid doubling multi-MiB queues for a single additional batch.
+            // Keep normal geometric growth on the small-message path.
+            if needed > 512 << 10 {
+                let target = needed
+                    .checked_next_multiple_of(512 << 10)
+                    .ok_or("replay size exhausted")?;
+                self.bytes.reserve_exact(target - used);
+            } else {
+                self.bytes.reserve(size);
+            }
+        }
         for part in parts {
             self.bytes.extend(part);
         }
@@ -256,10 +303,12 @@ async fn redial(
     info: ws::Negotiated,
     route: &AtomicUsize,
     recovery_deadline: Instant,
+    rx: u64,
 ) -> Result<Replacement> {
     let mut first = (route.load(Relaxed) + 1) % app.cfg.hubs.len();
     let mut opts = app.cfg.opts;
     opts.rejoin = info.ticket;
+    opts.rejoin_offset = Some(rx);
     opts.version = Some(info.version);
     loop {
         // Publish the outcome before waking another queued handshake.
@@ -308,6 +357,7 @@ impl State {
         let mut replacement = None;
         let mut deadline = None;
         loop {
+            let early = socket.rejoin_offset;
             let (mut reader, mut writer) = socket.split();
             writer.pack_prefix();
             let due = deadline.unwrap_or_else(|| Instant::now() + GRACE);
@@ -315,7 +365,14 @@ impl State {
             let exchange = within_deadline(
                 due,
                 until_replaced(
-                    sync(self.port.stop.clone(), &mut reader, &mut writer, self.rx),
+                    sync_attachment(
+                        self.port.stop.clone(),
+                        &mut reader,
+                        &mut writer,
+                        self.rx,
+                        early,
+                        route.is_none(),
+                    ),
                     replacements,
                     route.is_none(),
                     &mut incoming,
@@ -418,7 +475,7 @@ impl State {
             drop(writer);
             let wait = async {
                 if let Some(ref route) = route {
-                    Box::pin(redial(app, info, route, due)).await
+                    Box::pin(redial(app, info, route, due, self.rx)).await
                 } else if let Some(new) = incoming {
                     Ok(new)
                 } else {
@@ -472,10 +529,33 @@ impl State {
 
 // Offset exchange precedes every attachment. A peer cannot request bytes
 // that were already discarded, nor acknowledge beyond the buffered tail.
+#[cfg(test)]
 async fn sync(stop: Stop, r: &mut ws::Reader, w: &mut ws::Writer, rx: u64) -> Result<Option<u64>> {
+    sync_attachment(stop, r, w, rx, None, false).await
+}
+
+// Only the TLS client can supply its position in the upgrade. The server
+// still sends its position after admission. Legacy peers exchange both frames.
+async fn sync_attachment(
+    stop: Stop,
+    r: &mut ws::Reader,
+    w: &mut ws::Writer,
+    rx: u64,
+    early: Option<u64>,
+    server: bool,
+) -> Result<Option<u64>> {
     let mut ctx = scope(stop.clone(), 5);
-    w.send(Kind::Binary, true, &rx.to_be_bytes(), &mut ctx)
-        .await?;
+    if server || early.is_none() {
+        w.send(Kind::Binary, true, &rx.to_be_bytes(), &mut ctx)
+            .await?;
+    }
+    if server {
+        if let Some(ack) = early {
+            return Ok(Some(ack));
+        }
+    } else if early.is_some_and(|sent| sent != rx) {
+        return Err("stale rejoin position".into());
+    }
     let mut buf = [0; 8];
     let mut n = 0;
     loop {
@@ -748,11 +828,16 @@ async fn send(
     let mut pace_start = Instant::now();
     let mut reported = changed.borrow().1;
     let mut pulse = false;
-    let mut observed = reported;
     let mut last_bulk = Some(Instant::now());
     let mut header = [0; HEADER];
     loop {
         let (ack, received) = *changed.borrow_and_update();
+        // Limit new reads only. A reduced hint must never truncate the
+        // replay queue or block transmission of a pending replay.
+        let limit = match path.window_hint.load(Relaxed) {
+            0 => limit,
+            n => n.min(limit),
+        };
         if ack > cursor {
             return Err("ack beyond write".into());
         }
@@ -769,12 +854,8 @@ async fn send(
                 .await?;
         }
         pulse |= pending.pulse;
-        // Observe traffic in both directions. Use existing wakes, including
-        // heartbeats, so idle carriers need no extra timer or background task.
-        if received.saturating_sub(observed) >= 16384 {
-            last_bulk = Some(Instant::now());
-        }
-        observed = received;
+        // Inbound bulk does not need outbound replay space. Only outgoing
+        // payloads re-arm the idle trim, using existing wakeups.
         // Piggyback credits on ready data, even when inbound traffic is continuous.
         if cursor == tx.end() && tx.bytes.len() < limit && input.try_batch()? {
             tx.append_batch(input.payloads())?;
@@ -2095,6 +2176,34 @@ token_file={}"#,
         tx.packet(&mut frame, tx.base, 0);
         assert_eq!(&frame[HEADER..], &[7; 17]);
         assert_eq!(tx.end(), CHUNK as u64);
+    }
+
+    #[test]
+    fn adaptive_window_bounds_large_budgets_and_preserves_small_ones() {
+        for receive in [65536, 1 << 20, 4 << 20] {
+            assert_eq!(sender_window(receive, true), replay_limit(receive));
+        }
+        assert_eq!(sender_window(8 << 20, true) + (132 << 10), 4 << 20);
+        assert_eq!(sender_window(32 << 20, true) + (132 << 10), 4 << 20);
+        assert_eq!(sender_window(8 << 20, false), 3 << 20);
+    }
+
+    #[test]
+    fn large_replay_growth_preserves_wrapped_payload() {
+        let mut tx = Replay::default();
+        let chunk = vec![3; CHUNK];
+        for _ in 0..64 {
+            tx.append(&chunk).unwrap();
+        }
+        tx.accept((11 * CHUNK) as u64).unwrap();
+        let tail = vec![9; CHUNK];
+        for _ in 0..12 {
+            tx.append(&tail).unwrap();
+        }
+        assert_eq!(tx.end(), (76 * CHUNK) as u64);
+        assert!(tx.bytes.capacity() <= (4 << 20) + (512 << 10));
+        assert!(tx.bytes.iter().take(53 * CHUNK).all(|&b| b == 3));
+        assert!(tx.bytes.iter().skip(53 * CHUNK).all(|&b| b == 9));
     }
 
     #[test]
