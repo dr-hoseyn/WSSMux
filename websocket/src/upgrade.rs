@@ -81,7 +81,7 @@ impl Handshake {
         hash.update(&nonce);
         hash.update(key.as_bytes());
         hash.update(path.as_bytes());
-        if let Some(ref value) = offer {
+        if let Some(value) = offer {
             hash.update(b"\0resume\0");
             hash.update(value.as_bytes());
         }
@@ -238,7 +238,7 @@ pub struct Negotiated {
     pub rejoin_offset: Option<u64>,
 }
 pub enum Carrier {
-    Framed(Socket),
+    Framed(Box<Socket>),
     Raw(Input, Tx),
 }
 pub struct Upgraded {
@@ -248,7 +248,7 @@ pub struct Upgraded {
 impl Upgraded {
     pub fn framed(self) -> Result<Socket> {
         match self.carrier {
-            Carrier::Framed(c) => Ok(c),
+            Carrier::Framed(c) => Ok(*c),
             _ => Err(BAD),
         }
     }
@@ -516,7 +516,7 @@ fn carrier(
             congestion: congestion.map(String::into_boxed_str),
             ..socket
         };
-        Carrier::Framed(socket)
+        Carrier::Framed(Box::new(socket))
     };
     Ok(Upgraded { carrier, info })
 }
