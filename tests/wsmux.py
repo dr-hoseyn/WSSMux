@@ -273,6 +273,11 @@ dial = 3
                 (root / "stale.json").write_text(json.dumps(stale))
                 (root / "stale").write_text(server.replace('"server.json"', '"stale.json"'))
                 assert b"previous process" in run("tunnel-ready", "stale", False).stderr
+                del stale["process_start_ticks"]
+                (root / "stale.json").write_text(json.dumps(stale))
+                run("status", "stale")
+                for command in ("ready", "tunnel-ready"):
+                    assert b"process_start_ticks" in run(command, "stale", False).stderr
                 scrape_after_fd_pressure(metrics, peers[1])
             run("probe", "client")
             run("probe", "wrong", False)

@@ -96,9 +96,10 @@ fn check_snapshot_process(v: &Value) -> Result<()> {
         .and_then(|pid| u32::try_from(pid).ok())
         .ok_or("missing or invalid pid")?;
     let live_start = process_start_ticks(pid).ok_or("tunnel process no longer running")?;
-    if let Some(recorded) = v.get("process_start_ticks")
-        && recorded.as_u64() != Some(live_start)
-    {
+    let recorded = v["process_start_ticks"]
+        .as_u64()
+        .ok_or("missing or invalid process_start_ticks")?;
+    if recorded != live_start {
         return Err("status belongs to a previous process".into());
     }
     Ok(())
@@ -1397,6 +1398,15 @@ mod tests {
             .as_secs();
         let mut v = json!({"pid":std::process::id(), "state":"running", "unix":now,
                            "peer":"localhost", "current_carriers":1, "fd_paused":false});
+        #[cfg(target_os = "linux")]
+        {
+            assert!(check_ready_snapshot(&v).is_err());
+            for bad in [Value::Null, json!("0"), json!(u64::MAX)] {
+                v["process_start_ticks"] = bad;
+                assert!(check_ready_snapshot(&v).is_err());
+            }
+            v["process_start_ticks"] = json!(process_start_ticks(std::process::id()).unwrap());
+        }
         assert!(check_ready_snapshot(&v).is_ok());
         v["fd_paused"] = true.into();
         assert!(check_ready_snapshot(&v).is_err());
