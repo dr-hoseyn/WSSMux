@@ -236,6 +236,8 @@ struct TcpPath {
     penalty: std::sync::atomic::AtomicUsize,
     send_congested: std::sync::atomic::AtomicBool,
     peer_penalty: std::sync::atomic::AtomicU8,
+    recent_retrans: std::sync::atomic::AtomicU8,
+    rtt_us: std::sync::atomic::AtomicU32,
     adaptive_delay: std::sync::atomic::AtomicU64,
     pacing_bytes_per_sec: std::sync::atomic::AtomicU64,
     window_hint: std::sync::atomic::AtomicUsize,
@@ -254,6 +256,9 @@ impl TcpPath {
         let mut current = self.socket.lock().unwrap();
         current.0 = pair;
         current.1 = current.1.wrapping_add(1);
+        self.recent_retrans
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.rtt_us.store(0, std::sync::atomic::Ordering::Relaxed);
         self.penalty.store(0, std::sync::atomic::Ordering::Relaxed);
         self.adaptive_delay
             .store(0, std::sync::atomic::Ordering::Relaxed);
@@ -302,6 +307,7 @@ struct App {
     pool: elastic::Pool,
     registry: resume::Registry,
     resume_retry: Mutex<client::Retry>,
+    standby: Mutex<Option<client::Standby>>,
     carriers: Semaphore,
     handshakes: Semaphore,
     fresh_handshakes: Semaphore,
@@ -331,6 +337,7 @@ impl App {
             user_ips: Default::default(),
             registry: resume::Registry::default(),
             resume_retry: Mutex::default(),
+            standby: Mutex::default(),
             carriers: Semaphore::new(carrier_limit(cfg.sessions)),
             handshakes: Semaphore::new(8),
             // Keep one of the eight handshake permits available for recovery.

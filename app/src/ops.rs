@@ -255,6 +255,8 @@ pub struct Metrics {
     pub tcp_samples: AtomicU64,
     pub pacing_waits: AtomicU64,
     pub loss_record_turns: AtomicU64,
+    pub standby_opened: AtomicU64,
+    pub standby_taken: AtomicU64,
     pub adaptive_penalized: AtomicU64,
     pub tcp_penalized: AtomicU64,
     pub queue_full: AtomicU64,
@@ -435,6 +437,8 @@ impl Metrics {
         status["worker_guard"] = app.pool.guard_status();
         status["base_workers"] = json!(app.cfg.workers);
         status["max_workers"] = json!(app.cfg.max_workers);
+        status["standby_opened"] = json!(self.standby_opened.load(Relaxed));
+        status["standby_taken"] = json!(self.standby_taken.load(Relaxed));
         let resources = json!({
           "recovering_carriers":recovering,
           "carrier_resumes":self.resumed.load(Relaxed),"resume_failures":self.resume_failed.load(Relaxed),

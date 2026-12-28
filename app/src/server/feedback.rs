@@ -1,6 +1,7 @@
 //! Sample TCP progress for carrier placement and optional sender pacing.
 #[derive(Default, Clone, Copy)]
 struct Sample {
+    baseline_rate: u64,
     cookie: u64,
     acked: u64,
     unsent: u32,
@@ -12,8 +13,42 @@ struct Sample {
 }
 
 impl Sample {
+    // Only compare busy intervals. A quiet application is not a slow path.
+    fn progress(self, old: Self) -> (u64, u64) {
+        let (Some(t), Some(p)) = (self.at, old.at) else {
+            return (0, 0);
+        };
+        let ms = t.saturating_duration_since(p).as_millis();
+        if self.cookie != old.cookie
+            || !(100..=2000).contains(&ms)
+            || self.acked < old.acked
+            || self.unsent < 65536
+            || old.unsent < 65536
+        {
+            return (0, 0);
+        }
+        let rate = (self.acked - old.acked).saturating_mul(1000) / ms as u64;
+        let base = old.baseline_rate;
+        let drop = base >= 8 << 20 && rate < base / 2;
+        let next = if base == 0 {
+            rate
+        } else {
+            base - base / 4 + rate / 4
+        };
+        (next, if drop { 4 } else { 0 })
+    }
+
     // When the path queues for two samples, leave about 15% above
     // the measured minimum-delay bandwidth product. Zero removes the hint.
+    fn upload_hint(self, old: Self) -> usize {
+        if self.rtt_us.saturating_sub(self.min_rtt_us) < (self.min_rtt_us / 8).max(9000)
+            || old.rtt_us.saturating_sub(old.min_rtt_us) < (old.min_rtt_us / 8).max(9000)
+        {
+            return 0;
+        }
+        self.window_hint(old)
+    }
+
     fn window_hint(self, old: Self) -> usize {
         let (Some(t), Some(p)) = (self.at, old.at) else {
             return 0;
@@ -24,8 +59,8 @@ impl Sample {
             || !(100000..=2000000).contains(&dt)
             || base == 0
             || old.min_rtt_us == 0
-            || self.rtt_us.saturating_sub(base) < (base / 8).max(9000)
-            || old.rtt_us.saturating_sub(old.min_rtt_us) < (old.min_rtt_us / 8).max(9000)
+            || self.rtt_us.saturating_sub(base) < (base / 12).max(6000)
+            || old.rtt_us.saturating_sub(old.min_rtt_us) < (old.min_rtt_us / 12).max(6000)
         {
             return 0;
         }
@@ -35,7 +70,17 @@ impl Sample {
         if bytes < 524288 || (self.unsent < 16384 && old.unsent < 16384) {
             return 0;
         }
-        (u128::from(bytes) * u128::from(base) * 115 / (100 * dt)).clamp(2 << 20, 8 << 20) as usize
+        // Preserve headroom on a fast path with mild queueing. Reduce it
+        // only after a large delay increase persists across samples.
+        let headroom = if self.rtt_us.saturating_sub(base) >= (base / 3).max(20000) {
+            105
+        } else if bytes as u128 * 1000000 >= (48 << 20) * dt {
+            125
+        } else {
+            115
+        };
+        (u128::from(bytes) * u128::from(base) * headroom / (100 * dt)).clamp(2 << 20, 8 << 20)
+            as usize
     }
 
     // Distinguish loss-limited TCP from persistent queue inflation. Retransmits
@@ -80,8 +125,18 @@ impl Sample {
         let delay = (drain_ms / 32).min(8) + quality;
         // Loss-limited flows need to let TCP refill its congestion window.
         // Pace only a demonstrably fast sender with actual RTT inflation.
-        let rate = if !lossy && inflated && drain_ms >= 40 && ack_rate >= 8 << 20 {
-            (ack_rate.saturating_mul(3) / 2).clamp(8 << 20, 256 << 20)
+        let target_ms = (u64::from(self.min_rtt_us) / 3000).clamp(20, 60);
+        let sustained = prev.min_rtt_us > 0
+            && prev.rtt_us.saturating_sub(prev.min_rtt_us) >= prev.min_rtt_us / 3;
+        let rate = if !lossy && inflated && drain_ms >= target_ms && ack_rate >= 8 << 20 {
+            let margin = if sustained && drain_ms >= 2 * target_ms {
+                4
+            } else {
+                2
+            };
+            ack_rate
+                .saturating_add(ack_rate / margin)
+                .clamp(8 << 20, 256 << 20)
         } else {
             0
         };
@@ -185,6 +240,7 @@ mod linux {
             if u16::from_ne_bytes([attrs[2], attrs[3]]) == 2 {
                 // Fixed offsets in linux/tcp.h struct tcp_info.
                 return Some(Sample {
+                    baseline_rate: 0,
                     cookie: u64::from_ne_bytes(b[60..68].try_into().ok()?),
                     acked: u64::from_ne_bytes(data.get(120..128)?.try_into().ok()?),
                     unsent: u32::from_ne_bytes(data.get(144..148)?.try_into().ok()?),
@@ -238,10 +294,37 @@ mod linux {
     pub(in crate::server) async fn run(app: Arc<App>, pool: Arc<Pool>) {
         sample(app, Some(pool)).await
     }
+    // Sparse traffic rarely leaves enough queued bytes to trigger bulk pacing.
+    // Remember a fresh retransmission for five server samples, even if idle.
+    fn retrans_hold(old: u8, current: Option<Sample>, prior: Option<Sample>) -> u8 {
+        if let Some((a, b)) = current.zip(prior)
+            && a.cookie == b.cookie
+            && a.retrans > b.retrans
+        {
+            5
+        } else {
+            old.saturating_sub(1)
+        }
+    }
+    #[test]
+    fn short_flow_penalty_decays_and_ignores_socket_replacement() {
+        let a = Sample {
+            cookie: 1,
+            ..Default::default()
+        };
+        let b = Sample { retrans: 1, ..a };
+        assert_eq!(retrans_hold(0, Some(b), Some(a)), 5);
+        assert_eq!(retrans_hold(5, None, None), 4);
+        assert_eq!(retrans_hold(0, Some(Sample { cookie: 2, ..b }), Some(a)), 0);
+        assert_eq!(retrans_hold(0, Some(b), Some(b)), 0);
+    }
     async fn sample(app: Arc<App>, pool: Option<Arc<Pool>>) {
         let mut previous: HashMap<(Pair, u64), (Sample, u8, u8)> = HashMap::new();
         loop {
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            // Preserve the upload sender's longer sample interval. The
+            // download side still reacts twice as often to short queues.
+            let interval = if pool.is_some() { 400 } else { 200 };
+            tokio::time::sleep(Duration::from_millis(interval)).await;
             if pool.is_some() && app.halt.token().requested() {
                 return;
             }
@@ -277,6 +360,7 @@ mod linux {
                 let mut sock = None;
                 let mut next = HashMap::new();
                 let sample_quiet = owner.cfg.adaptive_scheduler && links.len() <= 8;
+                let count = links.len();
                 for (i, (path, session)) in links.into_iter().enumerate() {
                     let snapshot = *path.socket.lock().unwrap();
                     let (Some(pair), generation) = snapshot else {
@@ -287,9 +371,10 @@ mod linux {
                     // Idle carriers need no netlink query. Continue sampling
                     // a blocked sender even when it admits no fresh payload.
                     let active = session.take_tcp_activity()
+                        || (server && owner.cfg.wan_fast && i + 2 >= count)
                         || sample_quiet
                         || prior.is_some_and(|(s, score, _)| s.unsent > 0 || score > 0);
-                    let current = if active {
+                    let mut current = if active {
                         sock.get_or_insert_with(|| feedback_socket(owner.cfg.log))
                             .as_ref()
                             .and_then(|fd| query(fd, pair, i as u32 + 1))
@@ -301,7 +386,29 @@ mod linux {
                     if *guard != snapshot {
                         continue;
                     }
+                    if let Some(sample) = current
+                        && sample.rtt_us > 0
+                    {
+                        path.rtt_us.store(sample.rtt_us, Relaxed);
+                    }
+                    if server && owner.cfg.wan_fast {
+                        let penalty = retrans_hold(
+                            path.recent_retrans.load(Relaxed),
+                            current,
+                            prior.map(|p| p.0),
+                        );
+                        path.recent_retrans.store(penalty, Relaxed);
+                    }
                     let mut remote = prior.map_or(0, |(_, _, peer)| peer / 2);
+                    let slowdown = if owner.cfg.wan_fast
+                        && let (Some(s), Some((old, _, _))) = (current.as_mut(), prior)
+                    {
+                        let (base, penalty) = s.progress(old);
+                        s.baseline_rate = base;
+                        penalty
+                    } else {
+                        0
+                    };
                     let (delay, rate, lossy) =
                         if owner.cfg.adaptive_pacing || owner.cfg.adaptive_scheduler {
                             current
@@ -310,12 +417,19 @@ mod linux {
                         } else {
                             (0, 0, false)
                         };
+                    let delay = delay + slowdown;
                     if owner.cfg.adaptive_pacing {
                         if owner.cfg.wan_fast {
                             path.window_hint.store(
-                                current
-                                    .zip(prior)
-                                    .map_or(0, |(s, (p, _, _))| s.window_hint(p)),
+                                current.zip(prior).map_or(0, |(s, (p, _, _))| {
+                                    // Preserve F's bounded credit on sustained RTT inflation.
+                                    // Loss still disables rate pacing independently.
+                                    if server {
+                                        s.upload_hint(p)
+                                    } else {
+                                        s.window_hint(p)
+                                    }
+                                }),
                                 Relaxed,
                             );
                         }
@@ -470,6 +584,34 @@ fn sender_feedback_decays_and_is_symmetric() {
 }
 
 #[test]
+fn backlog_drop_is_socket_local_and_idle_resets_history() {
+    let now = std::time::Instant::now();
+    let a = Sample {
+        cookie: 1,
+        unsent: 65536,
+        baseline_rate: 16 << 20,
+        at: Some(now),
+        ..Default::default()
+    };
+    let b = Sample {
+        acked: 1 << 20,
+        at: Some(now + std::time::Duration::from_millis(250)),
+        ..a
+    };
+    assert_eq!(b.progress(a), (13 << 20, 4));
+    assert_eq!(Sample { cookie: 2, ..b }.progress(a), (0, 0));
+    assert_eq!(Sample { unsent: 0, ..b }.progress(a), (0, 0));
+    assert_eq!(
+        Sample {
+            acked: 4 << 20,
+            ..b
+        }
+        .progress(a),
+        (16 << 20, 0)
+    );
+}
+
+#[test]
 fn adaptive_feedback_distinguishes_loss_from_queue_inflation() {
     use std::time::{Duration, Instant};
     let now = Instant::now();
@@ -491,6 +633,14 @@ fn adaptive_feedback_distinguishes_loss_from_queue_inflation() {
     };
     let (delay, rate, lossy) = next.adaptive(old);
     assert!(delay > 0 && rate > 0 && !lossy);
+    assert_eq!(
+        next.adaptive(Sample {
+            rtt_us: 90000,
+            ..old
+        })
+        .1,
+        13107200
+    );
     let loss = Sample {
         retrans: 60,
         ..next
@@ -525,6 +675,42 @@ fn window_hint_requires_two_queued_samples_on_the_same_socket() {
         ..a
     };
     assert_eq!(b.window_hint(a), 4600000);
+    assert_eq!(
+        Sample {
+            acked: 24000000,
+            ..b
+        }
+        .window_hint(a),
+        7500000
+    );
+    assert_eq!(
+        Sample {
+            rtt_us: 140000,
+            ..b
+        }
+        .window_hint(a),
+        4200000
+    );
+    let queued = Sample {
+        rtt_us: 109000,
+        ..a
+    };
+    let next = Sample {
+        at: Some(now + std::time::Duration::from_millis(200)),
+        acked: 8000000,
+        ..queued
+    };
+    assert_eq!(next.window_hint(queued), 4600000);
+    assert_eq!(next.upload_hint(queued), 0);
+    assert_eq!(b.upload_hint(a), 4600000);
+    assert_eq!(
+        Sample {
+            rtt_us: 105000,
+            ..next
+        }
+        .window_hint(queued),
+        0
+    );
     assert_eq!(
         Sample { unsent: 0, ..b }.window_hint(Sample { unsent: 0, ..a }),
         0

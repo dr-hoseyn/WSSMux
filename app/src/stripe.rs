@@ -79,6 +79,15 @@ impl History {
         self.first_trial.store(state, Relaxed);
         opened
     }
+    // A transfer can end with a reset rather than a clean half-close.
+    // Invalidate only the small-flow prediction on real payload progress.
+    // Rate samples and trial eligibility still require completion.
+    pub fn note_progress(&self, before: u64, after: u64) {
+        if before <= 32 * 1024 && after > 32 * 1024 {
+            self.short_streak.store(0, Relaxed);
+        }
+    }
+
     pub fn repeated_short(&self) -> bool {
         self.short_streak.load(Relaxed) >= 3
     }
@@ -924,6 +933,21 @@ fn small_calls_suppress_only_speculative_trials() {
             DownloadTiming::default(),
         );
     }
+    assert!(h.repeated_short());
+    h.note_progress(0, 32768);
+    assert!(h.repeated_short());
+    h.note_progress(32768, 32769);
+    assert!(!h.repeated_short());
+    assert!(!h.expects_bulk(true));
+    for _ in 0..3 {
+        h.record_download(
+            128,
+            Duration::from_millis(95),
+            false,
+            DownloadTiming::default(),
+        );
+    }
+    h.note_progress(65536, 131072);
     assert!(h.repeated_short());
     h.record_download(
         512 << 10,
