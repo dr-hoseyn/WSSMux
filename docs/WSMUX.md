@@ -7,11 +7,11 @@ Use it only on a trusted network or inside an independently encrypted tunnel.
 ## WAN N-D trial
 
 The WSMux WAN preset keeps the warm pool and session ceiling. It
-limits extra active lanes when users arrive together. One adaptive
-pair may run at a time. An isolated transfer retains WAN M partner
-selection. With two occupied lanes, adding a partner requires no
-existing pair and no primary loss pressure, peer penalty or queue
-delay. At higher occupancy new streams stay on one lane. Existing
+limits extra active lanes when users arrive together. An isolated
+transfer retains WAN M partner selection. Two concurrent users can
+each use a pair when primary loss pressure, peer penalty and queue
+delay are absent. A partner uses a lane without counting as another
+user. At higher occupancy new streams stay on one lane. Existing
 pairs keep both lanes until they finish. The limit affects adaptive
 pairing only and does not change user admission.
 
@@ -27,7 +27,7 @@ This policy does not change the wire format or require a new key.
 ## WAN N-C trial
 
 The Linux WSMux WAN scheduler uses a temporary penalty for slow early
-responses on unpaired streams. The request must contain 1â€“2048 early
+responses on unpaired streams. The request must contain 1أ¢â‚¬â€œ2048 early
 bytes, the first reply chunk must fit in 2048 bytes and the carrier
 must have a measured RTT. A wait beyond three seconds is ignored.
 A penalty lasts four or eight feedback ticks and is cleared on socket
@@ -59,7 +59,7 @@ backpressure behavior. A blocked reader can still delay existing streams
 on that carrier.
 
 After 30 seconds of stable control, the first fresh WSMux dial waits
-20أ¢â‚¬â€œ25 ms instead of 80أ¢â‚¬â€œ100 ms. Failed attempts retain the normal
+20ط£آ¢أ¢â€ڑآ¬أ¢â‚¬إ“25 ms instead of 80ط£آ¢أ¢â€ڑآ¬أ¢â‚¬إ“100 ms. Failed attempts retain the normal
 backoff. Authentication and generation retirement are unchanged.
 These scheduling and retry changes use `wan_fast`. The unmasked write
 optimization is independent of tuning.

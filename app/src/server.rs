@@ -619,7 +619,14 @@ fn extra_spares(active: usize, impaired: usize) -> usize {
 // Only add a speculative second lane while the transfer is alone,
 // or competing with one light request. Never revoke an existing pair.
 fn allow_extra_lane(occupied: usize, paired: usize, pressure: bool) -> bool {
-    paired == 0 && (occupied <= 1 || (occupied == 2 && !pressure))
+    // A companion consumes a permit but is not a second user. Two
+    // simultaneous opens can both look like bulk before the prelude.
+    // Permit both to pair on an uncongested pool, never a third.
+    match (occupied, paired) {
+        (1, 0) => true,
+        (2, 0) | (3, 1) => !pressure,
+        _ => false,
+    }
 }
 
 #[test]
@@ -629,6 +636,10 @@ fn lone_transfer_keeps_its_pair_but_a_burst_stops_growing() {
     assert!(!allow_extra_lane(2, 0, true));
     assert!(!allow_extra_lane(2, 1, false));
     assert!(!allow_extra_lane(3, 0, false));
+    assert!(allow_extra_lane(3, 1, false));
+    assert!(!allow_extra_lane(3, 1, true));
+    assert!(!allow_extra_lane(4, 1, false));
+    assert!(!allow_extra_lane(5, 2, false));
     assert!(!allow_extra_lane(32, 3, false));
 }
 
