@@ -814,9 +814,6 @@ impl Grants {
             bulk: Semaphore::new(BULK_SLOTS),
         }
     }
-    fn take(&self, bulk: bool) -> Buffer<'_> {
-        self.for_read(if bulk { BULK } else { NORMAL })
-    }
     fn for_read(&self, available: usize) -> Buffer<'_> {
         let (tier, len, lease) = if available <= SMALL {
             (0, SMALL, None)
@@ -889,23 +886,23 @@ mod grant_tests {
     fn bounded_fallback_and_release() {
         let grants = Grants::new();
         let big = grants.bulk.try_acquire_many(BULK_SLOTS as u32).unwrap();
-        let normal = grants.take(true);
+        let normal = grants.for_read(BULK);
         assert_eq!(normal.len, NORMAL);
         let rest = grants.normal.try_acquire_many(1023).unwrap();
-        assert_eq!(grants.take(true).len, SMALL);
+        assert_eq!(grants.for_read(BULK).len, SMALL);
         drop((normal, big, rest));
-        assert_eq!(grants.take(true).len, BULK);
+        assert_eq!(grants.for_read(BULK).len, BULK);
         assert_eq!(grants.normal.available_permits(), 1024);
         assert_eq!(grants.bulk.available_permits(), BULK_SLOTS);
     }
     #[test]
     fn reused_buffer_exposes_only_filled_prefix() {
         let grants = Grants::new();
-        let mut b = grants.take(false);
+        let mut b = grants.for_read(NORMAL);
         b.bytes.fill(42);
         let ptr = b.bytes.as_ptr();
         drop(b);
-        let mut next = grants.take(false);
+        let mut next = grants.for_read(NORMAL);
         assert_eq!(next.bytes.as_ptr(), ptr);
         next.bytes[0] = 7;
         next.len = 1;
@@ -1240,7 +1237,7 @@ fn timing_preserves_the_pending_operation_and_releases_it_on_cancellation() {
 
             let grants = Grants::new();
             let blocked = async {
-                let _buffer = grants.take(true);
+                let _buffer = grants.for_read(BULK);
                 std::future::pending::<()>().await;
             };
             let cancelled = timeout(
