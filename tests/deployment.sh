@@ -21,6 +21,11 @@ truncate -s 1048577 "$tmp/oversized.pem"
 for role in client server; do
   sed "s|/etc/wssmux|$tmp|g" "configs/$role.toml" > "$tmp/$role.toml"
   target/debug/wssmux check --config "$tmp/$role.toml"
+  # Offline checks must accept system aliases beyond a DNS label in both roles.
+  alias64=$(printf '%064d' 0 | tr 0 a)
+  sed "s/127[.]0[.]0[.]1:9000/$alias64:9000/g" "$tmp/$role.toml" > "$tmp/alias.toml"
+  grep -Fq "$alias64:9000" "$tmp/alias.toml"
+  target/debug/wssmux check --config "$tmp/alias.toml"
   if [ "$role" = client ]; then
     input=ca.pem
     diagnostic='CA bundle too large'

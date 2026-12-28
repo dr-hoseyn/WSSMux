@@ -631,15 +631,11 @@ pub(super) const MAX_BACKEND_MEMBERS: usize = 32;
 pub(super) const MAX_MAPS: usize = 256;
 
 fn valid_backend_host(host: &str) -> bool {
-    // A final root dot is optional. Validate without changing the exact allow key.
-    let name = host.strip_suffix('.').unwrap_or(host);
-    name.len() <= 253
-        && name.split('.').all(|label| {
-            (1..=63).contains(&label.len())
-                && label
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
-        })
+    // The system resolver also supports local aliases outside DNS wire limits.
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c))
 }
 
 fn valid_target(t: &str) -> bool {
@@ -1552,30 +1548,13 @@ mod tests {
     }
 
     #[test]
-    fn backend_names_respect_dns_label_and_wire_limits() {
-        let label = "a".repeat(63);
-        let longest = format!("{label}.{label}.{label}.{}", "b".repeat(61));
-        for host in [
-            ".",
-            ".local",
-            "api..example",
-            "host..",
-            &"x".repeat(64),
-            &format!("{longest}x"),
-        ] {
-            assert!(
-                normalize_target(&format!("80|{host}:443")).is_err(),
-                "{host}"
-            );
-        }
-        for host in [
-            "localhost",
-            "my_app.local.",
-            &longest,
-            &format!("{longest}."),
-        ] {
-            let target = format!("{host}:443");
+    fn local_aliases_preserve_exact_keys_without_dns_wire_limits() {
+        for host in ["my_app.local.".to_owned(), "x".repeat(64), "a.".repeat(128)] {
+            let target = format!("80|{host}:443");
             assert_eq!(normalize_target(&target).unwrap(), target);
+        }
+        for bad in [":80", "abc def:80", "host/name:443", "bad:0"] {
+            assert!(normalize_target(bad).is_err());
         }
     }
 
