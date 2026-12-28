@@ -324,7 +324,7 @@ impl App {
             fresh_handshakes: Semaphore::new(7),
             backend_dials: relay::BackendDials::new(cfg.backend_parallel, cfg.allowed.as_deref()),
             backend_pacer: relay::Pacer::default(),
-            resolver: resolver::Resolver::default(),
+            resolver: resolver::Resolver::new(cfg.metrics_bind),
             resources: Default::default(),
             pressure: tokio::sync::watch::Sender::new(false),
             carrier_changed: Arc::default(),
@@ -440,6 +440,8 @@ async fn run_role(app: Arc<App>) -> Result<()> {
     }
 }
 fn main() -> Result<()> {
+    use std::io::{Write, stdout};
+
     #[cfg(all(target_os = "linux", target_env = "musl"))]
     if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none()
         && std::env::var_os("MIMALLOC_RESET_DELAY").is_none()
@@ -449,15 +451,16 @@ fn main() -> Result<()> {
         mimalloc::option_set(mimalloc::sys::mi_option_purge_delay, 0);
     }
 
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args == ["version"] || args == ["--version"] {
-        println!("wssmux {}", env!("CARGO_PKG_VERSION"));
+        writeln!(stdout().lock(), "wssmux {}", env!("CARGO_PKG_VERSION"))?;
         return Ok(());
     }
     if args == ["--help"] || args.is_empty() {
-        println!(
+        writeln!(
+            stdout().lock(),
             "wssmux server|client|check|status|ready|tunnel-ready|probe --config FILE\nwssmux version"
-        );
+        )?;
         return Ok(());
     }
     let [cmd, flag, path] = args.as_slice() else {
@@ -466,9 +469,11 @@ fn main() -> Result<()> {
     if flag != "--config" {
         return Err("expected --config".into());
     }
+    let cmd = cmd.to_str().ok_or("invalid command encoding")?;
+    let path = std::path::Path::new(path);
     let f = settings::read(path)?;
     let mut snapshot = None;
-    if matches!(cmd.as_str(), "status" | "ready" | "tunnel-ready") {
+    if matches!(cmd, "status" | "ready" | "tunnel-ready") {
         let path = f
             .status_file
             .as_deref()
@@ -485,7 +490,7 @@ fn main() -> Result<()> {
             ops::admitting(&v, &f)?;
         }
         if cmd != "ready" || f.role != "client" {
-            println!("{}", std::str::from_utf8(&data)?);
+            writeln!(stdout().lock(), "{}", std::str::from_utf8(&data)?)?;
             return Ok(());
         }
         snapshot = Some((
@@ -508,15 +513,15 @@ fn main() -> Result<()> {
         return ops::reload_service(&cfg);
     }
     if cmd == "check" {
-        println!("valid {}", cfg.role);
+        writeln!(stdout().lock(), "valid {}", cfg.role)?;
         return Ok(());
     }
-    if cmd != &cfg.role && !(matches!(cmd.as_str(), "probe" | "ready") && cfg.role == "client") {
+    if cmd != cfg.role && !(matches!(cmd, "probe" | "ready") && cfg.role == "client") {
         return Err("command and config role mismatch".into());
     }
     // A short-lived health probe has its own bounded pacing. Never inherit
     // a low user-traffic rate that would consume the whole readiness budget.
-    let probing = matches!(cmd.as_str(), "ready" | "probe");
+    let probing = matches!(cmd, "ready" | "probe");
     if probing {
         cfg.backend_rate = 2048;
         cfg.backend_parallel = relay::READINESS_PARALLEL;
@@ -572,7 +577,7 @@ fn main() -> Result<()> {
             }
             ops::ready(&v, path)?;
             ops::admitting(&v, &f)?;
-            println!("{}", std::str::from_utf8(&data)?);
+            writeln!(stdout().lock(), "{}", std::str::from_utf8(&data)?)?;
             return Ok(());
         }
         if cmd == "probe" {
@@ -587,9 +592,9 @@ fn main() -> Result<()> {
             .await
             .map_err(|_| "probe deadline exceeded")??;
             if let Some(ms) = sample {
-                println!("16384 bytes in {ms:.2} ms");
+                writeln!(stdout().lock(), "16384 bytes in {ms:.2} ms")?;
             }
-            println!("verified {}", app.cfg.hubs[index]);
+            writeln!(stdout().lock(), "verified {}", app.cfg.hubs[index])?;
             return Ok(());
         }
         app.pool.start(Arc::downgrade(&app));

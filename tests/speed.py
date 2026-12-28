@@ -14,19 +14,25 @@ wan.PAYLOAD = hashlib.shake_256(b"WSSMux throughput").digest(512 * 1024)
 
 
 async def batch(users, blocks):
-    start = time.monotonic()
+    # A short warmup can fit within one tick of the Windows monotonic clock.
+    start = time.perf_counter()
     latencies = await a.wait_for(
         a.gather(*(wan.download(blocks) for _ in range(users))), 360
     )
-    elapsed = time.monotonic() - start
+    elapsed = time.perf_counter() - start
     mbps = len(wan.PAYLOAD) * blocks * users * 8 / elapsed / 1e6
     print(json.dumps(dict(users=users, blocks=blocks, seconds=elapsed,
                           mbps=mbps, latency_ms=latencies)), flush=True)
 
 
 async def main(binary, users, blocks, rounds):
-    lab.BIN = binary
     pool = int(os.getenv("WSSMUX_POOL", "1"))
+    if min(users, rounds, pool) < 1:
+        raise ValueError("users, rounds and WSSMUX_POOL must be positive")
+    # wan.serve reads a single byte for the block count.
+    if not 1 <= blocks <= 255:
+        raise ValueError("blocks must be between 1 and 255")
+    lab.BIN = binary
     profile = os.getenv("WSSMUX_WAN_PROFILE") == "1"
     dial = 10 if profile else 3
     async with await a.start_server(wan.serve, lab.HOST, lab.TARGET):
@@ -60,7 +66,8 @@ async def main(binary, users, blocks, rounds):
                             break
                         await a.sleep(.1)
                     print("paired", stripes, flush=True)
-                    assert stripes > 0
+                    if stripes <= 0:
+                        raise AssertionError("no striped transfers observed")
             finally:
                 await lab.stop(client)
         finally:

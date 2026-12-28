@@ -43,9 +43,11 @@ for role in client server; do
     echo "$invalid" >> "$tmp/bad.toml"
     if target/debug/wssmux check --config "$tmp/bad.toml"; then exit 1; fi
   done
-  echo 'lossy_wan = true' >> "$tmp/$role.toml"
-  echo 'drain_seconds = 180' >> "$tmp/$role.toml"
-  echo 'shutdown_drain_seconds = 300' >> "$tmp/$role.toml"
+  {
+    echo 'lossy_wan = true'
+    echo 'drain_seconds = 180'
+    echo 'shutdown_drain_seconds = 300'
+  } >> "$tmp/$role.toml"
   target/debug/wssmux check --config "$tmp/$role.toml"
   sed 's/shutdown_drain_seconds = 300/shutdown_drain_seconds = 301/' "$tmp/$role.toml" > "$tmp/bad.toml"
   if target/debug/wssmux check --config "$tmp/bad.toml"; then exit 1; fi
@@ -56,5 +58,18 @@ for role in client server; do
     if target/debug/wssmux check --config "$tmp/bad.toml"; then exit 1; fi
   done
 done
+check_secret_error() {
+  if target/debug/wssmux check --config "$tmp/$1.toml" > "$tmp/error" 2>&1; then exit 1; fi
+  grep -Fx "Error: $2" "$tmp/error"
+  if grep -Fq -f "$tmp/token" "$tmp/error"; then exit 1; fi
+}
 chmod 0644 "$tmp/token"
-if target/debug/wssmux check --config "$tmp/client.toml"; then exit 1; fi
+check_secret_error client 'key and token require mode 0600 or 0400'
+chmod 0400 "$tmp/token"
+chmod 0644 "$tmp/private.key"
+check_secret_error server 'private key must have mode 0600 or 0400'
+chmod 0600 "$tmp/private.key"
+cp "$tmp/token" "$tmp/private.key"
+check_secret_error server 'invalid private key file'
+rm "$tmp/private.key"
+check_secret_error server 'private key could not be read'

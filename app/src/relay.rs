@@ -328,13 +328,9 @@ enum Destination {
 
 impl Destination {
     fn parse(entry: &str) -> Self {
-        let literal = entry
-            .parse::<u16>()
-            .map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
-            .or_else(|_| entry.parse::<SocketAddr>());
-        match literal {
-            Ok(dst) => Self::Address(settings::dial_address(dst)),
-            Err(_) => Self::Host(entry.into()),
+        match settings::backend_address(entry) {
+            Some(dst) => Self::Address(dst),
+            None => Self::Host(entry.into()),
         }
     }
 }
@@ -566,20 +562,24 @@ async fn connect_address(dst: SocketAddr, stop: &Stop, limit: Deadline, app: &Ap
 }
 
 fn backend_addresses(
-    resolved: std::io::Result<Vec<SocketAddr>>,
+    resolved: resolver::Answers,
     metrics: &ops::Metrics,
 ) -> Result<(Vec<SocketAddr>, bool)> {
-    let addrs = resolved.unwrap_or_default();
-    let Some(first) = addrs.first() else {
-        metrics.dns_failures.fetch_add(1, Relaxed);
-        return Err(ops::Failure::Dns.into());
-    };
-    let ipv4 = first.is_ipv4();
-    Ok((addrs, ipv4))
+    match resolved {
+        Ok(addrs) if !addrs.is_empty() => {
+            let ipv4 = addrs[0].is_ipv4();
+            Ok((addrs, ipv4))
+        }
+        Ok(_) | Err(ops::Failure::Dns) => {
+            metrics.dns_failures.fetch_add(1, Relaxed);
+            Err(ops::Failure::Dns.into())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 async fn resolve_backend(
-    lookup: impl Future<Output = std::io::Result<Vec<SocketAddr>>>,
+    lookup: impl Future<Output = resolver::Answers>,
     budget: Deadline,
     metrics: &ops::Metrics,
 ) -> Result<(Vec<SocketAddr>, bool)> {
@@ -2007,13 +2007,13 @@ mod tests {
             .block_on(async {
                 let metrics = ops::Metrics::default();
                 let addr = "127.0.0.1:80".parse().unwrap();
-                for reply in [Ok(vec![addr]), Err(std::io::Error::other("late error"))] {
+                for reply in [Ok(vec![addr]), Err(ops::Failure::Dns)] {
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let budget = Deadline::after(Duration::from_secs(1)).unwrap();
                     let mut lookup = pin!(resolve_backend(
                         async { rx.await.unwrap() },
                         budget,
-                        &metrics
+                        &metrics,
                     ));
                     assert!(timeout(Duration::ZERO, &mut lookup).await.is_err());
                     tokio::time::advance(Duration::from_secs(2)).await;
@@ -2040,12 +2040,73 @@ mod tests {
             (vec![addr], false)
         );
         assert_eq!(metrics.dns_failures.load(Relaxed), 0);
-        for reply in [Err(std::io::Error::other("lookup failed")), Ok(vec![])] {
+        for reply in [Err(ops::Failure::Dns), Ok(vec![])] {
             let before = metrics.dns_failures.load(Relaxed);
             let error = backend_addresses(reply, &metrics).unwrap_err();
             assert_eq!(ops::failure_reason(error.as_ref()), "dns");
             assert_eq!(metrics.dns_failures.load(Relaxed), before + 1);
         }
+    }
+
+    #[test]
+    fn metrics_listener_cannot_displace_a_late_dns_fallback() {
+        use super::*;
+        let metrics = ops::Metrics::default();
+        let v4: SocketAddr = "127.0.0.1:9108".parse().unwrap();
+        let v6: SocketAddr = "[::1]:9108".parse().unwrap();
+        for (first, bind) in [(v4, v6), (v6, v4)] {
+            let mut expected = Vec::new();
+            for n in 2..=9 {
+                expected.push(if first.is_ipv4() {
+                    SocketAddr::from(([127, 0, 0, n], 9108))
+                } else {
+                    SocketAddr::from(([0x2001, 0xdb8, 0, 0, 0, 0, 0, u16::from(n)], 9108))
+                });
+            }
+            for pos in [0, 7, 8] {
+                let mut raw = expected.clone();
+                raw.insert(pos, bind);
+                let answers = resolver::backend_answers(raw.into_iter(), Some(bind));
+                let (selected, ipv4) = backend_addresses(answers, &metrics).unwrap();
+                assert_eq!(selected, expected);
+                assert_eq!(ipv4, first.is_ipv4());
+            }
+            // A blocked answer from the other family must not end the search.
+            let late: SocketAddr = if bind.is_ipv4() {
+                "127.0.0.2:9108"
+            } else {
+                "[2001:db8::1]:9108"
+            }
+            .parse()
+            .unwrap();
+            let raw = expected.iter().copied().chain([bind, late]);
+            let selected = resolver::backend_answers(raw, Some(bind)).unwrap();
+            assert_eq!(selected.len(), 8);
+            assert_eq!(&selected[..7], &expected[..7]);
+            assert_eq!(selected[7], late);
+        }
+    }
+
+    #[test]
+    fn metrics_listener_is_excluded_before_dns_family_selection() {
+        use super::*;
+        let metrics = ops::Metrics::default();
+        let bind = "127.0.0.1:9108".parse().unwrap();
+        let other = "127.0.0.2:9108".parse().unwrap();
+        let v6 = "[::1]:9108".parse().unwrap();
+        let mapped = "[::ffff:127.0.0.1]:9108".parse().unwrap();
+        let answers = resolver::backend_answers([mapped, v6, other].into_iter(), Some(bind));
+        assert_eq!(
+            backend_addresses(answers, &metrics).unwrap(),
+            (vec![v6, other], false)
+        );
+        let error = backend_addresses(
+            resolver::backend_answers([bind].into_iter(), Some(bind)),
+            &metrics,
+        )
+        .unwrap_err();
+        assert_eq!(ops::failure_reason(error.as_ref()), "target_not_allowed");
+        assert_eq!(metrics.dns_failures.load(Relaxed), 0);
     }
 
     #[test]
@@ -2055,14 +2116,13 @@ mod tests {
         let ipv4 = "127.0.0.1:80".parse().unwrap();
         let ipv6 = "[::1]:80".parse().unwrap();
         let metrics = ops::Metrics::default();
-        use crate::resolver::select_addresses;
-        let answers = select_addresses([mapped, ipv4, ipv6].into_iter());
+        let answers = resolver::backend_answers([mapped, ipv4, ipv6].into_iter(), None);
         assert_eq!(
-            backend_addresses(Ok(answers), &metrics).unwrap(),
+            backend_addresses(answers, &metrics).unwrap(),
             (vec![ipv4, ipv6], true)
         );
         let many = (80..88).map(|port| SocketAddr::new(ipv4.ip(), port));
-        let selected = select_addresses(many.chain([mapped, ipv6]));
+        let selected = resolver::backend_answers(many.chain([mapped, ipv6]), None).unwrap();
         assert_eq!(selected[7], ipv6);
     }
 

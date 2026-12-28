@@ -38,6 +38,11 @@ case "$tag/$arch" in
     exit 1 ;;
 esac
 tmp=$(mktemp -d)
+# Keep the package and cleanup paths valid after changing directories.
+case "$tmp" in
+  /*) ;;
+  *) tmp="$PWD/$tmp" ;;
+esac
 trap 'rm -rf "$tmp"' 0
 cd "$tmp"
 
@@ -45,6 +50,10 @@ curl --proto '=https' --proto-redir '=https' -fsSL -o "$package" "$url/$package"
 printf '%s  %s\n' "$digest" "$package" | sha256sum -c -
 tar -xzf "$package"
 version=$(./wssmux version)
+if [ "$version" != "wssmux ${tag#v}" ]; then
+  printf 'Package version mismatch: expected wssmux %s\n' "${tag#v}" >&2
+  exit 1
+fi
 echo "Installing $version"
 case "$version" in
   "wssmux 0.1."*|"wssmux 0.2.0")

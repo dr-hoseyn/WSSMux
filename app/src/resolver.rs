@@ -1,3 +1,4 @@
+use super::{ops::Failure, settings};
 use std::{
     io,
     net::{SocketAddr, ToSocketAddrs},
@@ -9,28 +10,43 @@ use wssmux_transport::Deadline;
 
 const MAX_WORKERS: usize = 16;
 
+pub(super) type Answers = Result<Vec<SocketAddr>, Failure>;
+
 struct Lookup {
     host: Arc<str>,
     budget: Deadline,
-    reply: oneshot::Sender<io::Result<Vec<SocketAddr>>>,
+    reply: oneshot::Sender<Answers>,
 }
 
 #[derive(Default)]
-pub(super) struct Resolver(OnceCell<mpsc::Sender<Lookup>>);
+pub(super) struct Resolver {
+    queue: OnceCell<mpsc::Sender<Lookup>>,
+    metrics_bind: Option<SocketAddr>,
+}
 
 impl Resolver {
+    pub(super) fn new(metrics_bind: Option<SocketAddr>) -> Self {
+        Self {
+            metrics_bind,
+            ..Self::default()
+        }
+    }
+
     pub(super) async fn lookup(
         &self,
         host: Arc<str>,
         backend_parallel: usize,
         budget: Deadline,
-    ) -> io::Result<Vec<SocketAddr>> {
+    ) -> Answers {
         // Borrow the shared sender. A failed worker startup leaves the cell
         // empty so the next request can retry.
         let queue = self
-            .0
-            .get_or_try_init(|| async { Self::start(backend_parallel.min(MAX_WORKERS)) })
-            .await?;
+            .queue
+            .get_or_try_init(|| async {
+                Self::start(backend_parallel.min(MAX_WORKERS), self.metrics_bind)
+            })
+            .await
+            .map_err(|_| Failure::Dns)?;
         let (reply, result) = oneshot::channel();
         queue
             .send(Lookup {
@@ -39,11 +55,11 @@ impl Resolver {
                 reply,
             })
             .await
-            .map_err(io::Error::other)?;
-        result.await.map_err(io::Error::other)?
+            .map_err(|_| Failure::Dns)?;
+        result.await.map_err(|_| Failure::Dns)?
     }
 
-    fn start(workers: usize) -> io::Result<mpsc::Sender<Lookup>> {
+    fn start(workers: usize, metrics_bind: Option<SocketAddr>) -> io::Result<mpsc::Sender<Lookup>> {
         let (queue, receiver) = mpsc::channel::<Lookup>(workers);
         let receiver = Arc::new(Mutex::new(receiver));
         for index in 0..workers {
@@ -65,7 +81,10 @@ impl Resolver {
                         };
                         // The caller may not have polled its timeout yet.
                         if !reply.is_closed() && !budget.remaining().is_zero() {
-                            let addresses = host.to_socket_addrs().map(select_addresses);
+                            let addresses = host
+                                .to_socket_addrs()
+                                .map_err(|_| Failure::Dns)
+                                .and_then(|raw| backend_answers(raw, metrics_bind));
                             let _ = reply.send(addresses);
                         }
                     }
@@ -85,7 +104,7 @@ impl Resolver {
 #[test]
 fn worker_skips_expired_jobs_with_a_live_receiver() {
     use std::time::Duration;
-    let queue = Resolver::start(1).unwrap();
+    let queue = Resolver::start(1, None).unwrap();
     for duration in [Duration::ZERO, Duration::from_secs(10)] {
         let (reply, result) = oneshot::channel();
         queue
@@ -106,10 +125,31 @@ fn worker_skips_expired_jobs_with_a_live_receiver() {
     }
 }
 
+// A local exporter must not consume a slot or displace a usable second family.
+// Keep an empty DNS reply distinct from a list containing only the exporter.
+pub(super) fn backend_answers(
+    resolved: impl Iterator<Item = SocketAddr>,
+    metrics_bind: Option<SocketAddr>,
+) -> Answers {
+    let resolved = resolved.map(settings::dial_address);
+    let Some(bind) = metrics_bind else {
+        return Ok(select_addresses(resolved));
+    };
+    let mut excluded = false;
+    let addrs = select_addresses(resolved.filter(|&dst| {
+        let skip = settings::is_metrics_address(dst, bind);
+        excluded |= skip;
+        !skip
+    }));
+    if excluded && addrs.is_empty() {
+        return Err(Failure::TargetNotAllowed);
+    }
+    Ok(addrs)
+}
+
 // Keep distinct resolver answers in order, reserving the last slot for
 // a late second family.
-pub(super) fn select_addresses(resolved: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
-    let mut resolved = resolved.map(super::settings::dial_address);
+fn select_addresses(mut resolved: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
     let mut addrs = Vec::with_capacity(resolved.size_hint().1.unwrap_or(8).min(8));
     for addr in resolved.by_ref() {
         if !addrs.contains(&addr) {
@@ -142,7 +182,7 @@ mod tests {
             .block_on(async {
                 let resolver = super::Resolver::default();
                 let (queue, mut requests) = super::mpsc::channel(1);
-                assert!(resolver.0.set(queue).is_ok());
+                assert!(resolver.queue.set(queue).is_ok());
                 let resolver = std::sync::Arc::new(resolver);
                 let lookup = || {
                     let resolver = resolver.clone();
@@ -188,7 +228,15 @@ mod tests {
             .build()
             .unwrap()
             .block_on(async {
-                let resolver = super::Resolver::default();
+                let bind = "127.0.0.1:8081".parse().unwrap();
+                let resolver = super::Resolver::new(Some(bind));
+                let budget = super::Deadline::after(std::time::Duration::from_secs(10)).unwrap();
+                assert!(matches!(
+                    resolver
+                        .lookup("[::ffff:127.0.0.1]:8081".into(), 1, budget)
+                        .await,
+                    Err(super::Failure::TargetNotAllowed)
+                ));
                 assert!(
                     resolver
                         .lookup(

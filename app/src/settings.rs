@@ -7,6 +7,7 @@ use std::{
     fs,
     io::Read,
     net::{IpAddr, SocketAddr},
+    path::Path,
 };
 use wssmux_transport::tls::{Client, Server, Versions};
 
@@ -17,6 +18,8 @@ pub(super) enum ReloadFailure {
     InvalidConfig,
     InvalidHealthPolicy,
     CertificateValidity,
+    #[cfg(unix)]
+    CertificateMetadata,
     KeyRead,
     KeyPermissions,
     KeyInvalid,
@@ -41,6 +44,8 @@ impl ReloadFailure {
             Self::InvalidConfig => "invalid_config",
             Self::InvalidHealthPolicy => "invalid_health_policy",
             Self::CertificateValidity => "certificate_validity_failed",
+            #[cfg(unix)]
+            Self::CertificateMetadata => "certificate_metadata_failed",
             Self::KeyRead => "private_key_read_failed",
             Self::KeyPermissions => "private_key_permissions",
             Self::KeyInvalid => "private_key_invalid",
@@ -175,7 +180,18 @@ fn backend_limits(rate: Option<u32>, parallel: Option<usize>, workers: usize) ->
 }
 
 #[cfg(unix)]
-pub(super) type CertificateStamp = [(u64, u64, u64, i64, i64, i64, i64); 2];
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct FileStamp {
+    device: u64,
+    inode: u64,
+    size: u64,
+    mode: u32,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+#[cfg(unix)]
+pub(super) type CertificateStamp = [FileStamp; 2];
 
 impl File {
     // Policy is compared independently because it can change without a restart.
@@ -186,29 +202,33 @@ impl File {
         Ok(prefixed_hex("", sum.as_ref()))
     }
 
-    /// Follow symlinks used by certificate renewal tools. Include inode and
-    /// change time so atomic replacement and permission repairs are detected.
+    /// Follow renewal symlinks. A chmod can share the previous ctime tick,
+    /// so compare the mode directly as well as file identity and timestamps.
     #[cfg(unix)]
-    pub(super) fn certificate_stamp(&self) -> Option<std::io::Result<CertificateStamp>> {
+    pub(super) fn certificate_stamp(
+        &self,
+    ) -> Option<std::result::Result<CertificateStamp, ReloadFailure>> {
         use std::os::unix::fs::MetadataExt;
         if self.role != "server" {
             return None;
         }
-        let stamp = |path: &str| {
-            let m = fs::metadata(path)?;
-            Ok((
-                m.dev(),
-                m.ino(),
-                m.len(),
-                m.mtime(),
-                m.mtime_nsec(),
-                m.ctime(),
-                m.ctime_nsec(),
-            ))
+        let stamp = |path: &str, failure| {
+            let m = fs::metadata(path).map_err(|_| failure)?;
+            Ok(FileStamp {
+                device: m.dev(),
+                inode: m.ino(),
+                size: m.len(),
+                mode: m.mode(),
+                modified: (m.mtime(), m.mtime_nsec()),
+                changed: (m.ctime(), m.ctime_nsec()),
+            })
         };
         let cert = self.cert.as_deref()?;
         let key = self.key.as_deref()?;
-        Some(stamp(cert).and_then(|cert| stamp(key).map(|key| [cert, key])))
+        Some(
+            stamp(cert, ReloadFailure::CertificateMetadata)
+                .and_then(|cert| stamp(key, ReloadFailure::KeyRead).map(|key| [cert, key])),
+        )
     }
 
     // A coordinated opt-in. Honor explicit resource caps and policy overrides.
@@ -260,7 +280,7 @@ impl File {
     #[cfg(any(unix, test))]
     pub fn reload(
         &self,
-        path: &str,
+        path: &Path,
     ) -> std::result::Result<(Policy, Arc<Credentials>), ReloadFailure> {
         let candidate = read(path).map_err(|error| {
             if error.is::<std::io::Error>() {
@@ -297,29 +317,91 @@ impl File {
             .map_err(ReloadFailure::credentials)
     }
 }
-pub fn read(path: &str) -> Result<File> {
+
+fn config_location(bytes: &[u8], offset: usize) -> String {
+    let prefix = &bytes[..offset.min(bytes.len())];
+    let line = 1 + prefix.iter().filter(|&&b| b == b'\n').count();
+    let tail = prefix.rsplit(|&b| b == b'\n').next().unwrap_or_default();
+    let column = 1 + String::from_utf8_lossy(tail).chars().count();
+    format!("byte {offset} (line {line}, column {column})")
+}
+
+// Parser diagnostics can quote arbitrary keys and values. Only report fixed
+// descriptions, even if a future parser version changes its message format.
+fn config_reason(message: &str) -> &'static str {
+    for reason in [
+        "unknown field",
+        "duplicate key",
+        "duplicate field",
+        "invalid socket address",
+        "invalid IP address",
+        "missing field `role`",
+        "missing field `hub`",
+        "missing field `token_file`",
+        "invalid string",
+        "invalid basic string",
+        "invalid literal string",
+        "invalid boolean",
+        "invalid integer",
+        "unclosed array",
+        "unclosed table",
+        "string values must be quoted",
+        "unexpected key or value",
+    ] {
+        if message.starts_with(reason) {
+            return reason;
+        }
+    }
+    if message == "data did not match any variant of untagged enum Setting" {
+        return "workers expects an integer or `auto`";
+    }
+    if message.starts_with("invalid type") || message.starts_with("invalid value") {
+        return match message.rsplit_once(", expected ").map(|(_, ty)| ty) {
+            Some("a boolean") => "expected a boolean",
+            Some("a string") => "expected a string",
+            Some("a sequence") => "expected an array",
+            Some("usize" | "u32" | "u64") => "expected a nonnegative integer",
+            Some("socket address") => "expected a socket address",
+            _ => "invalid type or value",
+        };
+    }
+    "invalid syntax or value"
+}
+
+pub fn read(path: &Path) -> Result<File> {
     let bytes = read_input(
         path,
         "configuration must be a regular file",
         "configuration too large",
     )?;
-    let source = String::from_utf8(bytes)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    toml::from_str(&source).map_err(|e| {
+    let source = std::str::from_utf8(&bytes).map_err(|error| {
+        let location = config_location(&bytes, error.valid_up_to());
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid configuration UTF-8 at {location}"),
+        )
+    })?;
+    toml::from_str(source).map_err(|e| {
         format!(
-            "invalid TOML at byte {}: {}",
-            e.span().map_or(0, |v| v.start),
-            e.message()
+            "invalid TOML at {}: {}",
+            config_location(&bytes, e.span().map_or(0, |v| v.start)),
+            config_reason(e.message())
         )
         .into()
     })
 }
 
-#[derive(Debug)]
 enum KeyFailure {
     Read,
     Permissions,
     Invalid,
+}
+// Returning an error from main uses Debug. Keep CLI diagnostics as specific
+// as Display without printing secret contents or the underlying parser error.
+impl std::fmt::Debug for KeyFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, out)
+    }
 }
 impl std::fmt::Display for KeyFailure {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -352,8 +434,13 @@ fn read_private_key(path: &str) -> Result<PrivateKeyDer<'static>> {
 }
 
 #[cfg(unix)]
-#[derive(Debug)]
 struct SecretPermissions;
+#[cfg(unix)]
+impl std::fmt::Debug for SecretPermissions {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, out)
+    }
+}
 #[cfg(unix)]
 impl std::fmt::Display for SecretPermissions {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -365,7 +452,7 @@ impl std::error::Error for SecretPermissions {}
 
 const MAX_INPUT_BYTES: u64 = 1024 * 1024;
 
-fn open_input(path: &str, invalid: &'static str) -> Result<(fs::File, fs::Metadata)> {
+fn open_input(path: &Path, invalid: &'static str) -> Result<(fs::File, fs::Metadata)> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     // Let metadata reject FIFOs without waiting for a writer on Unix.
@@ -392,11 +479,11 @@ fn read_bounded(file: fs::File, too_large: &'static str) -> Result<Vec<u8>> {
 }
 
 pub(super) fn read_input(
-    path: &str,
+    path: impl AsRef<Path>,
     invalid: &'static str,
     too_large: &'static str,
 ) -> Result<Vec<u8>> {
-    let (file, meta) = open_input(path, invalid)?;
+    let (file, meta) = open_input(path.as_ref(), invalid)?;
     if meta.len() > MAX_INPUT_BYTES {
         return Err(too_large.into());
     }
@@ -404,7 +491,7 @@ pub(super) fn read_input(
 }
 
 fn secret(path: &str) -> Result<Vec<u8>> {
-    let (file, meta) = open_input(path, "invalid secret file")?;
+    let (file, meta) = open_input(Path::new(path), "invalid secret file")?;
     if meta.len() > MAX_INPUT_BYTES {
         return Err("invalid secret file".into());
     }
@@ -462,17 +549,23 @@ fn root_store(bytes: Vec<u8>) -> Result<RootCertStore> {
     Ok(store)
 }
 fn listeners_overlap(a: SocketAddr, b: SocketAddr, dual_stack: bool) -> bool {
-    if a.port() != b.port() {
+    if a.port() != b.port() || (a.is_ipv4() != b.is_ipv4() && !dual_stack) {
         return false;
     }
-    if a.is_ipv4() == b.is_ipv4() {
-        return a == b || a.ip().is_unspecified() || b.ip().is_unspecified();
+    // Test the native IPv6 wildcard before converting mapped addresses.
+    // Linux binds ::ffff:0.0.0.0 as an IPv4 wildcard only.
+    let any_v6 = IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED);
+    if a.ip() == any_v6 || b.ip() == any_v6 {
+        return true;
     }
-    let (v6, v4) = if a.is_ipv6() { (a, b) } else { (b, a) };
-    dual_stack
-        && (v6.ip().is_unspecified()
-            || (v6.ip().to_canonical().is_ipv4()
-                && (v4.ip().is_unspecified() || v6.ip().to_canonical() == v4.ip())))
+    match (a.ip().to_canonical(), b.ip().to_canonical()) {
+        (IpAddr::V4(x), IpAddr::V4(y)) => x == y || x.is_unspecified() || y.is_unspecified(),
+        // The interface distinguishes link-local addresses, but has no
+        // effect on a bind to e.g. ::1.
+        (IpAddr::V6(x), IpAddr::V6(_)) if x.is_unicast_link_local() || x.is_multicast() => a == b,
+        (IpAddr::V6(x), IpAddr::V6(y)) => x == y,
+        _ => false,
+    }
 }
 
 fn dual_stack_default() -> bool {
@@ -495,6 +588,23 @@ fn backend_port(raw: &str) -> Option<u16> {
         return None;
     }
     raw.parse::<u16>().ok().filter(|&port| port != 0)
+}
+
+pub(super) fn backend_address(entry: &str) -> Option<SocketAddr> {
+    backend_port(entry)
+        .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+        .or_else(|| entry.parse().ok().map(dial_address))
+}
+
+// Both literal and resolved backend addresses are canonicalized before use.
+// Some systems route connections to an unspecified address to localhost.
+pub(super) fn is_metrics_address(dst: SocketAddr, metrics: SocketAddr) -> bool {
+    let ip = match dst.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    dst.port() == metrics.port() && ip == metrics.ip()
 }
 
 fn normalize_target(target: &str) -> Result<String> {
@@ -520,23 +630,28 @@ fn normalize_target(target: &str) -> Result<String> {
 pub(super) const MAX_BACKEND_MEMBERS: usize = 32;
 pub(super) const MAX_MAPS: usize = 256;
 
+fn valid_backend_host(host: &str) -> bool {
+    // A final root dot is optional. Validate without changing the exact allow key.
+    let name = host.strip_suffix('.').unwrap_or(host);
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+        })
+}
+
 fn valid_target(t: &str) -> bool {
     !t.is_empty()
         && t.len() <= 65535
         && t.split('|').count() <= MAX_BACKEND_MEMBERS
         && t.split('|').all(|addr| {
-            if backend_port(addr).is_some() {
-                return true;
-            }
-            if let Ok(a) = addr.parse::<SocketAddr>() {
+            if let Some(a) = backend_address(addr) {
                 return a.port() != 0;
             }
             addr.rsplit_once(':').is_some_and(|(host, port)| {
-                !host.is_empty()
-                    && host
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c))
-                    && backend_port(port).is_some()
+                valid_backend_host(host) && backend_port(port).is_some()
             })
         })
 }
@@ -1034,6 +1149,15 @@ impl Config {
         {
             return Err("metrics_bind conflicts with a client hub or backup".into());
         }
+        if let (Some(addr), Some(targets)) = (f.metrics_bind, &allowed)
+            && targets
+                .iter()
+                .flat_map(|group| group.split('|'))
+                .filter_map(backend_address)
+                .any(|dst| is_metrics_address(dst, addr))
+        {
+            return Err("metrics_bind conflicts with a client backend".into());
+        }
         if let Some(addr) = f.metrics_bind
             && (!addr.ip().is_loopback()
                 || addr.port() == 0
@@ -1237,6 +1361,23 @@ mod tests {
     }
 
     #[test]
+    fn mapped_wildcard_and_scoped_listener_conflicts() {
+        let overlaps = |a: &str, b: &str| {
+            let a = a.parse().unwrap();
+            let b = b.parse().unwrap();
+            let result = listeners_overlap(a, b, true);
+            assert_eq!(result, listeners_overlap(b, a, true));
+            result
+        };
+        let mapped = "[::ffff:0.0.0.0]:8443";
+        assert!(overlaps(mapped, "127.0.0.1:8443"));
+        assert!(overlaps(mapped, "[::ffff:127.0.0.1]:8443"));
+        assert!(!overlaps(mapped, "[::1]:8443"));
+        assert!(overlaps("[::1%1]:8443", "[::1%2]:8443"));
+        assert!(!overlaps("[fe80::1%1]:8443", "[fe80::1%2]:8443"));
+    }
+
+    #[test]
     fn carrier_congestion_policy() {
         use wssmux_transport::CarrierCongestion::*;
         assert_eq!(carrier_congestion(None).unwrap(), Auto);
@@ -1270,7 +1411,18 @@ mod tests {
         let replaced = file.certificate_stamp().unwrap().unwrap();
         assert_ne!(before, replaced);
         fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
-        assert_ne!(replaced, file.certificate_stamp().unwrap().unwrap());
+        let mut repaired = file.certificate_stamp().unwrap().unwrap();
+        assert_eq!(repaired[1].mode & 0o777, 0o600);
+        // Reproduce filesystems where both chmod calls land on one tick.
+        repaired[1].changed = replaced[1].changed;
+        assert_ne!(replaced, repaired);
+        fs::remove_file(&key).unwrap();
+        assert_eq!(file.certificate_stamp(), Some(Err(ReloadFailure::KeyRead)));
+        fs::remove_file(&cert).unwrap();
+        assert_eq!(
+            file.certificate_stamp(),
+            Some(Err(ReloadFailure::CertificateMetadata))
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1306,7 +1458,7 @@ mod tests {
     fn reload_reports_a_read_failure_as_a_fixed_category() {
         let file: File =
             toml::from_str("role='client'\nhub='127.0.0.1:8080'\ntoken_file='token'").unwrap();
-        let error = file.reload("").err().unwrap();
+        let error = file.reload(Path::new("")).err().unwrap();
         assert_eq!(error, ReloadFailure::Read);
         assert_eq!(error.reason(), "config_read_failed");
     }
@@ -1397,6 +1549,34 @@ mod tests {
         assert!(!valid_target("udp://127.0.0.1:53"));
         assert!(!valid_target("localhost:80|"));
         assert!(valid_target("localhost:80|[::1]:80"));
+    }
+
+    #[test]
+    fn backend_names_respect_dns_label_and_wire_limits() {
+        let label = "a".repeat(63);
+        let longest = format!("{label}.{label}.{label}.{}", "b".repeat(61));
+        for host in [
+            ".",
+            ".local",
+            "api..example",
+            "host..",
+            &"x".repeat(64),
+            &format!("{longest}x"),
+        ] {
+            assert!(
+                normalize_target(&format!("80|{host}:443")).is_err(),
+                "{host}"
+            );
+        }
+        for host in [
+            "localhost",
+            "my_app.local.",
+            &longest,
+            &format!("{longest}."),
+        ] {
+            let target = format!("{host}:443");
+            assert_eq!(normalize_target(&target).unwrap(), target);
+        }
     }
 
     #[test]

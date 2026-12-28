@@ -61,7 +61,8 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
           shutdown_drain_seconds=None,
           users_per_ip=None, users_per_map=None, backend_rate=None, instance=None, half=None,
           listen=None, map_sources=None, extra_maps=(), process_env=None, lossy_wan=False,
-          proxy=False, extra_allow=(), adaptive_scheduler=False, adaptive_pacing=False):
+          proxy=False, extra_allow=(), adaptive_scheduler=False, adaptive_pacing=False,
+          metrics_bind=None):
     binary = binary or BIN
     target = target or TARGET_ADDR
     cfg = ROOT / ((instance or role) + ".toml")
@@ -74,6 +75,8 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
                 per=per, sessions=sessions, dial=dial, status_file=str(status))
     if lossy_wan:
         opts["lossy_wan"] = True
+    if metrics_bind is not None:
+        opts["metrics_bind"] = metrics_bind
     if backend_rate is not None:
         opts["backend_rate"] = backend_rate
     if half is not None:
@@ -140,10 +143,18 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
 
 
 async def stop(p):
-    assert p.poll() is None, p.returncode
+    if p.poll() is not None:
+        raise AssertionError(f"peer exited before shutdown: {p.returncode}")
     p.terminate()
     rc = await a.to_thread(p.wait, 15)
-    assert rc in ((0, 1) if os.name == 'nt' else (0, -15)), rc
+    if rc not in ((0, 1) if os.name == 'nt' else (0, -15)):
+        raise AssertionError(f"unexpected peer exit code: {rc}")
+
+
+async def expect_echo(reader, expected):
+    # Keep the read and comparison active even under python -O.
+    if await reader.readexactly(len(expected)) != expected:
+        raise AssertionError("incorrect echo payload")
 
 
 async def transfer(n=1024):
@@ -153,8 +164,9 @@ async def transfer(n=1024):
         w.write(data)
         await w.drain()
         w.write_eof()
-        assert await r.readexactly(n) == data
-        assert await r.read(1) == b""
+        await expect_echo(r, data)
+        if await r.read(1):
+            raise AssertionError("extra data after echo")
     finally:
         w.close()
 
@@ -235,15 +247,19 @@ async def probe_rejections(original):
     for before, after in [(json.dumps(str(KEY)), json.dumps(str(bad))), (pin, "00"*32),
                           ("test.local","wrong.local"), ("root.der","wrong.der")]:
         cfg = ROOT/"negative.toml"
-        assert before in original
+        if before not in original:
+            raise AssertionError("missing probe test setting")
         cfg.write_text(original.replace(before,after))
         probe = await a.create_subprocess_exec(BIN,"probe","--config",str(cfg),
             stdout=a.subprocess.PIPE,stderr=a.subprocess.PIPE)
         out,err = await probe.communicate()
-        assert probe.returncode and TOKEN.encode() not in out+err
+        if not probe.returncode or TOKEN.encode() in out+err:
+            raise AssertionError("negative probe succeeded or logged the token")
         if before == pin:
-            assert b"pin_mismatch" in out+err
-            assert pin.encode() not in out+err and after.encode() not in out+err
+            if b"pin_mismatch" not in out+err:
+                raise AssertionError("missing pin mismatch diagnostic")
+            if pin.encode() in out+err or after.encode() in out+err:
+                raise AssertionError("probe logged a certificate pin")
 
 
 async def rejection_tests(client):
@@ -256,7 +272,8 @@ async def rejection_tests(client):
     path.write_text(original + "streak = 0\n")
     client.send_signal(signal.SIGHUP)
     await a.sleep(1.2)
-    assert status()["policy"]["streak"] == 4
+    if status()["policy"]["streak"] != 4:
+        raise AssertionError("invalid reload changed the active policy")
     await wait_for(lambda: status()["reload_rejected"] >= 1 and status()["reload_ok"] >= 1)
     path.write_text(original)
     print("NEGATIVE token pin name root and reload passed")
@@ -283,7 +300,8 @@ async def faults():
                 await wait_for(lambda: len(spare.links) >= 1)
                 await ready("data-only")
                 print("DATA_RECOVERY_S",NOW()-began)
-                assert len(primary.links) == 1
+                if len(primary.links) != 1:
+                    raise AssertionError("expected only the primary control link")
                 began = NOW()
                 primary.cut()
                 await wait_for(lambda: status()["peer"] == v6)
@@ -296,7 +314,8 @@ async def faults():
                 await wait_for(lambda: status()["peer"] == v4)
                 await ready("control-v6-v4")
                 print("SIMULTANEOUS_RECOVERY_UPPER_S",NOW()-began)
-                assert status()["reconnects"] >= 2
+                if status()["reconnects"] < 2:
+                    raise AssertionError("missing reconnects after failover")
             finally:
                 await stop(client)
             spare.open = True
@@ -308,11 +327,12 @@ async def faults():
                 idle_cpu = sample(client)[0]
                 r,w = await a.open_connection(HOST, USER)
                 w.write(b"before")
-                assert await r.readexactly(6) == b"before"
+                await expect_echo(r, b"before")
                 await wait_for(lambda: status()["preferred"] == v6)
-                assert status()["peer"] == v4
+                if status()["peer"] != v4:
+                    raise AssertionError("health check replaced the active peer")
                 w.write(b"after")
-                assert await r.readexactly(5) == b"after"
+                await expect_echo(r, b"after")
                 w.close()
                 spare.cut()
                 await wait_for(lambda: status()["preferred"] == v4)
@@ -367,7 +387,7 @@ async def bench(label, pair, count):
         then = NOW()
         r,w = await a.open_connection(HOST, USER)
         w.write(b"x")
-        assert await r.readexactly(1) == b"x"
+        await expect_echo(r, b"x")
         return r,w,NOW()-then
     links = []
     for i in range(0,count,1024):
@@ -381,7 +401,7 @@ async def bench(label, pair, count):
         for i in range(rounds):
             then = NOW()
             w.write(payload)
-            assert await r.readexactly(len(payload)) == payload
+            await expect_echo(r, payload)
             times.append((NOW()-then)*1000)
     before = stats()
     then = NOW()
@@ -418,12 +438,12 @@ async def pairs():
                 if not old_s and not old_c:
                     r,w = await a.open_connection(HOST,USER)
                     w.write(b"start")
-                    assert await r.readexactly(5)==b"start"
+                    await expect_echo(r, b"start")
                     for _ in range(int(os.getenv("SOAK","65"))):
                         await a.sleep(1)
                         await transfer(65536)
                     w.write(b"end")
-                    assert await r.readexactly(3)==b"end"
+                    await expect_echo(r, b"end")
                     w.close()
                     print("SOAK",status(),flush=True)
             finally:
