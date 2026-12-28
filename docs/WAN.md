@@ -388,7 +388,7 @@ lowers the carrier's priority for new streams. Existing streams stay on
 their carriers. Idle samples and socket replacements clear this baseline.
 
 Adaptive pacing uses a queue drain threshold of one third of minimum RTT,
-bounded to 20–60 ms. During sustained RTT inflation with at least twice
+bounded to 20 to 60 ms. During sustained RTT inflation with at least twice
 that much queued work, the sender allows 25% headroom above the observed
 ACK rate instead of 50%. Loss pressure disables rate pacing. The separate
 RTT-based replay limit can still restrict new reads.
