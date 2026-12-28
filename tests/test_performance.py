@@ -10,28 +10,10 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from latency_compare import ARMS, measure, repeat_transfer
+from latency_compare import ARMS, measure
 from paired import netem_stats, valid_batch
 from performance_report import median_interval, read_sample
 from resource_load import probe, read_tag, receive, steady_probes
-
-
-class RepeatTransferTests(unittest.TestCase):
-    def test_bulk_drains_before_reusing_streams(self):
-        pairs = [socket.socketpair() for _ in range(2)]
-        for pair in pairs:
-            for sock in pair:
-                self.addCleanup(sock.close)
-                sock.settimeout(2)
-        with patch("latency_compare.transfer_plan", return_value=(2, 3, 1024)), \
-                patch("latency_compare.receive", wraps=receive) as drain:
-            repeat_transfer(pairs)
-        self.assertEqual(drain.call_count, 2)
-        for backend, user in pairs:
-            drain.assert_any_call(backend, 3072, 1024)
-            user.sendall(b"y")
-            self.assertEqual(backend.recv(1), b"y")
-            probe(backend, user)
 
 
 class LabTests(unittest.IsolatedAsyncioTestCase):

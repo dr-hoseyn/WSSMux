@@ -71,12 +71,10 @@ Python 3.11+ and psutil 7.2.2 are used by the workflow. Record idle host load an
 The unpaced 128-connection workflow also saves this diagnostic in `latency.json`. To reproduce it locally, use the same directory and fixtures as above. Reserve enough CPU, memory and descriptors for three simultaneous tunnels.
 
 ```sh
-python3 -B tests/latency_compare.py /path/to/base/wssmux /path/to/candidate/wssmux latency.json --groups 30 --seed 142 --repeat-bulk
+python3 -B tests/latency_compare.py /path/to/base/wssmux /path/to/candidate/wssmux latency.json --groups 30 --seed 142
 ```
 
 Each group starts two independent copies of the baseline and one candidate. Each tunnel receives the same unpaced bulk warmup. After all three are live, one untimed sweep precedes the timed probes. The runner switches tunnels after each sweep of 128 connections by default. It shuffles connection order identically across tunnels and balances all six permutations of tunnel order for both launches and sweeps. Use a positive multiple of six groups. Each group yields one paired change per percentile, based on at least 10,000 observations per tunnel.
-
-The optional `--repeat-bulk` diagnostic runs after the primary measurements. It repeats the unpaced transfer on the first tunnel launched, probes that tunnel once per stream, then repeats the untimed sweep and identical timed schedule on all three live tunnels. Compare spike counts by launch position before and after the transfer. The second phase shares connections and always runs later. Its `after_bulk` data is excluded from the primary summary and cannot be counted as independent trials.
 
 Inspect `summary.control` (baseline versus baseline) alongside `summary.candidate`. Both use the same reference. The file preserves binary hashes, launch order, probe order seeds and raw one-way measurements. Large control differences indicate that the host or experiment is too variable for attribution. Do not subtract the control estimate from the candidate estimate. This test measures established streams sharing a host. Retain the separate fresh-launch and first-sweep results to detect startup or post-transfer regressions.
 
