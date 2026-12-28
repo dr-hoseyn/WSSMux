@@ -421,7 +421,7 @@ fn packed_buffers_grow_only_for_payloads() {
             }
             src.trim_idle_scratch();
             assert_eq!(src.scratch.len(), STEP);
-            for n in [0, 125, 126, 16384, 65520] {
+            for n in [0, 125, 126, 4095, 4096, 16384, 65520, 65536] {
                 let payload: Vec<_> = (0..n).map(|i| i as u8).collect();
                 let (first, rest) = payload.split_at(n.min(13));
                 let (second, tail) = rest.split_at(rest.len() / 2);
@@ -437,7 +437,7 @@ fn packed_buffers_grow_only_for_payloads() {
                 }
                 assert_eq!(got, payload);
             }
-            assert!(src.scratch.len() > STEP);
+            assert_eq!(src.scratch.len() > STEP, src.client);
             src.trim_idle_scratch();
             assert_eq!(src.scratch.len(), STEP);
         }

@@ -4,6 +4,31 @@ Keep the default WSSMux on public networks. WSMux exposes both control and
 user data to observation and modification, including by an active relay.
 Use it only on a trusted network or inside an independently encrypted tunnel.
 
+## WAN M
+
+With the default WAN preset, WSMux keeps the warm pool of 24 and the
+26-session limit. When at least four lanes are active, transport pressure
+can increase the spare target by up to two within that limit. Existing
+idle retirement still applies. Short requests give less weight to busy
+queues. When selecting a second stripe, the server considers RTT skew,
+recent retransmission and loss. It never reorders an established pair.
+
+On a loaded sender, adaptive pacing limits replay payloads to 32 KiB,
+or 16 KiB when the queue and loss signals coincide. Clean paths retain
+their configured ceiling. Plain server replay frames of at least 4 KiB
+use vectored writes directly from the ring. Client masking is unchanged.
+
+A half-full receive bucket lowers the priority of a tracked carrier
+for new assignments. Existing streams keep their receive credits and
+backpressure behavior. A blocked reader can still delay existing streams
+on that carrier.
+
+After 30 seconds of stable control, the first fresh WSMux dial waits
+20–25 ms instead of 80–100 ms. Failed attempts retain the normal
+backoff. Authentication and generation retirement are unchanged.
+These scheduling and retry changes use `wan_fast`. The unmasked write
+optimization is independent of tuning.
+
 ## Setup
 
 1. Build this revision on both endpoints. Start with the [server](../configs/wsmux-server.toml)
@@ -20,8 +45,9 @@ Use it only on a trusted network or inside an independently encrypted tunnel.
    and `leaf_sha256`. The HTTP Host header uses the IP and port of the
    selected hub or backup. The client can set `name` to replace the host
    part while keeping the selected route's port.
-   The examples use ordinary smux. Enable [experimental striping](STRIPE.md)
-   explicitly on both peers if the workload benefits from it.
+   The default WAN preset enables [adaptive striping](STRIPE.md) for
+   compatible peers in both directions. Use `manual_tuning = true` to
+   retain the example pool and session counts.
 4. Validate and restart both peers. Run the server first, then probe and start
    the client. The examples use the packaged systemd runtime directories
    for status. For a foreground run, set each `status_file` to a distinct

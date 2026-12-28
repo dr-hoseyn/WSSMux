@@ -811,6 +811,26 @@ impl WriteBudget {
     }
 }
 
+// Limit how long one write owns a congested sender. Retain the configured
+// ceiling on a clean path and never enlarge a manually reduced record.
+fn plain_record(limit: usize, pressure: u8, queued: bool) -> usize {
+    if queued && pressure >= 2 {
+        limit.min(16384)
+    } else if queued || pressure >= 2 {
+        limit.min(32768)
+    } else {
+        limit
+    }
+}
+
+#[test]
+fn plain_pressure_keeps_clean_bulk_and_respects_smaller_limits() {
+    assert_eq!(plain_record(65504, 0, false), 65504);
+    assert_eq!(plain_record(65504, 0, true), 32768);
+    assert_eq!(plain_record(65504, 2, true), 16384);
+    assert_eq!(plain_record(8192, 2, true), 8192);
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send(
     app: &App,
@@ -822,6 +842,9 @@ async fn send(
     heartbeats: &Heartbeats,
     path: &TcpPath,
 ) -> Result<std::convert::Infallible> {
+    let plain_wan = app.cfg.wan_fast
+        && app.cfg.adaptive_pacing
+        && matches!(app.cfg.credentials().security, Security::WsMux);
     let mut cursor = tx.base;
     let mut budget = WriteBudget::default();
     let mut paced_bytes = 0usize;
@@ -875,6 +898,15 @@ async fn send(
                 32784
             } else {
                 app.cfg.resume_record_bytes
+            };
+            let record_bytes = if plain_wan {
+                plain_record(
+                    record_bytes,
+                    path.loss_pressure.load(Relaxed),
+                    path.send_congested.load(Relaxed),
+                )
+            } else {
+                record_bytes
             };
             let parts = tx.parts(cursor, received, record_bytes, &mut header);
             let size = HEADER + parts[1].len() + parts[2].len();
@@ -1348,7 +1380,18 @@ token_file={}"#,
                     .await
                     .unwrap()
                     .unwrap();
-                out.write_all(b"12345678").await.unwrap();
+                out.write_all(b"1234").await.unwrap();
+                out.flush().await.unwrap();
+                timeout(Duration::from_secs(3), async {
+                    while receiver.status().buffered != 4 {
+                        sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("half-full receive bucket");
+                assert!(!receiver.status().blocked);
+                assert!(receiver.deprioritized());
+                out.write_all(b"5678").await.unwrap();
                 out.flush().await.unwrap();
                 out.write_all(b"9").await.unwrap();
                 out.flush().await.unwrap();
@@ -1360,6 +1403,7 @@ token_file={}"#,
                 .await
                 .expect("receive bucket never blocked");
                 assert_eq!(receiver.status().buffered, 8);
+                assert!(receiver.deprioritized());
 
                 tokio::time::pause();
                 sleep(Duration::from_secs(16)).await;

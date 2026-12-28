@@ -881,7 +881,9 @@ async fn generation(
     epoch.retire(app.cfg.drain);
     carriers.current.clear();
     if connected.elapsed() >= Duration::from_secs(30) {
-        *delay = 100;
+        *delay = stable_retry_ms(
+            app.cfg.wan_fast && matches!(app.cfg.credentials().security, Security::WsMux),
+        );
     }
     *app.metrics.health.lock().unwrap() = serde_json::Value::Null;
     *app.metrics.agreed.lock().unwrap() = None;
@@ -905,6 +907,19 @@ pub async fn connect(app: Arc<App>) -> Result<()> {
     } else {
         connect_loop(app).await
     }
+}
+
+// Only the first fresh authenticated dial after a stable control generation
+// gets a short delay. Repeated failures return to the ordinary backoff.
+fn stable_retry_ms(plain_wan: bool) -> u64 {
+    if plain_wan { 25 } else { 100 }
+}
+
+#[test]
+fn quick_reconnect_does_not_accelerate_repeated_failures() {
+    assert_eq!(stable_retry_ms(false), 100);
+    assert_eq!(stable_retry_ms(true), 25);
+    assert_eq!((2 * stable_retry_ms(true)).clamp(400, 10000), 400);
 }
 
 async fn connect_loop(app: Arc<App>) -> Result<()> {

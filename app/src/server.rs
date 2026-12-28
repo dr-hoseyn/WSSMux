@@ -275,7 +275,7 @@ enum Placement {
 
 #[derive(Clone, Copy)]
 enum LaneChoice<'a> {
-    Interactive,
+    Interactive { plain_wan: bool },
     Any,
     Original(&'a Carrier),
     Spare { original: &'a Carrier, idle: bool },
@@ -284,7 +284,7 @@ enum LaneChoice<'a> {
 impl LaneChoice<'_> {
     fn allows(self, link: &Carrier, assigned: usize) -> bool {
         match self {
-            Self::Any | Self::Interactive => true,
+            Self::Any | Self::Interactive { .. } => true,
             Self::Original(original) => std::ptr::eq(original, link),
             Self::Spare { original, idle } => {
                 !std::ptr::eq(original, link) && (!idle || assigned == 0)
@@ -407,6 +407,7 @@ fn source(ip: Ip) -> Ip {
 
 #[derive(Default)]
 struct Pool {
+    plain_wan: bool,
     control: Control,
     verified: Verified,
     load_aware: bool,
@@ -601,6 +602,43 @@ fn spread_limit(adaptive: bool, active: usize) -> usize {
     }
 }
 
+// Only a live queue is evidence that a short request will wait behind bulk.
+fn interactive_pressure(plain: bool, assigned: usize, bulk: usize, queue: u64) -> u64 {
+    if !plain || assigned == 0 {
+        return 0;
+    }
+    32 * u64::from(bulk > 0) + 4 * queue.min(8)
+}
+
+// Count a path as impaired only with recent transport feedback. Never grow
+// just because an idle pool has a stale RTT sample.
+fn extra_spares(active: usize, impaired: usize) -> usize {
+    if active < 4 { 0 } else { impaired.min(2) }
+}
+
+fn stripe_risk(rtt: u32, other: u32, retrans: u8, loss: u8) -> u64 {
+    let skew = if rtt == 0 || other == 0 {
+        0
+    } else {
+        rtt.abs_diff(other).saturating_sub(20000)
+    };
+    u64::from((skew / 10000).min(12)) + 8 * u64::from(retrans != 0) + 4 * u64::from(loss >= 2)
+}
+
+#[test]
+fn plain_wan_pressure_and_pairing_are_bounded() {
+    assert_eq!(interactive_pressure(false, 1, 1, 4), 0);
+    assert_eq!(interactive_pressure(true, 0, 1, 4), 0);
+    assert!(interactive_pressure(true, 1, 1, 4) > interactive_pressure(true, 1, 0, 0));
+    assert_eq!(extra_spares(1, 10), 0);
+    assert_eq!(extra_spares(8, 0), 0);
+    assert_eq!(extra_spares(8, 9), 2);
+    assert_eq!(stripe_risk(0, 200000, 0, 0), 0);
+    assert_eq!(stripe_risk(90000, 100000, 0, 0), 0);
+    assert!(stripe_risk(90000, 200000, 0, 0) > 0);
+    assert!(stripe_risk(90000, 100000, 1, 2) > 0);
+}
+
 type PlacementRank = (bool, u64, usize, usize);
 
 fn best_exact(ranks: impl Iterator<Item = (PlacementRank, usize)>) -> Option<usize> {
@@ -630,7 +668,8 @@ fn candidate(
 ) -> Option<usize> {
     #[cfg(feature = "scheduler-profile")]
     let started = std::time::Instant::now();
-    let interactive = matches!(lanes, LaneChoice::Interactive);
+    let interactive = matches!(lanes, LaneChoice::Interactive { .. });
+    let quick = matches!(lanes, LaneChoice::Interactive { plain_wan: true });
     let rank = |i: usize| {
         let link = &entries[i].link;
         let assigned = link.assigned.load(Relaxed);
@@ -663,6 +702,7 @@ fn candidate(
                             + 32 * u64::from(link.path.recent_retrans.load(Relaxed) > 0)
                             + 16 * u64::from(link.path.loss_pressure.load(Relaxed))
                             + 32 * u64::from(assigned != 0)
+                            + interactive_pressure(quick, assigned, bulk, queue)
                             + link.path.adaptive_delay.load(Relaxed).min(8) * 2
                     } else {
                         0
@@ -809,7 +849,18 @@ impl Pool {
             } else {
                 0
             };
-            let quality = link.path.adaptive_delay.load(Relaxed)
+            let risk = if self.plain_wan {
+                stripe_risk(
+                    first.path.rtt_us.load(Relaxed),
+                    link.path.rtt_us.load(Relaxed),
+                    link.path.recent_retrans.load(Relaxed),
+                    link.path.loss_pressure.load(Relaxed),
+                )
+            } else {
+                0
+            };
+            let quality = risk
+                + link.path.adaptive_delay.load(Relaxed)
                 + u64::from(link.path.loss_pressure.load(Relaxed)) * 2;
             let reserved = usize::from(state.entries.len() >= 12 && i >= state.entries.len() - 2);
             let key = (
@@ -1182,7 +1233,22 @@ impl Pool {
             }
             // Count up to the speculative limit. Epoch permits and the peer's
             // session cap still gate each actual expansion.
-            let spread = spread_limit(self.adaptive_scheduler, active);
+            let extra = if self.plain_wan && self.adaptive_scheduler && active >= 4 {
+                let impaired = entries
+                    .iter()
+                    .filter(|e| {
+                        e.link.ready_for(epoch)
+                            && e.link.assigned.load(Relaxed) > 0
+                            && (e.link.path.loss_pressure.load(Relaxed) >= 2
+                                || e.link.session.deprioritized())
+                    })
+                    .take(2)
+                    .count();
+                extra_spares(active, impaired)
+            } else {
+                0
+            };
+            let spread = (spread_limit(self.adaptive_scheduler, active) + extra).min(32);
             let eligible = entries
                 .iter()
                 .filter(|entry| entry.link.ready_for(epoch))
@@ -1270,7 +1336,9 @@ impl Pool {
                         LaneChoice::Any
                     }
                 }
-                (Placement::Interactive, _, _) => LaneChoice::Interactive,
+                (Placement::Interactive, _, _) => LaneChoice::Interactive {
+                    plain_wan: self.plain_wan,
+                },
                 _ => LaneChoice::Any,
             };
             let choice = if self.load_aware {
@@ -1344,7 +1412,7 @@ impl Pool {
                     && (healthy_idle == 1
                         || (self.adaptive_scheduler
                             && active >= 2
-                            && healthy_idle <= adaptive_spares(active)));
+                            && healthy_idle <= adaptive_spares(active) + extra));
                 if !stalled && !shared && !last_idle {
                     return Ok(Some(self.assign(entry)));
                 }
@@ -1357,7 +1425,7 @@ impl Pool {
                         && epoch.capacity.available_permits() != 0
                     {
                         let spare = if self.adaptive_scheduler {
-                            adaptive_spares(active)
+                            adaptive_spares(active) + extra
                         } else {
                             1
                         };
@@ -2470,6 +2538,7 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
         maps.push((*addr, mapping));
     }
     let pool = Arc::new(Pool {
+        plain_wan: app.cfg.wan_fast && matches!(app.cfg.credentials().security, Security::WsMux),
         live_lanes: app.metrics.live_lanes.clone(),
         load_aware: app.cfg.load_aware,
         adaptive_scheduler: app.cfg.adaptive_scheduler,

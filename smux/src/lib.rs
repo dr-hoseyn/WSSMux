@@ -36,6 +36,8 @@ pub struct Config {
     pub secure: bool,
     /// Allow a stalled receive bucket to reset a stream on a TLS carrier.
     pub reset_on_receive_stall: bool,
+    /// Steer new streams away before the shared receive bucket fills.
+    pub isolate_backlog: bool,
     pub frame: u16,
     pub receive: u32,
     pub stream: u32,
@@ -55,6 +57,7 @@ impl Config {
             version,
             secure,
             reset_on_receive_stall: false,
+            isolate_backlog: false,
             frame: if secure { 32752 } else { 32768 },
             receive: 32 << 20,
             stream: 16 << 20,
@@ -877,6 +880,9 @@ impl Session {
         self.recovering()
             || self.core.deprioritized.load(Ordering::Relaxed)
             || self.core.peer_stalled.load(Ordering::Relaxed)
+            || (self.core.cfg.isolate_backlog
+                && self.core.backlog.load(Ordering::Relaxed) as u32
+                    >= self.core.cfg.receive.div_ceil(2))
     }
     /// Approximate queued data in 64 KiB bands, for ranking eligible sessions.
     pub fn backlog_band(&self) -> usize {
