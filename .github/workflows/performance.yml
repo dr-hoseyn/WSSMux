@@ -70,33 +70,13 @@ jobs:
           if [[ "$SUSTAINED" == true ]]; then args+=(--gigabit); fi
           "$RUNNER_TEMP/bench-venv/bin/python" -B tests/performance_report.py \
             pair/base pair/candidate "$USERS" reports "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Temporary PR 142 resolver isolation on loopback only
+      - name: Compare established streams with an interleaved baseline control
         if: inputs.users == '128' && !inputs.sustained
         run: |
-          set -euo pipefail
           ulimit -Sn 65536
-          dir="$RUNNER_TEMP/without-resolver"
-          git worktree add --detach "$dir" HEAD
-          (
-            cd "$dir"
-            git restore --source=1c5781205f4de1ee61ce42be1150b4dca038cedc -- app/src/relay.rs app/src/resolver.rs
-            grep -Fq 'resolver::Resolver::new(cfg.metrics_bind)' app/src/main.rs
-            sed -i 's/resolver::Resolver::new(cfg.metrics_bind)/resolver::Resolver::default()/' app/src/main.rs
-            git diff --stat
-            cargo build --locked --release -p wssmux
-          )
-          cp "$dir/target/release/wssmux" pair/variant
-          sha256sum pair/variant >> reports/environment.txt
-          PYTHONPATH=tests "$RUNNER_TEMP/bench-venv/bin/python" -B - > reports/isolation.log 2> reports/isolation.stderr <<'PY'
-          import json, random
-          from pathlib import Path
-          import latency_compare as bench
-          bench.ARMS = ("base", "variant", "candidate")
-          binaries = {name: Path("pair", name).resolve() for name in bench.ARMS}
-          groups = [bench.launch(binaries, 128, order, 2142 + i)
-                    for i, order in enumerate(bench.schedule(6, random.Random(2142)))]
-          Path("reports/isolation.json").write_text(json.dumps(groups, allow_nan=False))
-          PY
+          "$RUNNER_TEMP/bench-venv/bin/python" -B tests/latency_compare.py \
+            pair/base pair/candidate reports/latency.json --groups 30 --repeat-bulk \
+            > reports/latency.log 2> reports/latency.stderr
       - name: Measure allocations with the existing opt-in instrumentation
         run: |
           cargo run --release --locked -p wssmux-smux --example muxalloc --             wss many256 3 true RoundRobin 2>&1 | tee reports/muxalloc.log
