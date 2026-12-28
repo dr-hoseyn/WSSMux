@@ -237,6 +237,7 @@ struct TcpPath {
     send_congested: std::sync::atomic::AtomicBool,
     peer_penalty: std::sync::atomic::AtomicU8,
     recent_retrans: std::sync::atomic::AtomicU8,
+    slow_reply_ticks: std::sync::atomic::AtomicU8,
     rtt_us: std::sync::atomic::AtomicU32,
     adaptive_delay: std::sync::atomic::AtomicU64,
     pacing_bytes_per_sec: std::sync::atomic::AtomicU64,
@@ -257,6 +258,8 @@ impl TcpPath {
         current.0 = pair;
         current.1 = current.1.wrapping_add(1);
         self.recent_retrans
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.slow_reply_ticks
             .store(0, std::sync::atomic::Ordering::Relaxed);
         self.rtt_us.store(0, std::sync::atomic::Ordering::Relaxed);
         self.penalty.store(0, std::sync::atomic::Ordering::Relaxed);

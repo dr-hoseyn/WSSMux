@@ -398,6 +398,12 @@ mod linux {
                             prior.map(|p| p.0),
                         );
                         path.recent_retrans.store(penalty, Relaxed);
+                        // Age even an idle lane. Never let a stale sample exclude it.
+                        if path.slow_reply_ticks.load(Relaxed) != 0 {
+                            let _ = path
+                                .slow_reply_ticks
+                                .try_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1)));
+                        }
                     }
                     let mut remote = prior.map_or(0, |(_, _, peer)| peer / 2);
                     let slowdown = if owner.cfg.wan_fast

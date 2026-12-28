@@ -616,6 +616,19 @@ fn extra_spares(active: usize, impaired: usize) -> usize {
     if active < 4 { 0 } else { impaired.min(2) }
 }
 
+fn weak_pair(risk: u64, peer: u8, slow: u8) -> bool {
+    risk >= 12 || (risk >= 4 && (peer >= 4 || slow > 0))
+}
+
+#[test]
+fn avoid_pairing_on_combined_pressure_only() {
+    assert!(!weak_pair(0, 16, 8));
+    assert!(!weak_pair(8, 0, 0));
+    assert!(weak_pair(8, 4, 0));
+    assert!(weak_pair(4, 0, 4));
+    assert!(weak_pair(12, 0, 0));
+}
+
 fn stripe_risk(rtt: u32, other: u32, retrans: u8, loss: u8) -> u64 {
     let skew = if rtt == 0 || other == 0 {
         0
@@ -703,6 +716,12 @@ fn candidate(
                             + 16 * u64::from(link.path.loss_pressure.load(Relaxed))
                             + 32 * u64::from(assigned != 0)
                             + interactive_pressure(quick, assigned, bulk, queue)
+                            + if quick {
+                                6 * u64::from(link.path.slow_reply_ticks.load(Relaxed))
+                                    + 2 * u64::from(link.path.peer_penalty.load(Relaxed).min(8))
+                            } else {
+                                0
+                            }
                             + link.path.adaptive_delay.load(Relaxed).min(8) * 2
                     } else {
                         0
@@ -859,6 +878,17 @@ impl Pool {
             } else {
                 0
             };
+            // Avoid committing a large transfer to a compromised second
+            // lane. A busy pool gets a single lane if no healthy pair fits.
+            if self.plain_wan
+                && weak_pair(
+                    risk,
+                    link.path.peer_penalty.load(Relaxed),
+                    link.path.slow_reply_ticks.load(Relaxed),
+                )
+            {
+                continue;
+            }
             let quality = risk
                 + link.path.adaptive_delay.load(Relaxed)
                 + u64::from(link.path.loss_pressure.load(Relaxed)) * 2;

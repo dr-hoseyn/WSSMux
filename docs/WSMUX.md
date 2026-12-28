@@ -4,6 +4,21 @@ Keep the default WSSMux on public networks. WSMux exposes both control and
 user data to observation and modification, including by an active relay.
 Use it only on a trusted network or inside an independently encrypted tunnel.
 
+## WAN N-C trial
+
+The Linux WSMux WAN scheduler uses a temporary penalty for slow early
+responses on unpaired streams. The request must contain 1–2048 early
+bytes, the first reply chunk must fit in 2048 bytes and the carrier
+must have a measured RTT. A wait beyond three seconds is ignored.
+A penalty lasts four or eight feedback ticks and is cleared on socket
+replacement. Backend time can affect the sample, so it only changes
+placement preference for repeated short requests.
+
+An adaptive stripe can also fall back to a single carrier when RTT
+skew, loss or retransmission signals make the second lane risky.
+Existing pairs keep the same byte order. No extra probes are sent.
+These changes use the default preset and need no protocol extensions.
+
 ## WAN M
 
 With the default WAN preset, WSMux keeps the warm pool of 24 and the
@@ -24,7 +39,7 @@ backpressure behavior. A blocked reader can still delay existing streams
 on that carrier.
 
 After 30 seconds of stable control, the first fresh WSMux dial waits
-20–25 ms instead of 80–100 ms. Failed attempts retain the normal
+20â€“25 ms instead of 80â€“100 ms. Failed attempts retain the normal
 backoff. Authentication and generation retirement are unchanged.
 These scheduling and retry changes use `wan_fast`. The unmasked write
 optimization is independent of tuning.
