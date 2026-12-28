@@ -127,12 +127,15 @@ def run(binary, count, tmp, peers):
             job.result()
         elapsed = time.perf_counter()-start
         cores = (cpu()-c)/elapsed
-    ms = sorted(probe(ends[i], users[i]) for i in range(count))
+    # Keep connection order without logging or sorting inside the probe loop.
+    samples = [probe(ends[i], users[i]) for i in range(count)]
+    ms = sorted(samples)
     print(json.dumps(dict(stable=count, seconds=elapsed, Mbps=rounds*bits_per_round/elapsed/1e6, cpu_cores=cores,
                           rss_MiB=sum(p.memory_info().rss for p in peers)/2**20,
                           handles_or_fds=sum((p.num_handles() if os.name == "nt" else p.num_fds())
                                              for p in peers),
-                          p50_ms=ms[count//2], p95_ms=ms[count*95//100], p99_ms=ms[count*99//100])), flush=True)
+                          p50_ms=ms[count//2], p95_ms=ms[count*95//100], p99_ms=ms[count*99//100],
+                          one_way_ms=samples)), flush=True)
 
 
 if __name__ == "__main__":

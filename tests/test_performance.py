@@ -80,6 +80,12 @@ class WorkloadTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
+    def test_nested_latency_allows_only_rounding_slack(self):
+        batch = dict(users=1, blocks=1, seconds=1, mbps=4.194304)
+        for latency, expected in [(9999, False), (1000.1, False), (1000.05, True), (999, True)]:
+            with self.subTest(latency=latency):
+                self.assertEqual(valid_batch(batch | {"latency_ms": [latency]}, 1, 1), expected)
+
     def test_batch_rate_matches_verified_transfer(self):
         batch = dict(users=4, blocks=64, seconds=0.8763799190000015,
                      mbps=1225.2013090683315, latency_ms=[1, 2, 3, 4])
@@ -122,6 +128,13 @@ class ReportTests(unittest.TestCase):
             line = json.dumps(sample) + "\n"
             log.write_text("opened 2\n" + line, encoding="utf-8")
             self.assertEqual(read_sample(log, 2)["cpu_seconds"], 1)
+            raw = sample | {"one_way_ms": [2, 1], "p50_ms": 2, "p95_ms": 2}
+            log.write_text(json.dumps(raw), encoding="utf-8")
+            self.assertEqual(read_sample(log, 2)["one_way_ms"], [2, 1])
+            for values in ([1], [1, False], [1, 3], [1, float("nan")]):
+                log.write_text(json.dumps(raw | {"one_way_ms": values}), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    read_sample(log, 2)
             with self.assertRaisesRegex(ValueError, "transfer size"):
                 read_sample(log, 2, paced=True)
             paced = sample | {"seconds": 30.1989888, "Mbps": 1000}

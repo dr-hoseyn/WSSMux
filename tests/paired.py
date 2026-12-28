@@ -46,6 +46,9 @@ def valid_batch(batch, users, blocks):
         if type(value) not in (int, float) or not 0 <= value <= sys.float_info.max:
             return False
     seconds, mbps = batch["seconds"], batch["mbps"]
+    # wan.download is nested inside the batch and rounds to 0.1 ms.
+    if any(value > seconds * 1000 + 0.05 for value in latencies):
+        return False
     # speed.py sends 512 KiB per block. The summary uses elapsed time,
     # while the CSV exports the logged rate. Both must describe the same run.
     return (seconds > 0 and mbps > 0

@@ -32,6 +32,14 @@ def read_sample(log, users, paced=False):
         raise ValueError(f"Inconsistent transfer size in {log}")
     if not sample["p50_ms"] <= sample["p95_ms"] <= sample["p99_ms"]:
         raise ValueError(f"Inconsistent probe percentiles in {log}")
+    if "one_way_ms" in sample:
+        values = sample["one_way_ms"]
+        if (not isinstance(values, list) or len(values) != users
+                or any(type(x) not in (int, float) or not 0 <= x <= sys.float_info.max for x in values)):
+            raise ValueError(f"Invalid probe series in {log}")
+        ordered = sorted(values)
+        if any(ordered[users * p // 100] != sample[f"p{p}_ms"] for p in (50, 95, 99)):
+            raise ValueError(f"Probe series disagrees with percentiles in {log}")
     # A faster transfer can use more cores for less time.
     sample["cpu_seconds"] = sample["cpu_cores"] * sample["seconds"]
     return sample
@@ -69,9 +77,9 @@ def main():
         "cpu_cores": ("CPU cores during bulk traffic", 1),
         "cpu_seconds": ("Combined CPU seconds per transfer", 1),
         "rss_MiB": ("Combined RSS (MiB)", 1),
-        "p50_ms": ("p50 probe RTT (ms)", 1),
-        "p95_ms": ("p95 probe RTT (ms)", 1),
-        "p99_ms": ("p99 probe RTT (ms)", 1),
+        "p50_ms": ("p50 one-way delivery (ms)", 1),
+        "p95_ms": ("p95 one-way delivery (ms)", 1),
+        "p99_ms": ("p99 one-way delivery (ms)", 1),
         "handles_or_fds": ("Open descriptors", 1),
     }
     sizes = {label: path.stat().st_size for label, path in binaries.items()}
@@ -85,7 +93,7 @@ def main():
         after = [trial["candidate"][key] for trial in trials]
         changes = [100 * (y / x - 1) for x, y in zip(before, after, strict=True)] if all(before) else []
         change = f"{statistics.median(changes):+.1f}%" if changes else "n/a"
-        review = "Repeat on dedicated hardware" if changes and all(worse * c > 10 for c in changes) else ""
+        review = "Repeat on dedicated hardware" if changes and worse * statistics.median(changes) > 10 else ""
         print(f"| {title} | {statistics.median(before):.3f} | {statistics.median(after):.3f} | {change} | {review} |")
     print(f"| Executable bytes | {sizes['base']} | {sizes['candidate']} | "
           f"{100 * (sizes['candidate'] / sizes['base'] - 1):+.1f}% | |")
