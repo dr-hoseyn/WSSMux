@@ -585,6 +585,16 @@ fn stripe_rejects_lopsided_samples_in_either_order() {
     assert!(compatible_rates(u32::MAX, u32::MAX));
 }
 
+// Only adaptive pools with concurrent work may warm beyond eight.
+// Keep the two-spare policy bounded even if the session cap is very high.
+fn spread_limit(adaptive: bool, active: usize) -> usize {
+    if adaptive {
+        active.saturating_add(2).clamp(8, 26)
+    } else {
+        8
+    }
+}
+
 type PlacementRank = (bool, u64, usize, usize);
 
 fn best_exact(ranks: impl Iterator<Item = (PlacementRank, usize)>) -> Option<usize> {
@@ -625,7 +635,9 @@ fn candidate(
             let delay = if !adaptive {
                 queue
             } else if assigned == 0 {
-                queue.saturating_add(link.path.adaptive_delay.load(Relaxed).min(2))
+                // No stream is waiting behind a stale queue sample. Keep the
+                // health check and use recent pressure only to break idle ties.
+                0
             } else {
                 queue.saturating_add(link.path.adaptive_delay.load(Relaxed))
             };
@@ -642,7 +654,10 @@ fn candidate(
                 assigned
                     + bulk_cost(bulk)
                     + if adaptive && assigned == 0 {
-                        0
+                        usize::from(
+                            link.path.adaptive_delay.load(Relaxed) != 0
+                                || link.path.loss_pressure.load(Relaxed) >= 2,
+                        )
                     } else {
                         link.path.penalty.load(Relaxed)
                     },
@@ -1094,11 +1109,13 @@ impl Pool {
             {
                 return Err(Refusal::Capacity);
             }
-            // Only the first eight eligible carriers affect burst placement.
+            // Count up to the speculative limit. Epoch permits and the peer's
+            // session cap still gate each actual expansion.
+            let spread = spread_limit(self.adaptive_scheduler, active);
             let eligible = entries
                 .iter()
                 .filter(|entry| entry.link.ready_for(epoch))
-                .take(8);
+                .take(spread);
             let (ready, healthy_idle) = if self.lossy_wan || self.adaptive_scheduler {
                 eligible.fold((0, 0), |(ready, idle), entry| {
                     let available = entry.link.assigned.load(Relaxed) == 0
@@ -1109,7 +1126,7 @@ impl Pool {
             } else {
                 (eligible.count(), 0)
             };
-            let can_spread = ready < 8;
+            let can_spread = ready < spread;
             if let Some(target) = epoch.growth_target
                 && active >= target
                 && epoch.capacity.available_permits() > 0
@@ -1266,7 +1283,7 @@ impl Pool {
                         && epoch.capacity.available_permits() != 0
                     {
                         let spare = if self.adaptive_scheduler { 2 } else { 1 };
-                        let needed = burst.max(spare).min(8 - ready);
+                        let needed = burst.max(spare).min(spread - ready);
                         // Each request sends at most one control message. Reserve
                         // the second adaptive spare before the next admission.
                         for _ in 0..spare {
@@ -1742,7 +1759,11 @@ async fn forward(
                 .history
                 .as_ref()
                 .is_none_or(|h| {
-                    first_trial.is_some()
+                    (app.cfg.wan_fast
+                        && pool.live_lanes.load(Relaxed) <= 8
+                        && !(h.repeated_short()
+                            && upload_history.is_none_or(|u| u.repeated_short())))
+                        || first_trial.is_some()
                         || slow_trial.is_some()
                         || h.expects_bulk(app.cfg.lossy_wan)
                         || upload_history.is_some_and(|up| up.expects_bulk(app.cfg.lossy_wan))
@@ -2489,6 +2510,15 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_spread_is_bounded_and_preserves_legacy_limits() {
+        assert_eq!(spread_limit(false, usize::MAX), 8);
+        assert_eq!(spread_limit(true, 0), 8);
+        assert_eq!(spread_limit(true, 8), 10);
+        assert_eq!(spread_limit(true, 16), 18);
+        assert_eq!(spread_limit(true, usize::MAX), 26);
+    }
+
+    #[test]
     fn exact_ranking_stops_at_the_first_perfect_candidate() {
         let ranks = [
             (true, 0, 0, 0),
@@ -3178,6 +3208,57 @@ mod tests {
                     entry.link.session.shutdown().await.unwrap();
                 }
             });
+    }
+
+    fn check_spare_request(ready: usize) {
+        runtime(RuntimeConfig::new(2, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                for adaptive in [false, true] {
+                    let (ask, mut requests) = mpsc::channel(4);
+                    let epoch = Arc::new(Epoch {
+                        agreed: None,
+                        growth_target: None,
+                        assigned: AtomicUsize::new(0),
+                        ask,
+                        generation: Generation::new(),
+                        capacity: Arc::new(Semaphore::new(2)),
+                    });
+                    let pool = Pool {
+                        adaptive_scheduler: adaptive,
+                        load_aware: true,
+                        ..Pool::default()
+                    };
+                    let mut peers = Vec::new();
+                    for _ in 0..ready {
+                        let (mut link, peer) = quiet_link(&epoch, false).await;
+                        link.can_expand = true;
+                        peers.push(peer);
+                        pool.state.lock().unwrap().entries.push(link);
+                    }
+                    pool.state.lock().unwrap().current = Some(epoch);
+                    let mut users = Vec::new();
+                    for _ in 0..=ready {
+                        users.push(pool.acquire(8, 128).await.unwrap());
+                    }
+                    assert_eq!(requests.try_recv().is_ok(), adaptive);
+                    drop(users);
+                    let entries = std::mem::take(&mut pool.state.lock().unwrap().entries);
+                    for entry in entries {
+                        entry.link.session.shutdown().await.unwrap();
+                    }
+                }
+            });
+    }
+
+    #[test]
+    fn adaptive_pool_can_request_a_ninth_carrier() {
+        check_spare_request(8);
+    }
+
+    #[test]
+    fn adaptive_pool_can_request_a_spare_after_sixteen() {
+        check_spare_request(16);
     }
 
     fn check_burst(slow_setup: bool) {

@@ -536,6 +536,7 @@ impl Writer {
 /// The combined interface handles control replies. Split owners service controls
 /// explicitly at frame boundaries, with no hidden queues.
 pub struct Socket {
+    pub rejoin_offset: Option<u64>,
     pub congestion: Option<Box<str>>,
     pub reader: Reader,
     pub writer: Writer,
@@ -545,6 +546,7 @@ impl Socket {
         let flags = Arc::new(AtomicU8::new(0));
         Self {
             congestion: None,
+            rejoin_offset: None,
             reader: Reader {
                 input: Input::new(rx, tail, limits),
                 server,

@@ -93,6 +93,10 @@ pub struct File {
     #[serde(skip_serializing_if = "Option::is_none")]
     adaptive_scheduler: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    manual_tuning: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wan_fast: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     adaptive_pacing: Option<bool>,
     limit: Option<usize>,
     per: Option<usize>,
@@ -155,6 +159,25 @@ pub struct Policy {
     pub improvement: u32,
     pub streak: usize,
 }
+// A full framed record (including the replay and masked WebSocket
+// headers) fits four TLS fragments. Keep short writes on legacy paths.
+fn default_record_bytes(wan: bool, pacing: bool, cc: Option<&str>) -> usize {
+    if !wan || (pacing && cc == Some("bbr")) {
+        65504
+    } else {
+        16400
+    }
+}
+
+#[test]
+fn adaptive_bbr_batches_without_changing_other_wan_defaults() {
+    assert_eq!(default_record_bytes(true, true, Some("bbr")), 65504);
+    assert_eq!(default_record_bytes(true, false, Some("bbr")), 16400);
+    assert_eq!(default_record_bytes(true, true, Some("cubic")), 16400);
+    assert_eq!(default_record_bytes(true, true, None), 16400);
+    assert_eq!(default_record_bytes(false, false, None), 65504);
+}
+
 fn carrier_congestion(value: Option<&str>) -> Result<wssmux_transport::CarrierCongestion> {
     use wssmux_transport::CarrierCongestion::*;
     let name = value.unwrap_or("auto");
@@ -231,11 +254,55 @@ impl File {
         )
     }
 
-    // A coordinated opt-in. Honor explicit resource caps and policy overrides.
+    // Replace legacy tuning in memory. Keep the file and its restart fingerprint intact.
     fn apply_wan(&mut self) -> Result<()> {
+        if self.manual_tuning != Some(true) {
+            self.version = Some("2".into());
+            self.lossy_wan = Some(true);
+            self.wan_fast = Some(true);
+            self.workers = Some(tuning::Setting::Auto);
+            self.max_workers = None;
+            self.sessions = Some(26);
+            self.per = None;
+            self.pool = (self.role == "client").then_some(24);
+            self.adaptive_scheduler = Some(true);
+            self.adaptive_pacing = Some(true);
+            self.stripe = Some(true);
+            self.stripe_upload = Some(true);
+            self.resume_read_timeout = Some(7);
+            self.resume_record_bytes = None;
+            if self.protocol.as_deref() != Some("wsmux") {
+                self.control_resume = Some(true);
+            }
+            // Probe locally so hosts without BBR can still start.
+            let cc = if wssmux_transport::CarrierCongestion::Bbr.check().is_ok() {
+                "bbr"
+            } else {
+                "auto"
+            };
+            self.carrier_congestion = Some(cc.into());
+            if self.role == "server" {
+                self.load_aware = Some(true);
+                self.stripe_adaptive = Some(true);
+                self.stripe_first = Some(true);
+                self.wan_cold_burst = Some(false);
+            }
+            return Ok(());
+        }
         if self.wan_cold_burst.is_some() && (self.role != "server" || self.lossy_wan != Some(true))
         {
             return Err("wan_cold_burst requires lossy_wan on the server".into());
+        }
+        if self.wan_fast == Some(true) {
+            if self.lossy_wan != Some(true) {
+                return Err("wan_fast requires lossy_wan".into());
+            }
+            self.adaptive_scheduler.get_or_insert(true);
+            self.adaptive_pacing.get_or_insert(true);
+            self.resume_read_timeout.get_or_insert(7);
+            if self.stripe != Some(false) {
+                self.stripe_upload.get_or_insert(true);
+            }
         }
         if self.lossy_wan != Some(true) {
             return Ok(());
@@ -775,6 +842,7 @@ pub struct Config {
     pub wan_cold_burst: bool,
     pub load_aware: bool,
     pub adaptive_scheduler: bool,
+    pub wan_fast: bool,
     pub adaptive_pacing: bool,
     pub maps: Vec<(SocketAddr, String)>,
     pub map_sources: Vec<IpAddr>,
@@ -957,14 +1025,13 @@ impl Config {
             per: f.per,
         }
         .detect()?;
-        let resume_record_bytes = f
-            .resume_record_bytes
-            .unwrap_or(if f.lossy_wan == Some(true) {
-                // Include smux framing for ordinary 16/32/64 KiB reads.
-                16400
-            } else {
-                65504
-            });
+        let resume_record_bytes = f.resume_record_bytes.unwrap_or_else(|| {
+            default_record_bytes(
+                f.lossy_wan == Some(true),
+                f.adaptive_pacing == Some(true),
+                f.carrier_congestion.as_deref(),
+            )
+        });
         let resume_read_timeout = f
             .resume_read_timeout
             .unwrap_or(if f.lossy_wan == Some(true) {
@@ -1198,6 +1265,7 @@ impl Config {
             load_aware: f.load_aware.unwrap_or(false)
                 || (server && f.adaptive_scheduler.unwrap_or(false)),
             adaptive_scheduler: f.adaptive_scheduler.unwrap_or(false),
+            wan_fast: f.wan_fast.unwrap_or(false),
             adaptive_pacing: f.adaptive_pacing.unwrap_or(false),
             maps,
             map_sources,
@@ -1463,7 +1531,7 @@ mod tests {
     fn wan_profile_respects_explicit_limits() {
         let parse = |role: &str, opts: &str| -> Result<File> {
             let mut f: File = toml::from_str(&format!(
-                "role='{role}'\nhub='127.0.0.1:8443'\ntoken_file='token'\nlossy_wan=true\n{opts}"
+                "role='{role}'\nhub='127.0.0.1:8443'\ntoken_file='token'\nmanual_tuning=true\nlossy_wan=true\n{opts}"
             ))?;
             f.apply_wan()?;
             Ok(f)
@@ -1678,4 +1746,47 @@ mod tests {
         assert!(root_store(invalid.to_vec()).is_err());
         assert!(root_store(Vec::new()).is_err());
     }
+}
+
+#[test]
+fn wan9_replaces_old_tuning_on_both_roles() {
+    for role in ["server", "client"] {
+        for options in [
+            "",
+            "version='1'\nlossy_wan=false\nwan_fast=false\nstripe=false\nstripe_upload=false",
+            "workers=1\nsessions=2\npool=1\nadaptive_pacing=false\nresume_read_timeout=19",
+        ] {
+            let mut f: File = toml::from_str(&format!(
+                "role='{role}'\nhub='127.0.0.1:1234'\ntoken_file='token'\nlimit=123\n{options}"
+            ))
+            .unwrap();
+            f.apply_wan().unwrap();
+            assert_eq!(f.limit, Some(123));
+            assert_eq!(f.version.as_deref(), Some("2"));
+            assert_eq!(f.sessions, Some(26));
+            assert_eq!(f.pool, (role == "client").then_some(24));
+            assert_eq!(f.wan_fast, Some(true));
+            assert_eq!(f.adaptive_pacing, Some(true));
+            assert_eq!(f.adaptive_scheduler, Some(true));
+            assert_eq!(f.stripe_upload, Some(true));
+            assert_eq!(f.resume_read_timeout, Some(7));
+            assert!(matches!(f.workers, Some(tuning::Setting::Auto)));
+            if role == "server" {
+                assert_eq!(f.wan_cold_burst, Some(false));
+                assert_eq!(f.stripe_adaptive, Some(true));
+            }
+        }
+    }
+}
+
+#[test]
+fn manual_tuning_allows_legacy_peers() {
+    let mut f: File = toml::from_str(
+        "role='client'\nhub='127.0.0.1:1234'\ntoken_file='token'\nmanual_tuning=true\nversion='1'\npool=1",
+    )
+    .unwrap();
+    f.apply_wan().unwrap();
+    assert_eq!(f.version.as_deref(), Some("1"));
+    assert_eq!(f.pool, Some(1));
+    assert_eq!(f.wan_fast, None);
 }

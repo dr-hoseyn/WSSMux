@@ -28,9 +28,11 @@ Edit existing keys in place. Start with one profile on both peers.
 
 | Use case | Both peers | Client only |
 |---|---|---|
-| General traffic | Keep the template defaults. | Keep automatic pool sizing. |
+| WAN 9 (default) | Upgrade and restart both peers together. | 24 warm carriers, 26 sessions. |
 | Small host, modest load | Set `workers = 1`, `sessions = 2` and `limit = 512`. | Set `pool = 1` to keep one carrier warm. |
-| Lossy WAN, experimental | Set `lossy_wan = true` on both upgraded peers. | Leave `pool` unset. The preset requests up to four warm carriers in v0.6.0 and eight on this branch, subject to session limits. |
+| Legacy negotiation | Set `manual_tuning = true` on both peers. | Configure individual settings as before. |
+
+**Upgrade:** This branch applies WAN 9 to existing files too. It replaces older performance settings in memory, including pinned mux versions, pool and session counts, worker counts, striping, congestion policy and replay timing. It does not rewrite files. Use `manual_tuning = true` for the small-host profile or to keep manual settings. Older binaries may reject this new key.
 
 The small-host profile caps concurrent users at 512 before descriptor and memory limits. The WAN profile can use more sockets and memory. See [WAN tradeoffs](docs/WAN.md) before enabling it.
 
@@ -132,7 +134,8 @@ done
 |ca, name, allow|Client trust roots, TLS name (defaults to primary IP) and required exact targets|
 |leaf_sha256|Optional client leaf DER SHA-256, 64 hex digits, in addition to CA and name|
 |tls, version|Strings both / 12 / 13 and auto / 1 / 2|
-|sessions, pool, per, limit|Derived at startup from CPU, memory and explicit limits. The client maintains the pool floor.|
+|manual_tuning|Default false. Set true on both upgraded peers to use the individual tuning options below. See [WAN defaults](docs/WAN.md#fast-wan-defaults).|
+|sessions, pool, per, limit|In manual mode, derived at startup from CPU, memory and explicit limits. The client maintains the pool floor.|
 |workers, frame, receive, stream|Automatic sizing when omitted, packaged settings below, 32768 configured frame, 32 MiB receive, 16 MiB stream windows in bytes|
 |shutdown_drain_seconds|0–300. Time for admitted connections to finish after SIGINT or SIGTERM, default 5. Zero proceeds directly to task cleanup. See planned maintenance below.|
 |drain_seconds|0–86400. Default 0. Zero on both peers disables timed retirement.|
@@ -141,13 +144,13 @@ done
 |map_sources, allow_unrestricted_maps|Server only. Non-loopback mapped listeners require a list of permitted source IP addresses or explicit opt-in with `allow_unrestricted_maps = true`. The allowlist applies to every mapped listener.|
 |revoke_on_token_reload|Server only, Unix reload. Changing the token ends existing control and data sessions by default. Set to false before starting the server to preserve sessions during planned rotation.|
 |route_timeout|Server only. Route setup budget in seconds, 1–300, default 12.|
-|stripe_upload|Off by default. Enable on both peers with stripe and v2 for bidirectional pairing.|
+|stripe_upload|On with WAN 9. Off in manual mode by default. Enable on both peers with stripe and v2 for bidirectional pairing.|
 |stripe_first|On an adaptive v2 server, allow an initial pairing trial per source IP and mapping. Defaults to on with lossy_wan and adaptive striping, otherwise off.|
 |probe_payload|Enabled on both peers by default. Health monitoring samples 16 KiB on the first round and every 12 rounds thereafter. See [probe costs](docs/FAILOVER.md).|
-|carrier_congestion|Local data sockets on either peer. Default `auto` retains conditional Linux BBR. Use `system` to inherit the OS policy or explicitly request `bbr` or `cubic` on Linux. See [carrier congestion control](docs/WAN.md#carrier-congestion-control).|
+|carrier_congestion|Local data sockets on either peer. WAN 9 selects BBR when available. Manual `auto` retains conditional Linux BBR. Use `system` to inherit the OS policy or explicitly request `bbr` or `cubic` on Linux. See [carrier congestion control](docs/WAN.md#carrier-congestion-control).|
 |resume_record_bytes|Maximum outbound replay payload, 16384–65504 bytes. Defaults to 65504 or 16400 with lossy_wan.|
-|resume_read_timeout|Read progress timeout in seconds, 5–20. Defaults to 5 or 15 with lossy_wan.|
-|lossy_wan|Experimental, off by default. Enable on both upgraded peers. See [WAN tradeoffs](docs/WAN.md).|
+|resume_read_timeout|Read progress timeout in seconds, 5–20. WAN 9 uses 7. Manual mode uses 5 or 15 with lossy_wan.|
+|lossy_wan|Enabled with WAN 9. Optional in manual mode. See [WAN tradeoffs](docs/WAN.md).|
 |dial, half|10 s total dial budget, 300 s inactivity after either half closes. Explicit half=0 disables expiry|
 |backend_parallel, backend_rate|Defaults per base worker (up to four workers) are 64 concurrent setups and 2,048 TCP attempts/s. Explicit limits are process-wide. The shared rate covers address retries and dual-stack fallback with an initial burst of 32. Set backend_rate=0 to disable pacing|
 |receive_total|Nominal payload credit in bytes per process. Automatic sizing ranges from 512 MiB to 2 GiB. An explicit byte count takes priority.|
@@ -193,7 +196,7 @@ The per-mapping caps keep one busy listener from taking the full local budget. W
 
 Mapped connections hold an effective user slot until the relay finishes, including while half-closed. By default up to 2048 admitted connections across all mappings can wait for a carrier, within the effective user limit. For example, `queue_limit = 512` and `queue_per_map = 256` prevent one mapping from filling the shared wait queue. The user budget still applies across all mappings. Queued carrier assignments are served in arrival order across listeners. Route setup has a configurable 12-second default deadline, followed by `prelude_timeout` for the forwarding prelude (1–300 seconds, default 30 on each peer). On the client the prelude budget starts when a stream is admitted. Paired streams share the earlier of their two deadlines, regardless of which header arrives first. The status snapshot reports capacity refusals in `capacity_rejected`, source allowlist denials in `map_source_rejected`, their sum in `rejected_users`, excess waiters in `queue_full`, and expired waits in `control_timeout` or `data_timeout`. While waiting for assignment, a TCP reset releases both queue reservations on the next check (every 200 ms) and increments `queue_abandoned`. A write half-close keeps its place. A prelude that may have delivered bytes is never replayed.
 
-For high RTT or packet loss, see the [WAN settings and reproducible comparison](docs/WAN.md). See also [download rates with automatic carrier growth](docs/SPEED.md). The early response window requires smux v2. For new authenticated, resumable data links between updated peers, auto mode prefers v2 so each stream has independent flow control. Earlier WSSMux auto peers retain v1. Explicit version settings still win and reconnects keep the negotiated version. Upgrade both ends for the new automatic preference.
+For high RTT or packet loss, see the [WAN settings and reproducible comparison](docs/WAN.md). See also [download rates with automatic carrier growth](docs/SPEED.md). The early response window requires smux v2. For new authenticated, resumable data links between updated peers, auto mode prefers v2 so each stream has independent flow control. Earlier WSSMux auto peers retain v1. In manual mode explicit version settings still win and reconnects keep the negotiated version. Upgrade both ends for the new automatic preference.
 
 ### Automatic sizing
 

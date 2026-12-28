@@ -1,15 +1,15 @@
 # Experimental striped transfers
 
-The feature is off by default. It targets large downloads over high-RTT
+WAN 9 enables adaptive striping by default. The options below apply with `manual_tuning = true`. It targets large downloads over high-RTT
 paths with random loss. A download can use two independent TCP congestion
 windows. A missing packet on one carrier can still delay in-order delivery.
-Target selection and proxy headers stay on the primary stream. Uploads use one lane by default.
+Target selection and proxy headers stay on the primary stream. WAN 9 also negotiates paired uploads.
 
 ### Optional upload and first-transfer trials
 
 Enable `stripe_upload = true` on both peers with v2 and striping enabled. This works with `lossy_wan = true` or manual configuration. A missing upload capability on either carrier preserves download-only operation. The server counts negotiated bidirectional setups in `duplex`, a subset of `striped`. With adaptive striping, uploads have their own bounded per-source history and can trigger a trial without a large download. A clean upload half-close records the sample. An upload below 1 MiB/s qualifies only if the sender sees TCP queue pressure on the carrier and spends at least half the measured time waiting to write to it. Larger, faster uploads can still qualify through the regular bulk rule.
 
-`stripe_first = true` on an adaptive v2 server permits an initial trial per cached source IP on the first request with companion capacity available. The server cannot know response size in advance. Even a small request can use two slots. The explicit WAN preset enables the initial trial; set `stripe_first = false` to skip it. Upload pairing remains opt-in.
+`stripe_first = true` on an adaptive v2 server permits an initial trial per cached source IP on the first request with companion capacity available. The server cannot know response size in advance. Even a small request can use two slots. The explicit WAN preset enables the initial trial; set `stripe_first = false` to skip it. Upload pairing is opt-in in manual mode.
 
 ## Setup
 

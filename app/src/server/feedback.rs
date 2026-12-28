@@ -12,6 +12,32 @@ struct Sample {
 }
 
 impl Sample {
+    // When the path queues for two samples, leave about 15% above
+    // the measured minimum-delay bandwidth product. Zero removes the hint.
+    fn window_hint(self, old: Self) -> usize {
+        let (Some(t), Some(p)) = (self.at, old.at) else {
+            return 0;
+        };
+        let dt = t.saturating_duration_since(p).as_micros();
+        let base = self.min_rtt_us;
+        if self.cookie != old.cookie
+            || !(100000..=2000000).contains(&dt)
+            || base == 0
+            || old.min_rtt_us == 0
+            || self.rtt_us.saturating_sub(base) < (base / 8).max(9000)
+            || old.rtt_us.saturating_sub(old.min_rtt_us) < (old.min_rtt_us / 8).max(9000)
+        {
+            return 0;
+        }
+        let bytes = self.acked.saturating_sub(old.acked);
+        // Avoid shrinking credit solely because the receiver or the
+        // application went quiet during a high RTT sample.
+        if bytes < 524288 || (self.unsent < 16384 && old.unsent < 16384) {
+            return 0;
+        }
+        (u128::from(bytes) * u128::from(base) * 115 / (100 * dt)).clamp(2 << 20, 8 << 20) as usize
+    }
+
     // Distinguish loss-limited TCP from persistent queue inflation. Retransmits
     // alone are not evidence that an application pacing cap will help.
     fn adaptive(self, prev: Self) -> (u64, u64, bool) {
@@ -285,6 +311,14 @@ mod linux {
                             (0, 0, false)
                         };
                     if owner.cfg.adaptive_pacing {
+                        if owner.cfg.wan_fast {
+                            path.window_hint.store(
+                                current
+                                    .zip(prior)
+                                    .map_or(0, |(s, (p, _, _))| s.window_hint(p)),
+                                Relaxed,
+                            );
+                        }
                         let old = path.loss_pressure.load(Relaxed);
                         let pressure = if lossy {
                             old.saturating_add(2).min(6)
@@ -312,7 +346,7 @@ mod linux {
                         if owner.cfg.adaptive_scheduler {
                             let old = path.adaptive_delay.load(Relaxed);
                             let delay = delay.max(u64::from(remote).div_ceil(2));
-                            let smoothed = (old + delay * 3) / 4;
+                            let smoothed = super::smooth_delay(old, delay);
                             path.adaptive_delay.store(smoothed, Relaxed);
                             if smoothed > 0 {
                                 owner.metrics.adaptive_penalized.fetch_add(1, Relaxed);
@@ -385,6 +419,36 @@ fn slow_drain_requires_persistent_unsent_bytes_and_valid_ack_progress() {
     assert_eq!(next.penalty(prev), 0);
 }
 
+// Round toward the new sample. Truncating (old + 3 * new) / 4
+// permanently hides a sustained one-band increase from an idle link.
+#[cfg(any(target_os = "linux", test))]
+fn smooth_delay(old: u64, new: u64) -> u64 {
+    if new >= old {
+        new - (new - old) / 4
+    } else {
+        new + (old - new) / 4
+    }
+}
+
+#[test]
+fn adaptive_delay_tracks_small_changes_and_clears() {
+    assert_eq!(smooth_delay(0, 1), 1);
+    assert_eq!(smooth_delay(1, 2), 2);
+    assert_eq!(smooth_delay(0, 8), 6);
+    assert_eq!(smooth_delay(8, 0), 2);
+    assert_eq!(smooth_delay(1, 0), 0);
+    for old in 0..=16 {
+        for new in 0..=16 {
+            let mut value = old;
+            for _ in 0..4 {
+                value = smooth_delay(value, new);
+                assert!((old.min(new)..=old.max(new)).contains(&value));
+            }
+            assert_eq!(value, new);
+        }
+    }
+}
+
 // EWMA alpha=1/2, in quarter-slot units. A missing peer update decays independently.
 fn smooth(old: u8, current: u8) -> u8 {
     old / 2 + current * 2
@@ -442,4 +506,44 @@ fn adaptive_feedback_distinguishes_loss_from_queue_inflation() {
         ..next
     };
     assert_eq!(fast.adaptive(old), (0, 0, false));
+}
+
+#[test]
+fn window_hint_requires_two_queued_samples_on_the_same_socket() {
+    let now = std::time::Instant::now();
+    let a = Sample {
+        cookie: 1,
+        at: Some(now),
+        min_rtt_us: 100000,
+        rtt_us: 120000,
+        unsent: 32768,
+        ..Default::default()
+    };
+    let b = Sample {
+        at: Some(now + std::time::Duration::from_millis(400)),
+        acked: 16000000,
+        ..a
+    };
+    assert_eq!(b.window_hint(a), 4600000);
+    assert_eq!(
+        Sample { unsent: 0, ..b }.window_hint(Sample { unsent: 0, ..a }),
+        0
+    );
+    assert_eq!(b.window_hint(Sample { cookie: 2, ..a }), 0);
+    assert_eq!(
+        b.window_hint(Sample {
+            rtt_us: 101000,
+            ..a
+        }),
+        0
+    );
+    assert_eq!(Sample { acked: 0, ..b }.window_hint(a), 0);
+    assert_eq!(
+        Sample {
+            acked: u64::MAX,
+            ..b
+        }
+        .window_hint(a),
+        8 << 20
+    );
 }

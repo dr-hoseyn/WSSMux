@@ -73,6 +73,9 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
     env["W7_WORKERS"]=str(workers)
     opts = dict(role=role, version=version, workers=workers, hub=hub, token_file=str(KEY), limit=limit,
                 per=per, sessions=sessions, dial=dial, status_file=str(status))
+    # These scenarios specify carrier counts and protocol versions explicitly.
+    if binary == BIN:
+        opts["manual_tuning"] = True
     if lossy_wan:
         opts["lossy_wan"] = True
     if metrics_bind is not None:

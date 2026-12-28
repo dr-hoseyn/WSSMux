@@ -2,7 +2,7 @@
 
 ## Carrier congestion control
 
-Set this top-level TOML option on the sending peer. Set it on both peers to select BBR for both directions.
+In manual mode, set this top-level TOML option on the sending peer. Set it on both peers to select BBR for both directions.
 
 ```toml
 carrier_congestion = "bbr"
@@ -29,6 +29,16 @@ a live bulk queue, and asks for up to two warm spares when eligible capacity
 exists. It never waits solely for a stalled carrier replacement.
 `adaptive_penalized` counts penalized carrier samples in status.
 
+With adaptive scheduling, the server can request additional carriers under
+concurrent load. The speculative limit is the active assignment count plus
+two, clamped to 8 through 18. The client and server session limits still
+apply. For example, a client with `pool = 8` and `sessions = 18` can grow
+beyond its warm pool. A limit of eight prevents that growth. More carriers
+use additional sockets and memory and can lower throughput during warm-up.
+Other growth policies and the non-adaptive scheduler are unchanged.
+The delay filter rounds toward the latest sample so repeated small changes
+affect placement and an idle path can return to zero.
+
 Set `adaptive_pacing = true` on either sending endpoint to enable optional
 application-level pacing of resumable bulk data. It separates retransmission
 pressure from RTT inflation and only limits fast senders with persistent
@@ -40,10 +50,57 @@ the host already uses a tighter limit. This leaves room for a full record.
 Adaptive scheduling also samples quiet carriers in small pools. The sender
 requests at most two milliseconds of delay per burst. Small messages
 never accrue pacing debt. TCP congestion control remains active. Both options
-default to false and use Linux TCP feedback. `pacing_waits` counts applied
+are enabled by WAN 9 and use Linux TCP feedback. `pacing_waits` counts applied
 sleep delays and `loss_record_turns` counts bulk records using the temporary
 cap. Missing feedback allows normal sending. Pacing is local to each sender
 and requires resumable framing. No wire negotiation is necessary.
+
+### Interactive load under bulk traffic
+
+An adaptive server may request up to two warm spare connections for
+16 assigned lanes when the peers have capacity. Existing session limits
+still apply. These are shared spares, not dedicated lanes. An idle carrier
+discounts old queue measurements. Slow and deprioritized carriers still
+rank behind healthy candidates. For steady high concurrency, compare
+`pool = 16` and `pool = 8` on a client with `sessions = 18`. More warm
+connections consume file descriptors and memory even when unused.
+
+On Linux with both `lossy_wan` and `adaptive_scheduler`, each loopback
+application socket requests a 128 KiB receive buffer (normally 256 KiB
+including Linux accounting). This bounds local queuing at the cost of
+disabling receive autotuning on that socket. Remote application sockets
+and the actual WAN carriers retain their existing receive settings.
+
+### Adaptive WAN memory and throughput
+
+When both `lossy_wan` and `adaptive_scheduler` are true on a sender, its
+replay window uses the larger of the normal limit and half the per-carrier
+receive allowance, capped at 4 MiB minus 132 KiB of batch headroom. This
+can raise medium windows and lower very large ones. With explicit BBR
+and adaptive pacing on this profile the cap instead rises to 8 MiB minus
+132 KiB. Allocation is on demand per active carrier. Outstanding data is
+never discarded. The sender waits for acknowledgments at the limit.
+Queues above 512 KiB grow in 512 KiB steps. Existing wakeups can trim an
+idle outgoing queue even when incoming transfers continue.
+
+On Linux, explicitly selecting `carrier_congestion = "bbr"` together with
+`adaptive_pacing = true` requests up to 4 MiB of SO_SNDBUF on eligible
+data sockets. Linux doubles the request for accounting. The change is
+skipped if the effective amount would not exceed the current socket size
+and the host TCP autotuning ceiling, or if those limits cannot be read.
+A successful request replaces automatic send buffer sizing on that socket.
+This can increase kernel memory under saturation. Compare memory.current
+and the sock field in memory.stat as well as process RSS. Neither the host
+sysctl values nor the control socket are changed.
+
+The Linux GNU build enables mimalloc via the default `compact-heap` feature.
+Use `--no-default-features` to disable it on GNU.
+The allocation profiler takes precedence on GNU. The compact build
+requests immediate purging unless a purge or reset delay is set. To apply
+the small-page policy before allocator initialization, launch with
+`MIMALLOC_ALLOW_THP=0 MIMALLOC_ARENA_EAGER_COMMIT=0`. Test with the same
+offered rate, concurrency and pool size on both versions. Idle RSS and
+kernel memory at full throughput may differ from the fixed-rate result.
 
 The `Adaptive WAN benchmark` workflow compares the pinned main revision
 and tuned placement plus pacing in four alternating matched pairs on
@@ -53,8 +110,7 @@ use the same capacity configuration across variants. Each trial measures 30
 seconds after five seconds of warmup, verifies bulk payloads and short
 responses, and records rates, latency, failures, and carrier usage. Failed
 short probes count at a 12-second deadline in the latency distribution.
-Both options are experimental. Leave them disabled until a test on your route
-shows a benefit. The [64 KiB trial](https://github.com/dr-hoseyn/WSSMux/actions/runs/52159048982)
+Compare both options on your route before a fleet rollout. The [64 KiB trial](https://github.com/dr-hoseyn/WSSMux/actions/runs/52159048982)
 compared commit `17c35bf` with `2d8a4a0`. With four carriers at 5% loss,
 the median paired change was -6.5% for short-request P99 latency and -2.4%
 for bulk throughput. With up to eight carriers the corresponding changes
@@ -63,7 +119,7 @@ on other paths. Compare both metrics and check error counts.
 
 ## Coordinated WAN preset
 
-Enable `lossy_wan = true` on both peers and restart together. The preset selects version 2 (including when set to auto), enables striped download negotiation, and requests eight warm client carriers subject to explicit session limits and peer capacity. The server enables load-aware scheduling, adaptive pairing and an initial pairing trial per source. After three sustained transfers of at least 512 KiB, a measured gain of at least 25% allows up to seven of eight new eligible transfers to pair. Existing admission limits reserve healthy spares for other users. Set `stripe_first = false` to skip the initial trial. Resumable carriers default to 16,400-byte sends including room for smux headers and a 15-second read timeout in this profile. Smaller records add framing overhead and longer timeouts delay silent-path detection. Explicit pool, load_aware, stripe, stripe_adaptive, stripe_first and resume_read_timeout settings take priority. Version 1 conflicts with the preset. Set stripe to false on both peers to keep one lane per download. Adaptive pairing needs a spare after the pair, so allow at least three carriers for trials.
+In manual mode enable `lossy_wan = true` on both peers and restart together. The preset selects version 2 (including when set to auto), enables striped download negotiation, and requests eight warm client carriers subject to explicit session limits and peer capacity. The server enables load-aware scheduling, adaptive pairing and an initial pairing trial per source. After three sustained transfers of at least 512 KiB, a measured gain of at least 25% allows up to seven of eight new eligible transfers to pair. Existing admission limits reserve healthy spares for other users. Set `stripe_first = false` to skip the initial trial. Resumable carriers default to 16,400-byte sends and a 15-second read timeout in this profile. With explicit BBR and adaptive pacing, the default send limit is 65,504 bytes. The sender does not wait to fill this limit. Under sustained loss, pacing can reduce it to 32,784 bytes. An explicit resume_record_bytes setting overrides the default. Smaller records add framing overhead and longer timeouts delay silent-path detection. Explicit pool, load_aware, stripe, stripe_adaptive, stripe_first and resume_read_timeout settings take priority. Version 1 conflicts with the preset. Set stripe to false on both peers to keep one lane per download. Adaptive pairing needs a spare after the pair, so allow at least three carriers for trials.
 
 The server can request a spare in the background as an assignment uses the last idle carrier in a small pool. With one ready carrier and slow handshake setup, it allows up to 20 ms for simultaneous requests to arrive. Up to four requests in the burst can then wait for independent carriers for up to four seconds, capped at half their route budget. The server renews unanswered spare requests during that wait. Later arrivals can use the original carrier while the burst waits.
 
@@ -82,7 +138,7 @@ settings on both ends to roll back. For new resumable data links between upgrade
 For concurrent users try `pool = 4` on the client and `sessions = 4` on both
 ends. The extra TCP/TLS connections cost sockets, memory and heartbeats.
 Independent carriers allow other users to make progress while TCP repairs
-a loss on one carrier. With default settings a single stream stays on its original carrier.
+a loss on one carrier. With manual tuning and striping off a single stream stays on its original carrier.
 See [striped downloads](STRIPE.md) for the experimental two-carrier mode.
 Keep the smaller floor if traffic is mostly sequential.
 
@@ -215,3 +271,84 @@ At 3% loss with four carriers, the new median was 6.2% higher than base.
 At 5% with four carriers it was 1.8% higher. In both cases the new p95 was
 lower. The larger differences between one and four carriers reflect the
 existing pool configuration. Test the intended workload before rollout.
+
+
+## TLS data recovery
+
+On a data rejoin with TLS channel binding the client can send its cumulative
+receive position with the upgrade. A matching echo permits the client to omit
+its separate offset frame. The server still sends its position after admission.
+The normal replay bounds apply before any bytes are discarded. Without a
+negotiated offset both sides use the original frame exchange. Control sessions
+and the challenge-based WS transport keep their existing behavior.
+
+The Rust structs Options, Negotiated and Socket now include rejoin_offset.
+Add rejoin_offset: None to exhaustive literals when updating dependent code.
+
+
+## Fast WAN defaults
+
+WAN 9 applies to all listeners when a peer starts, including existing
+configurations with conflicting values. Upgrade both ends together. The
+profile selects mux v2, automatic workers and worker ceiling, 26 sessions,
+automatic per-session sizing, a client pool of 24, and control resume on TLS.
+It enables adaptive download and upload pairing, initial trials, load-aware
+placement, adaptive pacing and scheduling. Cold burst waiting is off.
+BBR is probed on a local socket. If unavailable, the automatic socket policy
+is used. The replay limit is 65,504 bytes with BBR or 16,400 otherwise.
+The read timeout is seven seconds. No host congestion setting is changed.
+
+This can increase idle socket counts and memory use. Existing v1 peers
+may fail to connect. Set `manual_tuning = true` on upgraded peers to use
+legacy settings, custom limits or the examples below. Older binaries may
+reject the new key. The file, endpoints, authentication, TLS policy,
+access rules and user limit remain unchanged. Restart after switching modes.
+
+Example for manually tuned peers with BBR:
+
+```toml
+manual_tuning = true
+lossy_wan = true
+wan_fast = true
+carrier_congestion = "bbr"
+adaptive_scheduler = true
+adaptive_pacing = true
+```
+
+With stripe negotiation enabled, this profile enables upload striping by
+default. The server may attempt a second lane when no more than eight
+lanes are occupied including the new primary. Existing admission, health
+and spare requirements still apply. The limit affects additional trials,
+and the existing adaptive tests can still select a pair above this limit.
+A quiet workload can occupy two lanes even for a short request. Disable
+striping with stripe = false on both peers if needed.
+
+On Linux with adaptive pacing, two successive elevated RTT samples can
+reduce new replay input to 115% of the recent ACK rate times minimum RTT.
+This hint is bounded between 2 and 8 MiB and cannot raise the original
+limit. It never removes queued data. Missing or stale samples clear the hint.
+An updated socket starts without an inherited hint.
+
+The read timeout defaults to 7 seconds instead of 15, with the original
+replay checks and recovery deadline. This can cause unnecessary reconnects
+on long stalls. Set resume_read_timeout = 15 to keep the prior timeout.
+In manual mode explicit settings override preset values. Set wan_fast = false to return
+to the previous pairing policy for this preset. The comparison used pool = 24 and sessions = 26
+on the client and wan_cold_burst = false on the server.
+
+
+## Shared relay and scheduling changes
+
+The bulk buffer pool now has 24 permits per process. A striped tail fitting
+a normal read skips the bulk permit. The bounded adaptive spread target
+rises to 26 with two spares, subject to the negotiated session cap.
+Recent loss is included in idle tie-breaking. An RTT-based replay limit
+also requires an unsent queue of at least 16 KiB in one of the two samples.
+
+Per listener and source, after three completed small transfers (at most
+32 KiB in each tracked direction), stop speculative second lanes. A larger
+transfer resets the short history for its direction. Existing bulk and slow
+trials still apply. The limit concerns only the speculative fast path.
+In manual mode explicit settings take precedence. Keep lossy_wan = false on a pinned
+version 2 peer if the WAN preset is unwanted. Other relay changes are
+shared and do not require a separate flag.

@@ -781,6 +781,7 @@ pub(super) async fn prelude(
 const SMALL: usize = 2048;
 const NORMAL: usize = 32768;
 const BULK: usize = 131072;
+const BULK_SLOTS: usize = 24;
 
 // Keep a normal 32 KiB read together. smux can group its 16-byte tail with
 // the first PSH in one writer turn. Only trim large reads to four full frames.
@@ -810,11 +811,8 @@ impl Grants {
     pub(super) fn new() -> Self {
         Self {
             normal: Semaphore::new(1024),
-            bulk: Semaphore::new(8),
+            bulk: Semaphore::new(BULK_SLOTS),
         }
-    }
-    fn take(&self, bulk: bool) -> Buffer<'_> {
-        self.for_read(if bulk { BULK } else { NORMAL })
     }
     fn for_read(&self, available: usize) -> Buffer<'_> {
         let (tier, len, lease) = if available <= SMALL {
@@ -881,30 +879,30 @@ mod grant_tests {
         assert_eq!(g.for_read(SMALL + 1).len, NORMAL);
         assert_eq!(g.for_read(NORMAL).len, NORMAL);
         assert_eq!(g.for_read(NORMAL + 1).len, BULK);
-        let _busy = g.bulk.try_acquire_many(8).unwrap();
+        let _busy = g.bulk.try_acquire_many(BULK_SLOTS as u32).unwrap();
         assert_eq!(g.for_read(BULK).len, NORMAL);
     }
     #[test]
     fn bounded_fallback_and_release() {
         let grants = Grants::new();
-        let big = grants.bulk.try_acquire_many(8).unwrap();
-        let normal = grants.take(true);
+        let big = grants.bulk.try_acquire_many(BULK_SLOTS as u32).unwrap();
+        let normal = grants.for_read(BULK);
         assert_eq!(normal.len, NORMAL);
         let rest = grants.normal.try_acquire_many(1023).unwrap();
-        assert_eq!(grants.take(true).len, SMALL);
+        assert_eq!(grants.for_read(BULK).len, SMALL);
         drop((normal, big, rest));
-        assert_eq!(grants.take(true).len, BULK);
+        assert_eq!(grants.for_read(BULK).len, BULK);
         assert_eq!(grants.normal.available_permits(), 1024);
-        assert_eq!(grants.bulk.available_permits(), 8);
+        assert_eq!(grants.bulk.available_permits(), BULK_SLOTS);
     }
     #[test]
     fn reused_buffer_exposes_only_filled_prefix() {
         let grants = Grants::new();
-        let mut b = grants.take(false);
+        let mut b = grants.for_read(NORMAL);
         b.bytes.fill(42);
         let ptr = b.bytes.as_ptr();
         drop(b);
-        let mut next = grants.take(false);
+        let mut next = grants.for_read(NORMAL);
         assert_eq!(next.bytes.as_ptr(), ptr);
         next.bytes[0] = 7;
         next.len = 1;
@@ -1239,19 +1237,51 @@ fn timing_preserves_the_pending_operation_and_releases_it_on_cancellation() {
 
             let grants = Grants::new();
             let blocked = async {
-                let _buffer = grants.take(true);
+                let _buffer = grants.for_read(BULK);
                 std::future::pending::<()>().await;
             };
             let cancelled = timeout(
                 Duration::from_millis(1),
                 measure_pending(pin!(blocked), Some(&mut elapsed), || {
-                    assert_eq!(grants.bulk.available_permits(), 7)
+                    assert_eq!(grants.bulk.available_permits(), BULK_SLOTS - 1)
                 }),
             )
             .await;
             assert!(cancelled.is_err());
-            assert_eq!(grants.bulk.available_permits(), 8);
+            assert_eq!(grants.bulk.available_permits(), BULK_SLOTS);
             assert_eq!(elapsed, Duration::from_millis(50));
+        });
+}
+
+#[cfg(target_os = "linux")]
+fn bound_local_queue(stream: &tokio::net::TcpStream) {
+    if stream
+        .peer_addr()
+        .is_ok_and(|peer| peer.ip().to_canonical().is_loopback())
+    {
+        // Linux doubles the requested buffer. Two bulk reads fit without
+        // letting an idle application accumulate megabytes per stream.
+        let _ = socket2::SockRef::from(stream).set_recv_buffer_size(BULK);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn loopback_budget_is_local_to_one_relay_socket() {
+    runtime(RuntimeConfig::new(1, 8).unwrap())
+        .unwrap()
+        .block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let peer = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (relay, _) = listener.accept().await.unwrap();
+            let other = socket2::SockRef::from(&peer);
+            let before = other.recv_buffer_size().unwrap();
+            bound_local_queue(&relay);
+            let size = socket2::SockRef::from(&relay).recv_buffer_size().unwrap();
+            assert!(size > 0 && size <= 2 * BULK);
+            assert_eq!(other.recv_buffer_size().unwrap(), before);
         });
 }
 
@@ -1269,6 +1299,12 @@ pub(super) async fn bridge(
     let half = app.cfg.half;
     use tokio::io::AsyncWriteExt;
     let (r, mut writer) = endpoint.tcp.relay_halves();
+    // Backpressure local producers at the application socket. A WAN
+    // carrier or a backend on another host needs its own TCP receive window.
+    #[cfg(target_os = "linux")]
+    if app.cfg.lossy_wan && app.cfg.adaptive_scheduler {
+        bound_local_queue(r.as_ref());
+    }
     let check = || -> Result<()> {
         if stop.requested() {
             return Err("relay stopped".into());
@@ -1306,7 +1342,10 @@ pub(super) async fn bridge(
         loop {
             check()?;
             r.readable().await?;
-            let mut b = app.grants.take(bulk);
+            // Do not reserve a bulk buffer for the tail of a striped run.
+            let mut b = app
+                .grants
+                .for_read(tx.cap(if bulk { BULK } else { NORMAL }));
             b.len = tx.cap(relay_limit(b.len, tx.current().frame_size()));
             let n = match r.try_read(b.as_mut()) {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,

@@ -31,6 +31,7 @@ impl Histories {
 
 #[derive(Default)]
 pub(super) struct History {
+    short_streak: std::sync::atomic::AtomicU8,
     recent: std::sync::atomic::AtomicU8,
     recent_wan: std::sync::atomic::AtomicU8,
     first_trial: std::sync::atomic::AtomicU8,
@@ -78,6 +79,10 @@ impl History {
         self.first_trial.store(state, Relaxed);
         opened
     }
+    pub fn repeated_short(&self) -> bool {
+        self.short_streak.load(Relaxed) >= 3
+    }
+
     pub fn expects_bulk(&self, lossy_wan: bool) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let recent = if lossy_wan {
@@ -151,6 +156,15 @@ impl History {
         application_limited: bool,
     ) {
         use std::sync::atomic::Ordering::Relaxed;
+        // Only suppress speculative pairing. An actual bulk transfer
+        // immediately reopens the next trial for this direction.
+        let _ = self.short_streak.try_update(Relaxed, Relaxed, |v| {
+            Some(if bytes <= 32 * 1024 {
+                v.saturating_add(1)
+            } else {
+                0
+            })
+        });
         let measurable = bytes >= 512 * 1024;
         let slow = carrier_limited
             && !application_limited
@@ -897,4 +911,25 @@ mod tests {
         record(&history, 200, Duration::from_secs(1), false);
         assert!(!history.expects_bulk(false));
     }
+}
+
+#[test]
+fn small_calls_suppress_only_speculative_trials() {
+    let h = History::default();
+    for _ in 0..3 {
+        h.record_download(
+            128,
+            Duration::from_millis(95),
+            false,
+            DownloadTiming::default(),
+        );
+    }
+    assert!(h.repeated_short());
+    h.record_download(
+        512 << 10,
+        Duration::from_secs(1),
+        false,
+        DownloadTiming::default(),
+    );
+    assert!(!h.repeated_short());
 }

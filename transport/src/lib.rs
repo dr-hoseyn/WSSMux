@@ -162,6 +162,35 @@ pub enum CarrierCongestion {
     Cubic,
 }
 
+// Linux accounts for packet metadata by doubling SO_SNDBUF. Never
+// replace a larger autotuning ceiling or an already larger socket.
+#[cfg(target_os = "linux")]
+fn bbr_send_request(autotune: usize, maximum: usize, current: usize) -> Option<usize> {
+    let request = maximum.min(4 << 20);
+    (autotune > 0 && request * 2 > autotune.max(current)).then_some(request)
+}
+
+#[cfg(target_os = "linux")]
+fn raise_bbr_send_budget(socket: &socket2::Socket) -> Option<()> {
+    let tcp = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_wmem").ok()?;
+    let max = std::fs::read_to_string("/proc/sys/net/core/wmem_max").ok()?;
+    let request = bbr_send_request(
+        tcp.split_whitespace().nth(2)?.parse().ok()?,
+        max.trim().parse().ok()?,
+        socket.send_buffer_size().ok()?,
+    )?;
+    socket.set_send_buffer_size(request).ok()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn send_budget_respects_larger_host_windows_and_small_caps() {
+    assert_eq!(bbr_send_request(4 << 20, 4 << 20, 16384), Some(4 << 20));
+    assert_eq!(bbr_send_request(8 << 20, 8 << 20, 16384), None);
+    assert_eq!(bbr_send_request(4 << 20, 212992, 16384), None);
+    assert_eq!(bbr_send_request(4 << 20, 4 << 20, 8 << 20), None);
+}
+
 impl CarrierCongestion {
     fn explicit(self) -> Option<&'static [u8]> {
         match self {
@@ -213,6 +242,9 @@ impl CarrierCongestion {
             let _ = socket.set_tcp_notsent_lowat(limit);
         }
         self.apply(socket)?;
+        if self == Self::Bbr && limit == 64 * 1024 {
+            let _ = raise_bbr_send_budget(socket);
+        }
         Ok(socket.tcp_congestion().ok().and_then(|name| {
             let bytes = name.split(|b| *b == 0).next()?;
             Some(std::str::from_utf8(bytes).ok()?.to_owned())
