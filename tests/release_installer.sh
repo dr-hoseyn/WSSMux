@@ -181,6 +181,7 @@ cat > "$setup/mocks/systemctl" <<'EOF'
 set -eu
 test "$1" = daemon-reload
 printf 'reload\n' >> reloaded
+if [ "${KILL_RELOAD:-0}" = 1 ]; then kill -KILL "$PPID"; exit 1; fi
 if [ "${FAIL_RELOAD:-0}" = 1 ] && [ "$(wc -l < reloaded)" -eq 1 ]; then
   if [ "${REPLACE_UNIT:-0}" = 1 ]; then
     printf 'external unit\n' > external
@@ -193,10 +194,22 @@ cat > "$setup/mocks/mv" <<'EOF'
 #!/bin/sh
 set -eu
 for dest do :; done
-if [ "$dest" = "${FAIL_RENAME:-never}" ]; then exit 1; fi
-if [ "${FAIL_RESTORE:-0}" = 1 ] && [ "$dest" = bin/wssmux ]; then
-  case "$3" in */old) exit 1 ;; esac
-fi
+if [ "$1" = --help ] && [ "${NO_EXCHANGE:-0}" = 1 ]; then exit 0; fi
+case "$dest" in
+  */slot) target=$3 ;;
+  *) target=$dest ;;
+esac
+if [ "$target" = "${FAIL_RENAME:-never}" ]; then exit 1; fi
+case "$dest" in
+  bin/wssmux.*/retired)
+    if [ "${FAIL_RESTORE:-0}" = 1 ]; then exit 1; fi
+    if [ "${RACE_RESTORE:-0}" = 1 ]; then
+      printf 'other writer\n' > external
+      "$REAL_MV" external bin/wssmux
+    fi ;;
+  systemd/wssmux@.service.*/slot|systemd/wssmux@.service)
+    if [ "${KILL_BETWEEN:-0}" = 1 ]; then kill -KILL "$PPID"; exit 1; fi ;;
+esac
 exec "$REAL_MV" "$@"
 EOF
 cat > "$setup/mocks/install" <<'EOF'
@@ -329,10 +342,42 @@ grep -qx 'external unit' "$setup/systemd/wssmux@.service"
 test "$(wc -l < "$setup/reloaded")" -eq 1
 backup=$(find "$setup/bin" -name old -type f)
 grep -qx 'old binary' "$backup"
-grep -Fq "manually from ${backup#"$setup"/}" "$setup/error"
-mv "$backup" "$setup/bin/wssmux"
-rm "$(dirname "$backup")/new"
-rmdir "$(dirname "$backup")"
+grep -Fq "Recovery directories" "$setup/error"
+# Recovery must finish even when staging the retry fails.
+if PATH="$setup/mocks:$PATH" FAIL_COPY=0755 sh "$setup/scripts/install.sh" payload; then exit 1; fi
+grep -qx 'old binary' "$setup/bin/wssmux"
+grep -qx 'external unit' "$setup/systemd/wssmux@.service"
+test ! -e "$setup/bin/wssmux.install-pending"
+rm "$setup/reloaded"
+(
+  exec 8< "$setup/config"
+  flock -n 8
+  if PATH="$setup/mocks:$PATH" sh "$setup/scripts/install.sh" payload; then exit 1; fi
+  test ! -e "$setup/reloaded"
+)
+for legacy in 0 1; do
+  if PATH="$setup/mocks:$PATH" NO_EXCHANGE=$legacy KILL_BETWEEN=1 sh "$setup/scripts/install.sh" payload; then exit 1; fi
+  grep -qx 'new binary' "$setup/bin/wssmux"
+  grep -qx 'external unit' "$setup/systemd/wssmux@.service"
+  test -f "$setup/bin/wssmux.install-pending"
+  if PATH="$setup/mocks:$PATH" FAIL_COPY=0755 sh "$setup/scripts/install.sh" payload; then exit 1; fi
+  grep -qx 'old binary' "$setup/bin/wssmux"
+  grep -qx 'external unit' "$setup/systemd/wssmux@.service"
+  test ! -e "$setup/bin/wssmux.install-pending"
+  test "$(wc -l < "$setup/reloaded")" -eq 1
+  rm "$setup/reloaded"
+done
+if PATH="$setup/mocks:$PATH" KILL_RELOAD=1 sh "$setup/scripts/install.sh" payload; then exit 1; fi
+grep -qx 'new binary' "$setup/bin/wssmux"
+grep -qx 'new unit' "$setup/systemd/wssmux@.service"
+if PATH="$setup/mocks:$PATH" FAIL_COPY=0755 sh "$setup/scripts/install.sh" payload; then exit 1; fi
+grep -qx 'old binary' "$setup/bin/wssmux"
+grep -qx 'external unit' "$setup/systemd/wssmux@.service"
+test "$(wc -l < "$setup/reloaded")" -eq 2
+rm "$setup/reloaded"
+if PATH="$setup/mocks:$PATH" FAIL_RELOAD=1 RACE_RESTORE=1 sh "$setup/scripts/install.sh" payload; then exit 1; fi
+grep -qx 'other writer' "$setup/bin/wssmux"
+grep -qx 'external unit' "$setup/systemd/wssmux@.service"
 rm "$setup/reloaded" "$setup/bin/wssmux" "$setup/systemd/wssmux@.service"
 if PATH="$setup/mocks:$PATH" FAIL_RELOAD=1 sh "$setup/scripts/install.sh" payload; then
   echo 'A failed first install reported success' >&2
@@ -341,6 +386,10 @@ fi
 test -z "$(find "$setup/bin" "$setup/systemd" -mindepth 1 -print)"
 test "$(wc -l < "$setup/reloaded")" -eq 2
 rm "$setup/reloaded"
+if PATH="$setup/mocks:$PATH" FAIL_RELOAD=1 RACE_RESTORE=1 sh "$setup/scripts/install.sh" payload; then exit 1; fi
+grep -qx 'other writer' "$setup/bin/wssmux"
+test ! -e "$setup/systemd/wssmux@.service"
+rm "$setup/reloaded" "$setup/bin/wssmux"
 rmdir "$setup/bin" "$setup/systemd"
 printf 'existing file\n' > "$setup/systemd"
 if PATH="$setup/mocks:$PATH" sh "$setup/scripts/install.sh" payload; then
