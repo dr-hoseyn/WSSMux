@@ -1335,6 +1335,9 @@ pub(super) async fn bridge(
         // PROXY and coalesced user bytes after the target belong to the first run.
         tx.advance(endpoint.upload_prefix);
         let mut uploaded = endpoint.early_bytes as u64;
+        if let Some(history) = &endpoint.upload_history {
+            history.note_progress(0, uploaded);
+        }
         let mut upload_start = (uploaded > 0).then(Instant::now);
         let mut carrier_write_wait = Duration::ZERO;
         let mut send_congested = false;
@@ -1389,6 +1392,9 @@ pub(super) async fn bridge(
                 },
             )
             .await?;
+            if let Some(history) = &endpoint.upload_history {
+                history.note_progress(uploaded.saturating_sub(n as u64), uploaded);
+            }
             tx.advance(n);
             app.metrics.sent.fetch_add(n as u64, Relaxed);
             progress()
@@ -1455,6 +1461,9 @@ pub(super) async fn bridge(
             if download_lanes[0].is_some() || endpoint.history.is_some() {
                 let previous = download_bytes;
                 download_bytes = download_bytes.saturating_add(n as u64);
+                if let Some(history) = &endpoint.history {
+                    history.note_progress(previous, download_bytes);
+                }
                 if previous == 0 && endpoint.history.is_some() {
                     first_byte = Some(Instant::now());
                 }

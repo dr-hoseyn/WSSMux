@@ -28,11 +28,13 @@ Edit existing keys in place. Start with one profile on both peers.
 
 | Use case | Both peers | Client only |
 |---|---|---|
-| WAN 9 (default) | Upgrade and restart both peers together. | 24 warm carriers, 26 sessions. |
+| Adaptive WAN (WAN 9, default) | Upgrade and restart both peers together. | 24 warm carriers, 26 sessions. |
 | Small host, modest load | Set `manual_tuning = true`, `workers = 1`, `sessions = 2` and `limit = 512`. | Set `pool = 1` to keep one carrier warm. |
 | Legacy negotiation | Set `manual_tuning = true` on both peers. | Configure individual settings as before. |
 
-**Upgrade:** WSSMux v0.7.0 applies WAN 9 when loading existing configurations as well. It replaces older performance settings in memory, including pinned mux versions, pool and session counts, worker counts, striping, congestion policy and replay timing. It does not rewrite files. Use `manual_tuning = true` for the small-host profile or to keep manual settings. Older binaries may reject this new key.
+**Upgrade:** WSSMux applies the WAN 9 preset when loading existing configurations as well. It replaces older performance settings in memory, including pinned mux versions, pool and session counts, worker counts, striping, congestion policy and replay timing. It does not rewrite files. Use `manual_tuning = true` for the small-host profile or to keep manual settings. Older binaries may reject this new key.
+
+For a single TLS hub, fast WAN clients can prepare a spare connection during bulk transfers. See [standby behavior and socket costs](docs/WAN.md#standby-tls-connections).
 
 The small-host profile caps concurrent users at 512 before descriptor and memory limits. The WAN profile can use more sockets and memory. See [WAN tradeoffs](docs/WAN.md) for sizing and performance considerations.
 

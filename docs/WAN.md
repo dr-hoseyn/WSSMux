@@ -25,13 +25,13 @@ clears and is reset on carrier replacement. The client sends its adaptive
 pressure using the existing authenticated TCP score hints, so the server can
 consider the reverse direction as well. It affects new stream placement.
 Adaptive placement discounts stale feedback on idle carriers, penalizes sharing
-a live bulk queue, and asks for up to two warm spares when eligible capacity
+a live bulk queue, and asks for up to four warm spares when eligible capacity
 exists. It never waits solely for a stalled carrier replacement.
 `adaptive_penalized` counts penalized carrier samples in status.
 
 With adaptive scheduling, the server can request additional carriers under
 concurrent load. The speculative limit is the active assignment count plus
-two, clamped to 8 through 18. The client and server session limits still
+two below 16 assignments or four from 16 onward, clamped to 8 through 32. The client and server session limits still
 apply. For example, a client with `pool = 8` and `sessions = 18` can grow
 beyond its warm pool. A limit of eight prevents that growth. More carriers
 use additional sockets and memory and can lower throughput during warm-up.
@@ -57,7 +57,7 @@ and requires resumable framing. No wire negotiation is necessary.
 
 ### Interactive load under bulk traffic
 
-An adaptive server may request up to two warm spare connections for
+An adaptive server may request up to four warm spare connections for
 16 assigned lanes when the peers have capacity. Existing session limits
 still apply. These are shared spares, not dedicated lanes. An idle carrier
 discounts old queue measurements. Slow and deprioritized carriers still
@@ -316,15 +316,18 @@ adaptive_pacing = true
 ```
 
 With stripe negotiation enabled, this profile enables upload striping by
-default. The server may attempt a second lane when no more than eight
-lanes are occupied including the new primary. Existing admission, health
+default. The server may attempt a second lane when occupied lanes, including the new
+primary, do not exceed one third of the configured session count (bounded to 8-12). Existing admission, health
 and spare requirements still apply. The limit affects additional trials,
 and the existing adaptive tests can still select a pair above this limit.
 A quiet workload can occupy two lanes even for a short request. Disable
 striping with stripe = false on both peers if needed.
 
 On Linux with adaptive pacing, two successive elevated RTT samples can
-reduce new replay input to 115% of the recent ACK rate times minimum RTT.
+reduce new replay input to 105-125% of the recent ACK rate times minimum RTT.
+The default margin is 15%. A rate at or above 48 MiB/s gets 25% unless
+the latest RTT excess reaches the greater of 20 ms and one third of the
+minimum RTT. In that case the margin drops to 5%.
 This hint is bounded between 2 and 8 MiB and cannot raise the original
 limit. It never removes queued data. Missing or stale samples clear the hint.
 An updated socket starts without an inherited hint.
@@ -341,7 +344,7 @@ on the client and wan_cold_burst = false on the server.
 
 The bulk buffer pool now has 24 permits per process. A striped tail fitting
 a normal read skips the bulk permit. The bounded adaptive spread target
-rises to 26 with two spares, subject to the negotiated session cap.
+rises to 32 with up to four spares, subject to the negotiated session cap.
 Recent loss is included in idle tie-breaking. An RTT-based replay limit
 also requires an unsent queue of at least 16 KiB in one of the two samples.
 
@@ -352,3 +355,60 @@ trials still apply. The limit concerns only the speculative fast path.
 In manual mode explicit settings take precedence. Keep lossy_wan = false on a pinned
 version 2 peer if the WAN preset is unwanted. Other relay changes are
 shared and do not require a separate flag.
+
+### Queue feedback and idle capacity
+
+Linux samples TCP feedback every 200 ms on the client and 400 ms on the server. The replay hint needs two elevated
+RTT samples on the same connection. The threshold is the larger of 6 ms
+and one twelfth of minimum RTT on the client. On the server it is the larger of 9 ms and one eighth of minimum RTT. The existing progress and unsent-data
+checks still apply. The limit affects only new input to the replay queue.
+
+Adaptive placement increases the cost of sharing a carrier with a bulk
+download. With at least 12 live carriers, adaptive WAN pairing leaves two
+eligible idle carriers for new traffic. This is a placement preference,
+not a reservation. The warm floor stays at 24. Extra carriers may remain
+open until they close or the control generation changes.
+
+### Short flows and busy paths
+
+Repeated small transfers prefer the last two warm carriers. Their ranking
+accounts for RTT, recent retransmissions and current assignments. With
+Linux fast WAN, a new retransmission on the same socket affects placement
+for five server polling periods (about two seconds). Adaptive pairing
+also considers recent rates in both negotiated directions.
+
+In either direction, crossing 32 KiB clears that direction's short-flow
+streak immediately, even if the transfer later resets. Rate history still
+requires a completed sample. Later short calls can build a new streak
+while a bulk stream remains open.
+
+Fast WAN tracks the ACK rate when at least 64 KiB remains unsent in
+consecutive samples. A drop below half a baseline of at least 8 MiB/s
+lowers the carrier's priority for new streams. Existing streams stay on
+their carriers. Idle samples and socket replacements clear this baseline.
+
+Adaptive pacing uses a queue drain threshold of one third of minimum RTT,
+bounded to 20–60 ms. During sustained RTT inflation with at least twice
+that much queued work, the sender allows 25% headroom above the observed
+ACK rate instead of 50%. Loss pressure disables rate pacing. The separate
+RTT-based replay limit can still restrict new reads.
+
+### Standby TLS connections
+
+A fast WAN client with one TLS hub and resumable framing can prepare a
+spare after at least 1 MiB of traffic between samples (normally 100 ms).
+It checks the same certificate and pin as a regular dial. Only data
+recovery on the same hub and credential generation can claim the spare,
+within three seconds of dial start. Ticket validation and replay checks
+still apply.
+
+Under sustained load a refresh can begin after 2.4 seconds. The previous
+spare remains available until replacement or expiry. Allow for one spare
+socket, temporary overlap during refresh, TLS work and pending server
+handshakes. An eligible unused spare finishes as a payload-free probe.
+To disable fast WAN behavior, set `manual_tuning = true` and
+`wan_fast = false`.
+
+Client status reports `standby_opened` and `standby_taken`. A claim can
+still fail during upgrade. Check `carrier_resumes` and `resume_failures`
+to confirm recovery.

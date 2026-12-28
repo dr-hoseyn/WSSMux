@@ -216,22 +216,123 @@ fn tls_host(name: Cow<'_, str>, port: u16) -> Cow<'_, str> {
     }
 }
 
-pub(super) async fn dial_peer(
-    app: &App,
-    path: &str,
-    mut ctx: Scope,
+pub(super) struct Standby {
+    link: ws::Link,
+    host: String,
+    endpoints: Endpoints,
+    credentials: Weak<settings::Credentials>,
     hub: std::net::SocketAddr,
-    opts: ws::Options,
-    gate: &UpgradeGate,
+    started: tokio::time::Instant,
+}
+
+impl Standby {
+    fn valid(&self, hub: std::net::SocketAddr, creds: &Arc<settings::Credentials>) -> bool {
+        self.hub == hub
+            && self.started.elapsed() < Duration::from_secs(3)
+            && self.credentials.ptr_eq(&Arc::downgrade(creds))
+    }
+}
+
+// Keep one published spare while its successor negotiates TLS. The dial
+// uses the ordinary fresh handshake permit, leaving recovery capacity.
+const RENEW_AFTER: Duration = Duration::from_millis(2400);
+
+fn refresh_due(age: Duration, can_dial: bool) -> bool {
+    can_dial && age >= RENEW_AFTER
+}
+
+#[test]
+fn refresh_starts_before_expiry_only_on_an_active_path() {
+    assert!(!refresh_due(Duration::from_millis(2399), true));
+    assert!(refresh_due(Duration::from_millis(2400), true));
+    assert!(!refresh_due(Duration::from_millis(2900), false));
+    assert!(refresh_due(Duration::from_millis(2900), true));
+}
+
+async fn warm(app: &App) {
+    let mut previous = 0u64;
+    let mut next = tokio::time::Instant::now();
+    loop {
+        sleep(Duration::from_millis(100)).await;
+        let now = tokio::time::Instant::now();
+        let creds = app.cfg.credentials();
+        let hub = app.cfg.hubs[0];
+        let bytes = app
+            .metrics
+            .sent
+            .load(Relaxed)
+            .wrapping_add(app.metrics.received.load(Relaxed));
+        let delta = bytes.saturating_sub(previous);
+        previous = bytes;
+        let can_dial =
+            now >= next && delta >= 1 << 20 && !*app.pressure.borrow() && !app.in_maintenance();
+        let mut expired = {
+            let mut slot = app.standby.lock().unwrap();
+            if let Some(s) = slot.as_ref().filter(|s| s.valid(hub, &creds)) {
+                if !refresh_due(s.started.elapsed(), can_dial) {
+                    continue;
+                }
+                // A concurrent recovery can still take this spare during prepare.
+                None
+            } else {
+                slot.take()
+            }
+        };
+        if can_dial
+            && let Ok(_fresh) = app.fresh_handshakes.try_acquire()
+            && let Ok(_permit) = app.handshakes.try_acquire()
+        {
+            next = now + RENEW_AFTER;
+            let mut stage = "tcp";
+            let mut ctx = scope(app.halt.token(), 2);
+            if let Ok((link, host, endpoints, _)) =
+                prepare(app, hub, &creds, &mut ctx, &mut stage).await
+                && Arc::ptr_eq(&creds, &app.cfg.credentials())
+                && !app.in_maintenance()
+                && !*app.pressure.borrow()
+            {
+                let retired = app.standby.lock().unwrap().replace(Standby {
+                    link,
+                    host: host.into_owned(),
+                    endpoints,
+                    credentials: Arc::downgrade(&creds),
+                    hub,
+                    started: now,
+                });
+                expired = retired.or(expired);
+                app.metrics.standby_opened.fetch_add(1, Relaxed);
+            }
+        }
+        // Finish an unused handshake as a normal payload-free health probe.
+        // Never send a token on a connection from a different credential generation.
+        if let Some(s) = expired
+            && Arc::ptr_eq(&creds, &app.cfg.credentials())
+            && s.hub == hub
+            && s.credentials.ptr_eq(&Arc::downgrade(&creds))
+            && s.started.elapsed() < Duration::from_secs(4)
+            && !app.in_maintenance()
+        {
+            let opts = ws::Options {
+                probe_payload: false,
+                ..app.cfg.opts
+            };
+            let mut ctx = scope(app.halt.token(), 1);
+            let _ = ws::connect(s.link, &s.host, "/probe", &creds.token, opts, &mut ctx).await;
+        }
+    }
+}
+
+async fn prepare<'a>(
+    app: &'a App,
+    hub: std::net::SocketAddr,
+    credentials: &settings::Credentials,
+    ctx: &mut Scope,
     stage: &mut &'static str,
-) -> Result<(ws::Upgraded, Endpoints)> {
-    #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
-    let tcp = Tcp::connect(hub, &mut ctx).await?;
+) -> Result<(ws::Link, Cow<'a, str>, Endpoints, Duration)> {
+    let started = tokio::time::Instant::now();
+    let tcp = Tcp::connect(hub, ctx).await?;
+    let elapsed = started.elapsed();
     let endpoints = tcp.local_addr().ok().zip(tcp.peer_addr().ok());
-    #[cfg(feature = "diagnostics")]
-    let connected = started.elapsed();
-    let credentials = app.cfg.credentials();
     let (link, host) = match &credentials.security {
         Security::WsMux => {
             let port = hub.port();
@@ -244,7 +345,7 @@ pub(super) async fn dial_peer(
         Security::Dial(tls) => {
             *stage = "tls";
             let (host, identity) = tls_identity(app.cfg.name.as_deref(), app.cfg.hub.ip())?;
-            let tls = tls.connect(tcp, identity, &mut ctx).await?;
+            let tls = tls.connect(tcp, identity, ctx).await?;
             // Optional pin is additive to full chain and identity validation.
             if let Some(pin) = credentials.pin {
                 *stage = "pin";
@@ -261,6 +362,36 @@ pub(super) async fn dial_peer(
         }
         _ => unreachable!(),
     };
+    Ok((link, host, endpoints, elapsed))
+}
+
+pub(super) async fn dial_peer(
+    app: &App,
+    path: &str,
+    mut ctx: Scope,
+    hub: std::net::SocketAddr,
+    opts: ws::Options,
+    gate: &UpgradeGate,
+    stage: &mut &'static str,
+) -> Result<(ws::Upgraded, Endpoints)> {
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
+    let credentials = app.cfg.credentials();
+    let spare = if path == "/tunnel/resume" && opts.rejoin.is_some() {
+        app.standby
+            .lock()
+            .unwrap()
+            .take()
+            .filter(|s| s.valid(hub, &credentials))
+    } else {
+        None
+    };
+    let (link, host, endpoints, _connected) = if let Some(s) = spare {
+        app.metrics.standby_taken.fetch_add(1, Relaxed);
+        (s.link, Cow::Owned(s.host), s.endpoints, Duration::ZERO)
+    } else {
+        prepare(app, hub, &credentials, &mut ctx, stage).await?
+    };
     #[cfg(feature = "diagnostics")]
     let secured = started.elapsed();
     // Only one contender may register a control or data channel at a time.
@@ -274,7 +405,7 @@ pub(super) async fn dial_peer(
         trace_line!(
             "HANDSHAKE {} {} {} {}",
             u8::from(path == "/channel"),
-            connected.as_nanos(),
+            _connected.as_nanos(),
             secured.as_nanos(),
             started.elapsed().as_nanos()
         );
@@ -760,6 +891,23 @@ async fn generation(
 }
 
 pub async fn connect(app: Arc<App>) -> Result<()> {
+    if app.cfg.wan_fast
+        && app.cfg.hubs.len() == 1
+        && app.cfg.opts.resume
+        && matches!(app.cfg.credentials().security, Security::Dial(_))
+    {
+        let result = match either(connect_loop(app.clone()), warm(&app)).await {
+            Side::First(result) => result,
+            Side::Second(()) => unreachable!(),
+        };
+        *app.standby.lock().unwrap() = None;
+        result
+    } else {
+        connect_loop(app).await
+    }
+}
+
+async fn connect_loop(app: Arc<App>) -> Result<()> {
     let mut stop = app.halt.token();
     let mut first = 0;
     let mut delay = 400;

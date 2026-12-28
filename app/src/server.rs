@@ -267,6 +267,7 @@ struct WaitTurn {
 
 #[derive(Clone, Copy)]
 enum Placement {
+    Interactive,
     Ordinary,
     ColdBurst { deadline: Instant, joining: bool },
     BypassBurst,
@@ -274,6 +275,7 @@ enum Placement {
 
 #[derive(Clone, Copy)]
 enum LaneChoice<'a> {
+    Interactive,
     Any,
     Original(&'a Carrier),
     Spare { original: &'a Carrier, idle: bool },
@@ -282,7 +284,7 @@ enum LaneChoice<'a> {
 impl LaneChoice<'_> {
     fn allows(self, link: &Carrier, assigned: usize) -> bool {
         match self {
-            Self::Any => true,
+            Self::Any | Self::Interactive => true,
             Self::Original(original) => std::ptr::eq(original, link),
             Self::Spare { original, idle } => {
                 !std::ptr::eq(original, link) && (!idle || assigned == 0)
@@ -586,10 +588,14 @@ fn stripe_rejects_lopsided_samples_in_either_order() {
 }
 
 // Only adaptive pools with concurrent work may warm beyond eight.
-// Keep the two-spare policy bounded even if the session cap is very high.
+// A burst of paired transfers can consume two spares in one admission.
+fn adaptive_spares(active: usize) -> usize {
+    if active >= 16 { 4 } else { 2 }
+}
+
 fn spread_limit(adaptive: bool, active: usize) -> usize {
     if adaptive {
-        active.saturating_add(2).clamp(8, 26)
+        active.saturating_add(adaptive_spares(active)).clamp(8, 32)
     } else {
         8
     }
@@ -624,6 +630,7 @@ fn candidate(
 ) -> Option<usize> {
     #[cfg(feature = "scheduler-profile")]
     let started = std::time::Instant::now();
+    let interactive = matches!(lanes, LaneChoice::Interactive);
     let rank = |i: usize| {
         let link = &entries[i].link;
         let assigned = link.assigned.load(Relaxed);
@@ -642,13 +649,24 @@ fn candidate(
                 queue.saturating_add(link.path.adaptive_delay.load(Relaxed))
             };
             let isolation = if adaptive {
-                (bulk.min(2) as u64) * 4
+                (bulk.min(2) as u64) * 6 + u64::from(assigned != 0)
             } else {
                 0
             };
             (
                 entries[i].slow_samples >= 3 || link.session.deprioritized(),
-                delay.saturating_add(isolation),
+                delay
+                    .saturating_add(isolation)
+                    .saturating_add(if interactive {
+                        let rtt = link.path.rtt_us.load(Relaxed);
+                        u64::from(if rtt == 0 { 32 } else { (rtt / 4000).min(60) })
+                            + 32 * u64::from(link.path.recent_retrans.load(Relaxed) > 0)
+                            + 16 * u64::from(link.path.loss_pressure.load(Relaxed))
+                            + 32 * u64::from(assigned != 0)
+                            + link.path.adaptive_delay.load(Relaxed).min(8) * 2
+                    } else {
+                        0
+                    }),
                 // Prefer a quiet connection even when its assignment count
                 // is slightly higher. Cap the penalty for long-lived streams.
                 assigned
@@ -684,7 +702,26 @@ fn candidate(
             return Some(i);
         }
     }
-    let selected = best_exact((0..entries.len()).filter_map(|i| rank(i).map(|key| (key, i))));
+    // Give repeated short calls first choice of the last two warm slots.
+    // Bulk traffic may still use them when no other healthy idle path exists.
+    let split = if adaptive && entries.len() >= 12 {
+        entries.len() - 2
+    } else {
+        entries.len()
+    };
+    let selected = best_exact((0..entries.len()).filter_map(|i| {
+        rank(i).map(|mut key| {
+            if i >= split && !interactive {
+                key.1 = key.1.saturating_add(1);
+            } else if interactive && i < split {
+                key.1 = key.1.saturating_add(5);
+            } else if interactive && i >= split && i % 2 != turn % 2 {
+                // Rotate comparable idle paths without overriding a loss penalty.
+                key.1 = key.1.saturating_add(2);
+            }
+            (key, i)
+        })
+    }));
     #[cfg(feature = "scheduler-profile")]
     scheduler_profile::record(
         if probe {
@@ -767,7 +804,19 @@ impl Pool {
             if !first.compatible_stripe_partner(link) {
                 continue;
             }
-            let key = (delay, std::cmp::Reverse(rate), i);
+            let upload = if first.stripe_upload && link.stripe_upload {
+                link.session.recent_send_rate()
+            } else {
+                0
+            };
+            let quality = link.path.adaptive_delay.load(Relaxed)
+                + u64::from(link.path.loss_pressure.load(Relaxed)) * 2;
+            let reserved = usize::from(state.entries.len() >= 12 && i >= state.entries.len() - 2);
+            let key = (
+                (reserved, quality),
+                std::cmp::Reverse(u64::from(rate) + u64::from(upload)),
+                i,
+            );
             if best.is_none_or(|old| key < old) {
                 best = Some(key);
             }
@@ -776,7 +825,13 @@ impl Pool {
             // The WAN preset provisions independent warm queues. Allow
             // more useful pairs while keeping a healthy idle carrier for
             // an arriving ordinary user.
-            (2, live.saturating_sub(1) / 2)
+            // Leave two lanes for short requests on larger pools.
+            let reserve = if self.adaptive_scheduler && live >= 12 {
+                2
+            } else {
+                1
+            };
+            (reserve + 1, live.saturating_sub(reserve) / 2)
         } else {
             (live.div_ceil(2).max(2), (live / 4).max(1))
         };
@@ -912,6 +967,7 @@ impl Pool {
         .await
     }
 
+    #[cfg(test)]
     async fn acquire_for(
         &self,
         per: usize,
@@ -919,6 +975,19 @@ impl Pool {
         local: &AtomicUsize,
         local_limit: usize,
         route_deadline: Instant,
+    ) -> std::result::Result<Assignment<'_>, Refusal> {
+        self.acquire_class(per, queue_limit, local, local_limit, route_deadline, false)
+            .await
+    }
+
+    async fn acquire_class(
+        &self,
+        per: usize,
+        queue_limit: usize,
+        local: &AtomicUsize,
+        local_limit: usize,
+        route_deadline: Instant,
+        interactive: bool,
     ) -> std::result::Result<Assignment<'_>, Refusal> {
         let arrived = Instant::now();
         let mut waiting: Option<Waiting<'_>> = None;
@@ -966,6 +1035,8 @@ impl Pool {
                         deadline: cold_deadline(started).min(arrived + route_budget / 2),
                         joining: joining.is_some(),
                     }
+                } else if interactive {
+                    Placement::Interactive
                 } else {
                     Placement::Ordinary
                 };
@@ -1199,6 +1270,7 @@ impl Pool {
                         LaneChoice::Any
                     }
                 }
+                (Placement::Interactive, _, _) => LaneChoice::Interactive,
                 _ => LaneChoice::Any,
             };
             let choice = if self.load_aware {
@@ -1270,7 +1342,9 @@ impl Pool {
                     && ready > 1
                     && load == 0
                     && (healthy_idle == 1
-                        || (self.adaptive_scheduler && active >= 2 && healthy_idle <= 2));
+                        || (self.adaptive_scheduler
+                            && active >= 2
+                            && healthy_idle <= adaptive_spares(active)));
                 if !stalled && !shared && !last_idle {
                     return Ok(Some(self.assign(entry)));
                 }
@@ -1282,10 +1356,14 @@ impl Pool {
                     if warm_retry.is_none_or(|due| now >= due)
                         && epoch.capacity.available_permits() != 0
                     {
-                        let spare = if self.adaptive_scheduler { 2 } else { 1 };
+                        let spare = if self.adaptive_scheduler {
+                            adaptive_spares(active)
+                        } else {
+                            1
+                        };
                         let needed = burst.max(spare).min(spread - ready);
                         // Each request sends at most one control message. Reserve
-                        // the second adaptive spare before the next admission.
+                        // the remaining adaptive spares before the next admission.
                         for _ in 0..spare {
                             demand.request(now, needed, 1, epoch);
                         }
@@ -1661,12 +1739,23 @@ async fn forward(
 ) -> Result<()> {
     let deadline = Instant::now() + app.cfg.route_timeout;
     let (assignment, stream, side, duplex) = loop {
-        let acquire = pool.acquire_for(
+        // A short history is a hint, never a separate admission queue.
+        let interactive = app.cfg.wan_fast
+            && endpoint
+                .history
+                .as_ref()
+                .is_some_and(|h| h.repeated_short())
+            && endpoint
+                .upload_history
+                .as_ref()
+                .is_none_or(|h| h.repeated_short());
+        let acquire = pool.acquire_class(
             app.cfg.per,
             app.budget.users.min(app.cfg.queue_limit),
             local,
             app.cfg.queue_per_map,
             deadline,
+            interactive,
         );
         // Keep the original waiter and its queue position. SO_ERROR detects
         // a reset without consuming early data or mistaking a FIN for cancellation.
@@ -1760,7 +1849,7 @@ async fn forward(
                 .as_ref()
                 .is_none_or(|h| {
                     (app.cfg.wan_fast
-                        && pool.live_lanes.load(Relaxed) <= 8
+                        && pool.live_lanes.load(Relaxed) <= (app.cfg.sessions / 3).clamp(8, 12)
                         && !(h.repeated_short()
                             && upload_history.is_none_or(|u| u.repeated_short())))
                         || first_trial.is_some()
@@ -2514,8 +2603,9 @@ mod tests {
         assert_eq!(spread_limit(false, usize::MAX), 8);
         assert_eq!(spread_limit(true, 0), 8);
         assert_eq!(spread_limit(true, 8), 10);
-        assert_eq!(spread_limit(true, 16), 18);
-        assert_eq!(spread_limit(true, usize::MAX), 26);
+        assert_eq!(spread_limit(true, 15), 17);
+        assert_eq!(spread_limit(true, 16), 20);
+        assert_eq!(spread_limit(true, usize::MAX), 32);
     }
 
     #[test]
