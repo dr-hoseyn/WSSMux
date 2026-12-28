@@ -30,6 +30,8 @@ printf '%s\n' "$tag" | grep -Eq '^v[0-9]+[.][0-9]+[.][0-9]+$' || exit 1
 case "$tag/$arch" in
   v0.6.1/aarch64) digest=1513f78804557d245c1fec6ff51fe8a85444139ae2dea6984dc04a34f72858a6 ;;
   v0.6.1/x86_64) digest=728c0224cbe1579520eb0565b1411e0480ca18007a3e6d4312cf7e865f46a983 ;;
+  v0.6.2/aarch64) digest=1155cf946946edcfc9a2514734b0f9fc7ea5d4711a359f39f35854b2a67a71c6 ;;
+  v0.6.2/x86_64) digest=b88c514f29c59fec66fc85c1a51ca1a2ebec40282008ea5508ca81def65b7d16 ;;
   # Release pins
   v0.6.0/aarch64) digest=1aa551964dc1ae79611d10e401f5d7811959f451363ba0c454e11f3b693c6745 ;;
   v0.6.0/x86_64) digest=bc0e52fe36d8f13a0f56f6a52fbeba4cbf83e89a18d9fcae10fb0ad93f1a3b54 ;;
