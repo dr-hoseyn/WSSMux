@@ -415,19 +415,28 @@ to confirm recovery.
 
 ## WSMux progress and latency diagnostics
 
-With WAN fast mode and adaptive pacing, a sender that has transmitted
-a full replay window checks for a stationary cumulative ACK on wakeups.
+With WAN fast mode and adaptive pacing, WSMux checks cumulative ACK
+progress when the outstanding payload reaches 512 KiB or fills a smaller
+replay window. This also covers a pending frame write and an application
+that has stopped supplying new data.
 After four seconds without advancement it can rejoin once at that offset.
 The normal replay and offset checks apply. The limit prevents repeated
 early rejoins against a slow reader. Check `replay_stalls` alongside
 `carrier_resumes`, `resume_failures` and per-route traffic. This guard
-does not diagnose an idle stream or a blocked write still inside TCP.
+does not diagnose idle streams, smaller pending transfers or slow but
+continuously advancing acknowledgments.
 
 Linux sender feedback keeps the last socket cookie and retransmit count
 across skipped polls. Rate and pacing calculations require consecutive
 samples. With four or more busy duplex senders, two consecutive samples
 with RTT inflation of at least 50% and 24 ms reduce the shared target to
-6 MiB before the existing per-carrier limits apply.
+6 MiB before per-carrier limits apply. Under substantial reverse traffic,
+the WSMux client can expand the download cap by half when both RTT
+samples are clean. With eight or more active senders the server reduces
+the upload cap by one eighth under pressure. The existing replay budget
+remains the ceiling. For two upload lanes with stable RTT and persistent
+backlog the target rises from 120% to 130% of the estimated bandwidth-delay
+product. These directions assume the forwarding listener is the ingress.
 
 For a bidirectional benchmark, pair independent upload and download
 listeners or validate both directions on one full-duplex connection.

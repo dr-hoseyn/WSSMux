@@ -246,7 +246,10 @@ async def run(binary, tmp, scenario, manual):
                 active = next(i for i in range(2) if port in routes[i])
                 routes[active][port][0].transport.abort()
                 async with a.timeout(12):
-                    while json.loads((tmp / "client.json").read_text())["reconnects"] == 0:
+                    while True:
+                        state = json.loads((tmp / "client.json").read_text())
+                        if state["reconnects"] and state["retiring_generations"] > 0:
+                            break
                         await a.sleep(0.1)
                 triggered.clear()
                 stalls[1].set()

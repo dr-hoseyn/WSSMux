@@ -30,6 +30,7 @@ const CHUNK: usize = 65536;
 const CREDIT_STEP: u64 = SEND_CHUNK as u64;
 const PROBE_AFTER: Duration = Duration::from_secs(2);
 const DATA_WRITE_TIMEOUT: u64 = 13;
+const STALL_AFTER: Duration = Duration::from_secs(4);
 // A probe queued behind a data frame needs time to go out after that write.
 pub(super) const WAN_READ_TIMEOUT: u64 = DATA_WRITE_TIMEOUT + PROBE_AFTER.as_secs();
 // Fit two smux pushes, both offset fields and a masked WebSocket
@@ -917,8 +918,18 @@ impl WriteBudget {
     }
 }
 
-// Limit how long one write owns a congested sender. Retain the configured
-// ceiling on a clean path and never enlarge a manually reduced record.
+fn watch_delivery(outstanding: u64, limit: usize) -> bool {
+    outstanding >= limit.min(512 << 10) as u64
+}
+
+#[test]
+fn partial_window_watch_ignores_small_credits() {
+    assert!(!watch_delivery(65536, 8 << 20));
+    assert!(watch_delivery(512 << 10, 8 << 20));
+    assert!(watch_delivery(65536, 65536));
+}
+
+// Keep the configured ceiling on a clean path.
 fn plain_record(limit: usize, pressure: u8, queued: bool) -> usize {
     if queued && pressure >= 2 {
         limit.min(16384)
@@ -972,12 +983,13 @@ async fn send(
             return Err("ack beyond write".into());
         }
         tx.accept(ack)?;
-        if plain_wan && tx.bytes.len() >= limit && cursor == tx.end() {
+        // Even a partially filled replay window can stop progressing while
+        // control frames still arrive. Ignore small delayed credits.
+        if plain_wan && watch_delivery(cursor - ack, limit) && tx.last_stall != Some(ack) {
             let (offset, since) = *blocked.get_or_insert_with(|| (ack, Instant::now()));
             if offset != ack {
                 blocked = Some((ack, Instant::now()));
-            } else if since.elapsed() >= Duration::from_secs(4) && tx.mark_stall(changed.borrow().0)
-            {
+            } else if since.elapsed() >= STALL_AFTER && tx.mark_stall(changed.borrow().0) {
                 app.metrics.replay_stalls.fetch_add(1, Relaxed);
                 return Err("replay window stopped advancing".into());
             }
@@ -1027,13 +1039,41 @@ async fn send(
             let parts = tx.parts(cursor, received, record_bytes, &mut header);
             let size = HEADER + parts[1].len() + parts[2].len();
             // The framing header can push an otherwise small record over STEP.
+            let started = Instant::now();
             if bulk || size + 14 > 16384 {
-                last_bulk = Some(Instant::now());
+                last_bulk = Some(started);
             }
-            let started = std::time::Instant::now();
-            writer
-                .send_parts(parts, &mut scope(app.halt.token(), DATA_WRITE_TIMEOUT))
-                .await?;
+            let mut context = scope(app.halt.token(), DATA_WRITE_TIMEOUT);
+            let stalled = {
+                let write = writer.send_parts(parts, &mut context);
+                if let Some((offset, since)) = blocked {
+                    // A blocked frame must not hide a stopped ACK clock. Keep
+                    // polling the same frame if an ACK arrived in the meantime.
+                    let mut write = pin!(write);
+                    match tokio::time::timeout_at(since + STALL_AFTER, &mut write).await {
+                        Ok(result) => {
+                            result?;
+                            false
+                        }
+                        Err(_) if changed.borrow().0 == offset => true,
+                        Err(_) => {
+                            write.await?;
+                            false
+                        }
+                    }
+                } else {
+                    write.await?;
+                    false
+                }
+            };
+            if stalled {
+                // A partially written frame makes this physical socket unusable.
+                // Rejoin with the original replay bytes and cumulative offsets.
+                if tx.mark_stall(ack) {
+                    app.metrics.replay_stalls.fetch_add(1, Relaxed);
+                }
+                return Err("replay window stopped during write".into());
+            }
             let elapsed = started.elapsed();
             cursor += (size - HEADER) as u64;
             reported = received;
@@ -1083,6 +1123,10 @@ async fn send(
                 sleep(PROBE_AFTER).await;
                 return true;
             }
+            if blocked.is_some() {
+                // Preserve the writer wakeup while waiting for cumulative credit.
+                return timeout(PROBE_AFTER, input.notified()).await.is_err();
+            }
             input.notified().await;
             false
         };
@@ -1100,12 +1144,29 @@ pub(super) mod tests {
 
     #[test]
     fn full_window_without_progress_rejoins_even_when_control_is_live() {
+        stationary_credit(4096, 4096, "stalled-replay-window");
+    }
+    #[test]
+    fn partially_filled_window_rejoins_without_new_application_writes() {
+        stationary_credit(512 << 10, 4 << 20, "stalled-partial-window");
+    }
+    fn stationary_credit(size: usize, limit: usize, name: &str) {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
             .block_on(async {
-                let (app, up, _peer) = wsmux_pair("stalled-replay-window").await;
+                let (app, up, peer) = wsmux_pair(name).await;
+                let (mut reader, _peer_writer) = peer.framed().unwrap().split();
+                let mut rx = 0usize;
+                let mut ctx = scope(app.halt.token(), 15);
+                let mut buf = vec![0; CHUNK + HEADER];
+                let drain = async {
+                    loop {
+                        let part = reader.receive(&mut buf, &mut ctx).await.unwrap();
+                        rx += part.len;
+                    }
+                };
                 let cfg = wssmux_smux::Config::new(up.info.version, false);
                 let (_reader, mut writer) = up.framed().unwrap().split();
                 let mut attached = None;
@@ -1116,32 +1177,36 @@ pub(super) mod tests {
                 .unwrap();
                 let mut port = attached.unwrap();
                 let mut tx = Replay::default();
-                tx.append(&[7; 4096]).unwrap();
+                tx.append(&vec![7; size]).unwrap();
                 let (_progress, changed) = watch::channel((0, 0));
                 let heartbeats = Heartbeats::default();
                 let path = TcpPath::default();
                 tokio::time::pause();
                 let start = Instant::now();
-                let err = timeout(
-                    Duration::from_secs(8),
-                    send(
+                let err = timeout(Duration::from_secs(8), async {
+                    let write = send(
                         &app,
                         &mut writer,
                         &mut port.outbound,
                         &mut tx,
-                        4096,
+                        limit,
                         changed,
                         &heartbeats,
                         &path,
-                    ),
-                )
+                    );
+                    match either(pin!(write), pin!(drain)).await {
+                        Side::First(r) => r,
+                        Side::Second(()) => unreachable!(),
+                    }
+                })
                 .await
                 .unwrap()
                 .unwrap_err();
                 assert!(err.to_string().contains("replay window stopped"));
                 assert!(start.elapsed() >= Duration::from_secs(4));
                 assert_eq!(app.metrics.replay_stalls.load(Relaxed), 1);
-                assert_eq!(tx.bytes.len(), 4096);
+                assert_eq!(tx.bytes.len(), size);
+                assert!(rx >= size);
                 assert!(!tx.mark_stall(0));
             });
     }

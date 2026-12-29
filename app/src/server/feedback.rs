@@ -399,11 +399,55 @@ mod linux {
         } else if queued {
             bdp
         } else if !rising {
-            bdp * 6 / 5
+            bdp * 13 / 10
         } else {
             bdp * 11 / 10
         };
         target.clamp(4352 << 10, 8 << 20) as usize
+    }
+
+    // Upload ACKs and download payloads share the return path. Allow
+    // extra credit to the download sender only while reverse traffic
+    // is substantial and RTT is not already inflated.
+    fn directional_cap(
+        server: bool,
+        senders: usize,
+        reverse: u64,
+        s: Sample,
+        old: Sample,
+    ) -> usize {
+        let cap = shared_limit(senders, s, old);
+        if cap == 0 || reverse < 512 * 1024 {
+            return cap;
+        }
+        let clean = [s, old].iter().all(|v| {
+            v.min_rtt_us > 0 && v.rtt_us.saturating_sub(v.min_rtt_us) < (v.min_rtt_us / 6).max(8000)
+        });
+        if !server && clean {
+            return (cap + cap / 2).min(4 << 20);
+        }
+        if server && senders >= 8 && !clean {
+            return (cap * 7 / 8).max(640 << 10);
+        }
+        cap
+    }
+
+    #[test]
+    fn download_credit_needs_clean_rtt_and_reverse_traffic() {
+        let a = Sample {
+            min_rtt_us: 90000,
+            rtt_us: 91000,
+            ..Default::default()
+        };
+        let b = Sample {
+            rtt_us: 150000,
+            ..a
+        };
+        assert_eq!(directional_cap(false, 4, 1 << 20, a, a), 3 << 20);
+        assert_eq!(directional_cap(true, 4, 1 << 20, a, a), 2 << 20);
+        assert_eq!(directional_cap(false, 4, 1 << 20, b, b), 1536 << 10);
+        assert_eq!(directional_cap(false, 4, 0, a, a), 2 << 20);
+        assert_eq!(directional_cap(true, 16, 1 << 20, b, b), 672 << 10);
     }
 
     fn tighter(a: usize, b: usize) -> usize {
@@ -506,7 +550,7 @@ mod linux {
             ..b
         };
         assert_eq!(pair_limit(loaded, a), 0);
-        assert_eq!(pair_limit(loaded, loaded), 6 << 20);
+        assert_eq!(pair_limit(loaded, loaded), (5 << 20) * 13 / 10);
         let severe = Sample {
             rtt_us: 180000,
             ..loaded
@@ -632,7 +676,7 @@ mod linux {
                 let mut next = scratch;
                 next.clear();
                 next.reserve(previous.len());
-                let mut busy = Vec::new();
+                let mut busy = Vec::with_capacity(prior_busy.min(links.len()));
                 let sample_quiet = owner.cfg.adaptive_scheduler && links.len() <= 8;
                 let count = links.len();
                 for (i, (path, session)) in links.into_iter().enumerate() {
@@ -714,7 +758,18 @@ mod linux {
                                 if server {
                                     s.upload_hint(p)
                                 } else {
-                                    s.window_hint(p)
+                                    let hint = s.window_hint(p);
+                                    // Preserve a small download lane's headroom under
+                                    // simultaneous upload, except in severe queues.
+                                    if manage
+                                        && hint != 0
+                                        && reverse >= 512 * 1024
+                                        && s.rtt_us.saturating_sub(s.min_rtt_us) < s.min_rtt_us / 3
+                                    {
+                                        hint.max(3 << 20)
+                                    } else {
+                                        hint
+                                    }
                                 }
                             });
                             if manage
@@ -802,7 +857,7 @@ mod linux {
                     let cap = if pair {
                         pair_limit(s, old)
                     } else {
-                        shared_limit(shared, s, old)
+                        directional_cap(server, shared, reverse, s, old)
                     };
                     let socket = path.socket.lock().unwrap();
                     if *socket == snapshot {

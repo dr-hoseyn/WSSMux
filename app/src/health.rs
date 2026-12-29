@@ -388,11 +388,30 @@ fn health_snapshot(hubs: &[std::net::SocketAddr], scores: &[Sample]) -> serde_js
 
 // A preference change alone can reflect a tiny score difference or
 // traffic on one busy stream. Require persistent path-level impairment.
+fn slow_payload(current: &Sample, target: &Sample) -> bool {
+    matches!(
+        (current.probe_transfer_ms, target.probe_transfer_ms),
+        (Some(a), Some(b)) if a >= 350. && a >= b * 2. && a - b >= 200.
+    )
+}
+
+#[test]
+fn payload_gap_must_be_material_and_comparable() {
+    let make = |t| History::default().probe(Some((100., Transfer::Measured(t))), true);
+    assert!(slow_payload(&make(650.), &make(140.)));
+    assert!(!slow_payload(&make(380.), &make(240.)));
+    assert!(!slow_payload(
+        &make(650.),
+        &History::default().record(Some(30.))
+    ));
+}
+
 fn degraded(current: &Sample, target: &Sample) -> bool {
     target.reachable
         && !target.probe_transfer_timed_out
         && (!current.reachable
             || current.probe_transfer_timed_out
+            || slow_payload(current, target)
             || (current.queue_ms >= 128
                 && current.queue_ms >= target.queue_ms.saturating_add(96)
                 && current.score > target.score * 1.5)
@@ -473,13 +492,19 @@ async fn rounds(app: &Arc<App>, stop: Stop) {
     let mut scores = Vec::with_capacity(cfg.hubs.len());
     let mut choice = Choice::default();
     let mut streaks = vec![0u8; cfg.hubs.len()];
-    let mut round = 0;
+    let check_data = cfg.hubs.len() > 1
+        && cfg.opts.probe_payload
+        && matches!(cfg.credentials().security, Security::WsMux);
+    let mut round = 0u32;
     let mut updates = cfg.policy.subscribe();
     loop {
         let policy = *updates.borrow_and_update();
         let mut probes = JoinSet::new();
+        let refresh = check_data && (round.is_multiple_of(3) || streaks.contains(&1));
         for (i, &addr) in cfg.hubs.iter().enumerate() {
-            let payload = history[i].needs_payload(round, cfg.opts.probe_payload);
+            // Refresh both directions of the comparison together. Do not
+            // migrate on two copies of a single cached slow measurement.
+            let payload = history[i].needs_payload(round, cfg.opts.probe_payload) || refresh;
             let (app, stop) = (app.clone(), stop.clone());
             probes.spawn(async move {
                 let start = tokio::time::Instant::now();
@@ -532,6 +557,26 @@ async fn rounds(app: &Arc<App>, stop: Stop) {
                 .map(|(h, &(payload, t))| h.probe(t, payload)),
         );
         observe(app, &mut scores);
+        if check_data {
+            // A cold handshake may be fast while the data path is impaired.
+            // Compare only negotiated, reachable payloads.
+            if let Some(best) = scores
+                .iter()
+                .filter(|s| s.usable() && s.probe_transfer_ms.is_some())
+                .min_by(|a, b| {
+                    a.probe_transfer_ms
+                        .unwrap_or_default()
+                        .total_cmp(&b.probe_transfer_ms.unwrap_or_default())
+                })
+                .copied()
+            {
+                for sample in &mut scores {
+                    if sample.usable() && slow_payload(sample, &best) {
+                        sample.score += 350.;
+                    }
+                }
+            }
+        }
         app.metrics.rotation.lock().unwrap().update(&scores);
         let current = app.metrics.preferred.load(Relaxed);
         let next = choice.choose(&scores, current, policy.improvement, policy.streak);
