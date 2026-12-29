@@ -263,12 +263,14 @@ async def run(binary, tmp, scenario, manual):
                 task.cancel()
             await a.gather(*tasks, return_exceptions=True)
             for process in processes:
-                process.terminate()
+                with suppress(ProcessLookupError):
+                    process.terminate()
             for process in processes:
                 try:
                     await a.wait_for(process.wait(), 4)
                 except TimeoutError:
-                    process.kill()
+                    with suppress(ProcessLookupError):
+                        process.kill()
                     await process.wait()
 
 
