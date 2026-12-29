@@ -6,6 +6,8 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
+StandardOutput=journal
+StandardError=journal
 User=wssmux
 Group=wssmux
 RuntimeDirectory=wssmux-%i

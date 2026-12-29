@@ -152,6 +152,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - run: sh tests/menu.sh
+      - run: sh tests/release_installer.sh
       - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-nextest@0.9.154
@@ -179,7 +181,6 @@ jobs:
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/generations.py previous/target/debug/wssmux
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B tests/tuning.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B tests/wsmux.py
-      - run: sh tests/release_installer.sh
       - run: bash tests/deployment.sh
       - name: Check memory admission with a relocated cgroup mount
         run: |
