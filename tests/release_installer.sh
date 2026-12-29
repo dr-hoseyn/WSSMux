@@ -98,7 +98,8 @@ EOF
   cmp before install.sh
 )
 
-printf '1\n0\n' | sh "$stage/install.sh" --menu
+cp "$stage/install.sh" "$stage/wssmux"
+printf '1\n0\n' | sh "$stage/wssmux"
 test -f "$INSTALLED"
 rm "$INSTALLED" "$EXECUTED"
 

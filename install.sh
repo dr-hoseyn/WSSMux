@@ -1,6 +1,18 @@
 #!/bin/sh
 set -eu
 
+# The optional admin command lives in sbin. Keep the packaged executable
+# and the absolute paths used by systemd untouched.
+if [ "${1:-}" = --install-release ]; then
+  shift
+elif [ "${0##*/}" = wssmux ]; then
+  if [ "$#" = 0 ]; then
+    set -- --menu
+  else
+    exec /usr/local/bin/wssmux "$@"
+  fi
+fi
+
 if [ "$(uname -s)" != Linux ]; then
   echo "WSSMux release packages require Linux with systemd." >&2
   exit 1
@@ -85,7 +97,7 @@ MENU
           continue
         fi
         # A separate shell preserves fail-fast checks and archive cleanup.
-        if sh "$0" latest; then
+        if sh "$0" --install-release latest; then
           echo 'Configure credentials and check the config before starting. Restart manually after updates.'
         else
           echo 'Installation failed. Check the error above and use a current installer.' >&2
@@ -97,7 +109,7 @@ MENU
   done
 }
 
-if [ "${1:-}" = --menu ] || { [ "$#" = 0 ] && [ "${0##*/}" = wssmux-menu ]; }; then
+if [ "${1:-}" = --menu ]; then
   main_menu
   exit 0
 fi

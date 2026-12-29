@@ -6,11 +6,12 @@
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/dr-hoseyn/WSSMux/main/install.sh -o install.sh &&
-sudo install -m 0755 install.sh /usr/local/bin/wssmux-menu &&
-wssmux-menu
+sudo install -D -m 0755 install.sh /usr/local/sbin/wssmux &&
+export PATH="/usr/local/sbin:$PATH" &&
+wssmux
 ```
 
-برای اجرای دوباره، `wssmux-menu` را بزنید. از داخل مخزن هم می‌توانید `sh install.sh --menu` را اجرا کنید.
+برای اجرای دوباره، `wssmux` را بزنید. در تنظیمات شِل، مسیر `/usr/local/sbin` باید در PATH قبل از `/usr/local/bin` باشد. فرمان‌های دارای آرگومان مثل `wssmux version` همچنان به فایل اجرایی اصلی فرستاده می‌شوند. از داخل مخزن هم می‌توانید `sh install.sh --menu` را اجرا کنید.
 
 ۱. گزینهٔ ۱ آخرین انتشار تأییدشده را نصب می‌کند. پس از به‌روزرسانی، سرویس فعال را خودتان Restart کنید.
 ۲. گزینهٔ ۲ برای سرور و گزینهٔ ۳ برای کلاینت است. پیش از شروع، توکن و فایل‌های TLS را طبق راهنما آماده کنید و تنظیمات را با گزینه‌های ۱ و ۲ ویرایش و بررسی کنید.

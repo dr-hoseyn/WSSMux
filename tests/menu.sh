@@ -4,8 +4,12 @@ repo=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' 0
 export CALLS="$stage/calls"
-cp "$repo/install.sh" "$stage/wssmux-menu"
+sed 's|exec /usr/local/bin/wssmux |exec ./engine |' "$repo/install.sh" > "$stage/wssmux"
 cd "$stage"
+cat > ./engine <<'EOF'
+#!/bin/sh
+test "$#" = 3 && test "$1" = check && test "$2" = --config && test "$3" = 'config file.toml'
+EOF
 printf '#!/bin/sh\necho Linux\n' > ./uname
 printf '#!/bin/sh\necho inactive\nexit 3\n' > ./systemctl
 cat > ./sudo <<'EOF'
@@ -16,9 +20,10 @@ case "$*" in
   *' -f') exit 130 ;;
 esac
 EOF
-chmod +x uname systemctl sudo wssmux-menu
+chmod +x uname systemctl sudo wssmux engine
 export PATH="$stage:$PATH"
-printf '2\n11\n12\n13\n3\n0\n3\n7\n4\n10\n0\n0\n' | ./wssmux-menu > menu.out 2> menu.err
+./wssmux check --config 'config file.toml'
+printf '2\n11\n12\n13\n3\n0\n3\n7\n4\n10\n0\n0\n' | ./wssmux > menu.out 2> menu.err
 test ! -s menu.err
 cat > expected <<'EOF'
 journalctl -u wssmux@server.service --no-pager -o short-iso -n 100
