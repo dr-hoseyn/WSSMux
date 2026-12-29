@@ -420,11 +420,23 @@ progress when the outstanding payload reaches 512 KiB or fills a smaller
 replay window. This also covers a pending frame write and an application
 that has stopped supplying new data.
 After four seconds without advancement it can rejoin once at that offset.
+For a blocked frame, the byte threshold only arms the check. If the
+cumulative ACK advances at a check, the writer keeps the same frame and
+checks again four seconds later, even below the threshold. The original
+13-second deadline still caps the entire write. These checks do not bound
+end-to-end application recovery time.
 The normal replay and offset checks apply. The limit prevents repeated
 early rejoins against a slow reader. Check `replay_stalls` alongside
 `carrier_resumes`, `resume_failures` and per-route traffic. This guard
 does not diagnose idle streams, smaller pending transfers or slow but
 continuously advancing acknowledgments.
+
+With adaptive scheduling and pacing on Linux, a single busy WSMux
+download sender with little reverse traffic can trim its existing window
+hint to 110% of estimated bandwidth times minimum RTT (1 MiB floor).
+This requires two samples with at least 64 KiB unsent, RTT inflation of
+at least 20% and 12 ms, and no new retransmissions. It never raises a
+smaller hint. Duplex and multi-sender traffic retain their existing caps.
 
 Linux sender feedback keeps the last socket cookie and retransmit count
 across skipped polls. Rate and pacing calculations require consecutive

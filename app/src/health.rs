@@ -419,6 +419,23 @@ fn degraded(current: &Sample, target: &Sample) -> bool {
             || (current.rtt_ms >= target.rtt_ms + 40. && current.rtt_ms >= target.rtt_ms * 1.25))
 }
 
+// A failed migration can miss a notification while exchanging offsets.
+// Give occupied WSMux carriers one early retry after a hard route change.
+// A persistent outage must not increase the steady-state probe frequency.
+fn next_probe_delay(interval: u64, switched_on_failure: bool) -> Duration {
+    if switched_on_failure {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_secs(interval)
+    }
+}
+
+#[test]
+fn retry_early_only_for_a_new_failure_switch() {
+    assert_eq!(next_probe_delay(5, true), Duration::from_millis(500));
+    assert_eq!(next_probe_delay(5, false), Duration::from_secs(5));
+}
+
 // A retired generation can still own live streams. Its admission and
 // drain timers stay with the original owner across a path replacement.
 fn migration_due(streak: u8, usable: bool, active: bool, retired: bool) -> bool {
@@ -580,6 +597,10 @@ async fn rounds(app: &Arc<App>, stop: Stop) {
         app.metrics.rotation.lock().unwrap().update(&scores);
         let current = app.metrics.preferred.load(Relaxed);
         let next = choice.choose(&scores, current, policy.improvement, policy.streak);
+        let retry = current != next
+            && !scores[current].usable()
+            && scores[next].usable()
+            && matches!(cfg.credentials().security, Security::WsMux);
         prefer(app, next, "health");
         migrate(app, &scores, next, &mut streaks);
         // Rotation and route selection consume scores directly. Only the
@@ -592,7 +613,7 @@ async fn rounds(app: &Arc<App>, stop: Stop) {
         if matches!(
             either(
                 updates.changed(),
-                sleep(Duration::from_secs(policy.interval))
+                sleep(next_probe_delay(policy.interval, retry))
             )
             .await,
             Side::First(_)

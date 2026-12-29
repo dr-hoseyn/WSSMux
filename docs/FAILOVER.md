@@ -49,8 +49,11 @@ A path can still carry traffic during detection. The client does not
 force a return to a recovered primary of similar quality.
 
 At most four migrations can prepare or synchronize at a time. Preparation
-shares the handshake limit and gets up to three seconds within the dial
-budget. The original socket continues carrying traffic during preparation.
+waits for a shared handshake permit within its existing budget of up
+to three seconds, including the dial. After switching from an unusable
+WSMux address to a usable one, the client schedules the next health round
+after 500 ms. Without another failure switch the configured interval
+resumes. The original socket continues carrying traffic during preparation.
 The existing ticket and offset exchange preserve the logical carrier.
 If the new socket fails after admission, normal recovery applies.
 All addresses must reach the same server process. WSSMux over TLS and

@@ -401,7 +401,9 @@ async fn migrate<'a>(
         let seconds = app.cfg.dial.min(3);
         let prepare = async {
             let slot = app.migrations.acquire().await.ok()?;
-            let _permit = app.handshakes.try_acquire().ok()?;
+            // Queue inside the existing preparation deadline instead of
+            // losing the migration signal during a reconnect burst.
+            let _permit = app.handshakes.acquire().await.ok()?;
             if app.metrics.preferred.load(Relaxed) != target || app.in_maintenance() {
                 return None;
             }
@@ -930,7 +932,6 @@ async fn watch_write<T>(
     mut offset: u64,
     mut since: Instant,
     cursor: u64,
-    limit: usize,
 ) -> std::result::Result<T, u64> {
     let mut write = pin!(write);
     loop {
@@ -941,7 +942,10 @@ async fn watch_write<T>(
         if latest == offset {
             return Err(offset);
         }
-        if latest < offset || !watch_delivery(cursor.saturating_sub(latest), limit) {
+        // The byte threshold gates entry only. A partial ACK can leave
+        // less than 512 KiB outstanding while this frame remains blocked.
+        // Never retire bytes beyond the last fully written frame.
+        if latest < offset || latest > cursor {
             return Ok(write.await);
         }
         offset = latest;
@@ -964,10 +968,32 @@ fn blocked_write_rearms_after_partial_credit() {
                 progress.send((1024, 0)).unwrap();
                 tokio::time::sleep(Duration::from_secs(11)).await;
             };
-            let result = watch_write(write, &changed, 0, start, 1 << 20, 1 << 20).await;
+            // The ACK leaves less than the initial watch threshold.
+            let result = watch_write(write, &changed, 0, start, 512 << 10).await;
             assert_eq!(result, Err(1024));
             assert!(start.elapsed() >= STALL_AFTER * 2);
             assert!(start.elapsed() < Duration::from_secs(13));
+        });
+}
+
+#[test]
+fn progress_below_threshold_keeps_the_same_write_alive() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            tokio::time::pause();
+            let (progress, changed) = watch::channel((0, 0));
+            let write = async {
+                progress.send((100 << 10, 0)).unwrap();
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                42
+            };
+            assert_eq!(
+                watch_write(write, &changed, 0, Instant::now(), 600 << 10).await,
+                Ok(42)
+            );
         });
 }
 
@@ -1096,7 +1122,7 @@ async fn send(
             let stalled = {
                 let write = writer.send_parts(parts, &mut context);
                 if let Some((offset, since)) = blocked {
-                    match watch_write(write, &changed, offset, since, cursor, limit).await {
+                    match watch_write(write, &changed, offset, since, cursor).await {
                         Ok(result) => {
                             result?;
                             None

@@ -406,6 +406,55 @@ mod linux {
         target.clamp(4352 << 10, 8 << 20) as usize
     }
 
+    fn solo_download_hint(hint: usize, s: Sample, old: Sample) -> usize {
+        // Only trim existing credit on a persistently queued download.
+        // Leave the measured BDP plus headroom, and ignore loss recovery.
+        if hint == 0
+            || s.retrans != old.retrans
+            || s.unsent.min(old.unsent) < 65536
+            || [s, old].iter().any(|v| {
+                v.min_rtt_us == 0
+                    || v.rtt_us.saturating_sub(v.min_rtt_us) < (v.min_rtt_us / 5).max(12000)
+            })
+        {
+            return hint;
+        }
+        let rate = delivered(s, old);
+        if rate == 0 {
+            return hint;
+        }
+        let budget = u128::from(rate) * u128::from(s.min_rtt_us) * 11 / 10_000_000;
+        hint.min(budget.clamp(1 << 20, 8 << 20) as usize)
+    }
+
+    #[test]
+    fn solo_credit_respects_loss_and_persistent_queue() {
+        let a = Sample {
+            at: Some(std::time::Instant::now()),
+            min_rtt_us: 100000,
+            rtt_us: 130000,
+            unsent: 131072,
+            ..Default::default()
+        };
+        let b = Sample {
+            at: Some(a.at.unwrap() + std::time::Duration::from_millis(400)),
+            acked: 4000000,
+            ..a
+        };
+        assert_eq!(solo_download_hint(2 << 20, b, a), 1100000);
+        assert_eq!(solo_download_hint(0, b, a), 0);
+        for sample in [
+            Sample { retrans: 1, ..b },
+            Sample { unsent: 0, ..b },
+            Sample {
+                rtt_us: 103000,
+                ..b
+            },
+        ] {
+            assert_eq!(solo_download_hint(2 << 20, sample, a), 2 << 20);
+        }
+    }
+
     // Upload ACKs and download payloads share the return path. Allow
     // extra credit to the download sender only while reverse traffic
     // is substantial and RTT is not already inflated.
@@ -853,7 +902,13 @@ mod linux {
                 }
                 let (shared, fresh) = duplex_senders(busy.len(), reverse, prior_busy);
                 let pair = shared == 0 && server && busy.len() == 2 && reverse < 512 * 1024;
+                let solo = !server && busy.len() == 1 && reverse < 512 * 1024;
                 for (path, snapshot, s, old, hint) in busy {
+                    let hint = if solo {
+                        solo_download_hint(hint, s, old)
+                    } else {
+                        hint
+                    };
                     let cap = if pair {
                         pair_limit(s, old)
                     } else {
