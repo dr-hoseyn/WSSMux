@@ -318,21 +318,80 @@ mod linux {
         assert_eq!(retrans_hold(0, Some(Sample { cookie: 2, ..b }), Some(a)), 0);
         assert_eq!(retrans_hold(0, Some(b), Some(b)), 0);
     }
-    // Bound new replay reads only when several carriers are actually
-    // delivering bulk data in both directions. Idle connections do not count.
-    fn shared_limit(senders: usize, reverse: u64) -> usize {
+    // Limit newly admitted replay bytes, never pending data. For an
+    // isolated upload pair, allow one minimum RTT of delivered data
+    // plus headroom. Keep room to ramp back up after a slow sample.
+    fn pair_limit(s: Sample, old: Sample) -> usize {
+        let (Some(t), Some(p)) = (s.at, old.at) else {
+            return 0;
+        };
+        let dt = t.saturating_duration_since(p).as_micros();
+        if s.cookie != old.cookie || s.min_rtt_us == 0 || !(100000..=2000000).contains(&dt) {
+            return 0;
+        }
+        let bytes = s.acked.saturating_sub(old.acked);
+        if bytes < 524288 {
+            return 0;
+        }
+        let bdp = u128::from(bytes) * u128::from(s.min_rtt_us) / dt;
+        (bdp * 6 / 5).clamp(5 << 20, 8 << 20) as usize
+    }
+
+    fn shared_limit(senders: usize, reverse: u64, upload: bool) -> usize {
         if senders < 3 || reverse < 512 * 1024 {
             return 0;
         }
-        ((8usize << 20) / senders).clamp(768 << 10, 3 << 20)
+        // Give the upload side an extra 512 KiB only during duplex load.
+        let budget = (8usize << 20) + if upload { 512 << 10 } else { 0 };
+        (budget / senders).clamp(768 << 10, 3 << 20)
     }
 
     #[test]
-    fn duplex_credit_is_bounded_and_excludes_single_pairs() {
-        assert_eq!(shared_limit(2, u64::MAX), 0);
-        assert_eq!(shared_limit(8, 1024), 0);
-        assert_eq!(shared_limit(4, 1 << 20), 2 << 20);
-        assert_eq!(shared_limit(100, 1 << 20), 768 << 10);
+    fn duplex_credit_is_directional_and_bounded() {
+        assert_eq!(shared_limit(2, u64::MAX, true), 0);
+        assert_eq!(shared_limit(8, 1024, true), 0);
+        assert_eq!(shared_limit(4, 1 << 20, false), 2 << 20);
+        assert_eq!(shared_limit(4, 1 << 20, true), 2176 << 10);
+        assert_eq!(shared_limit(100, 1 << 20, true), 768 << 10);
+    }
+
+    #[test]
+    fn pair_credit_tracks_delivery_and_rejects_stale_samples() {
+        let t = std::time::Instant::now();
+        let a = Sample {
+            at: Some(t),
+            min_rtt_us: 100000,
+            ..Default::default()
+        };
+        let b = Sample {
+            at: Some(t + Duration::from_millis(200)),
+            acked: 10 << 20,
+            ..a
+        };
+        assert_eq!(pair_limit(b, a), 6 << 20);
+        assert_eq!(
+            pair_limit(
+                Sample {
+                    acked: 1 << 20,
+                    ..b
+                },
+                a
+            ),
+            5 << 20
+        );
+        assert_eq!(
+            pair_limit(
+                Sample {
+                    acked: u64::MAX,
+                    ..b
+                },
+                a
+            ),
+            8 << 20
+        );
+        assert_eq!(pair_limit(Sample { cookie: 2, ..b }, a), 0);
+        assert_eq!(pair_limit(b, b), 0);
+        assert_eq!(pair_limit(a, b), 0);
     }
 
     async fn sample(app: Arc<App>, pool: Option<Arc<Pool>>) {
@@ -343,9 +402,9 @@ mod linux {
         let mut last_rx = app.metrics.received.load(Relaxed);
         let mut previous: HashMap<(Pair, u64), (Sample, u8, u8)> = HashMap::new();
         loop {
-            // Preserve the upload sender's longer sample interval. The
-            // download side still reacts twice as often to short queues.
-            let interval = if pool.is_some() { 400 } else { 200 };
+            // Align managed WSMux senders so reverse traffic thresholds
+            // cover the same duration on both ends.
+            let interval = if pool.is_some() && !manage { 400 } else { 200 };
             tokio::time::sleep(Duration::from_millis(interval)).await;
             if pool.is_some() && app.halt.token().requested() {
                 return;
@@ -454,7 +513,7 @@ mod linux {
                         && s.cookie == old.cookie
                         && s.acked.saturating_sub(old.acked) >= 262144
                     {
-                        busy.push((path.clone(), snapshot));
+                        busy.push((path.clone(), snapshot, s, old));
                     }
                     let delay = delay + slowdown;
                     if owner.cfg.adaptive_pacing {
@@ -528,9 +587,14 @@ mod linux {
                         next.insert(key, (current.unwrap_or_default(), local, remote));
                     }
                 }
-                let cap = shared_limit(busy.len(), reverse);
-                if cap > 0 {
-                    for (path, snapshot) in busy {
+                let shared = shared_limit(busy.len(), reverse, server);
+                let pair = server && busy.len() == 2 && reverse < 512 * 1024;
+                if shared > 0 || pair {
+                    for (path, snapshot, s, old) in busy {
+                        let cap = if pair { pair_limit(s, old) } else { shared };
+                        if cap == 0 {
+                            continue;
+                        }
                         let socket = path.socket.lock().unwrap();
                         if *socket != snapshot {
                             continue;
