@@ -321,7 +321,7 @@ mod linux {
     // Limit newly admitted replay bytes, never pending data. For an
     // isolated upload pair, allow one minimum RTT of delivered data
     // plus headroom. Keep room to ramp back up after a slow sample.
-    fn pair_limit(s: Sample, old: Sample) -> usize {
+    fn pair_limit(s: Sample, old: Sample, previous: usize) -> usize {
         let (Some(t), Some(p)) = (s.at, old.at) else {
             return 0;
         };
@@ -339,13 +339,17 @@ mod linux {
                 && v.rtt_us >= v.min_rtt_us
                 && v.rtt_us - v.min_rtt_us <= (v.min_rtt_us / 12).max(4000)
         }) && s.retrans == old.retrans;
-        // Allow a clean pair to probe for more bandwidth, but do not
-        // amplify a single large ACK burst when a queue is forming.
-        if clean {
-            (bdp * 11 / 10).clamp(4608 << 10, 8 << 20) as usize
+        // A single ACK burst cannot spend an entire extra RTT of credit.
+        // Recover in small steps on clean samples. Discard stale low
+        // duplex hints by starting from at least the paired floor.
+        const FLOOR: usize = 4224 << 10;
+        let ceiling = if clean {
+            previous.max(FLOOR).saturating_add(64 << 10).min(8 << 20)
         } else {
-            (bdp * 21 / 20).clamp(4352 << 10, 8 << 20) as usize
-        }
+            previous.clamp(FLOOR, 8 << 20)
+        };
+        let target = if clean { bdp * 21 / 20 } else { bdp };
+        target.clamp(FLOOR as u128, ceiling as u128) as usize
     }
 
     // One weak interval should not open every sender's replay window.
@@ -423,41 +427,21 @@ mod linux {
             acked: 10 << 20,
             ..a
         };
-        assert_eq!(pair_limit(b, a), 5632 << 10);
-        assert_eq!(
-            pair_limit(
-                Sample {
-                    acked: 1 << 20,
-                    ..b
-                },
-                a
-            ),
-            4608 << 10
-        );
-        assert_eq!(
-            pair_limit(
-                Sample {
-                    acked: 1 << 20,
-                    retrans: 1,
-                    ..b
-                },
-                a
-            ),
-            4352 << 10
-        );
-        assert_eq!(
-            pair_limit(
-                Sample {
-                    acked: u64::MAX,
-                    ..b
-                },
-                a
-            ),
-            8 << 20
-        );
-        assert_eq!(pair_limit(Sample { cookie: 2, ..b }, a), 0);
-        assert_eq!(pair_limit(b, b), 0);
-        assert_eq!(pair_limit(a, b), 0);
+        assert_eq!(pair_limit(b, a, 0), 4288 << 10);
+        assert_eq!(pair_limit(b, a, 2 << 20), 4288 << 10);
+        assert_eq!(pair_limit(b, a, 5 << 20), 5184 << 10);
+        assert_eq!(pair_limit(b, a, 8 << 20), 5376 << 10);
+        let loss = Sample { retrans: 1, ..b };
+        assert_eq!(pair_limit(loss, a, 0), 4224 << 10);
+        assert_eq!(pair_limit(loss, a, 5 << 20), 5 << 20);
+        let burst = Sample {
+            acked: u64::MAX,
+            ..b
+        };
+        assert_eq!(pair_limit(burst, a, usize::MAX), 8 << 20);
+        assert_eq!(pair_limit(Sample { cookie: 2, ..b }, a, 0), 0);
+        assert_eq!(pair_limit(b, b, 0), 0);
+        assert_eq!(pair_limit(a, b, 0), 0);
     }
 
     async fn sample(app: Arc<App>, pool: Option<Arc<Pool>>) {
@@ -581,7 +565,8 @@ mod linux {
                         && s.cookie == old.cookie
                         && s.acked.saturating_sub(old.acked) >= 262144
                     {
-                        busy.push((path.clone(), snapshot, s, old));
+                        let prior_hint = path.window_hint.load(Relaxed);
+                        busy.push((path.clone(), snapshot, s, old, prior_hint));
                     }
                     let delay = delay + slowdown;
                     if owner.cfg.adaptive_pacing {
@@ -658,9 +643,9 @@ mod linux {
                 let (shared, fresh) = duplex_senders(busy.len(), reverse, prior_busy);
                 let pair = shared == 0 && server && busy.len() == 2 && reverse < 512 * 1024;
                 if shared > 0 || pair {
-                    for (path, snapshot, s, old) in busy {
+                    for (path, snapshot, s, old, prior_hint) in busy {
                         let cap = if pair {
-                            pair_limit(s, old)
+                            pair_limit(s, old, prior_hint)
                         } else {
                             shared_limit(shared, s, old)
                         };

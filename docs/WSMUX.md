@@ -4,7 +4,7 @@ Keep the default WSSMux on public networks. WSMux exposes both control and
 user data to observation and modification, including by an active relay.
 Use it only on a trusted network or inside an independently encrypted tunnel.
 
-## WAN N-F trial
+## WAN N-F revision 2
 
 The WSMux WAN preset keeps the warm pool and session ceiling. It
 limits extra active lanes when users arrive together. An isolated
@@ -31,10 +31,12 @@ renews itself. Losing the entire pool clears this history.
 
 Outside duplex control, two active upload carriers with less than
 512 KiB of reverse traffic each get a separate hint if they deliver
-at least 512 KiB in the interval. Two consecutive low-delay samples
-without new retransmissions allow 110% of estimated bandwidth-delay
-product with a 4.5 MiB floor. Otherwise the factor is 105% with a
-4.25 MiB floor. Both estimates use the minimum RTT and cap at 8 MiB.
+at least 512 KiB in the interval. The estimate uses the minimum
+RTT and delivered bandwidth. Two consecutive low-delay samples
+without new retransmissions permit 5% headroom and at most 64 KiB
+of growth per interval. Otherwise the previous ceiling cannot grow.
+The paired estimate starts from at least 4.125 MiB even after a
+smaller duplex hint, and is bounded above by 8 MiB.
 Two carriers can belong to separate users. Existing lower limits
 take precedence and pending replay bytes remain intact. This is a
 Linux WSMux WAN policy with both adaptive options enabled. It
