@@ -348,8 +348,14 @@ mod linux {
             v.min_rtt_us > 0
                 && v.rtt_us.saturating_sub(v.min_rtt_us) >= (v.min_rtt_us / 8).max(9000)
         });
-        // Retain N-E2 headroom on clean paths. Avoid feeding an existing
-        // RTT increase. Loss alone is not evidence of queue buildup.
+        // A fast, draining pair can probe beyond its recent delivery.
+        // Apply the paired hint only on rising RTT or persistent backlog.
+        // Another active limit (including upload_hint) still takes precedence.
+        let rising = s.rtt_us.saturating_sub(s.min_rtt_us) >= (s.min_rtt_us / 12).max(6000);
+        let pending = u128::from(s.unsent.min(old.unsent));
+        if !rising && pending < (bdp / 4).max(65536) {
+            return 0;
+        }
         let target = if queued { bdp } else { bdp * 11 / 10 };
         target.clamp(4352 << 10, 8 << 20) as usize
     }
@@ -435,7 +441,13 @@ mod linux {
         };
         b.delivered = delivered(b, a);
         assert_eq!(b.delivered, 50 << 20);
-        assert_eq!(pair_limit(b, a), 5632 << 10);
+        assert_eq!(pair_limit(b, a), 0);
+        let loaded = Sample {
+            unsent: 2 << 20,
+            ..b
+        };
+        assert_eq!(pair_limit(loaded, a), 0);
+        assert_eq!(pair_limit(loaded, loaded), 5632 << 10);
         let c = Sample {
             at: Some(t + Duration::from_millis(400)),
             acked: 14 << 20,
@@ -470,12 +482,12 @@ mod linux {
         };
         assert_eq!(pair_limit(q, a), 5632 << 10);
         assert_eq!(pair_limit(q, q), 5 << 20);
-        assert_eq!(pair_limit(Sample { delivered: 1, ..b }, a), 4352 << 10);
+        assert_eq!(pair_limit(Sample { delivered: 1, ..q }, a), 4352 << 10);
         assert_eq!(
             pair_limit(
                 Sample {
                     delivered: u64::MAX,
-                    ..b
+                    ..q
                 },
                 a
             ),
@@ -502,9 +514,9 @@ mod linux {
         let mut last_rx = app.metrics.received.load(Relaxed);
         let mut previous: HashMap<(Pair, u64), (Sample, u8, u8)> = HashMap::new();
         loop {
-            // Align managed WSMux senders so reverse traffic thresholds
-            // cover the same duration on both ends.
-            let interval = if pool.is_some() && !manage { 400 } else { 200 };
+            // Smooth the sender's bursty ACK train over a longer interval.
+            // Downloads still sample more often to react to short queues.
+            let interval = if pool.is_some() { 400 } else { 200 };
             tokio::time::sleep(Duration::from_millis(interval)).await;
             if pool.is_some() && app.halt.token().requested() {
                 return;

@@ -22,8 +22,8 @@ can lose a tie to a better match. Unknown rates do not disqualify an
 idle carrier. Existing pairs retain their fixed 64 KiB run order so
 older peers can still reconstruct the byte stream.
 
-On Linux with WAN mode, adaptive scheduling and adaptive pacing, both
-ends sample traffic every 200 ms. Three or more carriers advancing by
+On Linux with WAN mode, adaptive scheduling and adaptive pacing, the
+server samples every 400 ms and the client every 200 ms. Three or more carriers advancing by
 at least 256 KiB with at least 512 KiB of reverse traffic share a replay
 read target of 8 MiB. A sender with sustained queue delay uses its share
 of 7.5 MiB. Per-sender targets are bounded to 768 KiB through 3 MiB,
@@ -35,8 +35,9 @@ Outside this duplex policy, two active senders on the server with less
 than 512 KiB of reverse traffic use independent upload estimates. For
 each qualifying sample the estimate gives one third weight to new
 delivery and two thirds to history. An idle sample, a changed socket
-or invalid timing clears the estimate. The target uses minimum RTT and
-10% headroom unless both RTT samples show queue inflation. It is
+or invalid timing clears the estimate. The paired target applies only when
+RTT rises or unsent data persist for two samples. It uses minimum RTT
+and 10% headroom unless both samples show queue inflation. It is
 bounded to 4.25 through 8 MiB. Two unrelated uploads may qualify.
 The smaller active limit wins. The sampler publishes a single result
 per carrier and only limits new reads. It never shrinks pending replay.
