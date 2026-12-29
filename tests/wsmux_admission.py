@@ -240,6 +240,20 @@ async def run(binary, tmp, scenario, manual):
                 await probe(28080)
                 assert json.loads((tmp / "client.json").read_text())["reconnects"] == 0
                 print("PASS live IPv6 migration", flush=True)
+                # Retire the control generation without dropping its data sockets.
+                peer = json.loads((tmp / "server.json").read_text())["peer"]
+                port = int(peer.rsplit(":", 1)[1])
+                active = next(i for i in range(2) if port in routes[i])
+                routes[active][port][0].transport.abort()
+                async with a.timeout(12):
+                    while json.loads((tmp / "client.json").read_text())["reconnects"] == 0:
+                        await a.sleep(0.1)
+                triggered.clear()
+                stalls[1].set()
+                await wait_on("127.0.0.1:28881")
+                await require_progress()
+                await probe(28080)
+                print("PASS draining IPv6 to IPv4 migration", flush=True)
                 return
             for trial in range(3):
                 peer = json.loads((tmp / "server.json").read_text())["peer"]
