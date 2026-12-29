@@ -804,7 +804,7 @@ impl Session {
                 closes_first: role == Role::Server,
                 ..Default::default()
             }),
-            track_load,
+            track_load: track_load || cfg.isolate_backlog,
             backlog: AtomicU64::new(0),
             rates: AtomicU64::new(0),
             write_stall_ms: AtomicU32::new(0),
