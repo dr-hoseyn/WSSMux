@@ -334,25 +334,79 @@ mod linux {
             return 0;
         }
         let bdp = u128::from(bytes) * u128::from(s.min_rtt_us) / dt;
-        (bdp * 11 / 10).clamp(4352 << 10, 8 << 20) as usize
+        let clean = [s, old].iter().all(|v| {
+            v.min_rtt_us > 0
+                && v.rtt_us >= v.min_rtt_us
+                && v.rtt_us - v.min_rtt_us <= (v.min_rtt_us / 12).max(4000)
+        }) && s.retrans == old.retrans;
+        // Allow a clean pair to probe for more bandwidth, but do not
+        // amplify a single large ACK burst when a queue is forming.
+        if clean {
+            (bdp * 11 / 10).clamp(4608 << 10, 8 << 20) as usize
+        } else {
+            (bdp * 21 / 20).clamp(4352 << 10, 8 << 20) as usize
+        }
     }
 
-    fn shared_limit(senders: usize, reverse: u64, upload: bool) -> usize {
-        if senders < 3 || reverse < 512 * 1024 {
+    // One weak interval should not open every sender's replay window.
+    // Remember only the immediately preceding observation, never a
+    // previously held value. Idle and one-way traffic reset the hold.
+    fn duplex_senders(busy: usize, reverse: u64, previous: usize) -> (usize, usize) {
+        let fresh = if busy >= 3 && reverse >= 512 * 1024 {
+            busy
+        } else {
+            0
+        };
+        let held = if busy >= 2 && reverse >= 128 * 1024 {
+            previous.min(busy + 1)
+        } else {
+            0
+        };
+        let active = fresh.max(held);
+        (if active >= 3 { active } else { 0 }, fresh)
+    }
+
+    fn shared_limit(senders: usize, s: Sample, old: Sample) -> usize {
+        if senders < 3 {
             return 0;
         }
-        // Give the upload side an extra 256 KiB only during duplex load.
-        let budget = (8usize << 20) + if upload { 256 << 10 } else { 0 };
+        let queued = [s, old].iter().all(|v| {
+            v.min_rtt_us > 0
+                && v.rtt_us.saturating_sub(v.min_rtt_us) >= (v.min_rtt_us / 6).max(8000)
+        });
+        let budget = if queued {
+            7680usize << 10
+        } else {
+            8usize << 20
+        };
         (budget / senders).clamp(768 << 10, 3 << 20)
     }
 
     #[test]
-    fn duplex_credit_is_directional_and_bounded() {
-        assert_eq!(shared_limit(2, u64::MAX, true), 0);
-        assert_eq!(shared_limit(8, 1024, true), 0);
-        assert_eq!(shared_limit(4, 1 << 20, false), 2 << 20);
-        assert_eq!(shared_limit(4, 1 << 20, true), 2112 << 10);
-        assert_eq!(shared_limit(100, 1 << 20, true), 768 << 10);
+    fn duplex_hold_expires_and_cannot_follow_an_idle_interval() {
+        assert_eq!(duplex_senders(4, 1 << 20, 0), (4, 4));
+        assert_eq!(duplex_senders(3, 1 << 20, 4), (4, 3));
+        assert_eq!(duplex_senders(2, 256 << 10, 3), (3, 0));
+        assert_eq!(duplex_senders(2, 256 << 10, 0), (0, 0));
+        assert_eq!(duplex_senders(4, 0, 4), (0, 0));
+        assert_eq!(duplex_senders(1, 1 << 20, 4), (0, 0));
+    }
+
+    #[test]
+    fn credit_only_contracts_after_two_inflated_samples() {
+        let a = Sample {
+            min_rtt_us: 90000,
+            rtt_us: 90000,
+            ..Default::default()
+        };
+        let b = Sample {
+            rtt_us: 120000,
+            ..a
+        };
+        assert_eq!(shared_limit(2, a, a), 0);
+        assert_eq!(shared_limit(4, b, a), 2 << 20);
+        assert_eq!(shared_limit(4, b, b), 1920 << 10);
+        assert_eq!(shared_limit(100, b, b), 768 << 10);
     }
 
     #[test]
@@ -361,6 +415,7 @@ mod linux {
         let a = Sample {
             at: Some(t),
             min_rtt_us: 100000,
+            rtt_us: 100000,
             ..Default::default()
         };
         let b = Sample {
@@ -373,6 +428,17 @@ mod linux {
             pair_limit(
                 Sample {
                     acked: 1 << 20,
+                    ..b
+                },
+                a
+            ),
+            4608 << 10
+        );
+        assert_eq!(
+            pair_limit(
+                Sample {
+                    acked: 1 << 20,
+                    retrans: 1,
                     ..b
                 },
                 a
@@ -399,6 +465,7 @@ mod linux {
             && app.cfg.adaptive_pacing
             && app.cfg.adaptive_scheduler
             && matches!(app.cfg.credentials().security, crate::Security::WsMux);
+        let mut prior_busy = 0;
         let mut last_rx = app.metrics.received.load(Relaxed);
         let mut previous: HashMap<(Pair, u64), (Sample, u8, u8)> = HashMap::new();
         loop {
@@ -436,11 +503,12 @@ mod linux {
             };
             if links.is_empty() {
                 previous.clear();
+                prior_busy = 0;
                 continue;
             }
             let server = pool.is_some();
             let owner = app.clone();
-            previous = tokio::task::spawn_blocking(move || {
+            (previous, prior_busy) = tokio::task::spawn_blocking(move || {
                 let mut sock = None;
                 let mut next = HashMap::new();
                 let mut busy = Vec::new();
@@ -587,11 +655,15 @@ mod linux {
                         next.insert(key, (current.unwrap_or_default(), local, remote));
                     }
                 }
-                let shared = shared_limit(busy.len(), reverse, server);
-                let pair = server && busy.len() == 2 && reverse < 512 * 1024;
+                let (shared, fresh) = duplex_senders(busy.len(), reverse, prior_busy);
+                let pair = shared == 0 && server && busy.len() == 2 && reverse < 512 * 1024;
                 if shared > 0 || pair {
                     for (path, snapshot, s, old) in busy {
-                        let cap = if pair { pair_limit(s, old) } else { shared };
+                        let cap = if pair {
+                            pair_limit(s, old)
+                        } else {
+                            shared_limit(shared, s, old)
+                        };
                         if cap == 0 {
                             continue;
                         }
@@ -605,7 +677,7 @@ mod linux {
                         }
                     }
                 }
-                next
+                (next, fresh)
             })
             .await
             .unwrap_or_default();

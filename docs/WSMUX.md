@@ -4,7 +4,7 @@ Keep the default WSSMux on public networks. WSMux exposes both control and
 user data to observation and modification, including by an active relay.
 Use it only on a trusted network or inside an independently encrypted tunnel.
 
-## WAN N-E revision 2
+## WAN N-F trial
 
 The WSMux WAN preset keeps the warm pool and session ceiling. It
 limits extra active lanes when users arrive together. An isolated
@@ -18,21 +18,27 @@ pairing only and does not change user admission.
 Linux peers with adaptive scheduling and pacing sample aggregate
 traffic every 200 ms on both ends. When at least three senders each advance
 by 256 KiB and reverse traffic reaches 512 KiB during a sample, they
-share a replay read target of 8.25 MiB for uploads or 8 MiB for
-downloads. Each sender gets a hint
-between 768 KiB and 3 MiB. A smaller existing limit wins. The
-per-sender minimum can make the sum exceed the target. Subsequent
-samples recalculate hints. Outstanding replay data remains intact.
-This policy does not change the wire format or require a new key.
+share an 8 MiB replay read target. A carrier with two consecutive
+inflated RTT samples uses its share of 7.5 MiB instead. Inflation
+means at least one sixth of the minimum RTT and at least 8 ms.
+Individual hints stay between 768 KiB and 3 MiB. The lower bound
+can cause aggregate credit to exceed the target.
 
-When exactly two upload carriers are busy and reverse traffic stays
-below 512 KiB per sample, each carrier delivering at least 512 KiB
-gets a separate hint. It uses 1.1 times the acknowledged rate times
-the minimum RTT, bounded to 4.25-8 MiB before existing limits apply.
-Two busy carriers may belong to separate users. This is a traffic
-heuristic, independent of how streams were assigned. A socket change
-or invalid sample cancels the estimate. These changes apply to Linux
-WSMux with the WAN preset and both adaptive options enabled.
+When one sender slows down, the preceding sender count can contribute
+at most one extra slot for a single interval. This requires at least
+two busy carriers and 128 KiB of reverse traffic. A held count never
+renews itself. Losing the entire pool clears this history.
+
+Outside duplex control, two active upload carriers with less than
+512 KiB of reverse traffic each get a separate hint if they deliver
+at least 512 KiB in the interval. Two consecutive low-delay samples
+without new retransmissions allow 110% of estimated bandwidth-delay
+product with a 4.5 MiB floor. Otherwise the factor is 105% with a
+4.25 MiB floor. Both estimates use the minimum RTT and cap at 8 MiB.
+Two carriers can belong to separate users. Existing lower limits
+take precedence and pending replay bytes remain intact. This is a
+Linux WSMux WAN policy with both adaptive options enabled. It
+requires no change to the wire format or configuration keys.
 
 ## WAN N-C trial
 
