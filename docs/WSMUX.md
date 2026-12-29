@@ -48,7 +48,7 @@ of at least 4 KiB can use vectored writes. Client masking is unchanged.
 
 ## Reverse TCP admission during recovery
 
-With multiple WSMux hubs, the client tries adjacent pairs even with a
+With multiple WSMux hubs, the client pairs the first two hubs even with a
 long dial budget. TCP handshakes can overlap. WebSocket upgrades remain
 serial. If the second TCP connection is ready, the first upgrade can
 yield after 750 ms or sooner when the dial budget is short. A slow
