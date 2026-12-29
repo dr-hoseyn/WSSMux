@@ -57,6 +57,11 @@ and requires resumable framing. No wire negotiation is necessary.
 
 ### Interactive load under bulk traffic
 
+When fast WSMux recognizes a repeated short request, it adds a placement
+penalty for a carrier with both an active download and a live queue.
+An idle carrier or an unqueued download gets no extra penalty. This
+changes only the ranking of eligible carriers for a new request.
+
 An adaptive server may request up to four warm spare connections for
 16 assigned lanes when the peers have capacity. Existing session limits
 still apply. These are shared spares, not dedicated lanes. An idle carrier
@@ -434,6 +439,9 @@ continuously advancing acknowledgments.
 With adaptive scheduling and pacing on Linux, a single busy WSMux
 download sender with little reverse traffic can trim its existing window
 hint to 110% of estimated bandwidth times minimum RTT (1 MiB floor).
+The sender retains the larger of two consecutive smoothed delivery
+estimates from the same socket. Each interval needs at least 512 KiB
+of ACK progress. A missing estimate prevents this extra reduction.
 This requires two samples with at least 64 KiB unsent, RTT inflation of
 at least 20% and 12 ms, and no new retransmissions. It never raises a
 smaller hint. Duplex and multi-sender traffic retain their existing caps.

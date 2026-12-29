@@ -608,7 +608,10 @@ fn interactive_pressure(plain: bool, assigned: usize, bulk: usize, queue: u64) -
         return 0;
     }
     // A second bulk stream costs more than an extra idle-lane RTT band.
-    48 * bulk.min(2) as u64 + 6 * queue.min(8)
+    // A live download with queued data can block a short request for
+    // multiple records. Keep clean, occupied lanes available as fallbacks.
+    let queued_bulk = bulk != 0 && queue != 0;
+    48 * bulk.min(2) as u64 + 6 * queue.min(8) + 32 * u64::from(queued_bulk)
 }
 
 // Count a path as impaired only with recent transport feedback. Never grow
@@ -689,6 +692,9 @@ fn stripe_risk(rtt: u32, other: u32, retrans: u8, loss: u8) -> u64 {
 fn plain_wan_pressure_and_pairing_are_bounded() {
     assert_eq!(interactive_pressure(false, 1, 1, 4), 0);
     assert_eq!(interactive_pressure(true, 0, 1, 4), 0);
+    assert_eq!(interactive_pressure(true, 1, 1, 0), 48);
+    assert_eq!(interactive_pressure(true, 1, 0, 1), 6);
+    assert_eq!(interactive_pressure(true, 1, 1, 1), 86);
     assert!(interactive_pressure(true, 1, 1, 4) > interactive_pressure(true, 1, 0, 0));
     assert_eq!(extra_spares(1, 10), 0);
     assert_eq!(extra_spares(8, 0), 0);

@@ -419,8 +419,10 @@ mod linux {
         {
             return hint;
         }
-        let rate = delivered(s, old);
-        if rate == 0 {
+        // Preserve the faster estimate while ACKs accelerate. Do not cut
+        // credit on a single low sample or after a socket change.
+        let rate = s.delivered.max(old.delivered);
+        if s.delivered == 0 || old.delivered == 0 || s.cookie != old.cookie {
             return hint;
         }
         let budget = u128::from(rate) * u128::from(s.min_rtt_us) * 11 / 10_000_000;
@@ -434,6 +436,7 @@ mod linux {
             min_rtt_us: 100000,
             rtt_us: 130000,
             unsent: 131072,
+            delivered: 10000000,
             ..Default::default()
         };
         let b = Sample {
@@ -443,6 +446,14 @@ mod linux {
         };
         assert_eq!(solo_download_hint(2 << 20, b, a), 1100000);
         assert_eq!(solo_download_hint(0, b, a), 0);
+        let cold = Sample { delivered: 0, ..a };
+        assert_eq!(solo_download_hint(2 << 20, b, cold), 2 << 20);
+        let faster = Sample {
+            delivered: 20000000,
+            ..a
+        };
+        assert_eq!(solo_download_hint(2 << 20, b, faster), 2 << 20);
+        assert_eq!(solo_download_hint(2 << 20, faster, a), 2 << 20);
         for sample in [
             Sample { retrans: 1, ..b },
             Sample { unsent: 0, ..b },
@@ -826,9 +837,8 @@ mod linux {
                                 && s.cookie == old.cookie
                                 && s.acked.saturating_sub(old.acked) >= 262144
                             {
-                                if server {
-                                    s.delivered = delivered(*s, old);
-                                }
+                                // Retain a socket-local rate for both sending directions.
+                                s.delivered = delivered(*s, old);
                                 // Defer this store until aggregate pressure is known.
                                 // A temporary zero would let a writer refill unbounded
                                 // by the previous shared hint between two stores.
