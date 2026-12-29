@@ -6,9 +6,9 @@ trap 'rm -rf "$stage"' 0
 export CALLS="$stage/calls"
 cp "$repo/install.sh" "$stage/wssmux-menu"
 cd "$stage"
-printf '#!/bin/sh\necho Linux\n' > uname
-printf '#!/bin/sh\necho inactive\nexit 3\n' > systemctl
-cat > sudo <<'EOF'
+printf '#!/bin/sh\necho Linux\n' > ./uname
+printf '#!/bin/sh\necho inactive\nexit 3\n' > ./systemctl
+cat > ./sudo <<'EOF'
 #!/bin/sh
 echo "$*" >> "$CALLS"
 case "$*" in
@@ -18,7 +18,8 @@ esac
 EOF
 chmod +x uname systemctl sudo wssmux-menu
 export PATH="$stage:$PATH"
-printf '2\n11\n12\n13\n3\n0\n3\n7\n4\n10\n0\n0\n' | ./wssmux-menu > menu.out
+printf '2\n11\n12\n13\n3\n0\n3\n7\n4\n10\n0\n0\n' | ./wssmux-menu > menu.out 2> menu.err
+test ! -s menu.err
 cat > expected <<'EOF'
 journalctl -u wssmux@server.service --no-pager -o short-iso -n 100
 journalctl -u wssmux@server.service --no-pager -o short-iso -n 200 -f
@@ -31,9 +32,9 @@ systemctl stop wssmux@client.service
 EOF
 diff -u expected "$CALLS"
 : > "$CALLS"
-printf 'bad\n3\n5\n6\n11\n' | CHECK_RESULT=1 sh "$repo/install.sh" --menu > menu.out 2> menu.err
+printf 'bad\n3\n3\n5\n6\n11\n' | CHECK_RESULT=1 sh "$repo/install.sh" --menu > menu.out 2> menu.err
 grep -q 'Unknown option' menu.out
-grep -q 'Action failed' menu.err
+test "$(grep -c 'Action failed' menu.err)" -eq 3
 if grep -q '^systemctl ' "$CALLS"; then exit 1; fi
 grep -q '^journalctl -u wssmux@client.service ' "$CALLS"
 echo 'Menu tests passed.'
