@@ -922,6 +922,55 @@ fn watch_delivery(outstanding: u64, limit: usize) -> bool {
     outstanding >= limit.min(512 << 10) as u64
 }
 
+// Keep polling the same frame across ACK advances. The writer's own
+// deadline still bounds the total time if progress continues.
+async fn watch_write<T>(
+    write: impl std::future::Future<Output = T>,
+    changed: &watch::Receiver<(u64, u64)>,
+    mut offset: u64,
+    mut since: Instant,
+    cursor: u64,
+    limit: usize,
+) -> std::result::Result<T, u64> {
+    let mut write = pin!(write);
+    loop {
+        if let Ok(result) = tokio::time::timeout_at(since + STALL_AFTER, &mut write).await {
+            return Ok(result);
+        }
+        let latest = changed.borrow().0;
+        if latest == offset {
+            return Err(offset);
+        }
+        if latest < offset || !watch_delivery(cursor.saturating_sub(latest), limit) {
+            return Ok(write.await);
+        }
+        offset = latest;
+        since = Instant::now();
+    }
+}
+
+#[test]
+fn blocked_write_rearms_after_partial_credit() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            tokio::time::pause();
+            let (progress, changed) = watch::channel((0, 0));
+            let start = Instant::now();
+            let write = async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                progress.send((1024, 0)).unwrap();
+                tokio::time::sleep(Duration::from_secs(11)).await;
+            };
+            let result = watch_write(write, &changed, 0, start, 1 << 20, 1 << 20).await;
+            assert_eq!(result, Err(1024));
+            assert!(start.elapsed() >= STALL_AFTER * 2);
+            assert!(start.elapsed() < Duration::from_secs(13));
+        });
+}
+
 #[test]
 fn partial_window_watch_ignores_small_credits() {
     assert!(!watch_delivery(65536, 8 << 20));
@@ -1047,29 +1096,23 @@ async fn send(
             let stalled = {
                 let write = writer.send_parts(parts, &mut context);
                 if let Some((offset, since)) = blocked {
-                    // A blocked frame must not hide a stopped ACK clock. Keep
-                    // polling the same frame if an ACK arrived in the meantime.
-                    let mut write = pin!(write);
-                    match tokio::time::timeout_at(since + STALL_AFTER, &mut write).await {
+                    match watch_write(write, &changed, offset, since, cursor, limit).await {
                         Ok(result) => {
                             result?;
-                            false
+                            None
                         }
-                        Err(_) if changed.borrow().0 == offset => true,
-                        Err(_) => {
-                            write.await?;
-                            false
-                        }
+                        Err(offset) => Some(offset),
                     }
                 } else {
                     write.await?;
-                    false
+                    None
                 }
             };
-            if stalled {
+            if let Some(offset) = stalled {
                 // A partially written frame makes this physical socket unusable.
-                // Rejoin with the original replay bytes and cumulative offsets.
-                if tx.mark_stall(ack) {
+                // Only discard the prefix confirmed before this frame.
+                tx.accept(offset)?;
+                if tx.mark_stall(offset) {
                     app.metrics.replay_stalls.fetch_add(1, Relaxed);
                 }
                 return Err("replay window stopped during write".into());
