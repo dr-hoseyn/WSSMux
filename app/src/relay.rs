@@ -1121,6 +1121,32 @@ async fn write_progress(
 }
 
 #[test]
+fn reply_delay_needs_a_known_rtt_and_bounded_sample() {
+    assert_eq!(reply_ticks(0, Duration::from_millis(300)), 0);
+    assert_eq!(reply_ticks(100000, Duration::from_millis(140)), 0);
+    assert_eq!(reply_ticks(100000, Duration::from_millis(230)), 4);
+    assert_eq!(reply_ticks(100000, Duration::from_millis(520)), 8);
+    assert_eq!(reply_ticks(100000, Duration::from_secs(5)), 0);
+}
+
+// A first response includes backend time. Treat it as a bounded hint only,
+// and ignore long waits that are more likely to reflect application work.
+fn reply_ticks(rtt: u32, elapsed: Duration) -> u8 {
+    if rtt == 0 || elapsed > Duration::from_secs(3) {
+        return 0;
+    }
+    let base = u64::from(rtt);
+    let extra = (elapsed.as_micros() as u64).saturating_sub(base);
+    if extra >= base.saturating_mul(2).max(200000) {
+        8
+    } else if extra >= (base / 2).max(60000) {
+        4
+    } else {
+        0
+    }
+}
+
+#[test]
 fn stalled_write_checks_its_own_receive_pressure() {
     tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -1296,6 +1322,13 @@ pub(super) async fn bridge(
     extra_rx: Option<&Stream>,
     download_lanes: [Option<&AtomicUsize>; 2],
 ) -> Result<()> {
+    let observe_reply = endpoint.early_bytes > 0
+        && endpoint.early_bytes <= 2048
+        && extra_rx.is_none()
+        && endpoint.carrier_path.is_some()
+        && app.cfg.wan_fast
+        && app.cfg.adaptive_scheduler
+        && matches!(app.cfg.credentials().security, Security::WsMux);
     let half = app.cfg.half;
     use tokio::io::AsyncWriteExt;
     let (r, mut writer) = endpoint.tcp.relay_halves();
@@ -1466,6 +1499,15 @@ pub(super) async fn bridge(
                 }
                 if previous == 0 && endpoint.history.is_some() {
                     first_byte = Some(Instant::now());
+                    if observe_reply
+                        && n <= 2048
+                        && let Some(path) = &endpoint.carrier_path
+                    {
+                        let ticks = reply_ticks(path.rtt_us.load(Relaxed), start.elapsed());
+                        if ticks > 0 {
+                            path.slow_reply_ticks.fetch_max(ticks, Relaxed);
+                        }
+                    }
                 }
             }
             // Do not charge the preceding wait for inbound data.

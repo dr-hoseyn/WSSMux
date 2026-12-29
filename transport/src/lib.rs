@@ -332,6 +332,33 @@ pub struct Tx {
     state: State,
 }
 impl Tx {
+    pub fn is_plain(&self) -> bool {
+        matches!(self.inner, Output::Plain(_))
+    }
+
+    /// Keep a borrowed replay ring intact until the last byte is accepted.
+    pub async fn write_plain_slices(
+        &mut self,
+        parts: &mut [io::IoSlice<'_>],
+        ctx: &mut Scope,
+    ) -> io::Result<()> {
+        self.ensure_open()?;
+        let Output::Plain(w) = &mut self.inner else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let mut left = parts;
+        io::IoSlice::advance_slices(&mut left, 0);
+        while !left.is_empty() {
+            let n = match ctx.run(w.write_vectored(left)).await {
+                Ok(0) => return self.checked(Err(io::ErrorKind::WriteZero.into())),
+                Ok(n) => n,
+                Err(e) => return self.checked(Err(e)),
+            };
+            io::IoSlice::advance_slices(&mut left, n);
+        }
+        Ok(())
+    }
+
     pub async fn write_relay(&mut self, buf: &[u8], ctx: &mut Scope) -> io::Result<usize> {
         self.ensure_open()?;
         if buf.is_empty() {

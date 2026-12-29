@@ -2,6 +2,7 @@
 #[derive(Default, Clone, Copy)]
 struct Sample {
     baseline_rate: u64,
+    delivered: u64,
     cookie: u64,
     acked: u64,
     unsent: u32,
@@ -241,6 +242,7 @@ mod linux {
                 // Fixed offsets in linux/tcp.h struct tcp_info.
                 return Some(Sample {
                     baseline_rate: 0,
+                    delivered: 0,
                     cookie: u64::from_ne_bytes(b[60..68].try_into().ok()?),
                     acked: u64::from_ne_bytes(data.get(120..128)?.try_into().ok()?),
                     unsent: u32::from_ne_bytes(data.get(144..148)?.try_into().ok()?),
@@ -318,16 +320,210 @@ mod linux {
         assert_eq!(retrans_hold(0, Some(Sample { cookie: 2, ..b }), Some(a)), 0);
         assert_eq!(retrans_hold(0, Some(b), Some(b)), 0);
     }
+    // Two busy senders may be a striped upload or unrelated users. Keep
+    // independent estimates, keyed by socket generation, with no wire changes.
+    fn delivered(s: Sample, old: Sample) -> u64 {
+        let (Some(t), Some(p)) = (s.at, old.at) else {
+            return 0;
+        };
+        let dt = t.saturating_duration_since(p).as_micros();
+        let delta = s.acked.saturating_sub(old.acked);
+        if s.cookie != old.cookie || !(100000..=2000000).contains(&dt) || delta < 524288 {
+            return 0;
+        }
+        let rate = (u128::from(delta) * 1_000_000 / dt).min(u64::MAX as u128);
+        if old.delivered == 0 {
+            return rate as u64;
+        }
+        // One third new progress. Never retain a rate across a quiet sample.
+        ((rate + 2 * u128::from(old.delivered)) / 3) as u64
+    }
+
+    fn pair_limit(s: Sample, old: Sample) -> usize {
+        if s.delivered == 0 || s.min_rtt_us == 0 {
+            return 0;
+        }
+        let bdp = u128::from(s.delivered) * u128::from(s.min_rtt_us) / 1_000_000;
+        let queued = [old, s].iter().all(|v| {
+            v.min_rtt_us > 0
+                && v.rtt_us.saturating_sub(v.min_rtt_us) >= (v.min_rtt_us / 8).max(9000)
+        });
+        // A fast, draining pair can probe beyond its recent delivery.
+        // Apply the paired hint only on rising RTT or persistent backlog.
+        // Another active limit (including upload_hint) still takes precedence.
+        let rising = s.rtt_us.saturating_sub(s.min_rtt_us) >= (s.min_rtt_us / 12).max(6000);
+        let pending = u128::from(s.unsent.min(old.unsent));
+        if !rising && pending < (bdp / 4).max(65536) {
+            return 0;
+        }
+        let target = if queued { bdp } else { bdp * 11 / 10 };
+        target.clamp(4352 << 10, 8 << 20) as usize
+    }
+
+    fn tighter(a: usize, b: usize) -> usize {
+        if a == 0 || b == 0 { a.max(b) } else { a.min(b) }
+    }
+
+    // One weak interval should not open every sender's replay window.
+    // Remember only the immediately preceding observation, never a
+    // previously held value. Idle and one-way traffic reset the hold.
+    fn duplex_senders(busy: usize, reverse: u64, previous: usize) -> (usize, usize) {
+        let fresh = if busy >= 3 && reverse >= 512 * 1024 {
+            busy
+        } else {
+            0
+        };
+        let held = if busy >= 2 && reverse >= 128 * 1024 {
+            previous.min(busy + 1)
+        } else {
+            0
+        };
+        let active = fresh.max(held);
+        (if active >= 3 { active } else { 0 }, fresh)
+    }
+
+    fn shared_limit(senders: usize, s: Sample, old: Sample) -> usize {
+        if senders < 3 {
+            return 0;
+        }
+        let queued = [s, old].iter().all(|v| {
+            v.min_rtt_us > 0
+                && v.rtt_us.saturating_sub(v.min_rtt_us) >= (v.min_rtt_us / 6).max(8000)
+        });
+        let budget = if queued {
+            7680usize << 10
+        } else {
+            8usize << 20
+        };
+        (budget / senders).clamp(768 << 10, 3 << 20)
+    }
+
+    #[test]
+    fn duplex_hold_expires_and_cannot_follow_an_idle_interval() {
+        assert_eq!(duplex_senders(4, 1 << 20, 0), (4, 4));
+        assert_eq!(duplex_senders(3, 1 << 20, 4), (4, 3));
+        assert_eq!(duplex_senders(2, 256 << 10, 3), (3, 0));
+        assert_eq!(duplex_senders(2, 256 << 10, 0), (0, 0));
+        assert_eq!(duplex_senders(4, 0, 4), (0, 0));
+        assert_eq!(duplex_senders(1, 1 << 20, 4), (0, 0));
+    }
+
+    #[test]
+    fn credit_only_contracts_after_two_inflated_samples() {
+        let a = Sample {
+            min_rtt_us: 90000,
+            rtt_us: 90000,
+            ..Default::default()
+        };
+        let b = Sample {
+            rtt_us: 120000,
+            ..a
+        };
+        assert_eq!(shared_limit(2, a, a), 0);
+        assert_eq!(shared_limit(4, b, a), 2 << 20);
+        assert_eq!(shared_limit(4, b, b), 1920 << 10);
+        assert_eq!(shared_limit(100, b, b), 768 << 10);
+    }
+
+    #[test]
+    fn upload_samples_are_smoothed_and_reset_on_socket_change() {
+        let t = std::time::Instant::now();
+        let a = Sample {
+            at: Some(t),
+            min_rtt_us: 100000,
+            rtt_us: 100000,
+            ..Default::default()
+        };
+        let mut b = Sample {
+            at: Some(t + Duration::from_millis(200)),
+            acked: 10 << 20,
+            ..a
+        };
+        b.delivered = delivered(b, a);
+        assert_eq!(b.delivered, 50 << 20);
+        assert_eq!(pair_limit(b, a), 0);
+        let loaded = Sample {
+            unsent: 2 << 20,
+            ..b
+        };
+        assert_eq!(pair_limit(loaded, a), 0);
+        assert_eq!(pair_limit(loaded, loaded), 5632 << 10);
+        let c = Sample {
+            at: Some(t + Duration::from_millis(400)),
+            acked: 14 << 20,
+            ..b
+        };
+        assert_eq!(delivered(c, b), 40 << 20);
+        assert_eq!(delivered(Sample { cookie: 1, ..c }, b), 0);
+        assert_eq!(
+            delivered(
+                Sample {
+                    acked: b.acked,
+                    ..c
+                },
+                b
+            ),
+            0
+        );
+        assert_eq!(delivered(b, c), 0);
+        assert_eq!(
+            delivered(
+                Sample {
+                    at: Some(t + Duration::from_secs(5)),
+                    ..c
+                },
+                b
+            ),
+            0
+        );
+        let q = Sample {
+            rtt_us: 140000,
+            ..b
+        };
+        assert_eq!(pair_limit(q, a), 5632 << 10);
+        assert_eq!(pair_limit(q, q), 5 << 20);
+        assert_eq!(pair_limit(Sample { delivered: 1, ..q }, a), 4352 << 10);
+        assert_eq!(
+            pair_limit(
+                Sample {
+                    delivered: u64::MAX,
+                    ..q
+                },
+                a
+            ),
+            8 << 20
+        );
+        assert_eq!(pair_limit(a, a), 0);
+    }
+
+    #[test]
+    fn publish_only_the_tightest_active_credit() {
+        assert_eq!(tighter(0, 0), 0);
+        assert_eq!(tighter(0, 10), 10);
+        assert_eq!(tighter(10, 0), 10);
+        assert_eq!(tighter(8, 10), 8);
+        assert_eq!(tighter(10, 8), 8);
+    }
+
     async fn sample(app: Arc<App>, pool: Option<Arc<Pool>>) {
+        let manage = app.cfg.wan_fast
+            && app.cfg.adaptive_pacing
+            && app.cfg.adaptive_scheduler
+            && matches!(app.cfg.credentials().security, crate::Security::WsMux);
+        let mut prior_busy = 0;
+        let mut last_rx = app.metrics.received.load(Relaxed);
         let mut previous: HashMap<(Pair, u64), (Sample, u8, u8)> = HashMap::new();
         loop {
-            // Preserve the upload sender's longer sample interval. The
-            // download side still reacts twice as often to short queues.
+            // Smooth the sender's bursty ACK train over a longer interval.
+            // Downloads still sample more often to react to short queues.
             let interval = if pool.is_some() { 400 } else { 200 };
             tokio::time::sleep(Duration::from_millis(interval)).await;
             if pool.is_some() && app.halt.token().requested() {
                 return;
             }
+            let received = app.metrics.received.load(Relaxed);
+            let reverse = received.saturating_sub(last_rx);
+            last_rx = received;
             let links: Vec<_> = if let Some(pool) = &pool {
                 pool.state
                     .lock()
@@ -352,13 +548,15 @@ mod linux {
             };
             if links.is_empty() {
                 previous.clear();
+                prior_busy = 0;
                 continue;
             }
             let server = pool.is_some();
             let owner = app.clone();
-            previous = tokio::task::spawn_blocking(move || {
+            (previous, prior_busy) = tokio::task::spawn_blocking(move || {
                 let mut sock = None;
                 let mut next = HashMap::new();
+                let mut busy = Vec::new();
                 let sample_quiet = owner.cfg.adaptive_scheduler && links.len() <= 8;
                 let count = links.len();
                 for (i, (path, session)) in links.into_iter().enumerate() {
@@ -398,6 +596,12 @@ mod linux {
                             prior.map(|p| p.0),
                         );
                         path.recent_retrans.store(penalty, Relaxed);
+                        // Age even an idle lane. Never let a stale sample exclude it.
+                        if path.slow_reply_ticks.load(Relaxed) != 0 {
+                            let _ = path
+                                .slow_reply_ticks
+                                .try_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1)));
+                        }
                     }
                     let mut remote = prior.map_or(0, |(_, _, peer)| peer / 2);
                     let slowdown = if owner.cfg.wan_fast
@@ -420,18 +624,28 @@ mod linux {
                     let delay = delay + slowdown;
                     if owner.cfg.adaptive_pacing {
                         if owner.cfg.wan_fast {
-                            path.window_hint.store(
-                                current.zip(prior).map_or(0, |(s, (p, _, _))| {
-                                    // Preserve F's bounded credit on sustained RTT inflation.
-                                    // Loss still disables rate pacing independently.
-                                    if server {
-                                        s.upload_hint(p)
-                                    } else {
-                                        s.window_hint(p)
-                                    }
-                                }),
-                                Relaxed,
-                            );
+                            let hint = current.zip(prior).map_or(0, |(s, (p, _, _))| {
+                                if server {
+                                    s.upload_hint(p)
+                                } else {
+                                    s.window_hint(p)
+                                }
+                            });
+                            if manage
+                                && let Some((s, (old, _, _))) = current.as_mut().zip(prior)
+                                && s.cookie == old.cookie
+                                && s.acked.saturating_sub(old.acked) >= 262144
+                            {
+                                if server {
+                                    s.delivered = delivered(*s, old);
+                                }
+                                // Defer this store until aggregate pressure is known.
+                                // A temporary zero would let a writer refill unbounded
+                                // by the previous shared hint between two stores.
+                                busy.push((path.clone(), snapshot, *s, old, hint));
+                            } else {
+                                path.window_hint.store(hint, Relaxed);
+                            }
                         }
                         let old = path.loss_pressure.load(Relaxed);
                         let pressure = if lossy {
@@ -489,7 +703,20 @@ mod linux {
                         next.insert(key, (current.unwrap_or_default(), local, remote));
                     }
                 }
-                next
+                let (shared, fresh) = duplex_senders(busy.len(), reverse, prior_busy);
+                let pair = shared == 0 && server && busy.len() == 2 && reverse < 512 * 1024;
+                for (path, snapshot, s, old, hint) in busy {
+                    let cap = if pair {
+                        pair_limit(s, old)
+                    } else {
+                        shared_limit(shared, s, old)
+                    };
+                    let socket = path.socket.lock().unwrap();
+                    if *socket == snapshot {
+                        path.window_hint.store(tighter(hint, cap), Relaxed);
+                    }
+                }
+                (next, fresh)
             })
             .await
             .unwrap_or_default();

@@ -342,6 +342,34 @@ impl Writer {
             .iter()
             .try_fold(0usize, |n, p| n.checked_add(p.len()))
             .ok_or(Error::Protocol(1009))?;
+        // Unmasked plaintext replay can borrow both halves of a wrapped ring.
+        // Clients still mask into scratch and TLS still packs before encryption.
+        if !self.client && self.tx.is_plain() && len >= 4096 {
+            if self.busy || self.flags.load(Ordering::Acquire) != 0 {
+                return Err(Error::Closed);
+            }
+            if len > 65536 {
+                return Err(Error::Protocol(1009));
+            }
+            let h = Header {
+                kind: Kind::Binary,
+                fin: true,
+                len: len as u64,
+                mask: None,
+            };
+            let mut header = [0; 14];
+            let size = h.encode(&mut header)?;
+            let mut seq = self.seq;
+            let actual = seq.start(h, self.limits)?;
+            seq.body(actual, &[], true)?;
+            let mut slices =
+                [&header[..size], parts[0], parts[1], parts[2]].map(std::io::IoSlice::new);
+            self.busy = true;
+            self.tx.write_plain_slices(&mut slices, ctx).await?;
+            self.seq = seq;
+            self.busy = false;
+            return Ok(());
+        }
         self.send_binary_parts(len, parts, ctx).await
     }
 

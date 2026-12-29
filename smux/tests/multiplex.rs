@@ -258,6 +258,28 @@ fn reverse_open_and_both_fin_before_drain() {
     })
 }
 #[test]
+fn backlog_isolation_tracks_half_capacity_with_default_start() {
+    run(async {
+        let mut cfg = config();
+        cfg.receive = 8;
+        cfg.stream = 8;
+        cfg.isolate_backlog = true;
+        let (a, b) = pair(cfg).await;
+        let x = a.open().await.unwrap();
+        let y = b.accept().await.unwrap();
+        x.write_all(&[1, 2, 3]).await.unwrap();
+        until(|| b.status().buffered == 3).await;
+        assert!(!b.deprioritized());
+        x.write_all(&[4]).await.unwrap();
+        until(|| b.status().buffered == 4).await;
+        assert!(b.deprioritized());
+        assert_eq!(y.read(&mut [0]).await, Ok(1));
+        assert!(!b.deprioritized());
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap()
+    })
+}
+#[test]
 fn secure_full_bucket_control_discard_and_wakeup() {
     run(async {
         let mut cfg = config();

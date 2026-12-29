@@ -4,6 +4,49 @@ Keep the default WSSMux on public networks. WSMux exposes both control and
 user data to observation and modification, including by an active relay.
 Use it only on a trusted network or inside an independently encrypted tunnel.
 
+## Adaptive WAN scheduling
+
+The default WSMux WAN preset retains 24 warm carriers and a limit of 26
+sessions. A single user can take a pair. A second user may take another
+pair when queues, loss and peer feedback are clear. Further requests can
+still use a single carrier. A partner consumes a lane, not another user.
+At four active lanes, transport pressure can request up to two more
+spares within the session limit. Normal idle retirement still applies.
+
+The server favors idle paths for small requests and reserves a preference
+for the last two warm carriers. This is a soft preference, not dedicated
+capacity. Recent retransmissions, slow early replies, peer feedback and
+queue delay can override it. The scheduler compares healthy partners on
+RTT skew, loss and recent delivery in both directions. A slower partner
+can lose a tie to a better match. Unknown rates do not disqualify an
+idle carrier. Existing pairs retain their fixed 64 KiB run order so
+older peers can still reconstruct the byte stream.
+
+On Linux with WAN mode, adaptive scheduling and adaptive pacing, the
+server samples every 400 ms and the client every 200 ms. Three or more carriers advancing by
+at least 256 KiB with at least 512 KiB of reverse traffic share a replay
+read target of 8 MiB. A sender with sustained queue delay uses its share
+of 7.5 MiB. Per-sender targets are bounded to 768 KiB through 3 MiB,
+so their sum may exceed the target. If a sender slows, one previous
+slot can count for one extra interval while at least two active carriers
+and 128 KiB of reverse traffic remain.
+
+Outside this duplex policy, two active senders on the server with less
+than 512 KiB of reverse traffic use independent upload estimates. For
+each qualifying sample the estimate gives one third weight to new
+delivery and two thirds to history. An idle sample, a changed socket
+or invalid timing clears the estimate. The paired target applies only when
+RTT rises or unsent data persist for two samples. It uses minimum RTT
+and 10% headroom unless both samples show queue inflation. It is
+bounded to 4.25 through 8 MiB. Two unrelated uploads may qualify.
+The smaller active limit wins. The sampler publishes a single result
+per carrier and only limits new reads. It never shrinks pending replay.
+
+After 30 seconds of stable control, the first fresh WSMux dial waits
+20–25 ms. Repeated failures use normal backoff. Authentication and
+generation retirement are unchanged. Unmasked plaintext replay frames
+of at least 4 KiB can use vectored writes. Client masking is unchanged.
+
 ## Setup
 
 1. Build this revision on both endpoints. Start with the [server](../configs/wsmux-server.toml)
@@ -20,8 +63,9 @@ Use it only on a trusted network or inside an independently encrypted tunnel.
    and `leaf_sha256`. The HTTP Host header uses the IP and port of the
    selected hub or backup. The client can set `name` to replace the host
    part while keeping the selected route's port.
-   The examples use ordinary smux. Enable [experimental striping](STRIPE.md)
-   explicitly on both peers if the workload benefits from it.
+   The default WAN preset enables [adaptive striping](STRIPE.md) for
+   compatible peers in both directions. Use `manual_tuning = true` to
+   retain the example pool and session counts.
 4. Validate and restart both peers. Run the server first, then probe and start
    the client. The examples use the packaged systemd runtime directories
    for status. For a foreground run, set each `status_file` to a distinct
