@@ -9,7 +9,16 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 type Candidate = (ws::Upgraded, Endpoints, Option<control::Maps>);
 
 async fn dial(app: &App, path: &str, stop: Stop, first: usize) -> Result<(Candidate, usize)> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(app.cfg.dial);
+    let single_wan = path == "/channel"
+        && app.cfg.hubs.len() == 1
+        && app.cfg.wan_fast
+        && matches!(app.cfg.credentials().security, Security::WsMux);
+    let dial = if single_wan {
+        app.cfg.dial.min(4)
+    } else {
+        app.cfg.dial
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(dial);
     dial_with(app, path, stop, first, app.cfg.opts, deadline).await
 }
 #[derive(Default)]
@@ -990,7 +999,8 @@ async fn connect_loop(app: Arc<App>) -> Result<()> {
     let mut stop = app.halt.token();
     let mut first = 0;
     let mut delay = 400;
-    let cap = if app.cfg.hubs.len() > 1 && matches!(app.cfg.credentials().security, Security::WsMux)
+    let cap = if (app.cfg.wan_fast || app.cfg.hubs.len() > 1)
+        && matches!(app.cfg.credentials().security, Security::WsMux)
     {
         2000
     } else {

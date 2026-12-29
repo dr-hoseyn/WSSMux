@@ -74,7 +74,7 @@ probe wait. Each nonempty binary fragment renews this deadline. Time blocked on 
 congested link can trigger a replacement. The WAN default gives a probe queued behind a data frame extra time within the read budget. Data writes
 retain their 13-second deadline. The client
 tries the next configured address first, then rotates through the same
-logical server's routes. Failed replacement rounds share a jittered retry delay of 250 ms to two seconds, cleared by a successful replacement. Recovery gets up to 30 seconds after detection. Each dial round shares the remaining recovery time across routes, even when the configured `dial` is longer.
+logical server's routes. Failed replacement rounds share a jittered retry delay of 250 ms to two seconds, cleared by a successful replacement. Recovery gets up to 90 seconds after detection on WSMux with `wan_fast` and 30 seconds otherwise. Upgrade both peers to benefit from the longer window. Each dial round shares the remaining recovery time across routes, even when the configured `dial` is longer.
 A round ends recovery early when every configured route rejects the ticket.
 A rejection from one route leaves recovery active if another route could
 not be reached or timed out.
@@ -89,7 +89,7 @@ The dialer closes first after both DONE markers. If the exchange times out,
 either side can initiate the close. Both paths use code 4430 when possible
 to prevent a redundant recovery attempt. Code 4430 also ends the session
 during the initial or replacement offset exchange. The logical smux
-heartbeat allows 60 seconds, and the existing generation drain deadline,
+heartbeat allows 120 seconds on WAN WSMux and 60 seconds otherwise, and the existing generation drain deadline,
 half-close rules, application timeouts, shutdown and capacity limits still
 apply. Fresh assignments skip a carrier while it is reconnecting.
 

@@ -335,7 +335,11 @@ mod linux {
         if old.delivered == 0 {
             return rate as u64;
         }
-        // One third new progress. Never retain a rate across a quiet sample.
+        // Follow a draining queue faster on recovery. Keep the slower
+        // estimate for isolated ACK bursts and when delivery falls.
+        if rate > u128::from(old.delivered) && s.unsent < old.unsent && s.rtt_us <= old.rtt_us {
+            return ((rate + u128::from(old.delivered)) / 2) as u64;
+        }
         ((rate + 2 * u128::from(old.delivered)) / 3) as u64
     }
 
@@ -356,7 +360,21 @@ mod linux {
         if !rising && pending < (bdp / 4).max(65536) {
             return 0;
         }
-        let target = if queued { bdp } else { bdp * 11 / 10 };
+        // Do not cut credit on the first rising sample as sharply
+        // as for a confirmed queue. Back off further for severe inflation.
+        let severe = queued
+            && [old, s]
+                .iter()
+                .all(|v| v.rtt_us.saturating_sub(v.min_rtt_us) >= (v.min_rtt_us / 2).max(30000));
+        let target = if severe {
+            bdp * 9 / 10
+        } else if queued {
+            bdp
+        } else if !rising {
+            bdp * 6 / 5
+        } else {
+            bdp * 11 / 10
+        };
         target.clamp(4352 << 10, 8 << 20) as usize
     }
 
@@ -447,7 +465,18 @@ mod linux {
             ..b
         };
         assert_eq!(pair_limit(loaded, a), 0);
-        assert_eq!(pair_limit(loaded, loaded), 5632 << 10);
+        assert_eq!(pair_limit(loaded, loaded), 6 << 20);
+        let severe = Sample {
+            rtt_us: 180000,
+            ..loaded
+        };
+        assert_eq!(pair_limit(severe, severe), 4608 << 10);
+        let slow = Sample {
+            delivered: 10 << 20,
+            unsent: 1000000,
+            ..a
+        };
+        assert_eq!(delivered(b, slow), 30 << 20);
         let c = Sample {
             at: Some(t + Duration::from_millis(400)),
             acked: 14 << 20,
@@ -510,6 +539,7 @@ mod linux {
             && app.cfg.adaptive_pacing
             && app.cfg.adaptive_scheduler
             && matches!(app.cfg.credentials().security, crate::Security::WsMux);
+        let mut sweep = 0usize;
         let mut prior_busy = 0;
         let mut last_rx = app.metrics.received.load(Relaxed);
         let mut previous: HashMap<(Pair, u64), (Sample, u8, u8)> = HashMap::new();
@@ -551,11 +581,12 @@ mod linux {
                 prior_busy = 0;
                 continue;
             }
+            sweep = sweep.wrapping_add(1);
             let server = pool.is_some();
             let owner = app.clone();
             (previous, prior_busy) = tokio::task::spawn_blocking(move || {
                 let mut sock = None;
-                let mut next = HashMap::new();
+                let mut next = HashMap::with_capacity(previous.len());
                 let mut busy = Vec::new();
                 let sample_quiet = owner.cfg.adaptive_scheduler && links.len() <= 8;
                 let count = links.len();
@@ -569,7 +600,10 @@ mod linux {
                     // Idle carriers need no netlink query. Continue sampling
                     // a blocked sender even when it admits no fresh payload.
                     let active = session.take_tcp_activity()
-                        || (server && owner.cfg.wan_fast && i + 2 >= count)
+                        || (server
+                            && owner.cfg.wan_fast
+                            && i + 2 >= count
+                            && (!manage || sweep.is_multiple_of(4)))
                         || sample_quiet
                         || prior.is_some_and(|(s, score, _)| s.unsent > 0 || score > 0);
                     let mut current = if active {
@@ -713,7 +747,16 @@ mod linux {
                     };
                     let socket = path.socket.lock().unwrap();
                     if *socket == snapshot {
-                        path.window_hint.store(tighter(hint, cap), Relaxed);
+                        let limit = tighter(hint, cap);
+                        if limit != 0 && (pair || shared != 0) {
+                            let counter = if pair {
+                                &owner.metrics.upload_limited
+                            } else {
+                                &owner.metrics.duplex_limited
+                            };
+                            counter.fetch_add(1, Relaxed);
+                        }
+                        path.window_hint.store(limit, Relaxed);
                     }
                 }
                 (next, fresh)

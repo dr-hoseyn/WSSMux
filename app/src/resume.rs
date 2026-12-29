@@ -12,6 +12,16 @@ use tokio::{
 use wssmux_smux::{Inbound, Outbound, Port};
 
 const GRACE: Duration = Duration::from_secs(30);
+const WAN_GRACE: Duration = Duration::from_secs(90);
+
+fn recovery_budget(app: &App) -> Duration {
+    if app.cfg.wan_fast && matches!(app.cfg.credentials().security, Security::WsMux) {
+        WAN_GRACE
+    } else {
+        GRACE
+    }
+}
+
 const CHUNK: usize = 65536;
 // Every peer has at least one CHUNK of replay credit. Piggyback
 // smaller advances on reverse traffic, including the periodic mux NOP.
@@ -42,6 +52,7 @@ async fn until_replaced<T>(
     incoming: &mut Option<Replacement>,
     recovering: &AtomicBool,
     deadline: &mut Option<Instant>,
+    grace: Duration,
 ) -> Option<T> {
     if !listener {
         return Some(work.await);
@@ -53,7 +64,7 @@ async fn until_replaced<T>(
             *incoming = new;
             // Closing the previous socket spends recovery time, even
             // when the task is not polled again until after the grace.
-            deadline.get_or_insert_with(|| Instant::now() + GRACE);
+            deadline.get_or_insert_with(|| Instant::now() + grace);
             // The old socket can still deliver a close, but it must no
             // longer accept new assignments during this interval.
             recovering.store(true, Relaxed);
@@ -117,7 +128,10 @@ pub(super) fn start(
     };
     // The record reader detects a silent socket separately. Allow time
     // for a replacement before the logical smux heartbeat expires.
-    cfg.keepalive = Some((Duration::from_secs(4), Duration::from_secs(60)));
+    cfg.keepalive = Some((
+        Duration::from_secs(4),
+        recovery_budget(&app) + Duration::from_secs(30),
+    ));
     Ok(Session::start_managed(
         role,
         cfg,
@@ -317,7 +331,15 @@ async fn redial(
         })
         .await?;
         // Share only the time still available after queueing and backoff.
-        let deadline = recovery_deadline.min(Instant::now() + Duration::from_secs(app.cfg.dial));
+        // Short rounds on a single plain WAN route let a recovered path
+        // escape TCP SYN backoff. Preserve the full multi-route deadline.
+        let dial = if app.cfg.hubs.len() == 1 && recovery_budget(app) == WAN_GRACE {
+            app.cfg.dial.min(3)
+        } else {
+            app.cfg.dial
+        };
+        let deadline = recovery_deadline.min(Instant::now() + Duration::from_secs(dial));
+        app.metrics.resume_attempts.fetch_add(1, Relaxed);
         let result = client::dial_with(
             app,
             "/tunnel/resume",
@@ -413,13 +435,14 @@ impl State {
         // Hold the migration slot until the replacement exchanges offsets.
         // A standby stalling after upgrade cannot take the whole pool at once.
         let mut migration = None;
+        let grace = recovery_budget(app);
         let mut replacement = None;
         let mut deadline = None;
         loop {
             let early = socket.rejoin_offset;
             let (mut reader, mut writer) = socket.split();
             writer.pack_prefix();
-            let due = deadline.unwrap_or_else(|| Instant::now() + GRACE);
+            let due = deadline.unwrap_or_else(|| Instant::now() + grace);
             let mut incoming = None;
             let exchange = within_deadline(
                 due,
@@ -437,6 +460,7 @@ impl State {
                     &mut incoming,
                     &self.port.recovering,
                     &mut deadline,
+                    grace,
                 ),
             )
             .await?;
@@ -470,7 +494,12 @@ impl State {
                 if route.is_none() {
                     app.carrier_changed.notify_waiters();
                 }
-                if deadline.take().is_some() {
+                if let Some(end) = deadline.take() {
+                    let elapsed =
+                        grace.saturating_sub(end.saturating_duration_since(Instant::now()));
+                    let ms = elapsed.as_millis() as u64;
+                    app.metrics.last_resume_ms.store(ms, Relaxed);
+                    app.metrics.max_resume_ms.fetch_max(ms, Relaxed);
                     app.metrics.resumed.fetch_add(1, Relaxed);
                 }
                 let mut stop = self.port.stop.clone();
@@ -483,6 +512,7 @@ impl State {
                     &mut incoming,
                     &recovering,
                     &mut deadline,
+                    grace,
                 );
                 let outcome = stop
                     .until(either(drive, migrate(app, info, route.as_deref(), &path)))
@@ -491,7 +521,7 @@ impl State {
                     migration = Some(slot);
                     incoming = Some(next);
                 } else if let Ok(Side::First(Some(Ok(payload)))) = outcome {
-                    deadline.get_or_insert_with(|| Instant::now() + GRACE);
+                    deadline.get_or_insert_with(|| Instant::now() + grace);
                     self.port.recovering.store(true, Relaxed);
                     acknowledge_close(app.halt.token(), &mut writer, &payload).await;
                     if ws::close_code(&payload)? == Some(RETIRED) {
@@ -534,7 +564,7 @@ impl State {
             if route.is_some() && replacement.is_some() {
                 app.resume_retry.lock().unwrap().failed(Instant::now());
             }
-            let due = *deadline.get_or_insert_with(|| Instant::now() + GRACE);
+            let due = *deadline.get_or_insert_with(|| Instant::now() + grace);
             self.path.replace(None);
             self.port.outbound.reset_tcp_hints();
             // Release the physical connection before waiting for a replacement.
@@ -1553,7 +1583,7 @@ token_file={}"#,
                 if expire {
                     // The handoff is already detected, but the driver cannot
                     // finish waiting for the old socket until after expiry.
-                    tokio::time::advance(GRACE + Duration::from_secs(1)).await;
+                    tokio::time::advance(recovery_budget(&app) + Duration::from_secs(1)).await;
                 }
                 tokio::time::resume();
                 if expire {
@@ -1747,7 +1777,7 @@ token_file={}"#,
                 // both the recovery timer and the replacement are ready.
                 tokio::time::pause();
                 slot.try_send((next.framed().unwrap(), None)).unwrap();
-                tokio::time::advance(GRACE + Duration::from_secs(1)).await;
+                tokio::time::advance(recovery_budget(&app) + Duration::from_secs(1)).await;
                 tokio::time::resume();
                 let mut ctx = scope(app.halt.token(), 2);
                 assert!(

@@ -607,7 +607,8 @@ fn interactive_pressure(plain: bool, assigned: usize, bulk: usize, queue: u64) -
     if !plain || assigned == 0 {
         return 0;
     }
-    32 * u64::from(bulk > 0) + 4 * queue.min(8)
+    // A second bulk stream costs more than an extra idle-lane RTT band.
+    48 * bulk.min(2) as u64 + 6 * queue.min(8)
 }
 
 // Count a path as impaired only with recent transport feedback. Never grow
@@ -952,7 +953,16 @@ impl Pool {
             } else {
                 0
             };
+            // A lone transfer still gets a partner. Rank impaired peers
+            // after clean ones even if the primary is currently idle.
+            let health = if self.plain_wan {
+                u64::from(link.path.peer_penalty.load(Relaxed).min(8))
+                    + 2 * u64::from(link.path.slow_reply_ticks.load(Relaxed).min(4))
+            } else {
+                0
+            };
             let quality = risk
+                + health
                 + lag
                 + link.path.adaptive_delay.load(Relaxed)
                 + u64::from(link.path.loss_pressure.load(Relaxed)) * 2;
