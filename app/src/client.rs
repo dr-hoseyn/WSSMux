@@ -765,6 +765,7 @@ async fn generation(
     delay: &mut u64,
     carriers: &mut Carriers,
 ) -> Result<()> {
+    let authorization = app.cfg.credentials().authorization.clone();
     let attempt = carriers
         .during(pin!(dial(&app, "/channel", app.halt.token(), *first)))
         .await;
@@ -891,6 +892,27 @@ async fn generation(
         Side::First(r) => r,
         _ => Ok(()),
     };
+    // The local TCP close may precede the ingress observing it by an RTT.
+    // Keep existing data listeners alive briefly for opens already dispatched
+    // by that server. No user bytes are retried. Never delay a clean shutdown,
+    // a protocol rejection, revocation or an explicit drain deadline.
+    if app.cfg.drain.is_zero()
+        && matches!(app.cfg.credentials().security, Security::WsMux)
+        && result
+            .as_ref()
+            .is_err_and(|e| ops::failure_reason(e.as_ref()) == "closed")
+    {
+        app.report_peer(None);
+        let _ = app
+            .halt
+            .token()
+            .until(
+                authorization
+                    .token()
+                    .until(sleep(Duration::from_millis(250))),
+            )
+            .await;
+    }
     epoch.retire(app.cfg.drain);
     carriers.current.clear();
     if connected.elapsed() >= Duration::from_secs(30) {
