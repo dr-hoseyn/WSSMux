@@ -367,12 +367,60 @@ fn health_snapshot(hubs: &[std::net::SocketAddr], scores: &[Sample]) -> serde_js
     )
 }
 
+// A preference change alone can reflect a tiny score difference or
+// traffic on one busy stream. Require persistent path-level impairment.
+fn degraded(current: &Sample, target: &Sample) -> bool {
+    target.reachable
+        && !target.probe_transfer_timed_out
+        && (!current.reachable
+            || current.probe_transfer_timed_out
+            || (current.rtt_ms >= target.rtt_ms + 40. && current.rtt_ms >= target.rtt_ms * 1.25))
+}
+
+fn migrate(app: &App, scores: &[Sample], target: usize, streaks: &mut [u8]) {
+    if scores.len() < 2 || !matches!(app.cfg.credentials().security, Security::WsMux) {
+        return;
+    }
+    // Count evidence during the configured preference streak too.
+    let best = scores
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.reachable && !s.probe_transfer_timed_out)
+        .min_by(|a, b| a.1.score.total_cmp(&b.1.score))
+        .map_or(target, |(i, _)| i);
+    for (i, n) in streaks.iter_mut().enumerate() {
+        *n = if i != best && degraded(&scores[i], &scores[best]) {
+            n.saturating_add(1)
+        } else {
+            0
+        };
+    }
+    if best != target || !streaks.iter().any(|n| *n >= 2) {
+        return;
+    }
+    for entry in app.sessions.lock().unwrap().iter() {
+        let Some(route) = &entry.route else { continue };
+        if streaks[route.load(Relaxed)] >= 2
+            && entry
+                .generation
+                .upgrade()
+                .is_some_and(|g| g.deadline.get().is_none())
+            && entry.session.upgrade().is_some_and(|s| !s.recovering())
+        {
+            // No stored permit. A session already recovering must not migrate
+            // again on a stale signal after its offset exchange.
+            entry.path.migrate.notify_waiters();
+        }
+    }
+}
+
 async fn rounds(app: &Arc<App>, stop: Stop) {
     let cfg = &app.cfg;
     let mut history: Vec<_> = cfg.hubs.iter().map(|_| History::default()).collect();
     let mut times = vec![(false, None); cfg.hubs.len()];
     let mut scores = Vec::with_capacity(cfg.hubs.len());
     let mut choice = Choice::default();
+    let mut streaks = vec![0u8; cfg.hubs.len()];
     let mut round = 0;
     let mut updates = cfg.policy.subscribe();
     loop {
@@ -398,7 +446,7 @@ async fn rounds(app: &Arc<App>, stop: Stop) {
                     &gate,
                     &mut stage,
                 );
-                let Ok(Ok((up, _))) = within_deadline(deadline, Box::pin(dial)).await else {
+                let Ok(Ok((up, _, _))) = within_deadline(deadline, Box::pin(dial)).await else {
                     return (i, payload, None);
                 };
                 let ms = start.elapsed().as_secs_f64() * 1000.;
@@ -419,6 +467,7 @@ async fn rounds(app: &Arc<App>, stop: Stop) {
         // A live edit invalidates this entire round, including any
         // unfinished dials. Dropping JoinSet cancels them.
         if matches!(either(updates.changed(), gather).await, Side::First(_)) {
+            streaks.fill(0);
             choice = Choice::default();
             continue;
         }
@@ -435,6 +484,7 @@ async fn rounds(app: &Arc<App>, stop: Stop) {
         let current = app.metrics.preferred.load(Relaxed);
         let next = choice.choose(&scores, current, policy.improvement, policy.streak);
         prefer(app, next, "health");
+        migrate(app, &scores, next, &mut streaks);
         // Rotation and route selection consume scores directly. Only the
         // status file needs a JSON copy of every probe result.
         if cfg.status_file.is_some() {
@@ -450,6 +500,7 @@ async fn rounds(app: &Arc<App>, stop: Stop) {
             .await,
             Side::First(_)
         ) {
+            streaks.fill(0);
             choice = Choice::default();
         }
     }
@@ -657,6 +708,19 @@ mod tests {
     fn sample(t: f64) -> Sample {
         History::default().record(Some(t))
     }
+    #[test]
+    fn migration_requires_a_material_gap_and_a_usable_destination() {
+        assert!(!degraded(&sample(120.), &sample(100.)));
+        assert!(!degraded(&sample(250.), &sample(210.)));
+        assert!(degraded(&sample(185.), &sample(100.)));
+        let down = History::default().record(None);
+        assert!(degraded(&down, &sample(100.)));
+        assert!(!degraded(&sample(180.), &down));
+        let mut stalled = sample(10.);
+        stalled.probe_transfer_timed_out = true;
+        assert!(!degraded(&sample(180.), &stalled));
+    }
+
     #[test]
     fn aggregate_rates_do_not_clip_at_one_carrier() {
         let mut s = sample(10.);

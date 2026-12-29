@@ -43,9 +43,40 @@ The smaller active limit wins. The sampler publishes a single result
 per carrier and only limits new reads. It never shrinks pending replay.
 
 After 30 seconds of stable control, the first fresh WSMux dial waits
-20–25 ms. Repeated failures use normal backoff. Authentication and
-generation retirement are unchanged. Unmasked plaintext replay frames
+20–25 ms. Multi-hub retries back off up to two seconds. Authentication is unchanged. Unmasked plaintext replay frames
 of at least 4 KiB can use vectored writes. Client masking is unchanged.
+
+## Reverse TCP admission during recovery
+
+With multiple WSMux hubs, the client pairs the first two hubs even with a
+long dial budget. TCP handshakes can overlap. WebSocket upgrades remain
+serial. Each candidate must answer the WSMux nonce challenge before
+competing for the upgrade. A TCP accept alone cannot displace the first
+candidate. After 750 ms (or sooner with a short budget), a waiting
+candidate that passed the challenge can take over. A challenge response
+does not guarantee that the authenticated upgrade will succeed.
+
+The initial control connection must complete any negotiated map exchange
+within the same dial budget. If the map exchange times out and the pair
+fails, the client can retry the other route once after 250 ms inside
+that budget. This gives a shared server time to release the abandoned
+control reservation. Route failures distinguish the challenge, WebSocket
+and map exchange stages. No user data is sent during route selection.
+
+With the default drain setting, an unexpected control close leaves
+the old data listeners up for another 250 ms so that already dispatched
+opens can arrive. Shutdown and authorization cancellation interrupt
+that wait. No application bytes are retried. For three seconds after
+control reconnection the default backend start rate is limited to
+1024 per second. An explicit `backend_rate` disables this adjustment.
+
+Check `control_queue_full` (no generation) separately from
+`data_queue_full` (current generation present) and per-map refusals.
+`assignment_us_max` measures accept to successful carrier assignment.
+`backend_us_max` measures local prelude processing through successful
+backend connect. They have separate sample counts (`assignment_count`,
+`backend_count`) and exclude failed attempts. Do not add the two maxima
+to estimate the latency of a single connection.
 
 ## Setup
 

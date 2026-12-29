@@ -6,12 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 // Keep each data dial within a single deadline, reserving time for later
 // routes even when the first IP silently drops packets (BackPack #325).
-pub async fn dial(
-    app: &App,
-    path: &str,
-    stop: Stop,
-    first: usize,
-) -> Result<((ws::Upgraded, Endpoints), usize)> {
+type Candidate = (ws::Upgraded, Endpoints, Option<control::Maps>);
+
+async fn dial(app: &App, path: &str, stop: Stop, first: usize) -> Result<(Candidate, usize)> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(app.cfg.dial);
     dial_with(app, path, stop, first, app.cfg.opts, deadline).await
 }
@@ -42,9 +39,12 @@ pub(super) async fn dial_with(
     first: usize,
     opts: ws::Options,
     deadline: tokio::time::Instant,
-) -> Result<((ws::Upgraded, Endpoints), usize)> {
+) -> Result<(Candidate, usize)> {
     let hubs = &app.cfg.hubs;
     let control_rejoin = path == "/channel" && opts.rejoin.is_some();
+    // TCP reachability does not imply a responsive WebSocket upgrade.
+    // Give a second WSMux hub a chance before a short ingress TLS deadline.
+    let fast_pair = hubs.len() > 1 && matches!(app.cfg.credentials().security, Security::WsMux);
     let order = control_rejoin.then(|| {
         app.metrics
             .rotation
@@ -64,7 +64,7 @@ pub(super) async fn dial_with(
         }
         let left = deadline - now;
         let count = hubs.len() - offset;
-        let (width, budget) = if control_rejoin {
+        let (width, budget) = if control_rejoin || fast_pair {
             rejoin_batch(left, count, offset == 0)
         } else {
             batch(left, count, offset == 0)
@@ -72,9 +72,12 @@ pub(super) async fn dial_with(
         let end = now + budget;
         let gate = UpgradeGate {
             deadline: (width == 2).then_some(end),
+            fast_pair,
             ..Default::default()
         };
+        let map_timeout = AtomicUsize::new(usize::MAX);
         let attempt = |pos: usize| {
+            let map_timeout = &map_timeout;
             let index = order
                 .as_ref()
                 .map_or_else(|| (first + pos) % hubs.len(), |routes| routes[pos]);
@@ -102,6 +105,9 @@ pub(super) async fn dial_with(
                     Ok(Err(err)) => ops::failure_reason(err.as_ref()),
                     Ok(Ok(_)) => "ok",
                 };
+                if stage == "maps" && reason == "timeout" {
+                    map_timeout.store(pos, Relaxed);
+                }
                 if !stop.requested() {
                     let mut routes = app.metrics.routes.lock().unwrap();
                     let counts = routes.entry(addr).or_default();
@@ -126,7 +132,7 @@ pub(super) async fn dial_with(
                 }
             }
         };
-        let result = if width == 2 {
+        let mut result = if width == 2 {
             // Rejoining is about keeping an established generation. Give
             // the first ranked route a longer head start before a faster
             // but previously failed route can claim its replacement.
@@ -139,6 +145,24 @@ pub(super) async fn dial_with(
         } else {
             attempt(offset).await
         };
+        // Both addresses may lead to one server. It can reject the second
+        // upgrade until it observes the abandoned map exchange closing.
+        // Retry only its sibling, once, inside the original pair deadline.
+        let abandoned = map_timeout.load(Relaxed);
+        if fast_pair && width == 2 && result.is_err() && abandoned != usize::MAX {
+            let pause = Duration::from_millis(250);
+            if tokio::time::Instant::now() + pause < end
+                && stop.clone().until(sleep(pause)).await.is_ok()
+                && tokio::time::Instant::now() < end
+            {
+                result = attempt(if abandoned == offset {
+                    offset + 1
+                } else {
+                    offset
+                })
+                .await;
+            }
+        }
         offset += width;
         if let Ok((up, index)) = result {
             if path.starts_with("/tunnel") && index != first {
@@ -373,7 +397,7 @@ pub(super) async fn dial_peer(
     opts: ws::Options,
     gate: &UpgradeGate,
     stage: &mut &'static str,
-) -> Result<(ws::Upgraded, Endpoints)> {
+) -> Result<Candidate> {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let credentials = app.cfg.credentials();
@@ -386,7 +410,7 @@ pub(super) async fn dial_peer(
     } else {
         None
     };
-    let (link, host, endpoints, _connected) = if let Some(s) = spare {
+    let (mut link, host, endpoints, _connected) = if let Some(s) = spare {
         app.metrics.standby_taken.fetch_add(1, Relaxed);
         (s.link, Cow::Owned(s.host), s.endpoints, Duration::ZERO)
     } else {
@@ -394,12 +418,37 @@ pub(super) async fn dial_peer(
     };
     #[cfg(feature = "diagnostics")]
     let secured = started.elapsed();
+    // A TCP-only standby cannot displace an operational primary.
+    if gate.fast_pair {
+        *stage = "challenge";
+        link.prepare_challenge(&host, &mut ctx).await?;
+    }
     // Only one contender may register a control or data channel at a time.
     *stage = "upgrade_queue";
     let _guard = gate.enter().await;
     *stage = "websocket";
-    let upgrade = ws::connect(link, &host, path, &credentials.token, opts, &mut ctx);
-    let upgraded = gate.upgrade(async { Ok(upgrade.await?) }).await?;
+    // Keep the alternate alive until the selected control route has
+    // negotiated its maps. Share the original scope and batch deadline.
+    let (upgraded, maps) = gate
+        .upgrade(async {
+            let mut up = ws::connect(link, &host, path, &credentials.token, opts, &mut ctx).await?;
+            let maps = if path == "/channel" && opts.rejoin.is_none() && up.info.control_maps {
+                *stage = "maps";
+                let ws::Carrier::Framed(socket) = &mut up.carrier else {
+                    return Err("unframed control socket".into());
+                };
+                let allow = app
+                    .cfg
+                    .allowed
+                    .as_deref()
+                    .ok_or("client targets required")?;
+                Some(control::match_maps(socket, allow, &mut ctx).await?)
+            } else {
+                None
+            };
+            Ok((up, maps))
+        })
+        .await?;
     #[cfg(feature = "diagnostics")]
     if app.trace {
         trace_line!(
@@ -410,7 +459,7 @@ pub(super) async fn dial_peer(
             started.elapsed().as_nanos()
         );
     }
-    Ok((upgraded, endpoints))
+    Ok((upgraded, endpoints, maps))
 }
 // All floor and on-demand dials on this control generation share a
 // cooldown. A failed route does not count if a backup succeeds.
@@ -419,6 +468,7 @@ pub(super) struct UpgradeGate {
     serial: tokio::sync::Mutex<()>,
     deadline: Option<tokio::time::Instant>,
     waiting: tokio::sync::Notify,
+    fast_pair: bool,
 }
 
 impl UpgradeGate {
@@ -426,6 +476,8 @@ impl UpgradeGate {
         if let Ok(guard) = self.serial.try_lock() {
             return guard;
         }
+        // Both candidates are polled by staggered in one task. Leave no
+        // stored permit that could cancel the fallback's own upgrade.
         self.waiting.notify_waiters();
         self.serial.lock().await
     }
@@ -437,7 +489,13 @@ impl UpgradeGate {
         if let Some(end) = self.deadline {
             let waiting = self.waiting.notified();
             let left = end.saturating_duration_since(tokio::time::Instant::now());
-            if let Ok(result) = timeout(left - left / 3, &mut work).await {
+            let share = left - left / 3;
+            let share = if self.fast_pair {
+                share.min(Duration::from_millis(750))
+            } else {
+                share
+            };
+            if let Ok(result) = timeout(share, &mut work).await {
                 return result;
             }
             // A sibling still connecting over TCP or TLS cannot use the
@@ -592,7 +650,7 @@ async fn data(
             gate.next_route = None;
         }
     }
-    let ((up, endpoints), route) = attempt?;
+    let ((up, endpoints, _), route) = attempt?;
     if stop.requested() {
         return Ok(());
     }
@@ -752,6 +810,7 @@ async fn generation(
     delay: &mut u64,
     carriers: &mut Carriers,
 ) -> Result<()> {
+    let authorization = app.cfg.credentials().authorization.clone();
     let attempt = carriers
         .during(pin!(dial(&app, "/channel", app.halt.token(), *first)))
         .await;
@@ -761,7 +820,7 @@ async fn generation(
         app.cfg.hubs.len(),
         app.cfg.primary_first,
     );
-    let ((up, _), mut active) = attempt?;
+    let ((up, _, maps), mut active) = attempt?;
     let peer = control::Peer::Server {
         heartbeat_3s: up.info.heartbeat_3s,
     };
@@ -769,23 +828,7 @@ async fn generation(
     let agreed = up.info.capacity;
     let sessions = agreed.map_or(app.cfg.sessions, |c| c.sessions);
     let floor = app.cfg.floor.min(sessions);
-    let check_maps = up.info.control_maps;
-    let mut socket = up.framed()?;
-    let maps = if check_maps {
-        let allow = app
-            .cfg
-            .allowed
-            .as_deref()
-            .ok_or("client targets required")?;
-        let mut ctx = scope(app.halt.token(), app.cfg.dial);
-        Some(
-            carriers
-                .during(control::match_maps(&mut socket, allow, &mut ctx))
-                .await?,
-        )
-    } else {
-        None
-    };
+    let socket = up.framed()?;
     *app.metrics.control_maps.lock().unwrap() = maps;
     *app.metrics.agreed.lock().unwrap() = agreed;
     health::reset(&app, active);
@@ -854,7 +897,7 @@ async fn generation(
             // Leave half a second for the server's four-second handoff.
             let window = Duration::from_secs(app.cfg.dial).min(Duration::from_millis(3500));
             let deadline = tokio::time::Instant::now() + window;
-            let Ok(((next, _), index)) =
+            let Ok(((next, _, _), index)) =
                 dial_with(&app, "/channel", app.halt.token(), active, opts, deadline).await
             else {
                 return result;
@@ -878,6 +921,27 @@ async fn generation(
         Side::First(r) => r,
         _ => Ok(()),
     };
+    // The local TCP close may precede the ingress observing it by an RTT.
+    // Keep existing data listeners alive briefly for opens already dispatched
+    // by that server. No user bytes are retried. Never delay a clean shutdown,
+    // a protocol rejection, revocation or an explicit drain deadline.
+    if app.cfg.drain.is_zero()
+        && matches!(app.cfg.credentials().security, Security::WsMux)
+        && result
+            .as_ref()
+            .is_err_and(|e| ops::failure_reason(e.as_ref()) == "closed")
+    {
+        app.report_peer(None);
+        let _ = app
+            .halt
+            .token()
+            .until(
+                authorization
+                    .token()
+                    .until(sleep(Duration::from_millis(250))),
+            )
+            .await;
+    }
     epoch.retire(app.cfg.drain);
     carriers.current.clear();
     if connected.elapsed() >= Duration::from_secs(30) {
@@ -926,6 +990,12 @@ async fn connect_loop(app: Arc<App>) -> Result<()> {
     let mut stop = app.halt.token();
     let mut first = 0;
     let mut delay = 400;
+    let cap = if app.cfg.hubs.len() > 1 && matches!(app.cfg.credentials().security, Security::WsMux)
+    {
+        2000
+    } else {
+        10000
+    };
     let mut carriers = Carriers::default();
     while !stop.requested() {
         if generation(app.clone(), &mut first, &mut delay, &mut carriers)
@@ -939,7 +1009,7 @@ async fn connect_loop(app: Arc<App>) -> Result<()> {
         let _ = carriers
             .during(stop.until(sleep(Duration::from_millis(jitter(delay)))))
             .await;
-        delay = (delay * 2).clamp(400, 10000);
+        delay = (delay * 2).clamp(400, cap);
     }
     finish(&mut carriers.tasks).await;
     Ok(())
@@ -1107,11 +1177,19 @@ mod tests {
             .build()
             .unwrap()
             .block_on(async {
-                for ready_ms in [1000, 2200, 2800] {
+                for (ready_ms, fast_pair) in [
+                    (1000, false),
+                    (2200, false),
+                    (2800, false),
+                    (150, true),
+                    (1400, true),
+                    (2800, true),
+                ] {
                     let start = tokio::time::Instant::now();
                     let end = start + Duration::from_secs(3);
                     let gate = UpgradeGate {
                         deadline: Some(end),
+                        fast_pair,
                         ..Default::default()
                     };
                     let primary = async {
@@ -1141,7 +1219,8 @@ mod tests {
                     } else {
                         assert_eq!(result, "backup");
                         let elapsed = start.elapsed().as_millis();
-                        let expected = ready_ms.max(2000) as u128 + 100;
+                        let expected =
+                            ready_ms.max(if fast_pair { 750 } else { 2000 }) as u128 + 100;
                         assert!((expected..expected + 20).contains(&elapsed), "{elapsed}");
                     }
                 }

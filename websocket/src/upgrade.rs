@@ -27,6 +27,18 @@ struct Handshake {
     binding: Option<[u8; 32]>,
 }
 impl Link {
+    /// Prepare a WSMux candidate without registering a channel. Only the
+    /// serialized winner sends an authenticated upgrade on this link.
+    pub async fn prepare_challenge(&mut self, host: &str, ctx: &mut Scope) -> Result<()> {
+        if !self.handshake.wsmux || !host_ok(host) {
+            return Err(BAD);
+        }
+        if self.handshake.challenge.is_none() {
+            ws_challenge(self, Some(&request_host(host)), ctx).await?;
+        }
+        Ok(())
+    }
+
     pub fn plain(socket: Tcp) -> Self {
         let (rx, tx) = socket.split();
         Self {
@@ -762,7 +774,9 @@ async fn connect_inner(
         if !binary {
             return Err(BAD);
         }
-        ws_challenge(&mut link, Some(&host), ctx).await?;
+        if link.handshake.challenge.is_none() {
+            ws_challenge(&mut link, Some(&host), ctx).await?;
+        }
     }
     let mut nonce = [0u8; 16];
     SystemRandom::new()

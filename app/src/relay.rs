@@ -139,6 +139,7 @@ pub async fn backend(
     duplex: bool,
     limit: Instant,
 ) -> Result<()> {
+    let prelude_started = Instant::now();
     let read_target = pin!(tokio::time::timeout_at(limit, async {
         // Keep common host:port targets inline only while reading the prelude.
         let mut inline = [0; 64];
@@ -176,6 +177,16 @@ pub async fn backend(
             app.metrics.backend_failures.fetch_add(1, Relaxed);
         })?,
     };
+    app.metrics
+        .backend_us_max
+        .fetch_max(prelude_started.elapsed().as_micros() as u64, Relaxed);
+    app.metrics.backend_count.fetch_add(1, Relaxed);
+    #[cfg(feature = "diagnostics")]
+    if app.trace
+        && let Ok(addr) = tcp.local_addr()
+    {
+        trace_line!("BACKEND_US {} {}", addr.port(), crate::ops::event_us());
+    }
     bridge(
         Endpoint::new(tcp, true),
         stream,
@@ -194,19 +205,41 @@ pub async fn backend(
 // Limit starts as well as concurrent connects. Fast local handshakes
 // can fill a slow accept queue before any connect starts to block.
 #[derive(Default)]
-pub(super) struct Pacer(tokio::sync::Mutex<Option<Instant>>);
+pub(super) struct Pacer {
+    next: tokio::sync::Mutex<Option<Instant>>,
+    recovering_until: Mutex<Option<Instant>>,
+}
 
 impl Pacer {
+    pub(super) fn reconnected(&self) {
+        *self.recovering_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(3));
+    }
+
+    fn effective_rate(&self, rate: u32, now: Instant) -> u32 {
+        if rate > 1024
+            && self
+                .recovering_until
+                .lock()
+                .unwrap()
+                .is_some_and(|end| now < end)
+        {
+            1024
+        } else {
+            rate
+        }
+    }
+
     async fn wait(&self, rate: u32, budget: Deadline) -> bool {
         if rate == 0 {
             return !budget.remaining().is_zero();
         }
         // Only the FIFO head sleeps. Commit its slot immediately before the
         // dial so cancellation anywhere in the queue leaves no pacing debt.
-        let Ok(mut next) = budget.run(self.0.lock()).await else {
+        let Ok(mut next) = budget.run(self.next.lock()).await else {
             return false;
         };
         let now = Instant::now();
+        let rate = self.effective_rate(rate, now);
         let mut proposed = *next;
         let Some(due) = Self::reserve(&mut proposed, rate, now, budget.remaining()) else {
             return false;
@@ -246,6 +279,21 @@ impl Pacer {
         *next = Some(slot + interval);
         Some(due)
     }
+}
+
+#[test]
+fn reconnect_pacing_is_temporary_and_never_raises_the_limit() {
+    let pacer = Pacer::default();
+    assert_eq!(pacer.effective_rate(8192, Instant::now()), 8192);
+    pacer.reconnected();
+    let now = Instant::now();
+    assert_eq!(pacer.effective_rate(8192, now), 1024);
+    assert_eq!(pacer.effective_rate(0, now), 0);
+    assert_eq!(pacer.effective_rate(512, now), 512);
+    assert_eq!(
+        pacer.effective_rate(8192, now + Duration::from_secs(3)),
+        8192
+    );
 }
 
 pub(super) const READINESS_PARALLEL: usize = 16;

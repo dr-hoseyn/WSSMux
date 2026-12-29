@@ -231,6 +231,7 @@ impl Generation {
 type Endpoints = Option<(std::net::SocketAddr, std::net::SocketAddr)>;
 #[derive(Default)]
 struct TcpPath {
+    migrate: tokio::sync::Notify,
     congestion: Mutex<Option<Box<str>>>,
     socket: Mutex<(Endpoints, u64)>,
     penalty: std::sync::atomic::AtomicUsize,
@@ -312,6 +313,7 @@ struct App {
     resume_retry: Mutex<client::Retry>,
     standby: Mutex<Option<client::Standby>>,
     carriers: Semaphore,
+    migrations: Semaphore,
     handshakes: Semaphore,
     fresh_handshakes: Semaphore,
     backend_dials: relay::BackendDials,
@@ -342,6 +344,7 @@ impl App {
             resume_retry: Mutex::default(),
             standby: Mutex::default(),
             carriers: Semaphore::new(carrier_limit(cfg.sessions)),
+            migrations: Semaphore::new(4),
             handshakes: Semaphore::new(8),
             // Keep one of the eight handshake permits available for recovery.
             fresh_handshakes: Semaphore::new(7),
@@ -626,7 +629,7 @@ fn main() -> Result<()> {
         if cmd == "probe" {
             let end = tokio::time::Instant::now() + Duration::from_secs(app.cfg.dial);
             let (index, sample) = within_deadline(end, async {
-                let ((up, _), index) =
+                let ((up, _, _), index) =
                     client::dial_with(&app, "/probe", app.halt.token(), 0, app.cfg.opts, end)
                         .await?;
                 let sample = health::measure(up, app.halt.token(), app.cfg.dial).await?;

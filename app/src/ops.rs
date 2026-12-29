@@ -260,6 +260,13 @@ pub struct Metrics {
     pub adaptive_penalized: AtomicU64,
     pub tcp_penalized: AtomicU64,
     pub queue_full: AtomicU64,
+    pub control_queue_full: AtomicU64,
+    pub data_queue_full: AtomicU64,
+    pub assignment_us_max: AtomicU64,
+    pub assignment_count: AtomicU64,
+    pub backend_us_max: AtomicU64,
+    pub backend_count: AtomicU64,
+
     reload_ok: AtomicU64,
     reload_rejected: AtomicU64,
     pub control_timeout: AtomicU64,
@@ -287,6 +294,14 @@ fn count_congestion(counts: &mut std::collections::BTreeMap<Box<str>, usize>, na
     }
 }
 
+#[cfg(feature = "diagnostics")]
+pub(super) fn event_us() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros()
+}
+
 impl Metrics {
     pub fn peer(&self, peer: Option<SocketAddr>, app: &App) {
         // A failed handoff can reach teardown after reporting control loss.
@@ -294,8 +309,8 @@ impl Metrics {
         if peer.is_none() && previous.is_none() {
             return;
         }
-        if peer.is_some() {
-            self.established.fetch_add(1, Relaxed);
+        if peer.is_some() && self.established.fetch_add(1, Relaxed) > 0 && app.cfg.pace_reconnect {
+            app.backend_pacer.reconnected();
         }
         if app.cfg.log {
             log_event!("{}", json!({"event":"control","peer":peer}));
@@ -433,6 +448,12 @@ impl Metrics {
         } else {
             "wssmux"
         });
+        status["control_queue_full"] = json!(self.control_queue_full.load(Relaxed));
+        status["data_queue_full"] = json!(self.data_queue_full.load(Relaxed));
+        status["assignment_us_max"] = json!(self.assignment_us_max.load(Relaxed));
+        status["assignment_count"] = json!(self.assignment_count.load(Relaxed));
+        status["backend_us_max"] = json!(self.backend_us_max.load(Relaxed));
+        status["backend_count"] = json!(self.backend_count.load(Relaxed));
         status["draining_workers"] = json!(draining);
         status["worker_guard"] = app.pool.guard_status();
         status["base_workers"] = json!(app.cfg.workers);

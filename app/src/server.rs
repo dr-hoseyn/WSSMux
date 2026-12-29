@@ -1898,6 +1898,7 @@ async fn forward(
     mut endpoint: relay::Endpoint,
     target: &relay::TargetPrelude,
     local: &AtomicUsize,
+    accepted: Instant,
 ) -> Result<()> {
     let deadline = Instant::now() + app.cfg.route_timeout;
     let (assignment, stream, side, duplex) = loop {
@@ -1952,6 +1953,15 @@ async fn forward(
             }
             Ok(Err(refusal @ Refusal::Queue(reason))) => {
                 app.metrics.queue_full.fetch_add(1, Relaxed);
+                match reason {
+                    "control_queue_full" => {
+                        app.metrics.control_queue_full.fetch_add(1, Relaxed);
+                    }
+                    "data_queue_full" => {
+                        app.metrics.data_queue_full.fetch_add(1, Relaxed);
+                    }
+                    _ => {}
+                }
                 if app.cfg.log {
                     log_event!(
                         "{}",
@@ -1991,6 +2001,19 @@ async fn forward(
         if let Ok(st) = opened
             && pool.owns(&assignment.link.epoch)
         {
+            let elapsed = accepted.elapsed().as_micros() as u64;
+            app.metrics.assignment_us_max.fetch_max(elapsed, Relaxed);
+            #[cfg(feature = "diagnostics")]
+            if app.trace
+                && let Ok(addr) = endpoint.tcp.peer_addr()
+            {
+                trace_line!(
+                    "INGRESS_US {} {} {elapsed}",
+                    addr.port(),
+                    crate::ops::event_us()
+                );
+            }
+            app.metrics.assignment_count.fetch_add(1, Relaxed);
             // Once the prelude starts, never replay a target or user bytes.
             let adaptive = endpoint.history.is_some();
             let first_trial = endpoint
@@ -2469,6 +2492,7 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
                 continue;
             }
         };
+        let accepted = Instant::now();
         let Ok(peer) = tcp.peer_addr() else { continue };
         let (resource, mut connection, user) = match &target {
             Some(addr) => {
@@ -2552,7 +2576,8 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
                         &pool,
                         endpoint,
                         &addr.target,
-                        &addr.waiting
+                        &addr.waiting,
+                        accepted
                     )))
                     .await
                     .unwrap_or(Ok(())),
