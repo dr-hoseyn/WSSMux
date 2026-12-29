@@ -24,7 +24,7 @@ async def pipe(reader, writer):
         await writer.drain()
 
 
-async def relay(reader, writer, connections, stalled):
+async def relay(reader, writer, connections, stalled, fault, triggered):
     upstream = None
     tasks = []
     try:
@@ -36,6 +36,29 @@ async def relay(reader, writer, connections, stalled):
         remote, upstream = await a.open_connection(HOST, 28443)
         upstream.write(header)
         connections[upstream.get_extra_info("sockname")[1]] = (writer, upstream)
+        if fault:
+            writer.write(await remote.readuntil(b"\r\n\r\n"))
+            await writer.drain()
+            request = await reader.readuntil(b"\r\n\r\n")
+            if request.startswith(b"GET /channel "):
+                if fault == "slow":
+                    triggered.set()
+                    await a.sleep(0.9)
+                elif fault == "maps":
+                    upstream.write(request)
+                    await upstream.drain()
+                    response = await remote.readuntil(b"\r\n\r\n")
+                    if b" 101 " not in response:
+                        return
+                    writer.write(response)
+                    await writer.drain()
+                    # Hold the first map frame until the client cancels.
+                    await remote.readexactly(1)
+                    triggered.set()
+                    await reader.read()
+                    return
+            upstream.write(request)
+            await upstream.drain()
         tasks = [
             a.create_task(pipe(reader, upstream)),
             a.create_task(pipe(remote, writer)),
@@ -71,7 +94,7 @@ async def exchange(reader, writer):
     assert await reader.readexactly(len(data)) == data
 
 
-async def run(binary, tmp):
+async def run(binary, tmp, scenario, manual):
     pem = tmp / "server.pem"
     pem.write_text(ssl.DER_cert_to_PEM_cert((PKI / "valid.der").read_bytes()))
     server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -91,11 +114,25 @@ async def run(binary, tmp):
             finally:
                 writer.close()
 
-    async def bulk(port):
+    progress = [0] * 24
+
+    async def require_progress():
+        before = progress.copy()
+        async with a.timeout(5):
+            while any(n <= old for n, old in zip(progress, before, strict=True)):
+                for task in tasks:
+                    if task.done():
+                        task.result()
+                        raise AssertionError("bulk stream exited")
+                await a.sleep(0.025)
+
+    async def bulk(port, index):
         reader, writer = await connect(port)
         try:
             while True:
-                await exchange(reader, writer)
+                async with a.timeout(5):
+                    await exchange(reader, writer)
+                progress[index] += 1
                 await a.sleep(0.025)
         finally:
             writer.close()
@@ -104,6 +141,9 @@ async def run(binary, tmp):
     token.write_text(secrets.token_hex(32))
     token.chmod(0o600)
     stalls = [a.Event(), a.Event()]
+    triggered = a.Event()
+    if scenario == "slow":
+        stalls[1].set()
     routes = [{}, {}]
     processes = []
     tasks = []
@@ -115,23 +155,39 @@ async def run(binary, tmp):
         for i, host in enumerate([HOST, "::1"]):
             await stack.enter_async_context(
                 await a.start_server(
-                    lambda r, w, i=i: relay(r, w, routes[i], stalls[i]), host, 28881 + i
+                    lambda r, w, i=i: relay(
+                        r,
+                        w,
+                        routes[i],
+                        stalls[i],
+                        scenario if i == 0 and scenario != "cuts" else None,
+                        triggered,
+                    ),
+                    host,
+                    28881 + i,
                 )
             )
         try:
             for role in ["server", "client"]:
                 config = tmp / role
                 hub = "127.0.0.1:28443" if role == "server" else "127.0.0.1:28881"
-                settings = f'role="{role}"\nprotocol="wsmux"\nhub="{hub}"\ntoken_file="token"\nmanual_tuning=true\nsessions=512\nstatus_file="{role}.json"\n'
+                settings = f'role="{role}"\nprotocol="wsmux"\nhub="{hub}"\ntoken_file="token"\nstatus_file="{role}.json"\n'
+                if manual:
+                    settings += "manual_tuning=true\nsessions=512\n"
+                    settings += (
+                        "pool=64\n" if role == "client" else "queue_limit=2048\n"
+                    )
                 if role == "server":
-                    settings += "queue_limit=2048\nmap=" + json.dumps(
+                    settings += "map=" + json.dumps(
                         [
                             f"127.0.0.1:{28080 + j}=127.0.0.1:{29000 + j}"
                             for j in range(4)
                         ]
                     )
                 else:
-                    settings += 'pool=64\nbackups=["[::1]:28882"]\nallow=' + json.dumps(
+                    if scenario != "cuts":
+                        settings += "primary_first=true\n"
+                    settings += 'backups=["[::1]:28882"]\nallow=' + json.dumps(
                         [f"127.0.0.1:{29000 + j}" for j in range(4)]
                     )
                 config.write_text(settings)
@@ -141,15 +197,21 @@ async def run(binary, tmp):
                     )
                 )
                 await a.sleep(0.25)
+            if scenario != "cuts":
+                async with a.timeout(5):
+                    await triggered.wait()
+                await a.gather(probe(28080), probe(29000))
+                print("PASS", scenario, flush=True)
+                return
             async with a.timeout(20):
                 while True:
                     with suppress(OSError, ValueError):
                         status = json.loads((tmp / "server.json").read_text())
-                        if status.get("current_carriers", 0) >= 64:
+                        if status.get("current_carriers", 0) >= (64 if manual else 24):
                             break
                     await a.sleep(0.1)
-            tasks = [a.create_task(bulk(28080 + i % 4)) for i in range(24)]
-            await a.sleep(1)
+            tasks = [a.create_task(bulk(28080 + i % 4, i)) for i in range(24)]
+            await require_progress()
             for trial in range(3):
                 peer = json.loads((tmp / "server.json").read_text())["peer"]
                 port = int(peer.rsplit(":", 1)[1])
@@ -165,10 +227,7 @@ async def run(binary, tmp):
                 await a.gather(*(pair(i) for i in range(10)))
                 stalls[1 - active].clear()
                 await a.sleep(2)
-                for task in tasks:
-                    if task.done():
-                        task.result()
-                        raise AssertionError("bulk stream exited")
+                await require_progress()
                 print("PASS failover", trial + 1, flush=True)
         finally:
             for task in tasks:
@@ -185,5 +244,17 @@ async def run(binary, tmp):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as directory:
-        a.run(run(Path(sys.argv[1]).resolve(), Path(directory)))
+    for case in sys.argv[2:] or ["slow", "maps", "cuts"]:
+        if case not in {"slow", "maps", "cuts"}:
+            raise SystemExit("unknown test scenario")
+        for manual_tuning in (True, False):
+            print("manual" if manual_tuning else "defaults", case, flush=True)
+            with tempfile.TemporaryDirectory() as directory:
+                a.run(
+                    run(
+                        Path(sys.argv[1]).resolve(),
+                        Path(directory),
+                        case,
+                        manual_tuning,
+                    )
+                )

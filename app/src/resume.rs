@@ -328,7 +328,7 @@ async fn redial(
         )
         .await;
         match result {
-            Ok(((up, endpoints), index)) => {
+            Ok(((up, endpoints, _), index)) => {
                 if !up.info.rejoining || up.info.ticket != info.ticket {
                     return Err("lost resume negotiation".into());
                 }

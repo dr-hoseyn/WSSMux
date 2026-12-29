@@ -6,12 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 // Keep each data dial within a single deadline, reserving time for later
 // routes even when the first IP silently drops packets (BackPack #325).
-pub async fn dial(
-    app: &App,
-    path: &str,
-    stop: Stop,
-    first: usize,
-) -> Result<((ws::Upgraded, Endpoints), usize)> {
+type Candidate = (ws::Upgraded, Endpoints, Option<control::Maps>);
+
+async fn dial(app: &App, path: &str, stop: Stop, first: usize) -> Result<(Candidate, usize)> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(app.cfg.dial);
     dial_with(app, path, stop, first, app.cfg.opts, deadline).await
 }
@@ -42,7 +39,7 @@ pub(super) async fn dial_with(
     first: usize,
     opts: ws::Options,
     deadline: tokio::time::Instant,
-) -> Result<((ws::Upgraded, Endpoints), usize)> {
+) -> Result<(Candidate, usize)> {
     let hubs = &app.cfg.hubs;
     let control_rejoin = path == "/channel" && opts.rejoin.is_some();
     // TCP reachability does not imply a responsive WebSocket upgrade.
@@ -78,7 +75,9 @@ pub(super) async fn dial_with(
             fast_pair,
             ..Default::default()
         };
+        let map_timeout = AtomicUsize::new(usize::MAX);
         let attempt = |pos: usize| {
+            let map_timeout = &map_timeout;
             let index = order
                 .as_ref()
                 .map_or_else(|| (first + pos) % hubs.len(), |routes| routes[pos]);
@@ -106,6 +105,9 @@ pub(super) async fn dial_with(
                     Ok(Err(err)) => ops::failure_reason(err.as_ref()),
                     Ok(Ok(_)) => "ok",
                 };
+                if stage == "maps" && reason == "timeout" {
+                    map_timeout.store(pos, Relaxed);
+                }
                 if !stop.requested() {
                     let mut routes = app.metrics.routes.lock().unwrap();
                     let counts = routes.entry(addr).or_default();
@@ -130,7 +132,7 @@ pub(super) async fn dial_with(
                 }
             }
         };
-        let result = if width == 2 {
+        let mut result = if width == 2 {
             // Rejoining is about keeping an established generation. Give
             // the first ranked route a longer head start before a faster
             // but previously failed route can claim its replacement.
@@ -143,6 +145,24 @@ pub(super) async fn dial_with(
         } else {
             attempt(offset).await
         };
+        // Both addresses may lead to one server. It can reject the second
+        // upgrade until it observes the abandoned map exchange closing.
+        // Retry only its sibling, once, inside the original pair deadline.
+        let abandoned = map_timeout.load(Relaxed);
+        if fast_pair && width == 2 && result.is_err() && abandoned != usize::MAX {
+            let pause = Duration::from_millis(250);
+            if tokio::time::Instant::now() + pause < end
+                && stop.clone().until(sleep(pause)).await.is_ok()
+                && tokio::time::Instant::now() < end
+            {
+                result = attempt(if abandoned == offset {
+                    offset + 1
+                } else {
+                    offset
+                })
+                .await;
+            }
+        }
         offset += width;
         if let Ok((up, index)) = result {
             if path.starts_with("/tunnel") && index != first {
@@ -377,7 +397,7 @@ pub(super) async fn dial_peer(
     opts: ws::Options,
     gate: &UpgradeGate,
     stage: &mut &'static str,
-) -> Result<(ws::Upgraded, Endpoints)> {
+) -> Result<Candidate> {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let credentials = app.cfg.credentials();
@@ -390,7 +410,7 @@ pub(super) async fn dial_peer(
     } else {
         None
     };
-    let (link, host, endpoints, _connected) = if let Some(s) = spare {
+    let (mut link, host, endpoints, _connected) = if let Some(s) = spare {
         app.metrics.standby_taken.fetch_add(1, Relaxed);
         (s.link, Cow::Owned(s.host), s.endpoints, Duration::ZERO)
     } else {
@@ -398,12 +418,37 @@ pub(super) async fn dial_peer(
     };
     #[cfg(feature = "diagnostics")]
     let secured = started.elapsed();
+    // A TCP-only standby cannot displace an operational primary.
+    if gate.fast_pair {
+        *stage = "challenge";
+        link.prepare_challenge(&host, &mut ctx).await?;
+    }
     // Only one contender may register a control or data channel at a time.
     *stage = "upgrade_queue";
     let _guard = gate.enter().await;
     *stage = "websocket";
-    let upgrade = ws::connect(link, &host, path, &credentials.token, opts, &mut ctx);
-    let upgraded = gate.upgrade(async { Ok(upgrade.await?) }).await?;
+    // Keep the alternate alive until the selected control route has
+    // negotiated its maps. Share the original scope and batch deadline.
+    let (upgraded, maps) = gate
+        .upgrade(async {
+            let mut up = ws::connect(link, &host, path, &credentials.token, opts, &mut ctx).await?;
+            let maps = if path == "/channel" && opts.rejoin.is_none() && up.info.control_maps {
+                *stage = "maps";
+                let ws::Carrier::Framed(socket) = &mut up.carrier else {
+                    return Err("unframed control socket".into());
+                };
+                let allow = app
+                    .cfg
+                    .allowed
+                    .as_deref()
+                    .ok_or("client targets required")?;
+                Some(control::match_maps(socket, allow, &mut ctx).await?)
+            } else {
+                None
+            };
+            Ok((up, maps))
+        })
+        .await?;
     #[cfg(feature = "diagnostics")]
     if app.trace {
         trace_line!(
@@ -414,7 +459,7 @@ pub(super) async fn dial_peer(
             started.elapsed().as_nanos()
         );
     }
-    Ok((upgraded, endpoints))
+    Ok((upgraded, endpoints, maps))
 }
 // All floor and on-demand dials on this control generation share a
 // cooldown. A failed route does not count if a backup succeeds.
@@ -605,7 +650,7 @@ async fn data(
             gate.next_route = None;
         }
     }
-    let ((up, endpoints), route) = attempt?;
+    let ((up, endpoints, _), route) = attempt?;
     if stop.requested() {
         return Ok(());
     }
@@ -775,7 +820,7 @@ async fn generation(
         app.cfg.hubs.len(),
         app.cfg.primary_first,
     );
-    let ((up, _), mut active) = attempt?;
+    let ((up, _, maps), mut active) = attempt?;
     let peer = control::Peer::Server {
         heartbeat_3s: up.info.heartbeat_3s,
     };
@@ -783,23 +828,7 @@ async fn generation(
     let agreed = up.info.capacity;
     let sessions = agreed.map_or(app.cfg.sessions, |c| c.sessions);
     let floor = app.cfg.floor.min(sessions);
-    let check_maps = up.info.control_maps;
-    let mut socket = up.framed()?;
-    let maps = if check_maps {
-        let allow = app
-            .cfg
-            .allowed
-            .as_deref()
-            .ok_or("client targets required")?;
-        let mut ctx = scope(app.halt.token(), app.cfg.dial);
-        Some(
-            carriers
-                .during(control::match_maps(&mut socket, allow, &mut ctx))
-                .await?,
-        )
-    } else {
-        None
-    };
+    let socket = up.framed()?;
     *app.metrics.control_maps.lock().unwrap() = maps;
     *app.metrics.agreed.lock().unwrap() = agreed;
     health::reset(&app, active);
@@ -868,7 +897,7 @@ async fn generation(
             // Leave half a second for the server's four-second handoff.
             let window = Duration::from_secs(app.cfg.dial).min(Duration::from_millis(3500));
             let deadline = tokio::time::Instant::now() + window;
-            let Ok(((next, _), index)) =
+            let Ok(((next, _, _), index)) =
                 dial_with(&app, "/channel", app.halt.token(), active, opts, deadline).await
             else {
                 return result;

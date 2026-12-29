@@ -626,7 +626,7 @@ fn main() -> Result<()> {
         if cmd == "probe" {
             let end = tokio::time::Instant::now() + Duration::from_secs(app.cfg.dial);
             let (index, sample) = within_deadline(end, async {
-                let ((up, _), index) =
+                let ((up, _, _), index) =
                     client::dial_with(&app, "/probe", app.halt.token(), 0, app.cfg.opts, end)
                         .await?;
                 let sample = health::measure(up, app.halt.token(), app.cfg.dial).await?;
