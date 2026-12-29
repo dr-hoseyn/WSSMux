@@ -334,15 +334,15 @@ mod linux {
             return 0;
         }
         let bdp = u128::from(bytes) * u128::from(s.min_rtt_us) / dt;
-        (bdp * 6 / 5).clamp(5 << 20, 8 << 20) as usize
+        (bdp * 11 / 10).clamp(4352 << 10, 8 << 20) as usize
     }
 
     fn shared_limit(senders: usize, reverse: u64, upload: bool) -> usize {
         if senders < 3 || reverse < 512 * 1024 {
             return 0;
         }
-        // Give the upload side an extra 512 KiB only during duplex load.
-        let budget = (8usize << 20) + if upload { 512 << 10 } else { 0 };
+        // Give the upload side an extra 256 KiB only during duplex load.
+        let budget = (8usize << 20) + if upload { 256 << 10 } else { 0 };
         (budget / senders).clamp(768 << 10, 3 << 20)
     }
 
@@ -351,7 +351,7 @@ mod linux {
         assert_eq!(shared_limit(2, u64::MAX, true), 0);
         assert_eq!(shared_limit(8, 1024, true), 0);
         assert_eq!(shared_limit(4, 1 << 20, false), 2 << 20);
-        assert_eq!(shared_limit(4, 1 << 20, true), 2176 << 10);
+        assert_eq!(shared_limit(4, 1 << 20, true), 2112 << 10);
         assert_eq!(shared_limit(100, 1 << 20, true), 768 << 10);
     }
 
@@ -368,7 +368,7 @@ mod linux {
             acked: 10 << 20,
             ..a
         };
-        assert_eq!(pair_limit(b, a), 6 << 20);
+        assert_eq!(pair_limit(b, a), 5632 << 10);
         assert_eq!(
             pair_limit(
                 Sample {
@@ -377,7 +377,7 @@ mod linux {
                 },
                 a
             ),
-            5 << 20
+            4352 << 10
         );
         assert_eq!(
             pair_limit(
