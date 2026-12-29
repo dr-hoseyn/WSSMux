@@ -30,7 +30,10 @@ per address. `preferred` alone does not confirm that data has moved.
 The best reachable candidate must also win the normal preference policy.
 An occupied WSMux carrier can start preparing a replacement after one
 failed probe or payload timeout once a usable alternative is preferred.
-Idle carriers and slower paths still require two consecutive rounds.
+A draining generation remains eligible only while its carrier has live
+streams. A migration does not reopen admission or change the generation's
+absolute drain deadline. Idle carriers in the current generation and
+slower paths still require two consecutive rounds.
 Qualifying signs include a mean handshake latency at least 40 ms and 25%
 above the candidate, a 40 percentage point probe failure gap, or at least
 128 ms of estimated queue delay with a 96 ms gap and a score over 1.5 times
@@ -55,9 +58,9 @@ legacy carriers without resume tickets retain their previous behavior.
 
 ## Detection and validation
 
-`control_silence` changes only the local receive deadline with negotiated 3-second control heartbeats. It accepts 7â€“12 seconds and defaults to 12. Try 9 on stable paths and monitor reconnects. Legacy deadlines, data heartbeats and resume timers stay unchanged. Background probes use `probe_timeout` independently of `dial`, even when the latter is shorter.
+`control_silence` changes only the local receive deadline with negotiated 3-second control heartbeats. It accepts 7–12 seconds and defaults to 12. Try 9 on stable paths and monitor reconnects. Legacy deadlines, data heartbeats and resume timers stay unchanged. Background probes use `probe_timeout` independently of `dial`, even when the latter is shorter.
 
-The Linux CI suite exercises independent probe budgets, warm pool placement, fresh traffic after a server restart and striped transfer recovery over separate routes. The manual Lab workflow with `resume=true` reports cumulative CPU ticks, RSS in KiB and open descriptors at 100, 500 and 1000 users, then samples both processes during a soak. The soak input for that mode is 1â€“900 seconds. For a longer local run use `python3 tests/resume_soak.py 3600` with test fixtures, a release build and psutil installed.
+The Linux CI suite exercises independent probe budgets, warm pool placement, fresh traffic after a server restart and striped transfer recovery over separate routes. The manual Lab workflow with `resume=true` reports cumulative CPU ticks, RSS in KiB and open descriptors at 100, 500 and 1000 users, then samples both processes during a soak. The soak input for that mode is 1–900 seconds. For a longer local run use `python3 tests/resume_soak.py 3600` with test fixtures, a release build and psutil installed.
 
 ## Ordered mode
 
@@ -67,7 +70,7 @@ Within a pair, the second handshake starts after 20% of the pair budget (at most
 
 After a fully failed control round the first address rotates unless primary_first is enabled. Data retries independently rotate after all routes fail and return to current preference on success. Rotation cannot recover a path if every route consumes its full share and the dial budget is too short.
 
-Control loss retires the generation. With both peers upgraded, healthy data carriers keep existing work within the configured drain and idle deadlines. If all carrier slots are busy, new users wait for a free slot and can hit route_timeout. Capacity pressure alone does not evict an active carrier. By default the next cycle starts at the address after the last connected hub. Set `primary_first = true` on the client to start every control reconnect at the configured hub. For an IPv4 primary and IPv6 standby, keep health enabled to detect slow paths. Set `health = false` only for ordered fallback without background probes. After at least 30 seconds of stable control, the first reconnect waits 20â€“25 ms for WAN WSMux and 80â€“100 ms otherwise. Startup failures and further retries use a jittered backoff starting at 400 ms, capped at two seconds for WAN or multi-hub WSMux and ten seconds otherwise. Time spent trying to connect or cleaning up does not count. A recovered primary does not preempt a healthy backup control connection. The negotiated 3-second control heartbeat uses a 12-second silence limit. Older server connections use a 100-second client limit. Data heartbeat negotiation enables 4-second keepalives and a 12-second threshold sampled periodically, with receive backpressure protection. Detection of a silent path differs from an immediate socket close. With [negotiated recovery](RESUME.md), a replacement socket can continue the same logical carrier. Legacy data sockets still lose their streams on failure.
+Control loss retires the generation. With both peers upgraded, healthy data carriers keep existing work within the configured drain and idle deadlines. If all carrier slots are busy, new users wait for a free slot and can hit route_timeout. Capacity pressure alone does not evict an active carrier. By default the next cycle starts at the address after the last connected hub. Set `primary_first = true` on the client to start every control reconnect at the configured hub. For an IPv4 primary and IPv6 standby, keep health enabled to detect slow paths. Set `health = false` only for ordered fallback without background probes. After at least 30 seconds of stable control, the first reconnect waits 20–25 ms for WAN WSMux and 80–100 ms otherwise. Startup failures and further retries use a jittered backoff starting at 400 ms, capped at two seconds for WAN or multi-hub WSMux and ten seconds otherwise. Time spent trying to connect or cleaning up does not count. A recovered primary does not preempt a healthy backup control connection. The negotiated 3-second control heartbeat uses a 12-second silence limit. Older server connections use a 100-second client limit. Data heartbeat negotiation enables 4-second keepalives and a 12-second threshold sampled periodically, with receive backpressure protection. Detection of a silent path differs from an immediate socket close. With [negotiated recovery](RESUME.md), a replacement socket can continue the same logical carrier. Legacy data sockets still lose their streams on failure.
 
 With `control_resume` enabled, either peer can detect a broken control socket
 while data carriers still serve existing streams. During the handoff, that

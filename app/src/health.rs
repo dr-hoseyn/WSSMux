@@ -400,6 +400,22 @@ fn degraded(current: &Sample, target: &Sample) -> bool {
             || (current.rtt_ms >= target.rtt_ms + 40. && current.rtt_ms >= target.rtt_ms * 1.25))
 }
 
+// A retired generation can still own live streams. Its admission and
+// drain timers stay with the original owner across a path replacement.
+fn migration_due(streak: u8, usable: bool, active: bool, retired: bool) -> bool {
+    (!retired || active) && (streak >= 2 || (streak == 1 && !usable && active))
+}
+
+#[test]
+fn draining_carriers_follow_failover_only_with_live_streams() {
+    assert!(migration_due(1, false, true, true));
+    assert!(!migration_due(1, true, true, true));
+    assert!(migration_due(2, true, true, true));
+    assert!(!migration_due(2, false, false, true));
+    assert!(!migration_due(0, false, true, true));
+    assert!(migration_due(2, false, false, false));
+}
+
 fn migrate(app: &App, scores: &[Sample], target: usize, streaks: &mut [u8]) {
     if scores.len() < 2 || !matches!(app.cfg.credentials().security, Security::WsMux) {
         return;
@@ -432,12 +448,16 @@ fn migrate(app: &App, scores: &[Sample], target: usize, streaks: &mut [u8]) {
         };
         // Give occupied carriers an early make-before-break attempt on
         // hard failure. Idle lanes and mere slowdowns still need two rounds.
-        if (streaks[i] >= 2 || (!scores[i].usable() && session.status().active > 0))
-            && entry
-                .generation
-                .upgrade()
-                .is_some_and(|g| g.deadline.get().is_none())
-            && !session.recovering()
+        let Some(generation) = entry.generation.upgrade() else {
+            continue;
+        };
+        if !session.recovering()
+            && migration_due(
+                streaks[i],
+                scores[i].usable(),
+                session.status().active > 0,
+                generation.deadline.get().is_some(),
+            )
         {
             // No stored permit. A session already recovering must not migrate
             // again on a stale signal after its offset exchange.
