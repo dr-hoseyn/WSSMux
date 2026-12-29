@@ -15,9 +15,33 @@ health = true
 
 Allow at least two sessions on the server. Its existing `load_aware = true` option can distribute new streams using observed carrier load. A smaller `per` limits how many streams can share one TCP connection at the cost of reduced total admission capacity. A single carrier can still stall all its streams during loss.
 
-The first warm dial starts on the control address. Until the first health round completes, dials rotate evenly. After that, smooth weighted round robin favors reachable routes with lower scores. Scores are floored at 1 ms, weights are inversely proportional to score and the ratio is capped at 8 to 1. Failed probes exclude a route from initial selection. With health disabled all addresses participate. If none respond, the preferred address starts the next attempt. A failed dial round still advances the retry route. Ordered fallback can use any configured address. Established carriers stay in place, so equal traffic shares are not guaranteed. A resume round ends recovery early if all configured routes reject the ticket. If some routes fail transiently, the client can use the remaining recovery window.
+The first warm dial starts on the control address. Until the first health round completes, dials rotate evenly. After that, smooth weighted round robin favors reachable routes with lower scores. Scores are floored at 1 ms, weights are inversely proportional to score and the ratio is capped at 8 to 1. Failed probes exclude a route from initial selection. With health disabled all addresses participate. If none respond, the preferred address starts the next attempt. A failed dial round still advances the retry route. Ordered fallback can use any configured address. Traffic shares depend on demand and on health-driven migration. A resume round ends recovery early if all configured routes reject the ticket. If some routes fail transiently, the client can use the remaining recovery window.
 
 All state and open TCP sockets remain local to the owning process. After a restart clients reconnect and applications must open fresh streams. Use application-level checkpoints for long transfers that must survive restart. No data is automatically replayed to a fresh backend.
+
+## Moving established WSMux carriers
+
+With health enabled (the client default), a resumable WSMux carrier can
+move to the preferred address of the same server while its streams stay
+open. This works in both directions between IPv4 and IPv6. The control
+peer stays connected. Check `route_load` for current carriers and streams
+per address. `preferred` alone does not confirm that data has moved.
+
+The best reachable candidate must also win the normal preference policy.
+Two consecutive rounds of impairment are required on the source route.
+A failed probe, a payload timeout, or a mean handshake latency at least
+40 ms and 25% above the candidate qualifies. A candidate with a timed-out
+payload is excluded. Disabling health disables this proactive migration.
+A path can still carry traffic during detection. The client does not
+force a return to a recovered primary of similar quality.
+
+At most four migrations can prepare or synchronize at a time. Preparation
+shares the handshake limit and gets up to three seconds within the dial
+budget. The original socket continues carrying traffic during preparation.
+The existing ticket and offset exchange preserve the logical carrier.
+If the new socket fails after admission, normal recovery applies.
+All addresses must reach the same server process. WSSMux over TLS and
+legacy carriers without resume tickets retain their previous behavior.
 
 ## Detection and validation
 
@@ -33,7 +57,7 @@ Within a pair, the second handshake starts after 20% of the pair budget (at most
 
 After a fully failed control round the first address rotates unless primary_first is enabled. Data retries independently rotate after all routes fail and return to current preference on success. Rotation cannot recover a path if every route consumes its full share and the dial budget is too short.
 
-Control loss retires the generation. With both peers upgraded, healthy data carriers keep existing work within the configured drain and idle deadlines. If all carrier slots are busy, new users wait for a free slot and can hit route_timeout. Capacity pressure alone does not evict an active carrier. By default the next cycle starts at the address after the last connected hub. Set `primary_first = true` on the client to start every control reconnect at the configured hub. For IPv4 primary and IPv6 standby, use an IPv4 hub, an IPv6 backup and `health = false`. After at least 30 seconds of stable control, the first reconnect waits 20–25 ms for WAN WSMux and 80–100 ms otherwise. Startup failures and further retries back off from 400 ms to two seconds for multi-hub WSMux and ten seconds otherwise. Time spent trying to connect or cleaning up does not count. A recovered primary does not preempt a healthy backup control connection. The negotiated 3-second control heartbeat uses a 12-second silence limit. Older server connections use a 100-second client limit. Data heartbeat negotiation enables 4-second keepalives and a 12-second threshold sampled periodically, with receive backpressure protection. Detection of a silent path differs from an immediate socket close. With [negotiated recovery](RESUME.md), a replacement socket can continue the same logical carrier. Legacy data sockets still lose their streams on failure.
+Control loss retires the generation. With both peers upgraded, healthy data carriers keep existing work within the configured drain and idle deadlines. If all carrier slots are busy, new users wait for a free slot and can hit route_timeout. Capacity pressure alone does not evict an active carrier. By default the next cycle starts at the address after the last connected hub. Set `primary_first = true` on the client to start every control reconnect at the configured hub. For an IPv4 primary and IPv6 standby, keep health enabled to detect slow paths. Set `health = false` only for ordered fallback without background probes. After at least 30 seconds of stable control, the first reconnect waits 20–25 ms for WAN WSMux and 80–100 ms otherwise. Startup failures and further retries back off from 400 ms to two seconds for multi-hub WSMux and ten seconds otherwise. Time spent trying to connect or cleaning up does not count. A recovered primary does not preempt a healthy backup control connection. The negotiated 3-second control heartbeat uses a 12-second silence limit. Older server connections use a 100-second client limit. Data heartbeat negotiation enables 4-second keepalives and a 12-second threshold sampled periodically, with receive backpressure protection. Detection of a silent path differs from an immediate socket close. With [negotiated recovery](RESUME.md), a replacement socket can continue the same logical carrier. Legacy data sockets still lose their streams on failure.
 
 With `control_resume` enabled, either peer can detect a broken control socket
 while data carriers still serve existing streams. During the handoff, that

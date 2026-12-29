@@ -40,6 +40,12 @@ async def relay(reader, writer, connections, stalled, fault, triggered):
             writer.write(await remote.readuntil(b"\r\n\r\n"))
             await writer.drain()
             request = await reader.readuntil(b"\r\n\r\n")
+            if (
+                fault == "migrate"
+                and triggered.is_set()
+                and request.startswith(b"GET /probe ")
+            ):
+                await a.sleep(0.25)
             if request.startswith(b"GET /channel "):
                 if fault == "slow":
                     triggered.set()
@@ -185,6 +191,8 @@ async def run(binary, tmp, scenario, manual):
                         ]
                     )
                 else:
+                    if scenario == "migrate":
+                        settings += "interval=1\n"
                     if scenario != "cuts":
                         settings += "primary_first=true\n"
                     settings += 'backups=["[::1]:28882"]\nallow=' + json.dumps(
@@ -197,7 +205,7 @@ async def run(binary, tmp, scenario, manual):
                     )
                 )
                 await a.sleep(0.25)
-            if scenario != "cuts":
+            if scenario in {"slow", "maps"}:
                 async with a.timeout(5):
                     await triggered.wait()
                 await a.gather(probe(28080), probe(29000))
@@ -212,6 +220,27 @@ async def run(binary, tmp, scenario, manual):
                     await a.sleep(0.1)
             tasks = [a.create_task(bulk(28080 + i % 4, i)) for i in range(24)]
             await require_progress()
+            if scenario == "migrate":
+
+                async def wait_on(addr):
+                    async with a.timeout(20):
+                        while True:
+                            status = json.loads((tmp / "client.json").read_text())
+                            if any(
+                                r["addr"] == addr and r["streams"] >= len(tasks)
+                                for r in status.get("route_load", [])
+                            ):
+                                return
+                            await a.sleep(0.1)
+
+                await wait_on("127.0.0.1:28881")
+                triggered.set()
+                await wait_on("[::1]:28882")
+                await require_progress()
+                await probe(28080)
+                assert json.loads((tmp / "client.json").read_text())["reconnects"] == 0
+                print("PASS live IPv6 migration", flush=True)
+                return
             for trial in range(3):
                 peer = json.loads((tmp / "server.json").read_text())["peer"]
                 port = int(peer.rsplit(":", 1)[1])
@@ -244,8 +273,8 @@ async def run(binary, tmp, scenario, manual):
 
 
 if __name__ == "__main__":
-    for case in sys.argv[2:] or ["slow", "maps", "cuts"]:
-        if case not in {"slow", "maps", "cuts"}:
+    for case in sys.argv[2:] or ["slow", "maps", "cuts", "migrate"]:
+        if case not in {"slow", "maps", "cuts", "migrate"}:
             raise SystemExit("unknown test scenario")
         for manual_tuning in (True, False):
             print("manual" if manual_tuning else "defaults", case, flush=True)

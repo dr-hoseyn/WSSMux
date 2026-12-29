@@ -345,6 +345,62 @@ async fn redial(
     }
 }
 
+// Keep driving the old socket while the candidate proves it can resume
+// this exact ticket. Offsets must be exchanged *after* the old I/O stops.
+async fn migrate<'a>(
+    app: &'a App,
+    info: ws::Negotiated,
+    route: Option<&AtomicUsize>,
+    path: &TcpPath,
+) -> (Replacement, tokio::sync::SemaphorePermit<'a>) {
+    let Some(route) = route.filter(|_| {
+        app.cfg.health
+            && app.cfg.hubs.len() > 1
+            && matches!(app.cfg.credentials().security, Security::WsMux)
+    }) else {
+        return std::future::pending().await;
+    };
+    loop {
+        path.migrate.notified().await;
+        let target = app.metrics.preferred.load(Relaxed);
+        if target == route.load(Relaxed) {
+            continue;
+        }
+        let seconds = app.cfg.dial.min(3);
+        let prepare = async {
+            let slot = app.migrations.acquire().await.ok()?;
+            let _permit = app.handshakes.try_acquire().ok()?;
+            if app.metrics.preferred.load(Relaxed) != target || app.in_maintenance() {
+                return None;
+            }
+            let mut opts = app.cfg.opts;
+            opts.rejoin = info.ticket;
+            opts.rejoin_offset = None;
+            opts.version = Some(info.version);
+            let mut stage = "tcp";
+            let (up, endpoints, _) = client::dial_peer(
+                app,
+                "/tunnel/resume",
+                scope(app.halt.token(), seconds),
+                app.cfg.hubs[target],
+                opts,
+                &client::UpgradeGate::default(),
+                &mut stage,
+            )
+            .await
+            .ok()?;
+            if !up.info.rejoining || up.info.ticket != info.ticket {
+                return None;
+            }
+            Some(((up.framed().ok()?, endpoints), slot))
+        };
+        if let Ok(Some(next)) = timeout(Duration::from_secs(seconds), Box::pin(prepare)).await {
+            route.store(target, Relaxed);
+            return next;
+        }
+    }
+}
+
 impl State {
     async fn run(
         &mut self,
@@ -354,6 +410,9 @@ impl State {
         route: Option<Arc<AtomicUsize>>,
         replacements: &mut mpsc::Receiver<Replacement>,
     ) -> Result<()> {
+        // Hold the migration slot until the replacement exchanges offsets.
+        // A standby stalling after upgrade cannot take the whole pool at once.
+        let mut migration = None;
         let mut replacement = None;
         let mut deadline = None;
         loop {
@@ -381,6 +440,7 @@ impl State {
                 ),
             )
             .await?;
+            drop(migration.take());
             if matches!(exchange, Some(Ok(None))) {
                 // Explicit retirement applies to the whole logical session.
                 return Ok(());
@@ -415,6 +475,7 @@ impl State {
                 }
                 let mut stop = self.port.stop.clone();
                 let recovering = self.port.recovering.clone();
+                let path = self.path.clone();
                 let drive = until_replaced(
                     self.active(app, &mut reader, &mut writer),
                     replacements,
@@ -423,7 +484,13 @@ impl State {
                     &recovering,
                     &mut deadline,
                 );
-                if let Ok(Some(Ok(payload))) = stop.until(drive).await {
+                let outcome = stop
+                    .until(either(drive, migrate(app, info, route.as_deref(), &path)))
+                    .await;
+                if let Ok(Side::Second((next, slot))) = outcome {
+                    migration = Some(slot);
+                    incoming = Some(next);
+                } else if let Ok(Side::First(Some(Ok(payload)))) = outcome {
                     deadline.get_or_insert_with(|| Instant::now() + GRACE);
                     self.port.recovering.store(true, Relaxed);
                     acknowledge_close(app.halt.token(), &mut writer, &payload).await;
@@ -474,10 +541,10 @@ impl State {
             drop(reader);
             drop(writer);
             let wait = async {
-                if let Some(ref route) = route {
-                    Box::pin(redial(app, info, route, due, self.rx)).await
-                } else if let Some(new) = incoming {
+                if let Some(new) = incoming {
                     Ok(new)
+                } else if let Some(ref route) = route {
+                    Box::pin(redial(app, info, route, due, self.rx)).await
                 } else {
                     replacements
                         .recv()

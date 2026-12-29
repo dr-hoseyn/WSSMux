@@ -34,6 +34,6 @@ Starting at 6a020da2 (standalone) and 270ae82f (embedded), retain c7322364 contr
 1. Freeze inventory and provenance, retain upstream license. Record fixture changes.
 2. Extract six crates, run Linux tests, generate temporary certificates, preserve examples and benchmark data. First preliminary CI failed before compilation because the shell fixture contained CRLF.
 3. Replace Go settings, lifecycle, authentication provisioning and metrics. Validate permissions, invalid settings, signals and client/server echo.
-4. Test ordered backup, failed control and data, mixed IP families and hysteresis. Verify existing carriers remain in place on preference changes.
+4. Test ordered backup, failed control and data, mixed IP families and hysteresis. Verify small score changes leave carriers in place and sustained degradation moves resumable WSMux traffic with live echo progress.
 5. Benchmark identical workloads against the pinned standalone Rust binary and report limitations. No tuning on assumed gains.
 6. Gate migration on mixed-version interop, failure tests, soak, resource limits and a deployment-specific review. No live cutover in this project.
