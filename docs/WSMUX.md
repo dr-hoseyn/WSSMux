@@ -4,83 +4,47 @@ Keep the default WSSMux on public networks. WSMux exposes both control and
 user data to observation and modification, including by an active relay.
 Use it only on a trusted network or inside an independently encrypted tunnel.
 
-## WAN N-F revision 2
+## Adaptive WAN scheduling
 
-The WSMux WAN preset keeps the warm pool and session ceiling. It
-limits extra active lanes when users arrive together. An isolated
-transfer retains WAN M partner selection. Two concurrent users can
-each use a pair when primary loss pressure, peer penalty and queue
-delay are absent. A partner uses a lane without counting as another
-user. At higher occupancy new streams stay on one lane. Existing
-pairs keep both lanes until they finish. The limit affects adaptive
-pairing only and does not change user admission.
+The default WSMux WAN preset retains 24 warm carriers and a limit of 26
+sessions. A single user can take a pair. A second user may take another
+pair when queues, loss and peer feedback are clear. Further requests can
+still use a single carrier. A partner consumes a lane, not another user.
+At four active lanes, transport pressure can request up to two more
+spares within the session limit. Normal idle retirement still applies.
 
-Linux peers with adaptive scheduling and pacing sample aggregate
-traffic every 200 ms on both ends. When at least three senders each advance
-by 256 KiB and reverse traffic reaches 512 KiB during a sample, they
-share an 8 MiB replay read target. A carrier with two consecutive
-inflated RTT samples uses its share of 7.5 MiB instead. Inflation
-means at least one sixth of the minimum RTT and at least 8 ms.
-Individual hints stay between 768 KiB and 3 MiB. The lower bound
-can cause aggregate credit to exceed the target.
+The server favors idle paths for small requests and reserves a preference
+for the last two warm carriers. This is a soft preference, not dedicated
+capacity. Recent retransmissions, slow early replies, peer feedback and
+queue delay can override it. The scheduler compares healthy partners on
+RTT skew, loss and recent delivery in both directions. A slower partner
+can lose a tie to a better match. Unknown rates do not disqualify an
+idle carrier. Existing pairs retain their fixed 64 KiB run order so
+older peers can still reconstruct the byte stream.
 
-When one sender slows down, the preceding sender count can contribute
-at most one extra slot for a single interval. This requires at least
-two busy carriers and 128 KiB of reverse traffic. A held count never
-renews itself. Losing the entire pool clears this history.
+On Linux with WAN mode, adaptive scheduling and adaptive pacing, both
+ends sample traffic every 200 ms. Three or more carriers advancing by
+at least 256 KiB with at least 512 KiB of reverse traffic share a replay
+read target of 8 MiB. A sender with sustained queue delay uses its share
+of 7.5 MiB. Per-sender targets are bounded to 768 KiB through 3 MiB,
+so their sum may exceed the target. If a sender slows, one previous
+slot can count for one extra interval while at least two active carriers
+and 128 KiB of reverse traffic remain.
 
-Outside duplex control, two active upload carriers with less than
-512 KiB of reverse traffic each get a separate hint if they deliver
-at least 512 KiB in the interval. The estimate uses the minimum
-RTT and delivered bandwidth. Two consecutive low-delay samples
-without new retransmissions permit 5% headroom and at most 64 KiB
-of growth per interval. Otherwise the previous ceiling cannot grow.
-The paired estimate starts from at least 4.125 MiB even after a
-smaller duplex hint, and is bounded above by 8 MiB.
-Two carriers can belong to separate users. Existing lower limits
-take precedence and pending replay bytes remain intact. This is a
-Linux WSMux WAN policy with both adaptive options enabled. It
-requires no change to the wire format or configuration keys.
-
-## WAN N-C trial
-
-The Linux WSMux WAN scheduler uses a temporary penalty for slow early
-responses on unpaired streams. The request must contain 1أ¢â‚¬â€œ2048 early
-bytes, the first reply chunk must fit in 2048 bytes and the carrier
-must have a measured RTT. A wait beyond three seconds is ignored.
-A penalty lasts four or eight feedback ticks and is cleared on socket
-replacement. Backend time can affect the sample, so it only changes
-placement preference for repeated short requests.
-
-An adaptive stripe can also fall back to a single carrier when RTT
-skew, loss or retransmission signals make the second lane risky.
-Existing pairs keep the same byte order. No extra probes are sent.
-These changes use the default preset and need no protocol extensions.
-
-## WAN M
-
-With the default WAN preset, WSMux keeps the warm pool of 24 and the
-26-session limit. When at least four lanes are active, transport pressure
-can increase the spare target by up to two within that limit. Existing
-idle retirement still applies. Short requests give less weight to busy
-queues. When selecting a second stripe, the server considers RTT skew,
-recent retransmission and loss. It never reorders an established pair.
-
-On a loaded sender, adaptive pacing limits replay payloads to 32 KiB,
-or 16 KiB when the queue and loss signals coincide. Clean paths retain
-their configured ceiling. Plain server replay frames of at least 4 KiB
-use vectored writes directly from the ring. Client masking is unchanged.
-
-A half-full receive bucket lowers the priority of a tracked carrier
-for new assignments. Existing streams keep their receive credits and
-backpressure behavior. A blocked reader can still delay existing streams
-on that carrier.
+Outside this duplex policy, two active senders on the server with less
+than 512 KiB of reverse traffic use independent upload estimates. For
+each qualifying sample the estimate gives one third weight to new
+delivery and two thirds to history. An idle sample, a changed socket
+or invalid timing clears the estimate. The target uses minimum RTT and
+10% headroom unless both RTT samples show queue inflation. It is
+bounded to 4.25 through 8 MiB. Two unrelated uploads may qualify.
+The smaller active limit wins. The sampler publishes a single result
+per carrier and only limits new reads. It never shrinks pending replay.
 
 After 30 seconds of stable control, the first fresh WSMux dial waits
-20ط£آ¢أ¢â€ڑآ¬أ¢â‚¬إ“25 ms instead of 80ط£آ¢أ¢â€ڑآ¬أ¢â‚¬إ“100 ms. Failed attempts retain the normal
-backoff. Authentication and generation retirement are unchanged.
-These scheduling and retry changes use `wan_fast`. The unmasked write
-optimization is independent of tuning.
+20–25 ms. Repeated failures use normal backoff. Authentication and
+generation retirement are unchanged. Unmasked plaintext replay frames
+of at least 4 KiB can use vectored writes. Client masking is unchanged.
 
 ## Setup
 

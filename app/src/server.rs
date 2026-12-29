@@ -643,6 +643,25 @@ fn lone_transfer_keeps_its_pair_but_a_burst_stops_growing() {
     assert!(!allow_extra_lane(32, 3, false));
 }
 
+// A striped receiver expects alternating 64 KiB runs. Prefer another
+// compatible partner when one lane would regularly wait for its peer.
+// Idle or very small samples cannot establish a capacity mismatch.
+fn partner_delay(primary: u32, other: u32) -> u64 {
+    if other < 65536 || primary <= other {
+        return 0;
+    }
+    (u64::from(primary - other) * 4 / u64::from(other)).min(3)
+}
+
+#[test]
+fn partner_delay_ignores_unknown_and_faster_lanes() {
+    assert_eq!(partner_delay(0, 0), 0);
+    assert_eq!(partner_delay(500000, 60000), 0);
+    assert_eq!(partner_delay(100000, 120000), 0);
+    assert_eq!(partner_delay(150000, 100000), 2);
+    assert_eq!(partner_delay(u32::MAX, 65536), 3);
+}
+
 fn weak_pair(risk: u64, peer: u8, slow: u8) -> bool {
     risk >= 12 || (risk >= 4 && (peer >= 4 || slow > 0))
 }
@@ -800,7 +819,9 @@ fn candidate(
             if i >= split && !interactive {
                 key.1 = key.1.saturating_add(1);
             } else if interactive && i < split {
-                key.1 = key.1.saturating_add(5);
+                // Prefer a warm short-request lane over a bulk lane with a
+                // marginally better RTT. Real loss and queue costs still win.
+                key.1 = key.1.saturating_add(if quick { 8 } else { 5 });
             } else if interactive && i >= split && i % 2 != turn % 2 {
                 // Rotate comparable idle paths without overriding a loss penalty.
                 key.1 = key.1.saturating_add(2);
@@ -925,7 +946,14 @@ impl Pool {
             {
                 continue;
             }
+            let lag = if self.plain_wan && self.adaptive_scheduler {
+                partner_delay(first.session.recent_receive_rate(), rate)
+                    .max(partner_delay(first.session.recent_send_rate(), upload))
+            } else {
+                0
+            };
             let quality = risk
+                + lag
                 + link.path.adaptive_delay.load(Relaxed)
                 + u64::from(link.path.loss_pressure.load(Relaxed)) * 2;
             let reserved = usize::from(state.entries.len() >= 12 && i >= state.entries.len() - 2);

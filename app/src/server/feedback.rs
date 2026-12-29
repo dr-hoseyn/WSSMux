@@ -2,6 +2,7 @@
 #[derive(Default, Clone, Copy)]
 struct Sample {
     baseline_rate: u64,
+    delivered: u64,
     cookie: u64,
     acked: u64,
     unsent: u32,
@@ -241,6 +242,7 @@ mod linux {
                 // Fixed offsets in linux/tcp.h struct tcp_info.
                 return Some(Sample {
                     baseline_rate: 0,
+                    delivered: 0,
                     cookie: u64::from_ne_bytes(b[60..68].try_into().ok()?),
                     acked: u64::from_ne_bytes(data.get(120..128)?.try_into().ok()?),
                     unsent: u32::from_ne_bytes(data.get(144..148)?.try_into().ok()?),
@@ -318,38 +320,42 @@ mod linux {
         assert_eq!(retrans_hold(0, Some(Sample { cookie: 2, ..b }), Some(a)), 0);
         assert_eq!(retrans_hold(0, Some(b), Some(b)), 0);
     }
-    // Limit newly admitted replay bytes, never pending data. For an
-    // isolated upload pair, allow one minimum RTT of delivered data
-    // plus headroom. Keep room to ramp back up after a slow sample.
-    fn pair_limit(s: Sample, old: Sample, previous: usize) -> usize {
+    // Two busy senders may be a striped upload or unrelated users. Keep
+    // independent estimates, keyed by socket generation, with no wire changes.
+    fn delivered(s: Sample, old: Sample) -> u64 {
         let (Some(t), Some(p)) = (s.at, old.at) else {
             return 0;
         };
         let dt = t.saturating_duration_since(p).as_micros();
-        if s.cookie != old.cookie || s.min_rtt_us == 0 || !(100000..=2000000).contains(&dt) {
+        let delta = s.acked.saturating_sub(old.acked);
+        if s.cookie != old.cookie || !(100000..=2000000).contains(&dt) || delta < 524288 {
             return 0;
         }
-        let bytes = s.acked.saturating_sub(old.acked);
-        if bytes < 524288 {
+        let rate = (u128::from(delta) * 1_000_000 / dt).min(u64::MAX as u128);
+        if old.delivered == 0 {
+            return rate as u64;
+        }
+        // One third new progress. Never retain a rate across a quiet sample.
+        ((rate + 2 * u128::from(old.delivered)) / 3) as u64
+    }
+
+    fn pair_limit(s: Sample, old: Sample) -> usize {
+        if s.delivered == 0 || s.min_rtt_us == 0 {
             return 0;
         }
-        let bdp = u128::from(bytes) * u128::from(s.min_rtt_us) / dt;
-        let clean = [s, old].iter().all(|v| {
+        let bdp = u128::from(s.delivered) * u128::from(s.min_rtt_us) / 1_000_000;
+        let queued = [old, s].iter().all(|v| {
             v.min_rtt_us > 0
-                && v.rtt_us >= v.min_rtt_us
-                && v.rtt_us - v.min_rtt_us <= (v.min_rtt_us / 12).max(4000)
-        }) && s.retrans == old.retrans;
-        // A single ACK burst cannot spend an entire extra RTT of credit.
-        // Recover in small steps on clean samples. Discard stale low
-        // duplex hints by starting from at least the paired floor.
-        const FLOOR: usize = 4224 << 10;
-        let ceiling = if clean {
-            previous.max(FLOOR).saturating_add(64 << 10).min(8 << 20)
-        } else {
-            previous.clamp(FLOOR, 8 << 20)
-        };
-        let target = if clean { bdp * 21 / 20 } else { bdp };
-        target.clamp(FLOOR as u128, ceiling as u128) as usize
+                && v.rtt_us.saturating_sub(v.min_rtt_us) >= (v.min_rtt_us / 8).max(9000)
+        });
+        // Retain N-E2 headroom on clean paths. Avoid feeding an existing
+        // RTT increase. Loss alone is not evidence of queue buildup.
+        let target = if queued { bdp } else { bdp * 11 / 10 };
+        target.clamp(4352 << 10, 8 << 20) as usize
+    }
+
+    fn tighter(a: usize, b: usize) -> usize {
+        if a == 0 || b == 0 { a.max(b) } else { a.min(b) }
     }
 
     // One weak interval should not open every sender's replay window.
@@ -414,7 +420,7 @@ mod linux {
     }
 
     #[test]
-    fn pair_credit_tracks_delivery_and_rejects_stale_samples() {
+    fn upload_samples_are_smoothed_and_reset_on_socket_change() {
         let t = std::time::Instant::now();
         let a = Sample {
             at: Some(t),
@@ -422,26 +428,69 @@ mod linux {
             rtt_us: 100000,
             ..Default::default()
         };
-        let b = Sample {
+        let mut b = Sample {
             at: Some(t + Duration::from_millis(200)),
             acked: 10 << 20,
             ..a
         };
-        assert_eq!(pair_limit(b, a, 0), 4288 << 10);
-        assert_eq!(pair_limit(b, a, 2 << 20), 4288 << 10);
-        assert_eq!(pair_limit(b, a, 5 << 20), 5184 << 10);
-        assert_eq!(pair_limit(b, a, 8 << 20), 5376 << 10);
-        let loss = Sample { retrans: 1, ..b };
-        assert_eq!(pair_limit(loss, a, 0), 4224 << 10);
-        assert_eq!(pair_limit(loss, a, 5 << 20), 5 << 20);
-        let burst = Sample {
-            acked: u64::MAX,
+        b.delivered = delivered(b, a);
+        assert_eq!(b.delivered, 50 << 20);
+        assert_eq!(pair_limit(b, a), 5632 << 10);
+        let c = Sample {
+            at: Some(t + Duration::from_millis(400)),
+            acked: 14 << 20,
             ..b
         };
-        assert_eq!(pair_limit(burst, a, usize::MAX), 8 << 20);
-        assert_eq!(pair_limit(Sample { cookie: 2, ..b }, a, 0), 0);
-        assert_eq!(pair_limit(b, b, 0), 0);
-        assert_eq!(pair_limit(a, b, 0), 0);
+        assert_eq!(delivered(c, b), 40 << 20);
+        assert_eq!(delivered(Sample { cookie: 1, ..c }, b), 0);
+        assert_eq!(
+            delivered(
+                Sample {
+                    acked: b.acked,
+                    ..c
+                },
+                b
+            ),
+            0
+        );
+        assert_eq!(delivered(b, c), 0);
+        assert_eq!(
+            delivered(
+                Sample {
+                    at: Some(t + Duration::from_secs(5)),
+                    ..c
+                },
+                b
+            ),
+            0
+        );
+        let q = Sample {
+            rtt_us: 140000,
+            ..b
+        };
+        assert_eq!(pair_limit(q, a), 5632 << 10);
+        assert_eq!(pair_limit(q, q), 5 << 20);
+        assert_eq!(pair_limit(Sample { delivered: 1, ..b }, a), 4352 << 10);
+        assert_eq!(
+            pair_limit(
+                Sample {
+                    delivered: u64::MAX,
+                    ..b
+                },
+                a
+            ),
+            8 << 20
+        );
+        assert_eq!(pair_limit(a, a), 0);
+    }
+
+    #[test]
+    fn publish_only_the_tightest_active_credit() {
+        assert_eq!(tighter(0, 0), 0);
+        assert_eq!(tighter(0, 10), 10);
+        assert_eq!(tighter(10, 0), 10);
+        assert_eq!(tighter(8, 10), 8);
+        assert_eq!(tighter(10, 8), 8);
     }
 
     async fn sample(app: Arc<App>, pool: Option<Arc<Pool>>) {
@@ -560,29 +609,31 @@ mod linux {
                         } else {
                             (0, 0, false)
                         };
-                    if manage
-                        && let Some((s, (old, _, _))) = current.zip(prior)
-                        && s.cookie == old.cookie
-                        && s.acked.saturating_sub(old.acked) >= 262144
-                    {
-                        let prior_hint = path.window_hint.load(Relaxed);
-                        busy.push((path.clone(), snapshot, s, old, prior_hint));
-                    }
                     let delay = delay + slowdown;
                     if owner.cfg.adaptive_pacing {
                         if owner.cfg.wan_fast {
-                            path.window_hint.store(
-                                current.zip(prior).map_or(0, |(s, (p, _, _))| {
-                                    // Preserve F's bounded credit on sustained RTT inflation.
-                                    // Loss still disables rate pacing independently.
-                                    if server {
-                                        s.upload_hint(p)
-                                    } else {
-                                        s.window_hint(p)
-                                    }
-                                }),
-                                Relaxed,
-                            );
+                            let hint = current.zip(prior).map_or(0, |(s, (p, _, _))| {
+                                if server {
+                                    s.upload_hint(p)
+                                } else {
+                                    s.window_hint(p)
+                                }
+                            });
+                            if manage
+                                && let Some((s, (old, _, _))) = current.as_mut().zip(prior)
+                                && s.cookie == old.cookie
+                                && s.acked.saturating_sub(old.acked) >= 262144
+                            {
+                                if server {
+                                    s.delivered = delivered(*s, old);
+                                }
+                                // Defer this store until aggregate pressure is known.
+                                // A temporary zero would let a writer refill unbounded
+                                // by the previous shared hint between two stores.
+                                busy.push((path.clone(), snapshot, *s, old, hint));
+                            } else {
+                                path.window_hint.store(hint, Relaxed);
+                            }
                         }
                         let old = path.loss_pressure.load(Relaxed);
                         let pressure = if lossy {
@@ -642,24 +693,15 @@ mod linux {
                 }
                 let (shared, fresh) = duplex_senders(busy.len(), reverse, prior_busy);
                 let pair = shared == 0 && server && busy.len() == 2 && reverse < 512 * 1024;
-                if shared > 0 || pair {
-                    for (path, snapshot, s, old, prior_hint) in busy {
-                        let cap = if pair {
-                            pair_limit(s, old, prior_hint)
-                        } else {
-                            shared_limit(shared, s, old)
-                        };
-                        if cap == 0 {
-                            continue;
-                        }
-                        let socket = path.socket.lock().unwrap();
-                        if *socket != snapshot {
-                            continue;
-                        }
-                        let hint = path.window_hint.load(Relaxed);
-                        if hint == 0 || hint > cap {
-                            path.window_hint.store(cap, Relaxed);
-                        }
+                for (path, snapshot, s, old, hint) in busy {
+                    let cap = if pair {
+                        pair_limit(s, old)
+                    } else {
+                        shared_limit(shared, s, old)
+                    };
+                    let socket = path.socket.lock().unwrap();
+                    if *socket == snapshot {
+                        path.window_hint.store(tighter(hint, cap), Relaxed);
                     }
                 }
                 (next, fresh)
