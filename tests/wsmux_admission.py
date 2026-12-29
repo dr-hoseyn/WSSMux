@@ -1,0 +1,189 @@
+"""Reproduce the WSMux control failover race in an isolated Linux network namespace.
+
+Run sh fixtures/generate.sh, then python3 tests/wsmux_admission.py /path/to/wssmux.
+Requires Python 3.11+, IPv6 loopback and an open-file limit of at least 2048.
+"""
+
+import asyncio as a
+import json
+import os
+import secrets
+import ssl
+import sys
+import tempfile
+from contextlib import AsyncExitStack, suppress
+from pathlib import Path
+
+HOST = "127.0.0.1"
+PKI = Path(__file__).resolve().parents[1] / "fixtures/lab-pki"
+
+
+async def pipe(reader, writer):
+    while data := await reader.read(65536):
+        writer.write(data)
+        await writer.drain()
+
+
+async def relay(reader, writer, connections, stalled):
+    upstream = None
+    tasks = []
+    try:
+        # Accept TCP, then withhold the WSMux challenge on one route.
+        header = await reader.readuntil(b"\r\n\r\n")
+        if stalled.is_set():
+            await reader.read()
+            return
+        remote, upstream = await a.open_connection(HOST, 28443)
+        upstream.write(header)
+        connections[upstream.get_extra_info("sockname")[1]] = (writer, upstream)
+        tasks = [
+            a.create_task(pipe(reader, upstream)),
+            a.create_task(pipe(remote, writer)),
+        ]
+        await a.wait(tasks, return_when=a.FIRST_COMPLETED)
+    except (OSError, a.IncompleteReadError):
+        pass
+    finally:
+        for task in tasks:
+            task.cancel()
+        await a.gather(*tasks, return_exceptions=True)
+        writer.close()
+        if upstream:
+            connections.pop(upstream.get_extra_info("sockname")[1], None)
+            # Delay remote close notification to model an in-flight open.
+            await a.sleep(0.09)
+            upstream.close()
+
+
+async def echo(reader, writer):
+    try:
+        await pipe(reader, writer)
+    except OSError:
+        pass
+    finally:
+        writer.close()
+
+
+async def exchange(reader, writer):
+    data = os.urandom(128)
+    writer.write(data)
+    await writer.drain()
+    assert await reader.readexactly(len(data)) == data
+
+
+async def run(binary, tmp):
+    pem = tmp / "server.pem"
+    pem.write_text(ssl.DER_cert_to_PEM_cert((PKI / "valid.der").read_bytes()))
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(pem, PKI / "valid.key")
+    client = ssl.create_default_context(cafile=PKI / "root.pem")
+
+    async def connect(port):
+        return await a.open_connection(
+            HOST, port, ssl=client, server_hostname="test.local"
+        )
+
+    async def probe(port):
+        async with a.timeout(5):
+            reader, writer = await connect(port)
+            try:
+                await exchange(reader, writer)
+            finally:
+                writer.close()
+
+    async def bulk(port):
+        reader, writer = await connect(port)
+        try:
+            while True:
+                await exchange(reader, writer)
+                await a.sleep(0.025)
+        finally:
+            writer.close()
+
+    token = tmp / "token"
+    token.write_text(secrets.token_hex(32))
+    token.chmod(0o600)
+    stalls = [a.Event(), a.Event()]
+    routes = [{}, {}]
+    processes = []
+    tasks = []
+    async with AsyncExitStack() as stack:
+        for n in range(4):
+            await stack.enter_async_context(
+                await a.start_server(echo, HOST, 29000 + n, ssl=server)
+            )
+        for i, host in enumerate([HOST, "::1"]):
+            await stack.enter_async_context(
+                await a.start_server(
+                    lambda r, w, i=i: relay(r, w, routes[i], stalls[i]), host, 28881 + i
+                )
+            )
+        try:
+            for role in ["server", "client"]:
+                config = tmp / role
+                hub = "127.0.0.1:28443" if role == "server" else "127.0.0.1:28881"
+                settings = f'role="{role}"\nprotocol="wsmux"\nhub="{hub}"\ntoken_file="token"\nmanual_tuning=true\nsessions=512\nstatus_file="{role}.json"\n'
+                if role == "server":
+                    settings += "queue_limit=2048\nmap=" + json.dumps(
+                        [
+                            f"127.0.0.1:{28080 + j}=127.0.0.1:{29000 + j}"
+                            for j in range(4)
+                        ]
+                    )
+                else:
+                    settings += 'pool=64\nbackups=["[::1]:28882"]\nallow=' + json.dumps(
+                        [f"127.0.0.1:{29000 + j}" for j in range(4)]
+                    )
+                config.write_text(settings)
+                processes.append(
+                    await a.create_subprocess_exec(
+                        binary, role, "--config", role, cwd=tmp
+                    )
+                )
+                await a.sleep(0.25)
+            async with a.timeout(20):
+                while True:
+                    with suppress(OSError, ValueError):
+                        status = json.loads((tmp / "server.json").read_text())
+                        if status.get("current_carriers", 0) >= 64:
+                            break
+                    await a.sleep(0.1)
+            tasks = [a.create_task(bulk(28080 + i % 4)) for i in range(24)]
+            await a.sleep(1)
+            for trial in range(3):
+                peer = json.loads((tmp / "server.json").read_text())["peer"]
+                port = int(peer.rsplit(":", 1)[1])
+                active = next(i for i in range(2) if port in routes[i])
+                stalls[1 - active].set()
+                local, _ = routes[active][port]
+                local.transport.abort()
+
+                async def pair(i):
+                    await a.sleep(0.01 + i * 0.1)
+                    await a.gather(probe(28080 + i % 4), probe(29000 + i % 4))
+
+                await a.gather(*(pair(i) for i in range(10)))
+                stalls[1 - active].clear()
+                await a.sleep(2)
+                for task in tasks:
+                    if task.done():
+                        task.result()
+                        raise AssertionError("bulk stream exited")
+                print("PASS failover", trial + 1, flush=True)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await a.gather(*tasks, return_exceptions=True)
+            for process in processes:
+                process.terminate()
+            for process in processes:
+                try:
+                    await a.wait_for(process.wait(), 4)
+                except TimeoutError:
+                    process.kill()
+                    await process.wait()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        a.run(run(Path(sys.argv[1]).resolve(), Path(directory)))

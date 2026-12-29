@@ -43,9 +43,31 @@ The smaller active limit wins. The sampler publishes a single result
 per carrier and only limits new reads. It never shrinks pending replay.
 
 After 30 seconds of stable control, the first fresh WSMux dial waits
-20–25 ms. Repeated failures use normal backoff. Authentication and
-generation retirement are unchanged. Unmasked plaintext replay frames
+20–25 ms. Multi-hub retries back off up to two seconds. Authentication is unchanged. Unmasked plaintext replay frames
 of at least 4 KiB can use vectored writes. Client masking is unchanged.
+
+## Reverse TCP admission during recovery
+
+With multiple WSMux hubs, the client tries adjacent pairs even with a
+long dial budget. TCP handshakes can overlap. WebSocket upgrades remain
+serial. If the second TCP connection is ready, the first upgrade can
+yield after 750 ms or sooner when the dial budget is short. A slow
+but usable first hub may lose its turn to an unresponsive alternative.
+
+With the default drain setting, an unexpected control close leaves
+the old data listeners up for another 250 ms so that already dispatched
+opens can arrive. Shutdown and authorization cancellation interrupt
+that wait. No application bytes are retried. For three seconds after
+control reconnection the default backend start rate is limited to
+1024 per second. An explicit `backend_rate` disables this adjustment.
+
+Check `control_queue_full` (no generation) separately from
+`data_queue_full` (current generation present) and per-map refusals.
+`assignment_us_max` measures accept to successful carrier assignment.
+`backend_us_max` measures local prelude processing through successful
+backend connect. They have separate sample counts (`assignment_count`,
+`backend_count`) and exclude failed attempts. Do not add the two maxima
+to estimate the latency of a single connection.
 
 ## Setup
 
