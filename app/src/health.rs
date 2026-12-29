@@ -37,24 +37,35 @@ impl Rotation {
         order
     }
 
+    // A redial deliberately starts on the alternate after an I/O failure.
+    // Preserve that choice until probes actually disqualify it.
+    pub(super) fn avoid_failed(&self, first: usize, count: usize) -> Option<Vec<usize>> {
+        (self.rejoin_scores.len() == count
+            && !self.rejoin_scores[first].is_finite()
+            && self.rejoin_scores.iter().any(|score| score.is_finite()))
+        .then(|| self.rejoin_order(first, count))
+    }
+
     fn update(&mut self, samples: &[Sample]) {
+        let healthy = samples.iter().any(Sample::usable);
+        let eligible = |s: &Sample| s.reachable && (!healthy || s.usable());
         self.credit.resize(samples.len(), 0.);
         // The 1 ms floor and 8:1 weight cap apply only to data placement.
         self.rejoin_scores.clear();
         self.rejoin_scores.extend(
             samples
                 .iter()
-                .map(|s| if s.reachable { s.score } else { f64::INFINITY }),
+                .map(|s| if eligible(s) { s.score } else { f64::INFINITY }),
         );
         let best = samples
             .iter()
-            .filter(|s| s.reachable)
+            .filter(|s| eligible(s))
             .map(|s| s.score.max(1.))
             .fold(f64::INFINITY, f64::min);
         self.weights.resize(samples.len(), 0.);
         for ((weight, credit), sample) in self.weights.iter_mut().zip(&mut self.credit).zip(samples)
         {
-            *weight = if sample.reachable {
+            *weight = if eligible(sample) {
                 (best / sample.score.max(1.)).max(0.125)
             } else {
                 *credit = 0.;
@@ -113,6 +124,9 @@ struct Sample {
 }
 
 impl Sample {
+    fn usable(&self) -> bool {
+        self.reachable && !self.probe_transfer_timed_out
+    }
     fn add_rates(&mut self, tx: u32, rx: u32) {
         self.tx_bytes_per_sec += u64::from(tx);
         self.rx_bytes_per_sec += u64::from(rx);
@@ -121,7 +135,10 @@ impl Sample {
 
 impl History {
     fn needs_payload(&self, round: u32, enabled: bool) -> bool {
-        enabled && (round == 0 || self.rtts.back() == Some(&None))
+        enabled
+            && (round == 0
+                || self.rtts.back() == Some(&None)
+                || matches!(self.transfer, Transfer::TimedOut))
     }
 
     fn probe(&mut self, result: Option<(f64, Transfer)>, payload: bool) -> Sample {
@@ -245,15 +262,17 @@ struct Choice {
 }
 impl Choice {
     fn choose(&mut self, s: &[Sample], cur: usize, percent: u32, streak: usize) -> usize {
+        let healthy = s.iter().any(Sample::usable);
         let best = s
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.reachable)
+            .filter(|(_, r)| r.reachable && (!healthy || r.usable()))
             .min_by(|a, b| a.1.score.total_cmp(&b.1.score))
             .map(|(i, _)| i)
             .unwrap_or(cur);
         if best == cur
             || (s[cur].reachable
+                && (!healthy || s[cur].usable())
                 && (s[best].score >= s[cur].score
                     || s[best].score > s[cur].score * (100 - percent) as f64 / 100.))
         {
@@ -374,6 +393,10 @@ fn degraded(current: &Sample, target: &Sample) -> bool {
         && !target.probe_transfer_timed_out
         && (!current.reachable
             || current.probe_transfer_timed_out
+            || (current.queue_ms >= 128
+                && current.queue_ms >= target.queue_ms.saturating_add(96)
+                && current.score > target.score * 1.5)
+            || (current.loss_pct >= target.loss_pct + 40. && current.loss_pct >= 40.)
             || (current.rtt_ms >= target.rtt_ms + 40. && current.rtt_ms >= target.rtt_ms * 1.25))
 }
 
@@ -395,17 +418,26 @@ fn migrate(app: &App, scores: &[Sample], target: usize, streaks: &mut [u8]) {
             0
         };
     }
-    if best != target || !streaks.iter().any(|n| *n >= 2) {
+    if best != target || !streaks.iter().any(|n| *n > 0) {
         return;
     }
     for entry in app.sessions.lock().unwrap().iter() {
         let Some(route) = &entry.route else { continue };
-        if streaks[route.load(Relaxed)] >= 2
+        let i = route.load(Relaxed);
+        if streaks[i] == 0 {
+            continue;
+        }
+        let Some(session) = entry.session.upgrade() else {
+            continue;
+        };
+        // Give occupied carriers an early make-before-break attempt on
+        // hard failure. Idle lanes and mere slowdowns still need two rounds.
+        if (streaks[i] >= 2 || (!scores[i].usable() && session.status().active > 0))
             && entry
                 .generation
                 .upgrade()
                 .is_some_and(|g| g.deadline.get().is_none())
-            && entry.session.upgrade().is_some_and(|s| !s.recovering())
+            && !session.recovering()
         {
             // No stored permit. A session already recovering must not migrate
             // again on a stale signal after its offset exchange.
@@ -760,6 +792,30 @@ mod tests {
         assert_eq!(scores[1].score, 230.);
         assert!(h.probe(light, false).probe_transfer_timed_out);
         assert!(!h.probe(light, true).probe_transfer_timed_out);
+    }
+
+    #[test]
+    fn transfer_timeout_removes_weight_and_retries_before_next_cycle() {
+        let mut h = History::default();
+        let bad = h.probe(Some((1., Transfer::TimedOut)), true);
+        let good = sample(400.);
+        let mut r = Rotation::default();
+        r.update(&[bad, good]);
+        assert!(h.needs_payload(1, true));
+        assert_eq!(r.rejoin_order(0, 2), [1, 0]);
+        assert_eq!(r.avoid_failed(0, 2), Some(vec![1, 0]));
+        assert_eq!(r.avoid_failed(1, 2), None);
+        for _ in 0..16 {
+            assert_eq!(r.pick(0, 2), 1);
+        }
+        assert_eq!(Choice::default().choose(&[bad, good], 0, 10, 1), 1);
+        r.update(&[bad, bad]);
+        assert_eq!(r.avoid_failed(0, 2), None);
+        assert_ne!(r.pick(0, 2), r.pick(0, 2));
+        let recovered = h.probe(Some((10., Transfer::Measured(5.))), true);
+        r.update(&[recovered, good]);
+        assert!((0..4).any(|_| r.pick(1, 2) == 0));
+        assert!(!h.needs_payload(2, true));
     }
 
     #[test]

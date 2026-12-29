@@ -412,3 +412,25 @@ To disable fast WAN behavior, set `manual_tuning = true` and
 Client status reports `standby_opened` and `standby_taken`. A claim can
 still fail during upgrade. Check `carrier_resumes` and `resume_failures`
 to confirm recovery.
+
+## WSMux progress and latency diagnostics
+
+With WAN fast mode and adaptive pacing, a sender that has transmitted
+a full replay window checks for a stationary cumulative ACK on wakeups.
+After four seconds without advancement it can rejoin once at that offset.
+The normal replay and offset checks apply. The limit prevents repeated
+early rejoins against a slow reader. Check `replay_stalls` alongside
+`carrier_resumes`, `resume_failures` and per-route traffic. This guard
+does not diagnose an idle stream or a blocked write still inside TCP.
+
+Linux sender feedback keeps the last socket cookie and retransmit count
+across skipped polls. Rate and pacing calculations require consecutive
+samples. With four or more busy duplex senders, two consecutive samples
+with RTT inflation of at least 50% and 24 ms reduce the shared target to
+6 MiB before the existing per-carrier limits apply.
+
+For a bidirectional benchmark, pair independent upload and download
+listeners or validate both directions on one full-duplex connection.
+iperf3 3.20 assigns direction by connection order in `--bidir` mode.
+Parallel carrier setup can change accept order. Investigate zero receive
+counts with a byte-verified transfer before attributing them to a stall.

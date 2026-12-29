@@ -296,6 +296,34 @@ mod linux {
     pub(in crate::server) async fn run(app: Arc<App>, pool: Arc<Pool>) {
         sample(app, Some(pool)).await
     }
+    fn remember(current: Option<Sample>, old: Option<(u64, u32)>) -> Option<(u64, u32)> {
+        current.map(|s| (s.cookie, s.retrans)).or(old)
+    }
+
+    #[test]
+    fn idle_sweeps_keep_only_retransmission_baseline() {
+        let s = Sample {
+            cookie: 42,
+            retrans: 7,
+            ..Default::default()
+        };
+        let mut counters = remember(Some(s), None);
+        for _ in 0..3 {
+            counters = remember(None, counters);
+        }
+        assert_eq!(counters, Some((42, 7)));
+        assert_eq!(
+            remember(
+                Some(Sample {
+                    cookie: 8,
+                    retrans: 0,
+                    ..s
+                }),
+                counters
+            ),
+            Some((8, 0))
+        );
+    }
     // Sparse traffic rarely leaves enough queued bytes to trigger bulk pacing.
     // Remember a fresh retransmission for five server samples, even if idle.
     fn retrans_hold(old: u8, current: Option<Sample>, prior: Option<Sample>) -> u8 {
@@ -408,7 +436,14 @@ mod linux {
             v.min_rtt_us > 0
                 && v.rtt_us.saturating_sub(v.min_rtt_us) >= (v.min_rtt_us / 6).max(8000)
         });
-        let budget = if queued {
+        let budget = if queued
+            && senders >= 4
+            && [s, old]
+                .iter()
+                .all(|v| v.rtt_us.saturating_sub(v.min_rtt_us) >= (v.min_rtt_us / 2).max(24000))
+        {
+            6usize << 20
+        } else if queued {
             7680usize << 10
         } else {
             8usize << 20
@@ -440,6 +475,12 @@ mod linux {
         assert_eq!(shared_limit(2, a, a), 0);
         assert_eq!(shared_limit(4, b, a), 2 << 20);
         assert_eq!(shared_limit(4, b, b), 1920 << 10);
+        let c = Sample {
+            rtt_us: 145000,
+            ..b
+        };
+        assert_eq!(shared_limit(4, c, b), 1920 << 10);
+        assert_eq!(shared_limit(4, c, c), 1536 << 10);
         assert_eq!(shared_limit(100, b, b), 768 << 10);
     }
 
@@ -542,7 +583,9 @@ mod linux {
         let mut sweep = 0usize;
         let mut prior_busy = 0;
         let mut last_rx = app.metrics.received.load(Relaxed);
-        let mut previous: HashMap<(Pair, u64), (Sample, u8, u8)> = HashMap::new();
+        type History = (Option<Sample>, u8, u8, Option<(u64, u32)>);
+        let mut previous: HashMap<(Pair, u64), History> = HashMap::new();
+        let mut scratch = HashMap::new();
         loop {
             // Smooth the sender's bursty ACK train over a longer interval.
             // Downloads still sample more often to react to short queues.
@@ -584,9 +627,11 @@ mod linux {
             sweep = sweep.wrapping_add(1);
             let server = pool.is_some();
             let owner = app.clone();
-            (previous, prior_busy) = tokio::task::spawn_blocking(move || {
+            (previous, scratch, prior_busy) = tokio::task::spawn_blocking(move || {
                 let mut sock = None;
-                let mut next = HashMap::with_capacity(previous.len());
+                let mut next = scratch;
+                next.clear();
+                next.reserve(previous.len());
                 let mut busy = Vec::new();
                 let sample_quiet = owner.cfg.adaptive_scheduler && links.len() <= 8;
                 let count = links.len();
@@ -596,7 +641,10 @@ mod linux {
                         continue;
                     };
                     let key = (pair, generation);
-                    let prior = previous.get(&key).copied();
+                    let state = previous.get(&key).copied();
+                    let baseline = state.and_then(|v| v.3);
+                    let prior =
+                        state.and_then(|(sample, local, peer, _)| sample.map(|s| (s, local, peer)));
                     // Idle carriers need no netlink query. Continue sampling
                     // a blocked sender even when it admits no fresh payload.
                     let active = session.take_tcp_activity()
@@ -627,7 +675,11 @@ mod linux {
                         let penalty = retrans_hold(
                             path.recent_retrans.load(Relaxed),
                             current,
-                            prior.map(|p| p.0),
+                            baseline.map(|(cookie, retrans)| Sample {
+                                cookie,
+                                retrans,
+                                ..Default::default()
+                            }),
                         );
                         path.recent_retrans.store(penalty, Relaxed);
                         // Age even an idle lane. Never let a stale sample exclude it.
@@ -637,7 +689,7 @@ mod linux {
                                 .try_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1)));
                         }
                     }
-                    let mut remote = prior.map_or(0, |(_, _, peer)| peer / 2);
+                    let mut remote = state.map_or(0, |(_, _, peer, _)| peer / 2);
                     let slowdown = if owner.cfg.wan_fast
                         && let (Some(s), Some((old, _, _))) = (current.as_mut(), prior)
                     {
@@ -733,8 +785,15 @@ mod linux {
                             session.report_tcp_score(score);
                         }
                     }
-                    if current.is_some() || remote > 0 {
-                        next.insert(key, (current.unwrap_or_default(), local, remote));
+                    // Retain the socket counters across skipped sweeps. Never feed an
+                    // old interval into pacing, throughput, or RTT estimates.
+                    let counters = if server && owner.cfg.wan_fast {
+                        remember(current, baseline)
+                    } else {
+                        None
+                    };
+                    if current.is_some() || remote > 0 || counters.is_some() {
+                        next.insert(key, (current, local, remote, counters));
                     }
                 }
                 let (shared, fresh) = duplex_senders(busy.len(), reverse, prior_busy);
@@ -759,7 +818,7 @@ mod linux {
                         path.window_hint.store(limit, Relaxed);
                     }
                 }
-                (next, fresh)
+                (next, previous, fresh)
             })
             .await
             .unwrap_or_default();

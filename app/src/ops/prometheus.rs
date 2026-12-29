@@ -82,6 +82,7 @@ pub(super) fn render(snapshot: &Value) -> String {
         ("sent", "sent_bytes_total"),
         ("received", "received_bytes_total"),
         ("reconnects", "reconnects_total"),
+        ("replay_stalls", "replay_stalls_total"),
         ("resume_attempts", "resume_attempts_total"),
         ("upload_limited", "upload_limited_samples_total"),
         ("duplex_limited", "duplex_limited_samples_total"),

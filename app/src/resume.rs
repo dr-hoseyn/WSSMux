@@ -209,10 +209,19 @@ fn bbr_window_respects_small_budgets_and_batch_headroom() {
 
 #[derive(Default)]
 struct Replay {
+    last_stall: Option<u64>,
     base: u64,
     bytes: VecDeque<u8>,
 }
 impl Replay {
+    // At most one early rejoin per stuck offset, even across physical sockets.
+    fn mark_stall(&mut self, ack: u64) -> bool {
+        if ack != self.base || self.last_stall == Some(ack) {
+            return false;
+        }
+        self.last_stall = Some(ack);
+        true
+    }
     fn end(&self) -> u64 {
         self.base + self.bytes.len() as u64
     }
@@ -942,10 +951,11 @@ async fn send(
     let plain_wan = app.cfg.wan_fast
         && app.cfg.adaptive_pacing
         && matches!(app.cfg.credentials().security, Security::WsMux);
+    let mut blocked: Option<(u64, Instant)> = None;
     let mut cursor = tx.base;
     let mut budget = WriteBudget::default();
     let mut paced_bytes = 0usize;
-    let mut pace_start = Instant::now();
+    let mut pace_start = None;
     let mut reported = changed.borrow().1;
     let mut pulse = false;
     let mut last_bulk = Some(Instant::now());
@@ -962,6 +972,18 @@ async fn send(
             return Err("ack beyond write".into());
         }
         tx.accept(ack)?;
+        if plain_wan && tx.bytes.len() >= limit && cursor == tx.end() {
+            let (offset, since) = *blocked.get_or_insert_with(|| (ack, Instant::now()));
+            if offset != ack {
+                blocked = Some((ack, Instant::now()));
+            } else if since.elapsed() >= Duration::from_secs(4) && tx.mark_stall(changed.borrow().0)
+            {
+                app.metrics.replay_stalls.fetch_add(1, Relaxed);
+                return Err("replay window stopped advancing".into());
+            }
+        } else {
+            blocked = None;
+        }
         let pending = heartbeats.take();
         if let Some(data) = pending.pong {
             writer
@@ -986,10 +1008,11 @@ async fn send(
             let bulk = tx.end() - cursor >= 16384;
             // Short records under sustained loss reduce write monopolization
             // and let ACK/control records run between bulk records.
+            let pressure = path.loss_pressure.load(Relaxed);
             let record_bytes = if app.cfg.adaptive_pacing
                 && app.cfg.resume_record_bytes > 32784
                 && tx.end() - cursor > 32784
-                && path.loss_pressure.load(Relaxed) >= 2
+                && pressure >= 2
             {
                 app.metrics.loss_record_turns.fetch_add(1, Relaxed);
                 32784
@@ -997,11 +1020,7 @@ async fn send(
                 app.cfg.resume_record_bytes
             };
             let record_bytes = if plain_wan {
-                plain_record(
-                    record_bytes,
-                    path.loss_pressure.load(Relaxed),
-                    path.send_congested.load(Relaxed),
-                )
+                plain_record(record_bytes, pressure, path.send_congested.load(Relaxed))
             } else {
                 record_bytes
             };
@@ -1025,20 +1044,21 @@ async fn send(
                 let rate = path.pacing_bytes_per_sec.load(Relaxed);
                 if rate == 0 || !bulk {
                     paced_bytes = 0;
-                    pace_start = Instant::now();
+                    pace_start = None;
                 } else {
+                    let start = *pace_start.get_or_insert_with(Instant::now);
                     paced_bytes += size;
                     if paced_bytes >= 32768 {
                         let target = Duration::from_micros(
                             (paced_bytes as u64 * 1_000_000 / rate).min(2000),
                         );
-                        let delay = target.saturating_sub(pace_start.elapsed());
+                        let delay = target.saturating_sub(start.elapsed());
                         if delay >= Duration::from_millis(1) {
                             app.metrics.pacing_waits.fetch_add(1, Relaxed);
                             sleep(delay).await;
                         }
                         paced_bytes = 0;
-                        pace_start = Instant::now();
+                        pace_start = Some(Instant::now());
                     }
                 }
             }
@@ -1057,7 +1077,7 @@ async fn send(
         }
         budget.reset_turn();
         paced_bytes = 0;
-        pace_start = Instant::now();
+        pace_start = None;
         let next = async {
             if tx.bytes.len() >= limit {
                 sleep(PROBE_AFTER).await;
@@ -1077,6 +1097,66 @@ async fn send(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn full_window_without_progress_rejoins_even_when_control_is_live() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (app, up, _peer) = wsmux_pair("stalled-replay-window").await;
+                let cfg = wssmux_smux::Config::new(up.info.version, false);
+                let (_reader, mut writer) = up.framed().unwrap().split();
+                let mut attached = None;
+                let _session = Session::start_managed(Role::Client, cfg, true, false, |port| {
+                    attached = Some(port);
+                    std::future::pending()
+                })
+                .unwrap();
+                let mut port = attached.unwrap();
+                let mut tx = Replay::default();
+                tx.append(&[7; 4096]).unwrap();
+                let (_progress, changed) = watch::channel((0, 0));
+                let heartbeats = Heartbeats::default();
+                let path = TcpPath::default();
+                tokio::time::pause();
+                let start = Instant::now();
+                let err = timeout(
+                    Duration::from_secs(8),
+                    send(
+                        &app,
+                        &mut writer,
+                        &mut port.outbound,
+                        &mut tx,
+                        4096,
+                        changed,
+                        &heartbeats,
+                        &path,
+                    ),
+                )
+                .await
+                .unwrap()
+                .unwrap_err();
+                assert!(err.to_string().contains("replay window stopped"));
+                assert!(start.elapsed() >= Duration::from_secs(4));
+                assert_eq!(app.metrics.replay_stalls.load(Relaxed), 1);
+                assert_eq!(tx.bytes.len(), 4096);
+                assert!(!tx.mark_stall(0));
+            });
+    }
+
+    #[test]
+    fn stalled_offset_can_only_rejoin_once_until_a_real_ack() {
+        let mut tx = Replay::default();
+        tx.append(&[5; 128]).unwrap();
+        assert!(!tx.mark_stall(1));
+        assert!(tx.mark_stall(0));
+        assert!(!tx.mark_stall(0));
+        tx.accept(1).unwrap();
+        assert!(tx.mark_stall(1));
+        assert_eq!(tx.bytes.len(), 127);
+    }
 
     #[test]
     fn blocked_writer_coalesces_pulses_and_keeps_latest_pong_payload() {
@@ -2390,6 +2470,7 @@ token_file={}"#,
         assert!(tx.bytes.iter().copied().eq(expected));
         let mut overflow = Replay {
             base: u64::MAX - 2,
+            last_stall: None,
             bytes: VecDeque::new(),
         };
         assert!(

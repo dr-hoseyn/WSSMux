@@ -232,6 +232,7 @@ pub struct Metrics {
     pub resumed: AtomicU64,
     pub last_resume_ms: AtomicU64,
     pub max_resume_ms: AtomicU64,
+    pub replay_stalls: AtomicU64,
     pub resume_attempts: AtomicU64,
     pub upload_limited: AtomicU64,
     pub duplex_limited: AtomicU64,
@@ -468,6 +469,7 @@ impl Metrics {
         let resources = json!({
           "recovering_carriers":recovering,
           "last_resume_ms":self.last_resume_ms.load(Relaxed),"max_resume_ms":self.max_resume_ms.load(Relaxed),
+          "replay_stalls":self.replay_stalls.load(Relaxed),
           "resume_attempts":self.resume_attempts.load(Relaxed),
           "upload_limited":self.upload_limited.load(Relaxed),"duplex_limited":self.duplex_limited.load(Relaxed),
           "carrier_resumes":self.resumed.load(Relaxed),"resume_failures":self.resume_failed.load(Relaxed),
