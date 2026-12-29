@@ -98,6 +98,10 @@ EOF
   cmp before install.sh
 )
 
+printf '1\n0\n' | sh "$stage/install.sh" --menu
+test -f "$INSTALLED"
+rm "$INSTALLED" "$EXECUTED"
+
 sh "$stage/install.sh"
 test -f "$INSTALLED"
 test -f "$EXECUTED"

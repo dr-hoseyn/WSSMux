@@ -40,6 +40,20 @@ The small-host profile caps concurrent users at 512 before descriptor and memory
 
 ## Linux setup
 
+For an interactive installer and service menu, run the following from a private directory on Linux with systemd. Run `wssmux-menu` again to manage either role. Repeat the download and install commands to refresh the menu and trusted release checksums.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/dr-hoseyn/WSSMux/main/install.sh -o install.sh &&
+sudo install -m 0755 install.sh /usr/local/bin/wssmux-menu &&
+wssmux-menu
+```
+
+From a checkout, use `sh install.sh --menu`. Choose **1** to install or update, then **2** (server) or **3** (client). Provision credentials as described below. Edit and check the config before starting. Start and enable at boot are separate actions. Updates leave running processes alone until you restart them.
+
+Each role has service status, tunnel readiness and three journal views. Recent logs shows 100 entries. Live log starts with 200 entries and follows new ones until Ctrl+C. Logs since boot shows up to 200 entries from the current boot. Retention follows the system journal policy.
+
+### Non-interactive installation
+
 Install [the latest published WSSMux release](https://github.com/dr-hoseyn/WSSMux/releases/latest) from Bash on Linux with systemd (x86_64 or ARM64).
 
 ```sh
