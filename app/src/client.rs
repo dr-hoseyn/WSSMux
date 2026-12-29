@@ -45,6 +45,9 @@ pub(super) async fn dial_with(
 ) -> Result<((ws::Upgraded, Endpoints), usize)> {
     let hubs = &app.cfg.hubs;
     let control_rejoin = path == "/channel" && opts.rejoin.is_some();
+    // TCP reachability does not imply a responsive WebSocket upgrade.
+    // Give a second WSMux hub a chance before a short ingress TLS deadline.
+    let fast_pair = hubs.len() > 1 && matches!(app.cfg.credentials().security, Security::WsMux);
     let order = control_rejoin.then(|| {
         app.metrics
             .rotation
@@ -64,7 +67,7 @@ pub(super) async fn dial_with(
         }
         let left = deadline - now;
         let count = hubs.len() - offset;
-        let (width, budget) = if control_rejoin {
+        let (width, budget) = if control_rejoin || fast_pair {
             rejoin_batch(left, count, offset == 0)
         } else {
             batch(left, count, offset == 0)
@@ -72,6 +75,7 @@ pub(super) async fn dial_with(
         let end = now + budget;
         let gate = UpgradeGate {
             deadline: (width == 2).then_some(end),
+            fast_pair,
             ..Default::default()
         };
         let attempt = |pos: usize| {
@@ -419,6 +423,7 @@ pub(super) struct UpgradeGate {
     serial: tokio::sync::Mutex<()>,
     deadline: Option<tokio::time::Instant>,
     waiting: tokio::sync::Notify,
+    fast_pair: bool,
 }
 
 impl UpgradeGate {
@@ -426,6 +431,8 @@ impl UpgradeGate {
         if let Ok(guard) = self.serial.try_lock() {
             return guard;
         }
+        // Both candidates are polled by staggered in one task. Leave no
+        // stored permit that could cancel the fallback's own upgrade.
         self.waiting.notify_waiters();
         self.serial.lock().await
     }
@@ -437,7 +444,13 @@ impl UpgradeGate {
         if let Some(end) = self.deadline {
             let waiting = self.waiting.notified();
             let left = end.saturating_duration_since(tokio::time::Instant::now());
-            if let Ok(result) = timeout(left - left / 3, &mut work).await {
+            let share = left - left / 3;
+            let share = if self.fast_pair {
+                share.min(Duration::from_millis(750))
+            } else {
+                share
+            };
+            if let Ok(result) = timeout(share, &mut work).await {
                 return result;
             }
             // A sibling still connecting over TCP or TLS cannot use the
@@ -926,6 +939,12 @@ async fn connect_loop(app: Arc<App>) -> Result<()> {
     let mut stop = app.halt.token();
     let mut first = 0;
     let mut delay = 400;
+    let cap = if app.cfg.hubs.len() > 1 && matches!(app.cfg.credentials().security, Security::WsMux)
+    {
+        2000
+    } else {
+        10000
+    };
     let mut carriers = Carriers::default();
     while !stop.requested() {
         if generation(app.clone(), &mut first, &mut delay, &mut carriers)
@@ -939,7 +958,7 @@ async fn connect_loop(app: Arc<App>) -> Result<()> {
         let _ = carriers
             .during(stop.until(sleep(Duration::from_millis(jitter(delay)))))
             .await;
-        delay = (delay * 2).clamp(400, 10000);
+        delay = (delay * 2).clamp(400, cap);
     }
     finish(&mut carriers.tasks).await;
     Ok(())
@@ -1107,11 +1126,19 @@ mod tests {
             .build()
             .unwrap()
             .block_on(async {
-                for ready_ms in [1000, 2200, 2800] {
+                for (ready_ms, fast_pair) in [
+                    (1000, false),
+                    (2200, false),
+                    (2800, false),
+                    (150, true),
+                    (1400, true),
+                    (2800, true),
+                ] {
                     let start = tokio::time::Instant::now();
                     let end = start + Duration::from_secs(3);
                     let gate = UpgradeGate {
                         deadline: Some(end),
+                        fast_pair,
                         ..Default::default()
                     };
                     let primary = async {
@@ -1141,7 +1168,8 @@ mod tests {
                     } else {
                         assert_eq!(result, "backup");
                         let elapsed = start.elapsed().as_millis();
-                        let expected = ready_ms.max(2000) as u128 + 100;
+                        let expected =
+                            ready_ms.max(if fast_pair { 750 } else { 2000 }) as u128 + 100;
                         assert!((expected..expected + 20).contains(&elapsed), "{elapsed}");
                     }
                 }
