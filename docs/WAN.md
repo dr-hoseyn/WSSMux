@@ -57,6 +57,11 @@ and requires resumable framing. No wire negotiation is necessary.
 
 ### Interactive load under bulk traffic
 
+When fast WSMux recognizes a repeated short request, it adds a placement
+penalty for a carrier with both an active download and a live queue.
+An idle carrier or an unqueued download gets no extra penalty. This
+changes only the ranking of eligible carriers for a new request.
+
 An adaptive server may request up to four warm spare connections for
 16 assigned lanes when the peers have capacity. Existing session limits
 still apply. These are shared spares, not dedicated lanes. An idle carrier
@@ -412,3 +417,49 @@ To disable fast WAN behavior, set `manual_tuning = true` and
 Client status reports `standby_opened` and `standby_taken`. A claim can
 still fail during upgrade. Check `carrier_resumes` and `resume_failures`
 to confirm recovery.
+
+## WSMux progress and latency diagnostics
+
+With WAN fast mode and adaptive pacing, WSMux checks cumulative ACK
+progress when the outstanding payload reaches 512 KiB or fills a smaller
+replay window. This also covers a pending frame write and an application
+that has stopped supplying new data.
+After four seconds without advancement it can rejoin once at that offset.
+For a blocked frame, the byte threshold only arms the check. If the
+cumulative ACK advances at a check, the writer keeps the same frame and
+checks again four seconds later, even below the threshold. The original
+13-second deadline still caps the entire write. These checks do not bound
+end-to-end application recovery time.
+The normal replay and offset checks apply. The limit prevents repeated
+early rejoins against a slow reader. Check `replay_stalls` alongside
+`carrier_resumes`, `resume_failures` and per-route traffic. This guard
+does not diagnose idle streams, smaller pending transfers or slow but
+continuously advancing acknowledgments.
+
+With adaptive scheduling and pacing on Linux, a single busy WSMux
+download sender with little reverse traffic can trim its existing window
+hint to 110% of estimated bandwidth times minimum RTT (1 MiB floor).
+The sender retains the larger of two consecutive smoothed delivery
+estimates from the same socket. Each interval needs at least 512 KiB
+of ACK progress. A missing estimate prevents this extra reduction.
+This requires two samples with at least 64 KiB unsent, RTT inflation of
+at least 20% and 12 ms, and no new retransmissions. It never raises a
+smaller hint. Duplex and multi-sender traffic retain their existing caps.
+
+Linux sender feedback keeps the last socket cookie and retransmit count
+across skipped polls. Rate and pacing calculations require consecutive
+samples. With four or more busy duplex senders, two consecutive samples
+with RTT inflation of at least 50% and 24 ms reduce the shared target to
+6 MiB before per-carrier limits apply. Under substantial reverse traffic,
+the WSMux client can expand the download cap by half when both RTT
+samples are clean. With eight or more active senders the server reduces
+the upload cap by one eighth under pressure. The existing replay budget
+remains the ceiling. For two upload lanes with stable RTT and persistent
+backlog the target rises from 120% to 130% of the estimated bandwidth-delay
+product. These directions assume the forwarding listener is the ingress.
+
+For a bidirectional benchmark, pair independent upload and download
+listeners or validate both directions on one full-duplex connection.
+iperf3 3.20 assigns direction by connection order in `--bidir` mode.
+Parallel carrier setup can change accept order. Investigate zero receive
+counts with a byte-verified transfer before attributing them to a stall.

@@ -34,17 +34,38 @@ and 128 KiB of reverse traffic remain.
 Outside this duplex policy, two active senders on the server with less
 than 512 KiB of reverse traffic use independent upload estimates. For
 each qualifying sample the estimate gives one third weight to new
-delivery and two thirds to history. An idle sample, a changed socket
+delivery and two thirds to history. If delivery improves while the unsent
+queue shrinks and RTT does not rise, the new sample gets half weight. An idle sample, a changed socket
 or invalid timing clears the estimate. The paired target applies only when
 RTT rises or unsent data persist for two samples. It uses minimum RTT
-and 10% headroom unless both samples show queue inflation. It is
+and 20% headroom for a persistent backlog with low RTT, 10% for
+a rising RTT, and no headroom after two inflated samples. Two severe
+samples (at least 50% and 30 ms above baseline) reduce the target to 90%. It is
 bounded to 4.25 through 8 MiB. Two unrelated uploads may qualify.
 The smaller active limit wins. The sampler publishes a single result
 per carrier and only limits new reads. It never shrinks pending replay.
 
 After 30 seconds of stable control, the first fresh WSMux dial waits
-20–25 ms. Multi-hub retries back off up to two seconds. Authentication is unchanged. Unmasked plaintext replay frames
+20–25 ms. Retry delays grow up to two seconds. On a single WAN hub
+the control dial is capped at four seconds and each data recovery dial
+at three seconds, subject to a shorter configured timeout. Authentication is unchanged. Unmasked plaintext replay frames
 of at least 4 KiB can use vectored writes. Client masking is unchanged.
+
+## Reading the status file
+
+The client counts replacement dial rounds in `resume_attempts`. Compare
+it with `carrier_resumes` and `resume_failures` to distinguish retries
+from failed recoveries. Both peers report `last_resume_ms` and
+`max_resume_ms` from local detection to successful offset exchange.
+These values exclude time spent detecting the outage. A longer recovery
+window can retain stream buffers and carrier permits longer.
+
+`upload_limited` and `duplex_limited` count carrier samples with an
+active credit limit in the respective modes. These counters do not
+measure dropped packets. The corresponding Prometheus counters end
+in `_limited_samples_total`. Idle priority lanes in large managed
+pools need a TCP query only every fourth interval. Active or congested
+lanes remain eligible every interval.
 
 ## Reverse TCP admission during recovery
 
@@ -129,7 +150,7 @@ In WSMux, `version = "auto"` selects smux v2. [Automatic recovery](RESUME.md)
 is negotiated for both smux versions. The request proof includes the
 resume offer and the reply proof covers the issued ticket. Tickets are
 visible on the wire. The client must authenticate each new connection.
-After detecting a broken data carrier, it has up to 30 seconds to reconnect
+After detecting a broken data carrier, it has up to 90 seconds in WAN mode (otherwise 30 seconds) to reconnect
 to the same running server. Streams pause during recovery. Restarting a
 peer or exhausting the recovery window can still end those streams.
 Recovery requires the same server process. Loss of the control socket

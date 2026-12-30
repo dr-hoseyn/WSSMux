@@ -9,7 +9,16 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 type Candidate = (ws::Upgraded, Endpoints, Option<control::Maps>);
 
 async fn dial(app: &App, path: &str, stop: Stop, first: usize) -> Result<(Candidate, usize)> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(app.cfg.dial);
+    let single_wan = path == "/channel"
+        && app.cfg.hubs.len() == 1
+        && app.cfg.wan_fast
+        && matches!(app.cfg.credentials().security, Security::WsMux);
+    let dial = if single_wan {
+        app.cfg.dial.min(4)
+    } else {
+        app.cfg.dial
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(dial);
     dial_with(app, path, stop, first, app.cfg.opts, deadline).await
 }
 #[derive(Default)]
@@ -45,13 +54,25 @@ pub(super) async fn dial_with(
     // TCP reachability does not imply a responsive WebSocket upgrade.
     // Give a second WSMux hub a chance before a short ingress TLS deadline.
     let fast_pair = hubs.len() > 1 && matches!(app.cfg.credentials().security, Security::WsMux);
-    let order = control_rejoin.then(|| {
+    // Keep the alternate first on equal scores, but do not send a
+    // recovering carrier back to a known payload black hole.
+    let order = if control_rejoin {
+        Some(
+            app.metrics
+                .rotation
+                .lock()
+                .unwrap()
+                .rejoin_order(first, hubs.len()),
+        )
+    } else if fast_pair && matches!(path, "/channel" | "/tunnel/resume") {
         app.metrics
             .rotation
             .lock()
             .unwrap()
-            .rejoin_order(first, hubs.len())
-    });
+            .avoid_failed(first, hubs.len())
+    } else {
+        None
+    };
     let mut offset = 0;
     let mut last = None;
     // A backup may connect to a different process. Its rejection cannot
@@ -138,6 +159,8 @@ pub(super) async fn dial_with(
             // but previously failed route can claim its replacement.
             let delay = if control_rejoin && offset == 0 {
                 (budget / 2).min(Duration::from_millis(750))
+            } else if fast_pair && path == "/channel" && offset == 0 && order.is_some() {
+                (budget / 5).min(Duration::from_millis(75))
             } else {
                 (budget / 5).min(Duration::from_millis(150))
             };
@@ -990,7 +1013,8 @@ async fn connect_loop(app: Arc<App>) -> Result<()> {
     let mut stop = app.halt.token();
     let mut first = 0;
     let mut delay = 400;
-    let cap = if app.cfg.hubs.len() > 1 && matches!(app.cfg.credentials().security, Security::WsMux)
+    let cap = if (app.cfg.wan_fast || app.cfg.hubs.len() > 1)
+        && matches!(app.cfg.credentials().security, Security::WsMux)
     {
         2000
     } else {

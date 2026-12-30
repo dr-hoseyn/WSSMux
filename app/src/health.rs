@@ -37,24 +37,35 @@ impl Rotation {
         order
     }
 
+    // A redial deliberately starts on the alternate after an I/O failure.
+    // Preserve that choice until probes actually disqualify it.
+    pub(super) fn avoid_failed(&self, first: usize, count: usize) -> Option<Vec<usize>> {
+        (self.rejoin_scores.len() == count
+            && !self.rejoin_scores[first].is_finite()
+            && self.rejoin_scores.iter().any(|score| score.is_finite()))
+        .then(|| self.rejoin_order(first, count))
+    }
+
     fn update(&mut self, samples: &[Sample]) {
+        let healthy = samples.iter().any(Sample::usable);
+        let eligible = |s: &Sample| s.reachable && (!healthy || s.usable());
         self.credit.resize(samples.len(), 0.);
         // The 1 ms floor and 8:1 weight cap apply only to data placement.
         self.rejoin_scores.clear();
         self.rejoin_scores.extend(
             samples
                 .iter()
-                .map(|s| if s.reachable { s.score } else { f64::INFINITY }),
+                .map(|s| if eligible(s) { s.score } else { f64::INFINITY }),
         );
         let best = samples
             .iter()
-            .filter(|s| s.reachable)
+            .filter(|s| eligible(s))
             .map(|s| s.score.max(1.))
             .fold(f64::INFINITY, f64::min);
         self.weights.resize(samples.len(), 0.);
         for ((weight, credit), sample) in self.weights.iter_mut().zip(&mut self.credit).zip(samples)
         {
-            *weight = if sample.reachable {
+            *weight = if eligible(sample) {
                 (best / sample.score.max(1.)).max(0.125)
             } else {
                 *credit = 0.;
@@ -113,6 +124,9 @@ struct Sample {
 }
 
 impl Sample {
+    fn usable(&self) -> bool {
+        self.reachable && !self.probe_transfer_timed_out
+    }
     fn add_rates(&mut self, tx: u32, rx: u32) {
         self.tx_bytes_per_sec += u64::from(tx);
         self.rx_bytes_per_sec += u64::from(rx);
@@ -121,7 +135,10 @@ impl Sample {
 
 impl History {
     fn needs_payload(&self, round: u32, enabled: bool) -> bool {
-        enabled && (round == 0 || self.rtts.back() == Some(&None))
+        enabled
+            && (round == 0
+                || self.rtts.back() == Some(&None)
+                || matches!(self.transfer, Transfer::TimedOut))
     }
 
     fn probe(&mut self, result: Option<(f64, Transfer)>, payload: bool) -> Sample {
@@ -245,15 +262,17 @@ struct Choice {
 }
 impl Choice {
     fn choose(&mut self, s: &[Sample], cur: usize, percent: u32, streak: usize) -> usize {
+        let healthy = s.iter().any(Sample::usable);
         let best = s
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.reachable)
+            .filter(|(_, r)| r.reachable && (!healthy || r.usable()))
             .min_by(|a, b| a.1.score.total_cmp(&b.1.score))
             .map(|(i, _)| i)
             .unwrap_or(cur);
         if best == cur
             || (s[cur].reachable
+                && (!healthy || s[cur].usable())
                 && (s[best].score >= s[cur].score
                     || s[best].score > s[cur].score * (100 - percent) as f64 / 100.))
         {
@@ -369,12 +388,68 @@ fn health_snapshot(hubs: &[std::net::SocketAddr], scores: &[Sample]) -> serde_js
 
 // A preference change alone can reflect a tiny score difference or
 // traffic on one busy stream. Require persistent path-level impairment.
+fn slow_payload(current: &Sample, target: &Sample) -> bool {
+    matches!(
+        (current.probe_transfer_ms, target.probe_transfer_ms),
+        (Some(a), Some(b)) if a >= 350. && a >= b * 2. && a - b >= 200.
+    )
+}
+
+#[test]
+fn payload_gap_must_be_material_and_comparable() {
+    let make = |t| History::default().probe(Some((100., Transfer::Measured(t))), true);
+    assert!(slow_payload(&make(650.), &make(140.)));
+    assert!(!slow_payload(&make(380.), &make(240.)));
+    assert!(!slow_payload(
+        &make(650.),
+        &History::default().record(Some(30.))
+    ));
+}
+
 fn degraded(current: &Sample, target: &Sample) -> bool {
     target.reachable
         && !target.probe_transfer_timed_out
         && (!current.reachable
             || current.probe_transfer_timed_out
+            || slow_payload(current, target)
+            || (current.queue_ms >= 128
+                && current.queue_ms >= target.queue_ms.saturating_add(96)
+                && current.score > target.score * 1.5)
+            || (current.loss_pct >= target.loss_pct + 40. && current.loss_pct >= 40.)
             || (current.rtt_ms >= target.rtt_ms + 40. && current.rtt_ms >= target.rtt_ms * 1.25))
+}
+
+// A failed migration can miss a notification while exchanging offsets.
+// Give occupied WSMux carriers one early retry after a hard route change.
+// A persistent outage must not increase the steady-state probe frequency.
+fn next_probe_delay(interval: u64, switched_on_failure: bool) -> Duration {
+    if switched_on_failure {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_secs(interval)
+    }
+}
+
+#[test]
+fn retry_early_only_for_a_new_failure_switch() {
+    assert_eq!(next_probe_delay(5, true), Duration::from_millis(500));
+    assert_eq!(next_probe_delay(5, false), Duration::from_secs(5));
+}
+
+// A retired generation can still own live streams. Its admission and
+// drain timers stay with the original owner across a path replacement.
+fn migration_due(streak: u8, usable: bool, active: bool, retired: bool) -> bool {
+    (!retired || active) && (streak >= 2 || (streak == 1 && !usable && active))
+}
+
+#[test]
+fn draining_carriers_follow_failover_only_with_live_streams() {
+    assert!(migration_due(1, false, true, true));
+    assert!(!migration_due(1, true, true, true));
+    assert!(migration_due(2, true, true, true));
+    assert!(!migration_due(2, false, false, true));
+    assert!(!migration_due(0, false, true, true));
+    assert!(migration_due(2, false, false, false));
 }
 
 fn migrate(app: &App, scores: &[Sample], target: usize, streaks: &mut [u8]) {
@@ -395,17 +470,30 @@ fn migrate(app: &App, scores: &[Sample], target: usize, streaks: &mut [u8]) {
             0
         };
     }
-    if best != target || !streaks.iter().any(|n| *n >= 2) {
+    if best != target || !streaks.iter().any(|n| *n > 0) {
         return;
     }
     for entry in app.sessions.lock().unwrap().iter() {
         let Some(route) = &entry.route else { continue };
-        if streaks[route.load(Relaxed)] >= 2
-            && entry
-                .generation
-                .upgrade()
-                .is_some_and(|g| g.deadline.get().is_none())
-            && entry.session.upgrade().is_some_and(|s| !s.recovering())
+        let i = route.load(Relaxed);
+        if streaks[i] == 0 {
+            continue;
+        }
+        let Some(session) = entry.session.upgrade() else {
+            continue;
+        };
+        // Give occupied carriers an early make-before-break attempt on
+        // hard failure. Idle lanes and mere slowdowns still need two rounds.
+        let Some(generation) = entry.generation.upgrade() else {
+            continue;
+        };
+        if !session.recovering()
+            && migration_due(
+                streaks[i],
+                scores[i].usable(),
+                session.status().active > 0,
+                generation.deadline.get().is_some(),
+            )
         {
             // No stored permit. A session already recovering must not migrate
             // again on a stale signal after its offset exchange.
@@ -421,13 +509,19 @@ async fn rounds(app: &Arc<App>, stop: Stop) {
     let mut scores = Vec::with_capacity(cfg.hubs.len());
     let mut choice = Choice::default();
     let mut streaks = vec![0u8; cfg.hubs.len()];
-    let mut round = 0;
+    let check_data = cfg.hubs.len() > 1
+        && cfg.opts.probe_payload
+        && matches!(cfg.credentials().security, Security::WsMux);
+    let mut round = 0u32;
     let mut updates = cfg.policy.subscribe();
     loop {
         let policy = *updates.borrow_and_update();
         let mut probes = JoinSet::new();
+        let refresh = check_data && (round.is_multiple_of(3) || streaks.contains(&1));
         for (i, &addr) in cfg.hubs.iter().enumerate() {
-            let payload = history[i].needs_payload(round, cfg.opts.probe_payload);
+            // Refresh both directions of the comparison together. Do not
+            // migrate on two copies of a single cached slow measurement.
+            let payload = history[i].needs_payload(round, cfg.opts.probe_payload) || refresh;
             let (app, stop) = (app.clone(), stop.clone());
             probes.spawn(async move {
                 let start = tokio::time::Instant::now();
@@ -480,9 +574,33 @@ async fn rounds(app: &Arc<App>, stop: Stop) {
                 .map(|(h, &(payload, t))| h.probe(t, payload)),
         );
         observe(app, &mut scores);
+        if check_data {
+            // A cold handshake may be fast while the data path is impaired.
+            // Compare only negotiated, reachable payloads.
+            if let Some(best) = scores
+                .iter()
+                .filter(|s| s.usable() && s.probe_transfer_ms.is_some())
+                .min_by(|a, b| {
+                    a.probe_transfer_ms
+                        .unwrap_or_default()
+                        .total_cmp(&b.probe_transfer_ms.unwrap_or_default())
+                })
+                .copied()
+            {
+                for sample in &mut scores {
+                    if sample.usable() && slow_payload(sample, &best) {
+                        sample.score += 350.;
+                    }
+                }
+            }
+        }
         app.metrics.rotation.lock().unwrap().update(&scores);
         let current = app.metrics.preferred.load(Relaxed);
         let next = choice.choose(&scores, current, policy.improvement, policy.streak);
+        let retry = current != next
+            && !scores[current].usable()
+            && scores[next].usable()
+            && matches!(cfg.credentials().security, Security::WsMux);
         prefer(app, next, "health");
         migrate(app, &scores, next, &mut streaks);
         // Rotation and route selection consume scores directly. Only the
@@ -495,7 +613,7 @@ async fn rounds(app: &Arc<App>, stop: Stop) {
         if matches!(
             either(
                 updates.changed(),
-                sleep(Duration::from_secs(policy.interval))
+                sleep(next_probe_delay(policy.interval, retry))
             )
             .await,
             Side::First(_)
@@ -760,6 +878,30 @@ mod tests {
         assert_eq!(scores[1].score, 230.);
         assert!(h.probe(light, false).probe_transfer_timed_out);
         assert!(!h.probe(light, true).probe_transfer_timed_out);
+    }
+
+    #[test]
+    fn transfer_timeout_removes_weight_and_retries_before_next_cycle() {
+        let mut h = History::default();
+        let bad = h.probe(Some((1., Transfer::TimedOut)), true);
+        let good = sample(400.);
+        let mut r = Rotation::default();
+        r.update(&[bad, good]);
+        assert!(h.needs_payload(1, true));
+        assert_eq!(r.rejoin_order(0, 2), [1, 0]);
+        assert_eq!(r.avoid_failed(0, 2), Some(vec![1, 0]));
+        assert_eq!(r.avoid_failed(1, 2), None);
+        for _ in 0..16 {
+            assert_eq!(r.pick(0, 2), 1);
+        }
+        assert_eq!(Choice::default().choose(&[bad, good], 0, 10, 1), 1);
+        r.update(&[bad, bad]);
+        assert_eq!(r.avoid_failed(0, 2), None);
+        assert_ne!(r.pick(0, 2), r.pick(0, 2));
+        let recovered = h.probe(Some((10., Transfer::Measured(5.))), true);
+        r.update(&[recovered, good]);
+        assert!((0..4).any(|_| r.pick(1, 2) == 0));
+        assert!(!h.needs_payload(2, true));
     }
 
     #[test]

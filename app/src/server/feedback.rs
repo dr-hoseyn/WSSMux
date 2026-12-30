@@ -296,6 +296,34 @@ mod linux {
     pub(in crate::server) async fn run(app: Arc<App>, pool: Arc<Pool>) {
         sample(app, Some(pool)).await
     }
+    fn remember(current: Option<Sample>, old: Option<(u64, u32)>) -> Option<(u64, u32)> {
+        current.map(|s| (s.cookie, s.retrans)).or(old)
+    }
+
+    #[test]
+    fn idle_sweeps_keep_only_retransmission_baseline() {
+        let s = Sample {
+            cookie: 42,
+            retrans: 7,
+            ..Default::default()
+        };
+        let mut counters = remember(Some(s), None);
+        for _ in 0..3 {
+            counters = remember(None, counters);
+        }
+        assert_eq!(counters, Some((42, 7)));
+        assert_eq!(
+            remember(
+                Some(Sample {
+                    cookie: 8,
+                    retrans: 0,
+                    ..s
+                }),
+                counters
+            ),
+            Some((8, 0))
+        );
+    }
     // Sparse traffic rarely leaves enough queued bytes to trigger bulk pacing.
     // Remember a fresh retransmission for five server samples, even if idle.
     fn retrans_hold(old: u8, current: Option<Sample>, prior: Option<Sample>) -> u8 {
@@ -335,7 +363,11 @@ mod linux {
         if old.delivered == 0 {
             return rate as u64;
         }
-        // One third new progress. Never retain a rate across a quiet sample.
+        // Follow a draining queue faster on recovery. Keep the slower
+        // estimate for isolated ACK bursts and when delivery falls.
+        if rate > u128::from(old.delivered) && s.unsent < old.unsent && s.rtt_us <= old.rtt_us {
+            return ((rate + u128::from(old.delivered)) / 2) as u64;
+        }
         ((rate + 2 * u128::from(old.delivered)) / 3) as u64
     }
 
@@ -356,8 +388,126 @@ mod linux {
         if !rising && pending < (bdp / 4).max(65536) {
             return 0;
         }
-        let target = if queued { bdp } else { bdp * 11 / 10 };
+        // Do not cut credit on the first rising sample as sharply
+        // as for a confirmed queue. Back off further for severe inflation.
+        let severe = queued
+            && [old, s]
+                .iter()
+                .all(|v| v.rtt_us.saturating_sub(v.min_rtt_us) >= (v.min_rtt_us / 2).max(30000));
+        let target = if severe {
+            bdp * 9 / 10
+        } else if queued {
+            bdp
+        } else if !rising {
+            bdp * 13 / 10
+        } else {
+            bdp * 11 / 10
+        };
         target.clamp(4352 << 10, 8 << 20) as usize
+    }
+
+    fn solo_download_hint(hint: usize, s: Sample, old: Sample) -> usize {
+        // Only trim existing credit on a persistently queued download.
+        // Leave the measured BDP plus headroom, and ignore loss recovery.
+        if hint == 0
+            || s.retrans != old.retrans
+            || s.unsent.min(old.unsent) < 65536
+            || [s, old].iter().any(|v| {
+                v.min_rtt_us == 0
+                    || v.rtt_us.saturating_sub(v.min_rtt_us) < (v.min_rtt_us / 5).max(12000)
+            })
+        {
+            return hint;
+        }
+        // Preserve the faster estimate while ACKs accelerate. Do not cut
+        // credit on a single low sample or after a socket change.
+        let rate = s.delivered.max(old.delivered);
+        if s.delivered == 0 || old.delivered == 0 || s.cookie != old.cookie {
+            return hint;
+        }
+        let budget = u128::from(rate) * u128::from(s.min_rtt_us) * 11 / 10_000_000;
+        hint.min(budget.clamp(1 << 20, 8 << 20) as usize)
+    }
+
+    #[test]
+    fn solo_credit_respects_loss_and_persistent_queue() {
+        let a = Sample {
+            at: Some(std::time::Instant::now()),
+            min_rtt_us: 100000,
+            rtt_us: 130000,
+            unsent: 131072,
+            delivered: 10000000,
+            ..Default::default()
+        };
+        let b = Sample {
+            at: Some(a.at.unwrap() + std::time::Duration::from_millis(400)),
+            acked: 4000000,
+            ..a
+        };
+        assert_eq!(solo_download_hint(2 << 20, b, a), 1100000);
+        assert_eq!(solo_download_hint(0, b, a), 0);
+        let cold = Sample { delivered: 0, ..a };
+        assert_eq!(solo_download_hint(2 << 20, b, cold), 2 << 20);
+        let faster = Sample {
+            delivered: 20000000,
+            ..a
+        };
+        assert_eq!(solo_download_hint(2 << 20, b, faster), 2 << 20);
+        assert_eq!(solo_download_hint(2 << 20, faster, a), 2 << 20);
+        for sample in [
+            Sample { retrans: 1, ..b },
+            Sample { unsent: 0, ..b },
+            Sample {
+                rtt_us: 103000,
+                ..b
+            },
+        ] {
+            assert_eq!(solo_download_hint(2 << 20, sample, a), 2 << 20);
+        }
+    }
+
+    // Upload ACKs and download payloads share the return path. Allow
+    // extra credit to the download sender only while reverse traffic
+    // is substantial and RTT is not already inflated.
+    fn directional_cap(
+        server: bool,
+        senders: usize,
+        reverse: u64,
+        s: Sample,
+        old: Sample,
+    ) -> usize {
+        let cap = shared_limit(senders, s, old);
+        if cap == 0 || reverse < 512 * 1024 {
+            return cap;
+        }
+        let clean = [s, old].iter().all(|v| {
+            v.min_rtt_us > 0 && v.rtt_us.saturating_sub(v.min_rtt_us) < (v.min_rtt_us / 6).max(8000)
+        });
+        if !server && clean {
+            return (cap + cap / 2).min(4 << 20);
+        }
+        if server && senders >= 8 && !clean {
+            return (cap * 7 / 8).max(640 << 10);
+        }
+        cap
+    }
+
+    #[test]
+    fn download_credit_needs_clean_rtt_and_reverse_traffic() {
+        let a = Sample {
+            min_rtt_us: 90000,
+            rtt_us: 91000,
+            ..Default::default()
+        };
+        let b = Sample {
+            rtt_us: 150000,
+            ..a
+        };
+        assert_eq!(directional_cap(false, 4, 1 << 20, a, a), 3 << 20);
+        assert_eq!(directional_cap(true, 4, 1 << 20, a, a), 2 << 20);
+        assert_eq!(directional_cap(false, 4, 1 << 20, b, b), 1536 << 10);
+        assert_eq!(directional_cap(false, 4, 0, a, a), 2 << 20);
+        assert_eq!(directional_cap(true, 16, 1 << 20, b, b), 672 << 10);
     }
 
     fn tighter(a: usize, b: usize) -> usize {
@@ -390,7 +540,14 @@ mod linux {
             v.min_rtt_us > 0
                 && v.rtt_us.saturating_sub(v.min_rtt_us) >= (v.min_rtt_us / 6).max(8000)
         });
-        let budget = if queued {
+        let budget = if queued
+            && senders >= 4
+            && [s, old]
+                .iter()
+                .all(|v| v.rtt_us.saturating_sub(v.min_rtt_us) >= (v.min_rtt_us / 2).max(24000))
+        {
+            6usize << 20
+        } else if queued {
             7680usize << 10
         } else {
             8usize << 20
@@ -422,6 +579,12 @@ mod linux {
         assert_eq!(shared_limit(2, a, a), 0);
         assert_eq!(shared_limit(4, b, a), 2 << 20);
         assert_eq!(shared_limit(4, b, b), 1920 << 10);
+        let c = Sample {
+            rtt_us: 145000,
+            ..b
+        };
+        assert_eq!(shared_limit(4, c, b), 1920 << 10);
+        assert_eq!(shared_limit(4, c, c), 1536 << 10);
         assert_eq!(shared_limit(100, b, b), 768 << 10);
     }
 
@@ -447,7 +610,18 @@ mod linux {
             ..b
         };
         assert_eq!(pair_limit(loaded, a), 0);
-        assert_eq!(pair_limit(loaded, loaded), 5632 << 10);
+        assert_eq!(pair_limit(loaded, loaded), (5 << 20) * 13 / 10);
+        let severe = Sample {
+            rtt_us: 180000,
+            ..loaded
+        };
+        assert_eq!(pair_limit(severe, severe), 4608 << 10);
+        let slow = Sample {
+            delivered: 10 << 20,
+            unsent: 1000000,
+            ..a
+        };
+        assert_eq!(delivered(b, slow), 30 << 20);
         let c = Sample {
             at: Some(t + Duration::from_millis(400)),
             acked: 14 << 20,
@@ -510,9 +684,12 @@ mod linux {
             && app.cfg.adaptive_pacing
             && app.cfg.adaptive_scheduler
             && matches!(app.cfg.credentials().security, crate::Security::WsMux);
+        let mut sweep = 0usize;
         let mut prior_busy = 0;
         let mut last_rx = app.metrics.received.load(Relaxed);
-        let mut previous: HashMap<(Pair, u64), (Sample, u8, u8)> = HashMap::new();
+        type History = (Option<Sample>, u8, u8, Option<(u64, u32)>);
+        let mut previous: HashMap<(Pair, u64), History> = HashMap::new();
+        let mut scratch = HashMap::new();
         loop {
             // Smooth the sender's bursty ACK train over a longer interval.
             // Downloads still sample more often to react to short queues.
@@ -551,12 +728,15 @@ mod linux {
                 prior_busy = 0;
                 continue;
             }
+            sweep = sweep.wrapping_add(1);
             let server = pool.is_some();
             let owner = app.clone();
-            (previous, prior_busy) = tokio::task::spawn_blocking(move || {
+            (previous, scratch, prior_busy) = tokio::task::spawn_blocking(move || {
                 let mut sock = None;
-                let mut next = HashMap::new();
-                let mut busy = Vec::new();
+                let mut next = scratch;
+                next.clear();
+                next.reserve(previous.len());
+                let mut busy = Vec::with_capacity(prior_busy.min(links.len()));
                 let sample_quiet = owner.cfg.adaptive_scheduler && links.len() <= 8;
                 let count = links.len();
                 for (i, (path, session)) in links.into_iter().enumerate() {
@@ -565,11 +745,17 @@ mod linux {
                         continue;
                     };
                     let key = (pair, generation);
-                    let prior = previous.get(&key).copied();
+                    let state = previous.get(&key).copied();
+                    let baseline = state.and_then(|v| v.3);
+                    let prior =
+                        state.and_then(|(sample, local, peer, _)| sample.map(|s| (s, local, peer)));
                     // Idle carriers need no netlink query. Continue sampling
                     // a blocked sender even when it admits no fresh payload.
                     let active = session.take_tcp_activity()
-                        || (server && owner.cfg.wan_fast && i + 2 >= count)
+                        || (server
+                            && owner.cfg.wan_fast
+                            && i + 2 >= count
+                            && (!manage || sweep.is_multiple_of(4)))
                         || sample_quiet
                         || prior.is_some_and(|(s, score, _)| s.unsent > 0 || score > 0);
                     let mut current = if active {
@@ -593,7 +779,11 @@ mod linux {
                         let penalty = retrans_hold(
                             path.recent_retrans.load(Relaxed),
                             current,
-                            prior.map(|p| p.0),
+                            baseline.map(|(cookie, retrans)| Sample {
+                                cookie,
+                                retrans,
+                                ..Default::default()
+                            }),
                         );
                         path.recent_retrans.store(penalty, Relaxed);
                         // Age even an idle lane. Never let a stale sample exclude it.
@@ -603,7 +793,7 @@ mod linux {
                                 .try_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1)));
                         }
                     }
-                    let mut remote = prior.map_or(0, |(_, _, peer)| peer / 2);
+                    let mut remote = state.map_or(0, |(_, _, peer, _)| peer / 2);
                     let slowdown = if owner.cfg.wan_fast
                         && let (Some(s), Some((old, _, _))) = (current.as_mut(), prior)
                     {
@@ -628,7 +818,18 @@ mod linux {
                                 if server {
                                     s.upload_hint(p)
                                 } else {
-                                    s.window_hint(p)
+                                    let hint = s.window_hint(p);
+                                    // Preserve a small download lane's headroom under
+                                    // simultaneous upload, except in severe queues.
+                                    if manage
+                                        && hint != 0
+                                        && reverse >= 512 * 1024
+                                        && s.rtt_us.saturating_sub(s.min_rtt_us) < s.min_rtt_us / 3
+                                    {
+                                        hint.max(3 << 20)
+                                    } else {
+                                        hint
+                                    }
                                 }
                             });
                             if manage
@@ -636,9 +837,8 @@ mod linux {
                                 && s.cookie == old.cookie
                                 && s.acked.saturating_sub(old.acked) >= 262144
                             {
-                                if server {
-                                    s.delivered = delivered(*s, old);
-                                }
+                                // Retain a socket-local rate for both sending directions.
+                                s.delivered = delivered(*s, old);
                                 // Defer this store until aggregate pressure is known.
                                 // A temporary zero would let a writer refill unbounded
                                 // by the previous shared hint between two stores.
@@ -699,24 +899,46 @@ mod linux {
                             session.report_tcp_score(score);
                         }
                     }
-                    if current.is_some() || remote > 0 {
-                        next.insert(key, (current.unwrap_or_default(), local, remote));
+                    // Retain the socket counters across skipped sweeps. Never feed an
+                    // old interval into pacing, throughput, or RTT estimates.
+                    let counters = if server && owner.cfg.wan_fast {
+                        remember(current, baseline)
+                    } else {
+                        None
+                    };
+                    if current.is_some() || remote > 0 || counters.is_some() {
+                        next.insert(key, (current, local, remote, counters));
                     }
                 }
                 let (shared, fresh) = duplex_senders(busy.len(), reverse, prior_busy);
                 let pair = shared == 0 && server && busy.len() == 2 && reverse < 512 * 1024;
+                let solo = !server && busy.len() == 1 && reverse < 512 * 1024;
                 for (path, snapshot, s, old, hint) in busy {
+                    let hint = if solo {
+                        solo_download_hint(hint, s, old)
+                    } else {
+                        hint
+                    };
                     let cap = if pair {
                         pair_limit(s, old)
                     } else {
-                        shared_limit(shared, s, old)
+                        directional_cap(server, shared, reverse, s, old)
                     };
                     let socket = path.socket.lock().unwrap();
                     if *socket == snapshot {
-                        path.window_hint.store(tighter(hint, cap), Relaxed);
+                        let limit = tighter(hint, cap);
+                        if limit != 0 && (pair || shared != 0) {
+                            let counter = if pair {
+                                &owner.metrics.upload_limited
+                            } else {
+                                &owner.metrics.duplex_limited
+                            };
+                            counter.fetch_add(1, Relaxed);
+                        }
+                        path.window_hint.store(limit, Relaxed);
                     }
                 }
-                (next, fresh)
+                (next, previous, fresh)
             })
             .await
             .unwrap_or_default();

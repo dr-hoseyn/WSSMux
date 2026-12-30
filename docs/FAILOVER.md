@@ -28,16 +28,32 @@ peer stays connected. Check `route_load` for current carriers and streams
 per address. `preferred` alone does not confirm that data has moved.
 
 The best reachable candidate must also win the normal preference policy.
-Two consecutive rounds of impairment are required on the source route.
-A failed probe, a payload timeout, or a mean handshake latency at least
-40 ms and 25% above the candidate qualifies. A candidate with a timed-out
-payload is excluded. Disabling health disables this proactive migration.
+An occupied WSMux carrier can start preparing a replacement after one
+failed probe or payload timeout once a usable alternative is preferred.
+A draining generation remains eligible only while its carrier has live
+streams. A migration does not reopen admission or change the generation's
+absolute drain deadline. Idle carriers in the current generation and
+slower paths still require two consecutive rounds.
+Qualifying signs include a mean handshake latency at least 40 ms and 25%
+above the candidate, a 40 percentage point probe failure gap, or at least
+128 ms of estimated queue delay with a 96 ms gap and a score over 1.5 times
+the candidate's score. These are route observations, not packet loss counters.
+Disabling health disables this proactive migration.
+
+A payload timeout triggers a new payload check on the next round. While
+another usable address exists, the timed-out address cannot lead weighted
+placement or win the health preference. It remains available for fallback.
+WSMux control redials and carrier rejoins retain their usual first address
+unless the latest health round disqualified it and has a usable alternative.
 A path can still carry traffic during detection. The client does not
 force a return to a recovered primary of similar quality.
 
 At most four migrations can prepare or synchronize at a time. Preparation
-shares the handshake limit and gets up to three seconds within the dial
-budget. The original socket continues carrying traffic during preparation.
+waits for a shared handshake permit within its existing budget of up
+to three seconds, including the dial. After switching from an unusable
+WSMux address to a usable one, the client schedules the next health round
+after 500 ms. Without another failure switch the configured interval
+resumes. The original socket continues carrying traffic during preparation.
 The existing ticket and offset exchange preserve the logical carrier.
 If the new socket fails after admission, normal recovery applies.
 All addresses must reach the same server process. WSSMux over TLS and
@@ -57,7 +73,7 @@ Within a pair, the second handshake starts after 20% of the pair budget (at most
 
 After a fully failed control round the first address rotates unless primary_first is enabled. Data retries independently rotate after all routes fail and return to current preference on success. Rotation cannot recover a path if every route consumes its full share and the dial budget is too short.
 
-Control loss retires the generation. With both peers upgraded, healthy data carriers keep existing work within the configured drain and idle deadlines. If all carrier slots are busy, new users wait for a free slot and can hit route_timeout. Capacity pressure alone does not evict an active carrier. By default the next cycle starts at the address after the last connected hub. Set `primary_first = true` on the client to start every control reconnect at the configured hub. For an IPv4 primary and IPv6 standby, keep health enabled to detect slow paths. Set `health = false` only for ordered fallback without background probes. After at least 30 seconds of stable control, the first reconnect waits 20–25 ms for WAN WSMux and 80–100 ms otherwise. Startup failures and further retries back off from 400 ms to two seconds for multi-hub WSMux and ten seconds otherwise. Time spent trying to connect or cleaning up does not count. A recovered primary does not preempt a healthy backup control connection. The negotiated 3-second control heartbeat uses a 12-second silence limit. Older server connections use a 100-second client limit. Data heartbeat negotiation enables 4-second keepalives and a 12-second threshold sampled periodically, with receive backpressure protection. Detection of a silent path differs from an immediate socket close. With [negotiated recovery](RESUME.md), a replacement socket can continue the same logical carrier. Legacy data sockets still lose their streams on failure.
+Control loss retires the generation. With both peers upgraded, healthy data carriers keep existing work within the configured drain and idle deadlines. If all carrier slots are busy, new users wait for a free slot and can hit route_timeout. Capacity pressure alone does not evict an active carrier. By default the next cycle starts at the address after the last connected hub. Set `primary_first = true` on the client to start every control reconnect at the configured hub. For an IPv4 primary and IPv6 standby, keep health enabled to detect slow paths. Set `health = false` only for ordered fallback without background probes. After at least 30 seconds of stable control, the first reconnect waits 20–25 ms for WAN WSMux and 80–100 ms otherwise. Startup failures and further retries use a jittered backoff starting at 400 ms, capped at two seconds for WAN or multi-hub WSMux and ten seconds otherwise. Time spent trying to connect or cleaning up does not count. A recovered primary does not preempt a healthy backup control connection. The negotiated 3-second control heartbeat uses a 12-second silence limit. Older server connections use a 100-second client limit. Data heartbeat negotiation enables 4-second keepalives and a 12-second threshold sampled periodically, with receive backpressure protection. Detection of a silent path differs from an immediate socket close. With [negotiated recovery](RESUME.md), a replacement socket can continue the same logical carrier. Legacy data sockets still lose their streams on failure.
 
 With `control_resume` enabled, either peer can detect a broken control socket
 while data carriers still serve existing streams. During the handoff, that
@@ -76,9 +92,11 @@ With logging enabled, failed route attempts emit `route_failure` at counts 1, 2,
 
 The client monitors routes by default. Both peers enable payload timing unless an existing configuration explicitly sets `probe_payload = false`. A client with `health = false` still uses ordered dialing without background probes. Older peers that omit the negotiated payload continue to use reachability checks.
 
-On the first round and every 12 rounds thereafter, the client requests a 16 KiB response on each route, including idle routes, when both peers agree on `X-WSSMux-Probe-Bytes: 16384`. Other rounds check connectivity only, except that a route whose previous probe failed requests a fresh payload so its recovery immediately restores the transfer measurement. A route that cannot negotiate payloads still gets connectivity checks. The client verifies the full response within the probe timeout. A truncated or invalid response fails the probe. If the upgrade succeeds but the payload times out, the background check records a reachable route and sets `probe_transfer_timed_out`. A manual probe still requires the full payload when negotiated.
+On the first round and every 3 rounds thereafter for multi-address WSMux (every 12 rounds otherwise), the client requests a 16 KiB response on each route, including idle routes, when both peers agree on `X-WSSMux-Probe-Bytes: 16384`. Other rounds check connectivity only, except that a route whose previous probe failed requests a fresh payload so its recovery immediately restores the transfer measurement. A route that cannot negotiate payloads still gets connectivity checks. The client verifies the full response within the probe timeout. A truncated or invalid response fails the probe. If the upgrade succeeds but the payload times out, the background check records a reachable route and sets `probe_transfer_timed_out`. A manual probe still requires the full payload when negotiated.
 
-At the default five-second interval, the nominal payload cost is 22.5 MiB per route per day, plus framing and handshake traffic. A control reconnect restarts the cadence; recovered paths can add extra payload probes. The measurement includes startup and round-trip time. Status retains the latest `probe_transfer_ms` between samples and marks newly measured values with `probe_transfer_fresh`. A timeout clears the measured time and retains the timeout flag until the next payload round or failed probe. A failed probe or missing negotiation on a payload round clears both fields. When all reachable routes have a measurement or timeout, the score includes up to 250 ms of transfer time. A timeout adds 250 ms.
+Multi-address WSMux refreshes all payloads after the first indication of degradation. When a usable measured alternative exists, a transfer of at least 350 ms that takes at least twice as long and at least 200 ms longer receives a 350 ms score penalty. The migration policy also treats that gap as impairment. Both paths still need to negotiate the payload for this comparison.
+
+At the default five-second interval, the nominal payload cost is 90 MiB per route per day for multi-address WSMux and 22.5 MiB otherwise, plus framing and handshake traffic. A control reconnect restarts the cadence; recovered paths can add extra payload probes. The measurement includes startup and round-trip time. Status retains the latest `probe_transfer_ms` between samples and marks newly measured values with `probe_transfer_fresh`. A timeout clears the measured time and retains the timeout flag until the next payload round or failed probe. A failed probe or missing negotiation on a payload round clears both fields. When all reachable routes have a measurement or timeout, the score includes up to 250 ms of transfer time. A timeout adds 250 ms.
 
 ## Health mode
 

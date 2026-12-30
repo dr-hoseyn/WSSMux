@@ -12,6 +12,16 @@ use tokio::{
 use wssmux_smux::{Inbound, Outbound, Port};
 
 const GRACE: Duration = Duration::from_secs(30);
+const WAN_GRACE: Duration = Duration::from_secs(90);
+
+fn recovery_budget(app: &App) -> Duration {
+    if app.cfg.wan_fast && matches!(app.cfg.credentials().security, Security::WsMux) {
+        WAN_GRACE
+    } else {
+        GRACE
+    }
+}
+
 const CHUNK: usize = 65536;
 // Every peer has at least one CHUNK of replay credit. Piggyback
 // smaller advances on reverse traffic, including the periodic mux NOP.
@@ -20,6 +30,7 @@ const CHUNK: usize = 65536;
 const CREDIT_STEP: u64 = SEND_CHUNK as u64;
 const PROBE_AFTER: Duration = Duration::from_secs(2);
 const DATA_WRITE_TIMEOUT: u64 = 13;
+const STALL_AFTER: Duration = Duration::from_secs(4);
 // A probe queued behind a data frame needs time to go out after that write.
 pub(super) const WAN_READ_TIMEOUT: u64 = DATA_WRITE_TIMEOUT + PROBE_AFTER.as_secs();
 // Fit two smux pushes, both offset fields and a masked WebSocket
@@ -42,6 +53,7 @@ async fn until_replaced<T>(
     incoming: &mut Option<Replacement>,
     recovering: &AtomicBool,
     deadline: &mut Option<Instant>,
+    grace: Duration,
 ) -> Option<T> {
     if !listener {
         return Some(work.await);
@@ -53,7 +65,7 @@ async fn until_replaced<T>(
             *incoming = new;
             // Closing the previous socket spends recovery time, even
             // when the task is not polled again until after the grace.
-            deadline.get_or_insert_with(|| Instant::now() + GRACE);
+            deadline.get_or_insert_with(|| Instant::now() + grace);
             // The old socket can still deliver a close, but it must no
             // longer accept new assignments during this interval.
             recovering.store(true, Relaxed);
@@ -117,7 +129,10 @@ pub(super) fn start(
     };
     // The record reader detects a silent socket separately. Allow time
     // for a replacement before the logical smux heartbeat expires.
-    cfg.keepalive = Some((Duration::from_secs(4), Duration::from_secs(60)));
+    cfg.keepalive = Some((
+        Duration::from_secs(4),
+        recovery_budget(&app) + Duration::from_secs(30),
+    ));
     Ok(Session::start_managed(
         role,
         cfg,
@@ -195,10 +210,19 @@ fn bbr_window_respects_small_budgets_and_batch_headroom() {
 
 #[derive(Default)]
 struct Replay {
+    last_stall: Option<u64>,
     base: u64,
     bytes: VecDeque<u8>,
 }
 impl Replay {
+    // At most one early rejoin per stuck offset, even across physical sockets.
+    fn mark_stall(&mut self, ack: u64) -> bool {
+        if ack != self.base || self.last_stall == Some(ack) {
+            return false;
+        }
+        self.last_stall = Some(ack);
+        true
+    }
     fn end(&self) -> u64 {
         self.base + self.bytes.len() as u64
     }
@@ -317,7 +341,15 @@ async fn redial(
         })
         .await?;
         // Share only the time still available after queueing and backoff.
-        let deadline = recovery_deadline.min(Instant::now() + Duration::from_secs(app.cfg.dial));
+        // Short rounds on a single plain WAN route let a recovered path
+        // escape TCP SYN backoff. Preserve the full multi-route deadline.
+        let dial = if app.cfg.hubs.len() == 1 && recovery_budget(app) == WAN_GRACE {
+            app.cfg.dial.min(3)
+        } else {
+            app.cfg.dial
+        };
+        let deadline = recovery_deadline.min(Instant::now() + Duration::from_secs(dial));
+        app.metrics.resume_attempts.fetch_add(1, Relaxed);
         let result = client::dial_with(
             app,
             "/tunnel/resume",
@@ -369,7 +401,9 @@ async fn migrate<'a>(
         let seconds = app.cfg.dial.min(3);
         let prepare = async {
             let slot = app.migrations.acquire().await.ok()?;
-            let _permit = app.handshakes.try_acquire().ok()?;
+            // Queue inside the existing preparation deadline instead of
+            // losing the migration signal during a reconnect burst.
+            let _permit = app.handshakes.acquire().await.ok()?;
             if app.metrics.preferred.load(Relaxed) != target || app.in_maintenance() {
                 return None;
             }
@@ -413,13 +447,14 @@ impl State {
         // Hold the migration slot until the replacement exchanges offsets.
         // A standby stalling after upgrade cannot take the whole pool at once.
         let mut migration = None;
+        let grace = recovery_budget(app);
         let mut replacement = None;
         let mut deadline = None;
         loop {
             let early = socket.rejoin_offset;
             let (mut reader, mut writer) = socket.split();
             writer.pack_prefix();
-            let due = deadline.unwrap_or_else(|| Instant::now() + GRACE);
+            let due = deadline.unwrap_or_else(|| Instant::now() + grace);
             let mut incoming = None;
             let exchange = within_deadline(
                 due,
@@ -437,6 +472,7 @@ impl State {
                     &mut incoming,
                     &self.port.recovering,
                     &mut deadline,
+                    grace,
                 ),
             )
             .await?;
@@ -470,7 +506,12 @@ impl State {
                 if route.is_none() {
                     app.carrier_changed.notify_waiters();
                 }
-                if deadline.take().is_some() {
+                if let Some(end) = deadline.take() {
+                    let elapsed =
+                        grace.saturating_sub(end.saturating_duration_since(Instant::now()));
+                    let ms = elapsed.as_millis() as u64;
+                    app.metrics.last_resume_ms.store(ms, Relaxed);
+                    app.metrics.max_resume_ms.fetch_max(ms, Relaxed);
                     app.metrics.resumed.fetch_add(1, Relaxed);
                 }
                 let mut stop = self.port.stop.clone();
@@ -483,6 +524,7 @@ impl State {
                     &mut incoming,
                     &recovering,
                     &mut deadline,
+                    grace,
                 );
                 let outcome = stop
                     .until(either(drive, migrate(app, info, route.as_deref(), &path)))
@@ -491,7 +533,7 @@ impl State {
                     migration = Some(slot);
                     incoming = Some(next);
                 } else if let Ok(Side::First(Some(Ok(payload)))) = outcome {
-                    deadline.get_or_insert_with(|| Instant::now() + GRACE);
+                    deadline.get_or_insert_with(|| Instant::now() + grace);
                     self.port.recovering.store(true, Relaxed);
                     acknowledge_close(app.halt.token(), &mut writer, &payload).await;
                     if ws::close_code(&payload)? == Some(RETIRED) {
@@ -534,7 +576,7 @@ impl State {
             if route.is_some() && replacement.is_some() {
                 app.resume_retry.lock().unwrap().failed(Instant::now());
             }
-            let due = *deadline.get_or_insert_with(|| Instant::now() + GRACE);
+            let due = *deadline.get_or_insert_with(|| Instant::now() + grace);
             self.path.replace(None);
             self.port.outbound.reset_tcp_hints();
             // Release the physical connection before waiting for a replacement.
@@ -878,8 +920,91 @@ impl WriteBudget {
     }
 }
 
-// Limit how long one write owns a congested sender. Retain the configured
-// ceiling on a clean path and never enlarge a manually reduced record.
+fn watch_delivery(outstanding: u64, limit: usize) -> bool {
+    outstanding >= limit.min(512 << 10) as u64
+}
+
+// Keep polling the same frame across ACK advances. The writer's own
+// deadline still bounds the total time if progress continues.
+async fn watch_write<T>(
+    write: impl std::future::Future<Output = T>,
+    changed: &watch::Receiver<(u64, u64)>,
+    mut offset: u64,
+    mut since: Instant,
+    cursor: u64,
+) -> std::result::Result<T, u64> {
+    let mut write = pin!(write);
+    loop {
+        if let Ok(result) = tokio::time::timeout_at(since + STALL_AFTER, &mut write).await {
+            return Ok(result);
+        }
+        let latest = changed.borrow().0;
+        if latest == offset {
+            return Err(offset);
+        }
+        // The byte threshold gates entry only. A partial ACK can leave
+        // less than 512 KiB outstanding while this frame remains blocked.
+        // Never retire bytes beyond the last fully written frame.
+        if latest < offset || latest > cursor {
+            return Ok(write.await);
+        }
+        offset = latest;
+        since = Instant::now();
+    }
+}
+
+#[test]
+fn blocked_write_rearms_after_partial_credit() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            tokio::time::pause();
+            let (progress, changed) = watch::channel((0, 0));
+            let start = Instant::now();
+            let write = async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                progress.send((1024, 0)).unwrap();
+                tokio::time::sleep(Duration::from_secs(11)).await;
+            };
+            // The ACK leaves less than the initial watch threshold.
+            let result = watch_write(write, &changed, 0, start, 512 << 10).await;
+            assert_eq!(result, Err(1024));
+            assert!(start.elapsed() >= STALL_AFTER * 2);
+            assert!(start.elapsed() < Duration::from_secs(13));
+        });
+}
+
+#[test]
+fn progress_below_threshold_keeps_the_same_write_alive() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            tokio::time::pause();
+            let (progress, changed) = watch::channel((0, 0));
+            let write = async {
+                progress.send((100 << 10, 0)).unwrap();
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                42
+            };
+            assert_eq!(
+                watch_write(write, &changed, 0, Instant::now(), 600 << 10).await,
+                Ok(42)
+            );
+        });
+}
+
+#[test]
+fn partial_window_watch_ignores_small_credits() {
+    assert!(!watch_delivery(65536, 8 << 20));
+    assert!(watch_delivery(512 << 10, 8 << 20));
+    assert!(watch_delivery(65536, 65536));
+}
+
+// Keep the configured ceiling on a clean path.
 fn plain_record(limit: usize, pressure: u8, queued: bool) -> usize {
     if queued && pressure >= 2 {
         limit.min(16384)
@@ -912,10 +1037,11 @@ async fn send(
     let plain_wan = app.cfg.wan_fast
         && app.cfg.adaptive_pacing
         && matches!(app.cfg.credentials().security, Security::WsMux);
+    let mut blocked: Option<(u64, Instant)> = None;
     let mut cursor = tx.base;
     let mut budget = WriteBudget::default();
     let mut paced_bytes = 0usize;
-    let mut pace_start = Instant::now();
+    let mut pace_start = None;
     let mut reported = changed.borrow().1;
     let mut pulse = false;
     let mut last_bulk = Some(Instant::now());
@@ -932,6 +1058,19 @@ async fn send(
             return Err("ack beyond write".into());
         }
         tx.accept(ack)?;
+        // Even a partially filled replay window can stop progressing while
+        // control frames still arrive. Ignore small delayed credits.
+        if plain_wan && watch_delivery(cursor - ack, limit) && tx.last_stall != Some(ack) {
+            let (offset, since) = *blocked.get_or_insert_with(|| (ack, Instant::now()));
+            if offset != ack {
+                blocked = Some((ack, Instant::now()));
+            } else if since.elapsed() >= STALL_AFTER && tx.mark_stall(changed.borrow().0) {
+                app.metrics.replay_stalls.fetch_add(1, Relaxed);
+                return Err("replay window stopped advancing".into());
+            }
+        } else {
+            blocked = None;
+        }
         let pending = heartbeats.take();
         if let Some(data) = pending.pong {
             writer
@@ -956,10 +1095,11 @@ async fn send(
             let bulk = tx.end() - cursor >= 16384;
             // Short records under sustained loss reduce write monopolization
             // and let ACK/control records run between bulk records.
+            let pressure = path.loss_pressure.load(Relaxed);
             let record_bytes = if app.cfg.adaptive_pacing
                 && app.cfg.resume_record_bytes > 32784
                 && tx.end() - cursor > 32784
-                && path.loss_pressure.load(Relaxed) >= 2
+                && pressure >= 2
             {
                 app.metrics.loss_record_turns.fetch_add(1, Relaxed);
                 32784
@@ -967,24 +1107,42 @@ async fn send(
                 app.cfg.resume_record_bytes
             };
             let record_bytes = if plain_wan {
-                plain_record(
-                    record_bytes,
-                    path.loss_pressure.load(Relaxed),
-                    path.send_congested.load(Relaxed),
-                )
+                plain_record(record_bytes, pressure, path.send_congested.load(Relaxed))
             } else {
                 record_bytes
             };
             let parts = tx.parts(cursor, received, record_bytes, &mut header);
             let size = HEADER + parts[1].len() + parts[2].len();
             // The framing header can push an otherwise small record over STEP.
+            let started = Instant::now();
             if bulk || size + 14 > 16384 {
-                last_bulk = Some(Instant::now());
+                last_bulk = Some(started);
             }
-            let started = std::time::Instant::now();
-            writer
-                .send_parts(parts, &mut scope(app.halt.token(), DATA_WRITE_TIMEOUT))
-                .await?;
+            let mut context = scope(app.halt.token(), DATA_WRITE_TIMEOUT);
+            let stalled = {
+                let write = writer.send_parts(parts, &mut context);
+                if let Some((offset, since)) = blocked {
+                    match watch_write(write, &changed, offset, since, cursor).await {
+                        Ok(result) => {
+                            result?;
+                            None
+                        }
+                        Err(offset) => Some(offset),
+                    }
+                } else {
+                    write.await?;
+                    None
+                }
+            };
+            if let Some(offset) = stalled {
+                // A partially written frame makes this physical socket unusable.
+                // Only discard the prefix confirmed before this frame.
+                tx.accept(offset)?;
+                if tx.mark_stall(offset) {
+                    app.metrics.replay_stalls.fetch_add(1, Relaxed);
+                }
+                return Err("replay window stopped during write".into());
+            }
             let elapsed = started.elapsed();
             cursor += (size - HEADER) as u64;
             reported = received;
@@ -995,20 +1153,21 @@ async fn send(
                 let rate = path.pacing_bytes_per_sec.load(Relaxed);
                 if rate == 0 || !bulk {
                     paced_bytes = 0;
-                    pace_start = Instant::now();
+                    pace_start = None;
                 } else {
+                    let start = *pace_start.get_or_insert_with(Instant::now);
                     paced_bytes += size;
                     if paced_bytes >= 32768 {
                         let target = Duration::from_micros(
                             (paced_bytes as u64 * 1_000_000 / rate).min(2000),
                         );
-                        let delay = target.saturating_sub(pace_start.elapsed());
+                        let delay = target.saturating_sub(start.elapsed());
                         if delay >= Duration::from_millis(1) {
                             app.metrics.pacing_waits.fetch_add(1, Relaxed);
                             sleep(delay).await;
                         }
                         paced_bytes = 0;
-                        pace_start = Instant::now();
+                        pace_start = Some(Instant::now());
                     }
                 }
             }
@@ -1027,11 +1186,15 @@ async fn send(
         }
         budget.reset_turn();
         paced_bytes = 0;
-        pace_start = Instant::now();
+        pace_start = None;
         let next = async {
             if tx.bytes.len() >= limit {
                 sleep(PROBE_AFTER).await;
                 return true;
+            }
+            if blocked.is_some() {
+                // Preserve the writer wakeup while waiting for cumulative credit.
+                return timeout(PROBE_AFTER, input.notified()).await.is_err();
             }
             input.notified().await;
             false
@@ -1047,6 +1210,87 @@ async fn send(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn full_window_without_progress_rejoins_even_when_control_is_live() {
+        stationary_credit(4096, 4096, "stalled-replay-window");
+    }
+    #[test]
+    fn partially_filled_window_rejoins_without_new_application_writes() {
+        stationary_credit(512 << 10, 4 << 20, "stalled-partial-window");
+    }
+    fn stationary_credit(size: usize, limit: usize, name: &str) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (app, up, peer) = wsmux_pair(name).await;
+                let (mut reader, _peer_writer) = peer.framed().unwrap().split();
+                let mut rx = 0usize;
+                let mut ctx = scope(app.halt.token(), 15);
+                let mut buf = vec![0; CHUNK + HEADER];
+                let drain = async {
+                    loop {
+                        let part = reader.receive(&mut buf, &mut ctx).await.unwrap();
+                        rx += part.len;
+                    }
+                };
+                let cfg = wssmux_smux::Config::new(up.info.version, false);
+                let (_reader, mut writer) = up.framed().unwrap().split();
+                let mut attached = None;
+                let _session = Session::start_managed(Role::Client, cfg, true, false, |port| {
+                    attached = Some(port);
+                    std::future::pending()
+                })
+                .unwrap();
+                let mut port = attached.unwrap();
+                let mut tx = Replay::default();
+                tx.append(&vec![7; size]).unwrap();
+                let (_progress, changed) = watch::channel((0, 0));
+                let heartbeats = Heartbeats::default();
+                let path = TcpPath::default();
+                tokio::time::pause();
+                let start = Instant::now();
+                let err = timeout(Duration::from_secs(8), async {
+                    let write = send(
+                        &app,
+                        &mut writer,
+                        &mut port.outbound,
+                        &mut tx,
+                        limit,
+                        changed,
+                        &heartbeats,
+                        &path,
+                    );
+                    match either(pin!(write), pin!(drain)).await {
+                        Side::First(r) => r,
+                        Side::Second(()) => unreachable!(),
+                    }
+                })
+                .await
+                .unwrap()
+                .unwrap_err();
+                assert!(err.to_string().contains("replay window stopped"));
+                assert!(start.elapsed() >= Duration::from_secs(4));
+                assert_eq!(app.metrics.replay_stalls.load(Relaxed), 1);
+                assert_eq!(tx.bytes.len(), size);
+                assert!(rx >= size);
+                assert!(!tx.mark_stall(0));
+            });
+    }
+
+    #[test]
+    fn stalled_offset_can_only_rejoin_once_until_a_real_ack() {
+        let mut tx = Replay::default();
+        tx.append(&[5; 128]).unwrap();
+        assert!(!tx.mark_stall(1));
+        assert!(tx.mark_stall(0));
+        assert!(!tx.mark_stall(0));
+        tx.accept(1).unwrap();
+        assert!(tx.mark_stall(1));
+        assert_eq!(tx.bytes.len(), 127);
+    }
 
     #[test]
     fn blocked_writer_coalesces_pulses_and_keeps_latest_pong_payload() {
@@ -1553,7 +1797,7 @@ token_file={}"#,
                 if expire {
                     // The handoff is already detected, but the driver cannot
                     // finish waiting for the old socket until after expiry.
-                    tokio::time::advance(GRACE + Duration::from_secs(1)).await;
+                    tokio::time::advance(recovery_budget(&app) + Duration::from_secs(1)).await;
                 }
                 tokio::time::resume();
                 if expire {
@@ -1747,7 +1991,7 @@ token_file={}"#,
                 // both the recovery timer and the replacement are ready.
                 tokio::time::pause();
                 slot.try_send((next.framed().unwrap(), None)).unwrap();
-                tokio::time::advance(GRACE + Duration::from_secs(1)).await;
+                tokio::time::advance(recovery_budget(&app) + Duration::from_secs(1)).await;
                 tokio::time::resume();
                 let mut ctx = scope(app.halt.token(), 2);
                 assert!(
@@ -2360,6 +2604,7 @@ token_file={}"#,
         assert!(tx.bytes.iter().copied().eq(expected));
         let mut overflow = Replay {
             base: u64::MAX - 2,
+            last_stall: None,
             bytes: VecDeque::new(),
         };
         assert!(

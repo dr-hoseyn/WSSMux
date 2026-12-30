@@ -163,7 +163,7 @@ done
 |route_timeout|Server only. Route setup budget in seconds, 1–300, default 12.|
 |stripe_upload|On with WAN 9. Off in manual mode by default. Enable on both peers with stripe and v2 for bidirectional pairing.|
 |stripe_first|On an adaptive v2 server, allow an initial pairing trial per source IP and mapping. Defaults to on with lossy_wan and adaptive striping, otherwise off.|
-|probe_payload|Enabled on both peers by default. Health monitoring samples 16 KiB on the first round and every 12 rounds thereafter. See [probe costs](docs/FAILOVER.md).|
+|probe_payload|Enabled on both peers by default. Health monitoring samples 16 KiB initially and every 3 rounds for multi-address WSMux or 12 rounds otherwise. Impairment can trigger extra samples. See [probe costs](docs/FAILOVER.md).|
 |carrier_congestion|Local data sockets on either peer. WAN 9 selects BBR when available. Manual `auto` retains conditional Linux BBR. Use `system` to inherit the OS policy or explicitly request `bbr` or `cubic` on Linux. See [carrier congestion control](docs/WAN.md#carrier-congestion-control).|
 |resume_record_bytes|Maximum outbound replay payload, 16384–65504 bytes. Defaults to 65504 or 16400 with lossy_wan.|
 |resume_read_timeout|Read progress timeout in seconds, 5–20. WAN 9 uses 7. Manual mode uses 5 or 15 with lossy_wan.|
@@ -189,7 +189,7 @@ For example, with `sessions = 512` and at least 6 GiB of detected memory, 2 GiB 
 
 The effective receive window is the smaller of receive and receive_total divided by sessions + min(2 * sessions, 8). Allow at least 65,536 bytes per carrier in receive_total. The stream window is limited to the resulting receive window. Check receive_per_carrier, stream_window, buffered_bytes and sampled_peak_bytes in status. Credit excludes allocation overhead, a possible last-frame overshoot, TLS and socket buffers.
 
-**Automatic connection recovery.** Two upgraded peers using either WSSMux or WSMux keep smux v1 or v2 streams alive across a broken data socket. The client has up to 30 seconds after detection to reconnect to the same running server. Existing TCP endpoints stay open and only missing mux bytes are retransmitted. Older peers continue to use the original transport. See [recovery limits, memory and counters](docs/RESUME.md).
+**Automatic connection recovery.** Two upgraded peers using either WSSMux or WSMux keep smux v1 or v2 streams alive across a broken data socket. The recovery window after detection is 90 seconds with WSMux WAN mode on both peers and 30 seconds otherwise. The client must reconnect to the same running server. Existing TCP endpoints stay open and only missing mux bytes are retransmitted. Older peers continue to use the original transport. See [recovery limits, memory and counters](docs/RESUME.md).
 
 With negotiated `control_resume`, a transport error allows the client up to 3.5 seconds (capped by dial) to reconnect using a server-issued ticket. The client prioritizes routes from its latest health round, breaking equal scores by the most recent control address. The first pair shares up to half the window when other routes remain, or the whole window when there are only two routes. The server waits up to four seconds and can keep assigning healthy carriers. The ticket is scoped to the current process and generation. Replacement requires normal authentication and matching capacity. WSMux, older peers, graceful shutdown and failed recovery use the usual retirement path.
 
