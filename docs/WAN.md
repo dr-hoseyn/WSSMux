@@ -380,8 +380,12 @@ solo advantage. The response size is unknown when the stream opens.
 This can spend a second slot on a small response. A larger transfer resets
 the short history for its direction. Existing bulk and slow trials still apply.
 
-Adaptive WAN pools limit speculative pairing to the first two concurrent
-users on healthy lanes, including TLS. In large striped pools, ordinary
+Adaptive WAN pools normally limit speculative pairing to the first two
+concurrent users on healthy lanes. TLS can add a third pair if both earlier
+pairs are active, the third primary shows no pressure and at least 18 healthy
+idle carriers remain before pairing. When busy paths rank equally in a pool
+of 12 or more, ordinary requests prefer sharing a single striped lane over
+sharing a full transfer. In large striped pools, ordinary
 placements avoid the last lane more strongly than the penultimate lane.
 The reserve is a preference. It can yield when other paths are full or
 impaired. Protecting short requests can extend a busy download batch.
