@@ -409,6 +409,7 @@ fn source(ip: Ip) -> Ip {
 
 #[derive(Default)]
 struct Pool {
+    route_epoch: std::sync::atomic::AtomicU64,
     plain_wan: bool,
     control: Control,
     verified: Verified,
@@ -1185,7 +1186,7 @@ impl Pool {
         local_limit: usize,
         route_deadline: Instant,
     ) -> std::result::Result<Assignment<'_>, Refusal> {
-        self.acquire_class(per, queue_limit, local, local_limit, route_deadline, false)
+        self.acquire_class(per, queue_limit, local, local_limit, route_deadline, None)
             .await
     }
 
@@ -1196,7 +1197,7 @@ impl Pool {
         local: &AtomicUsize,
         local_limit: usize,
         route_deadline: Instant,
-        interactive: bool,
+        interactive: Option<u64>,
     ) -> std::result::Result<Assignment<'_>, Refusal> {
         let arrived = Instant::now();
         let mut waiting: Option<Waiting<'_>> = None;
@@ -1244,7 +1245,7 @@ impl Pool {
                         deadline: cold_deadline(started).min(arrived + route_budget / 2),
                         joining: joining.is_some(),
                     }
-                } else if interactive {
+                } else if interactive == Some(self.route_epoch.load(Relaxed)) {
                     Placement::Interactive
                 } else {
                     Placement::Ordinary
@@ -1771,6 +1772,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                 // Serialize reports with replacement so a retiring control
                 // cannot clear its successor's live peer.
                 let old = state.current.replace(epoch.clone());
+                pool.route_epoch.fetch_add(1, Relaxed);
                 *app.metrics.agreed.lock().unwrap() = agreed;
                 *app.metrics.control_maps.lock().unwrap() = maps;
                 app.report_peer(peer);
@@ -1992,12 +1994,28 @@ async fn forward(
     app: &App,
     pool: &Pool,
     mut endpoint: relay::Endpoint,
-    target: &relay::TargetPrelude,
-    local: &AtomicUsize,
+    map: &Mapping,
+    source: Ip,
     accepted: Instant,
 ) -> Result<()> {
     // Time spent waiting for dispatch counts against the same user budget.
     let deadline = accepted + app.cfg.route_timeout;
+    let target = &map.target;
+    let local = &map.waiting;
+    let refresh = |endpoint: &mut relay::Endpoint| {
+        if !app.cfg.stripe_adaptive {
+            return None;
+        }
+        let mut cache = map.histories.lock().unwrap();
+        let epoch = pool.route_epoch.load(Relaxed);
+        let now = Instant::now();
+        endpoint.history = Some(cache.0.for_route(source, epoch, now));
+        if app.cfg.opts.stripe_upload {
+            endpoint.upload_history = Some(cache.1.for_route(source, epoch, now));
+        }
+        Some(epoch)
+    };
+    let mut history_epoch = refresh(&mut endpoint);
     let (assignment, stream, side, duplex, _solo_trial) = loop {
         // A short history is a hint, never a separate admission queue.
         let interactive = app.cfg.wan_fast
@@ -2015,7 +2033,7 @@ async fn forward(
             local,
             app.cfg.queue_per_map,
             deadline,
-            interactive,
+            history_epoch.filter(|_| interactive),
         );
         // Keep the original waiter and its queue position. SO_ERROR detects
         // a reset without consuming early data or mistaking a FIN for cancellation.
@@ -2076,6 +2094,10 @@ async fn forward(
                 return Err(ops::Failure::Timeout.into());
             }
         };
+        // A queued request can cross a control generation before assignment.
+        if history_epoch.is_some_and(|old| old != pool.route_epoch.load(Relaxed)) {
+            history_epoch = refresh(&mut endpoint);
+        }
         let compact = assignment.link.session.supports_hints();
         let opened = if compact {
             assignment.link.session.open_for_write()
@@ -2421,6 +2443,7 @@ fn user_admission_shares_ipv6_prefixes_and_mapped_ipv4_addresses() {
 }
 
 struct Mapping {
+    histories: Mutex<(stripe::Histories, stripe::Histories)>,
     target: relay::TargetPrelude,
     waiting: AtomicUsize,
     users: Arc<Semaphore>,
@@ -2532,8 +2555,6 @@ enum Connection {
 
 async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Option<Arc<Mapping>>) {
     let mut tasks = JoinSet::new();
-    let mut histories = stripe::Histories::default();
-    let mut uploads = stripe::Histories::default();
     // Keep the aggregate FD guard, reserving room for carriers and control.
     let pending = Arc::new(Semaphore::new(app.budget.pending));
     let size = app
@@ -2602,7 +2623,7 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
         };
         let accepted = Instant::now();
         let Ok(peer) = tcp.peer_addr() else { continue };
-        let (resource, mut connection, user) = match &target {
+        let (resource, connection, user) = match &target {
             Some(addr) => {
                 if !app.cfg.map_sources.is_empty()
                     && !app.cfg.map_sources.contains(&peer.ip().to_canonical())
@@ -2659,16 +2680,6 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
             app.metrics.capacity_rejected.fetch_add(1, Relaxed);
             continue;
         }
-        // Only admitted users should touch the bounded source histories.
-        if app.cfg.stripe_adaptive
-            && let Connection::User(endpoint, _) = &mut connection
-        {
-            let generation = app.metrics.established.load(Relaxed);
-            endpoint.history = Some(histories.for_route(peer.ip(), generation, accepted));
-            if app.cfg.opts.stripe_upload {
-                endpoint.upload_history = Some(uploads.for_route(peer.ip(), generation, accepted));
-            }
-        }
         let (cfg, pool) = (app.clone(), pool.clone());
         app.pool.spawn(&mut tasks, target.is_some(), async move {
             let _lease = (permit, user);
@@ -2684,8 +2695,8 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
                         &cfg,
                         &pool,
                         endpoint,
-                        &addr.target,
-                        &addr.waiting,
+                        &addr,
+                        peer.ip(),
                         accepted
                     )))
                     .await
@@ -2749,6 +2760,7 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
     for (addr, target) in &app.cfg.maps {
         let listener = Listener::bind(*addr).await?;
         let mapping = Arc::new(Mapping {
+            histories: Default::default(),
             target: relay::TargetPrelude::new(target)?,
             // If the OS cannot report IPV6_V6ONLY, avoid declaring an
             // otherwise usable wildcard listener blocked on that basis.

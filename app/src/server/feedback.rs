@@ -816,6 +816,12 @@ mod linux {
                         } else {
                             (0, 0, false)
                         };
+                    path.tcp_feedback.store(
+                        current
+                            .zip(prior)
+                            .is_some_and(|(s, (old, _, _))| s.cookie == old.cookie),
+                        Relaxed,
+                    );
                     let delay = delay + slowdown;
                     if owner.cfg.adaptive_pacing {
                         if owner.cfg.wan_fast {

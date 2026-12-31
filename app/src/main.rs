@@ -305,6 +305,7 @@ struct TcpPath {
     congestion: Mutex<Option<Box<str>>>,
     socket: Mutex<(Endpoints, u64)>,
     penalty: std::sync::atomic::AtomicUsize,
+    tcp_feedback: std::sync::atomic::AtomicBool,
     send_congested: std::sync::atomic::AtomicBool,
     peer_penalty: std::sync::atomic::AtomicU8,
     recent_retrans: std::sync::atomic::AtomicU8,
@@ -384,6 +385,8 @@ impl TcpPath {
             .store(0, std::sync::atomic::Ordering::Relaxed);
         self.loss_pressure
             .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.tcp_feedback
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         self.send_congested
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.peer_penalty

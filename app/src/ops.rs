@@ -285,6 +285,8 @@ pub struct Metrics {
     pub backend_us_max: AtomicU64,
     pub backend_count: AtomicU64,
 
+    #[cfg(unix)]
+    reload_ack: Mutex<Option<(u64, bool)>>,
     reload_ok: AtomicU64,
     reload_rejected: AtomicU64,
     pub control_timeout: AtomicU64,
@@ -301,7 +303,7 @@ pub struct Metrics {
     pub switches: AtomicU64,
     pub health: Mutex<Value>,
     peer: Mutex<Option<SocketAddr>>,
-    pub(super) established: AtomicU64,
+    established: AtomicU64,
 }
 fn count_congestion(counts: &mut std::collections::BTreeMap<Box<str>, usize>, name: Option<&str>) {
     let name = name.unwrap_or("unknown");
@@ -576,6 +578,10 @@ impl Metrics {
                 self.maintenance_rejected.load(Relaxed).into(),
             );
             snapshot.insert("drained".into(), (maintenance && connections == 0).into());
+            #[cfg(unix)]
+            if let Some((id, accepted)) = *self.reload_ack.lock().unwrap() {
+                snapshot.insert("reload_ack".into(), json!({"id":id,"accepted":accepted}));
+            }
             snapshot.insert("reload_ok".into(), self.reload_ok.load(Relaxed).into());
             snapshot.insert(
                 "reload_rejected".into(),
@@ -940,6 +946,42 @@ fn signal_reload(kill: &Path, pid: u32) -> std::io::Result<std::process::ExitSta
     }
 }
 
+// The command owns a private marker only while awaiting its HUP.
+// A previous reload can finish in this interval but cannot echo a new ID.
+#[cfg(unix)]
+struct ReloadRequest(String);
+#[cfg(unix)]
+impl Drop for ReloadRequest {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+#[cfg(unix)]
+fn request_reload(path: &str) -> Result<(ReloadRequest, u64)> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    use std::io::Write;
+    let mut bytes = [0; 8];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| "reload ID unavailable")?;
+    let marker = format!("{path}.reload");
+    let mut file = open_private(&marker, true).map_err(|e| {
+        format!("cannot create {marker}, check for an active or interrupted reload: {e}")
+    })?;
+    let guard = ReloadRequest(marker);
+    file.write_all(&bytes)?;
+    Ok((guard, u64::from_le_bytes(bytes)))
+}
+#[cfg(unix)]
+fn reload_id(path: &str) -> Option<u64> {
+    let bytes = settings::read_input(
+        format!("{path}.reload"),
+        "invalid reload marker",
+        "reload marker too large",
+    )
+    .ok()?;
+    Some(u64::from_le_bytes(bytes.try_into().ok()?))
+}
 #[cfg(unix)]
 pub fn reload_service(cfg: &Config) -> Result<()> {
     let pid = std::env::var("MAINPID")?.parse::<u32>()?;
@@ -967,6 +1009,7 @@ pub fn reload_service(cfg: &Config) -> Result<()> {
     if !before["reload_ok"].is_u64() || !before["reload_rejected"].is_u64() {
         return Err("service cannot confirm reload".into());
     }
+    let (_request, id) = request_reload(path)?;
     if !signal_reload(Path::new("/bin/kill"), pid)?.success() {
         return Err("cannot signal service".into());
     }
@@ -978,7 +1021,10 @@ pub fn reload_service(cfg: &Config) -> Result<()> {
         if v["process_start_ticks"] != before["process_start_ticks"] {
             return Err("service changed during reload".into());
         }
-        if v["reload_rejected"] != before["reload_rejected"] {
+        if v["reload_ack"]["id"] != id {
+            continue;
+        }
+        if v["reload_ack"]["accepted"] != true {
             return Err("live reload rejected, check for changes requiring restart".into());
         }
         if v["reload_ok"] != before["reload_ok"]
@@ -1029,7 +1075,12 @@ fn log_certificate_reload(accepted: bool, reason: &str) {
 async fn reload_credentials(app: &App, path: &Path, file: &settings::File) -> Result<bool> {
     let file = file.clone();
     let path = path.to_owned();
-    let next = tokio::task::spawn_blocking(move || file.reload(&path)).await?;
+    let status = app.cfg.status_file.clone();
+    let (id, next) = tokio::task::spawn_blocking(move || {
+        let id = status.as_deref().and_then(reload_id);
+        (id, file.reload(&path))
+    })
+    .await?;
     let (accepted, reason) = match next {
         Ok((policy, mut credentials)) => {
             credentials.warn_if_expiring();
@@ -1061,6 +1112,9 @@ async fn reload_credentials(app: &App, path: &Path, file: &settings::File) -> Re
         &app.metrics.reload_rejected
     };
     counter.fetch_add(1, Relaxed);
+    if let Some(id) = id {
+        *app.metrics.reload_ack.lock().unwrap() = Some((id, accepted));
+    }
     log_event!(
         "{}",
         json!({"event":"reload","accepted":accepted,"reason":reason})

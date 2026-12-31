@@ -1895,6 +1895,9 @@ async fn send(
     let mut blocked: Option<(u64, Instant)> = None;
     let mut cursor = tx.base;
     let mut budget = WriteBudget::default();
+    // Without socket telemetry, start conservatively. A fast bulk write
+    // permits batching, while a blocked write restores short turns.
+    let mut fast_write = false;
     let mut paced_bytes = 0usize;
     let mut pace_start = None;
     let mut reported = progress.initial_rx;
@@ -1987,7 +1990,11 @@ async fn send(
             let record_bytes = if plain_wan {
                 plain_record(
                     record_bytes,
-                    app.cfg.clean_record_bytes,
+                    if fast_write || path.tcp_feedback.load(Relaxed) {
+                        app.cfg.clean_record_bytes
+                    } else {
+                        record_bytes
+                    },
                     pressure,
                     path.send_congested.load(Relaxed),
                 )
@@ -2027,6 +2034,9 @@ async fn send(
                 return Err("replay window stopped during write".into());
             }
             let elapsed = started.elapsed();
+            if plain_wan && size >= 16384 {
+                fast_write = elapsed < Duration::from_millis(2);
+            }
             if plain_wan && size > HEADER && elapsed >= Duration::from_millis(750) {
                 path.note_stall();
                 app.metrics.note_delay("write", elapsed);
