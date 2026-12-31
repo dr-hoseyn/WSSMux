@@ -118,7 +118,10 @@ def sample(path):
     delay = status.get("last_delay")
     if delay:
         result["last_delay"] = {k: delay[k] for k in ("kind", "ms", "unix_ms")}
-    return status.get("pid"), result
+    # PID reuse is common across container restarts. Keep identity private
+    # and fall back to the PID for snapshots from older binaries.
+    identity = (status.get("pid"), status.get("process_start_ticks"), status.get("status_instance"))
+    return identity, result
 
 
 def main():
@@ -133,20 +136,20 @@ def main():
         parser.error("--seconds must be positive")
     end = time.monotonic() + args.seconds
     previous = None
-    old_pid = None
+    old_identity = None
     changed_at = time.monotonic()
     stale = False
     while time.monotonic() < end:
         try:
-            pid, row = sample(args.status)
+            identity, row = sample(args.status)
         except (OSError, ValueError, KeyError) as error:
             if previous is None:
                 parser.error(str(error))
             print(type(error).__name__, file=sys.stderr)
         else:
-            if pid != old_pid:
+            if identity != old_identity:
                 previous = None
-                old_pid = pid
+                old_identity = identity
             if row != previous:
                 changed_at = time.monotonic()
                 if stale:
