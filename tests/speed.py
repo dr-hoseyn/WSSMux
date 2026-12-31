@@ -28,9 +28,13 @@ async def batch(users, blocks):
 async def snapshot_pairs(path, expected):
     # Wait outside the stopwatch for the completed batch to reach status.
     # A snapshot taken while opening a stream may predate its stripe prelude.
+    # Require a publication timestamp strictly after completion, since counters
+    # in one status file are sampled at different points in time.
+    completed = int(time.time())
     for _ in range(100):
         state = json.loads(path.read_text())
-        if state["assignment_count"] == expected and state["streams"] == 0:
+        if (state["unix"] > completed and state["assignment_count"] == expected
+                and state["streams"] == 0):
             return state["striped"]
         await a.sleep(.05)
     raise RuntimeError(f"no completed snapshot for {expected} transfers")
