@@ -226,3 +226,18 @@ A separate unrestricted loopback comparison tested keeping application sockets i
 The server accepts one control owner. A successor may take over after 1.5 heartbeat intervals without a control message (4.5 seconds between current peers). The server checks again after upgrade. A failed upgrade leaves the old owner in place. The normal control timeout still applies when no successor connects.
 
 Up to eight pending slots are reserved for the last 64 authenticated IP addresses. The cache starts empty after a server restart. A changed address needs a public slot. Shared addresses can still compete for reserved slots.
+
+
+## Concurrent backend retries
+
+For a group of backend destinations, the client coordinates first attempts
+to unknown members and members returning from cooldown. Concurrent callers
+prefer another available member while a probe is in flight. If all candidates
+are under test, a caller waits for a result for at most 50 ms or one eighth
+of its remaining budget, whichever is shorter. It may then proceed independently.
+Last-resort fallback remains available. Cancellation releases the probe.
+
+A first-choice retry after cooldown gets at most 500 ms when a previously
+connected alternative exists. The initial cold dial retains its original
+budget. A destination consistently slower than the probe budget can remain
+a fallback while another member works.

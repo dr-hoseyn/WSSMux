@@ -169,7 +169,7 @@ done
 |resume_read_timeout|Read progress timeout in seconds, 5–20. WAN 9 uses 7. Manual mode uses 5 or 15 with lossy_wan.|
 |lossy_wan|Enabled with WAN 9. Optional in manual mode. See [WAN tradeoffs](docs/WAN.md).|
 |dial, half|10 s total dial budget, 300 s inactivity after either half closes. Explicit half=0 disables expiry|
-|backend_parallel, backend_rate|Defaults per base worker (up to four workers) are 64 concurrent setups and 2,048 TCP attempts/s. Explicit limits are process-wide. The shared rate covers address retries and dual-stack fallback with an initial burst of 32. Set backend_rate=0 to disable pacing|
+|backend_parallel, backend_rate|Defaults per base worker (up to four workers) are 64 concurrent setups and 2,048 TCP attempts/s. Explicit limits are process-wide. The shared rate covers address retries and dual-stack fallback with an initial burst of up to 32. With multiple target groups and parallel dials, only one waiter per group enters the global pacing queue at a time. TCP handshakes can overlap. Set backend_rate=0 to disable pacing|
 |receive_total|Nominal payload credit in bytes per process. Automatic sizing ranges from 512 MiB to 2 GiB. An explicit byte count takes priority.|
 |primary_first|Client only. False by default. True starts each control reconnect at the configured hub.|
 |spread_routes|Client only, off by default. Rotate new data carriers across reachable addresses of the same server. Start with pool=2 and sessions=2 for two routes.|

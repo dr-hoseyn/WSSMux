@@ -5,6 +5,11 @@ paths with random loss. A download can use two independent TCP congestion
 windows. A missing packet on one carrier can still delay in-order delivery.
 Target selection and proxy headers stay on the primary stream. WAN 9 also negotiates paired uploads.
 
+With fast WAN adaptive pairing, a persistent backlog on either lane
+can trigger a [single-lane comparison](WSMUX.md#fast-wan-lane-selection)
+on the next download. Both peers still alternate 64 KiB runs throughout
+each paired transfer.
+
 ### Optional upload and first-transfer trials
 
 Enable `stripe_upload = true` on both peers with v2 and striping enabled. This works with `lossy_wan = true` or manual configuration. A missing upload capability on either carrier preserves download-only operation. The server counts negotiated bidirectional setups in `duplex`, a subset of `striped`. With adaptive striping, uploads have their own bounded per-source history and can trigger a trial without a large download. A clean upload half-close records the sample. An upload below 1 MiB/s qualifies only if the sender sees TCP queue pressure on the carrier and spends at least half the measured time waiting to write to it. Larger, faster uploads can still qualify through the regular bulk rule.

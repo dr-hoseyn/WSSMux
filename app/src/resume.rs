@@ -1473,6 +1473,18 @@ fn confirm_probe(
     }
 }
 
+fn bulk_read_watch(enabled: bool, received: u64, record_bytes: usize) -> bool {
+    enabled && received >= 512 << 10 && record_bytes >= 8192
+}
+
+#[test]
+fn tls_bulk_read_watch_needs_fresh_data_on_each_attachment() {
+    assert!(bulk_read_watch(true, 512 << 10, 8192));
+    assert!(!bulk_read_watch(false, 512 << 10, 8192));
+    assert!(!bulk_read_watch(true, 8192, 8192));
+    assert!(!bulk_read_watch(true, 512 << 10, 0));
+}
+
 async fn receive(
     app: &App,
     reader: &mut ws::Reader,
@@ -1483,6 +1495,8 @@ async fn receive(
     path: &TcpPath,
 ) -> Result<Vec<u8>> {
     let plain_wan = app.cfg.wan_fast && matches!(app.cfg.credentials().security, Security::WsMux);
+    let tls_watch = app.cfg.wan_fast && app.cfg.adaptive_pacing && !plain_wan;
+    let mut bulk_record = false;
     let check_path =
         plain_wan && app.cfg.health && (app.cfg.hubs.len() > 1 || app.cfg.opts.probe_payload);
     // With health off, the server still ranks carriers for new streams.
@@ -1506,7 +1520,7 @@ async fn receive(
         let mut n = 0;
         let mut ctx = scope(app.halt.token(), app.cfg.resume_read_timeout);
         loop {
-            let part = if n == 0 || check_path {
+            let part = if n == 0 || check_path || bulk_record {
                 // Keep polling the same read after probing. Dropping a partial
                 // WebSocket header here would desynchronize the stream.
                 let mut read = pin!(reader.receive(&mut buf[n..], &mut ctx));
@@ -1519,7 +1533,8 @@ async fn receive(
                     let due = if n > 0 {
                         // A Pong cannot interrupt a WebSocket frame. Allow
                         // progress on a slow frame, but probe if it freezes.
-                        let gap = Instant::now() + ACTIVE_PROBE;
+                        let gap =
+                            Instant::now() + if tls_watch { PROBE_AFTER } else { ACTIVE_PROBE };
                         pong_due.map_or(gap, |end: Instant| end.max(gap))
                     } else if let Some(next) = server_due {
                         pong_due.unwrap_or(next)
@@ -1576,6 +1591,20 @@ async fn receive(
                     let id = ping_id.issue(numbered);
                     heartbeats.request(|pending| pending.ping = Some(id));
                     if !plain_wan {
+                        // A one-way outage can strand a partial TLS record
+                        // before enough unacknowledged data reaches the sender
+                        // watchdog. Keep polling the same read after the Ping.
+                        if bulk_record
+                            && path
+                                .session
+                                .get()
+                                .and_then(Weak::upgrade)
+                                .is_some_and(|s| s.status().active > 0)
+                        {
+                            break timeout(PROBE_AFTER, &mut read)
+                                .await
+                                .map_err(|_| "active TLS carrier stopped receiving")??;
+                        }
                         break read.await?;
                     }
                     verify_early = Duration::ZERO;
@@ -1645,6 +1674,9 @@ async fn receive(
                     }
                 }
                 confirm_probe(&mut pong_due, path, app, check_path, pong_wait);
+            }
+            if matches!(part.kind, Kind::Ping | Kind::Pong) {
+                bulk_record = false;
             }
             match part.kind {
                 Kind::Ping => {
@@ -1724,6 +1756,7 @@ async fn receive(
                 heartbeats.request(|pending| pending.pulse = true);
             }
             *rx = next;
+            bulk_record = bulk_read_watch(tls_watch, next - progress.initial_rx, n - HEADER);
             progress.received.store(next, Relaxed);
         }
         idle.completed(&mut buf, n);
@@ -1969,7 +2002,13 @@ async fn send(
         }
         // Even a partially filled replay window can stop progressing while
         // control frames still arrive. Ignore small delayed credits.
-        if plain_wan && watch_delivery(cursor - ack, limit) && tx.last_stall != Some(ack) {
+        // The cumulative replay ACK is transport independent. Keep the
+        // plaintext-only batching policy separate from loss detection.
+        if app.cfg.wan_fast
+            && app.cfg.adaptive_pacing
+            && watch_delivery(cursor - ack, limit)
+            && tx.last_stall != Some(ack)
+        {
             let (offset, since) = *blocked.get_or_insert_with(|| (ack, Instant::now()));
             if offset != ack {
                 blocked = Some((ack, Instant::now()));

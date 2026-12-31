@@ -308,6 +308,7 @@ struct TcpPath {
     send_congested: std::sync::atomic::AtomicBool,
     peer_penalty: std::sync::atomic::AtomicU8,
     recent_retrans: std::sync::atomic::AtomicU8,
+    balanced_pairs: std::sync::atomic::AtomicU64,
     slow_reply_ticks: std::sync::atomic::AtomicU8,
     rtt_us: std::sync::atomic::AtomicU32,
     adaptive_delay: std::sync::atomic::AtomicU64,
@@ -594,7 +595,9 @@ impl App {
         } else {
             Session::start_with_load_tracking(up, role, cfg, track)?
         });
-        if route.is_some() && self.cfg.health && self.cfg.opts.probe_payload {
+        if (route.is_some() && self.cfg.health && self.cfg.opts.probe_payload)
+            || (self.cfg.wan_fast && self.cfg.adaptive_pacing)
+        {
             let _ = path.session.set(Arc::downgrade(&s));
         }
         let mut all = self.sessions.lock().unwrap();

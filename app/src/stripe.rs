@@ -70,6 +70,24 @@ pub(super) struct History {
     paired_rate: std::sync::atomic::AtomicU32,
     sustained_pairs: std::sync::atomic::AtomicI8,
     comparisons: std::sync::atomic::AtomicU8,
+    last_bytes: std::sync::atomic::AtomicU64,
+    lead: Mutex<Option<Lead>>,
+}
+
+struct Lead {
+    path: Weak<TcpPath>,
+    balanced: u64,
+    observed: Instant,
+}
+
+impl Lead {
+    fn stale(&self) -> bool {
+        self.observed.elapsed() >= Duration::from_secs(30)
+            || self
+                .path
+                .upgrade()
+                .is_none_or(|path| path.balanced_pairs.load(Relaxed) != self.balanced)
+    }
 }
 
 pub(super) struct SoloTrial(Arc<History>);
@@ -92,12 +110,22 @@ pub(super) struct DownloadTiming {
     pub write_wait: Duration,
     pub carrier_congested: bool,
     pub skew: QueueSkew,
+    pub primary: Option<Weak<TcpPath>>,
+    pub companion: Option<Weak<TcpPath>>,
 }
 
 #[derive(Default)]
 pub(super) struct QueueSkew(i64);
 
 impl QueueSkew {
+    // Accelerate a solo trial only when one lane
+    // ran ahead at most boundaries, even after subtracting the other lane.
+    fn persistent_lead(&self, bytes: u64) -> bool {
+        let cycles = bytes.div_ceil(2 * Cursor::RUN as u64);
+        // Exclude the startup cycle, which sample_queue skips.
+        bytes >= 2 << 20 && self.0.abs() >= ((cycles - 1) * 3).div_ceil(4) as i64
+    }
+
     pub fn sample_queue(&mut self, offset: u64, available: usize) {
         // Skip startup on both lanes. Count a deep queue only once per run.
         // Equal backlogs cancel, even if both lanes are consistently full.
@@ -160,11 +188,53 @@ impl History {
         streak >= 3 || (streak == 2 && self.sizes.load(Relaxed) == 0b10_10_01_01)
     }
 
+    pub fn allow_idle_pair(&self) -> bool {
+        self.sustained_pairs.load(Relaxed).abs() < 3
+            || self.paired_rate.load(Relaxed) >= self.single_rate.load(Relaxed)
+    }
+
     pub fn repeated_short(&self) -> bool {
         self.short_streak.load(Relaxed) >= 3
     }
 
-    pub fn fast_wan(self: &Arc<Self>, upload: Option<&Self>) -> FastWan {
+    // A different source may already have shown that this carrier can
+    // sustain a balanced pair again. Share no per-user rates or identity.
+    pub fn solo_path(&self, upload: Option<&Self>) -> Option<Arc<TcpPath>> {
+        if self.prefer_pair() != Some(false) || upload.is_some_and(|up| self.upload_needs_pair(up))
+        {
+            return None;
+        }
+        self.lead.lock().unwrap().as_ref()?.path.upgrade()
+    }
+
+    fn upload_needs_pair(&self, up: &Self) -> bool {
+        let download = self.last_bytes.load(Relaxed);
+        let upload = up.last_bytes.load(Relaxed);
+        if upload < 512 * 1024 || download < 512 * 1024 {
+            return false;
+        }
+        // Both directions share a lane decision. Estimate completion
+        // time for a request followed by its response, using integer ns.
+        let cost = |d: u32, u: u32| {
+            u128::from(download) * NANOS_PER_SECOND / u128::from(d)
+                + u128::from(upload) * NANOS_PER_SECOND / u128::from(u)
+        };
+        let (ds, us) = (self.single_rate.load(Relaxed), up.single_rate.load(Relaxed));
+        let (dp, up_rate) = (self.paired_rate.load(Relaxed), up.paired_rate.load(Relaxed));
+        if dp == 0 || up_rate == 0 {
+            return false;
+        }
+        if ds == 0 || us == 0 {
+            // Defer early probing to the ordinary upload trial for large requests.
+            return upload >= download.saturating_mul(2) && up.prefer_pair().is_none();
+        }
+        cost(dp, up_rate) < cost(ds, us)
+    }
+
+    pub fn fast_wan(self: &Arc<Self>, upload: Option<&Self>, selected: &Arc<TcpPath>) -> FastWan {
+        if upload.is_some_and(|up| self.upload_needs_pair(up)) {
+            return FastWan::Pair;
+        }
         let choice = self
             .prefer_pair()
             .map(|pair| (self.as_ref(), pair))
@@ -174,6 +244,17 @@ impl History {
         };
         if source.single_rate.load(Relaxed) != 0 {
             return FastWan::Solo;
+        }
+        // An idle reassignment can fail. Don't measure the fallback carrier
+        // as the first solo reference for a different leading path.
+        if source
+            .lead
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|lead| !lead.path.ptr_eq(&Arc::downgrade(selected)) || selected.impaired())
+        {
+            return FastWan::Pair;
         }
         // One missing reference must not turn a whole burst into solo trials.
         // Share the reservation across directions and release it on cancellation.
@@ -193,6 +274,9 @@ impl History {
         }
         let paired = u64::from(self.paired_rate.load(Relaxed));
         let single = u64::from(self.single_rate.load(Relaxed));
+        if self.lead.lock().unwrap().as_ref().is_some_and(Lead::stale) {
+            return Some(true);
+        }
         if single == 0 {
             return Some(false);
         }
@@ -202,7 +286,9 @@ impl History {
         if paired >= single {
             Some(true)
         } else {
-            Some(turn % 8 == 7)
+            // Give a newly observed, persistent skew one early recheck.
+            // Preserve the normal cadence for upload and weaker signals.
+            Some(turn % 8 == 7 || (turn == 2 && self.lead.lock().unwrap().is_some()))
         }
     }
 
@@ -279,16 +365,49 @@ impl History {
         let sink_limited = timing.write_wait > elapsed / 4;
         let carrier_limited = timing.carrier_congested && timing.read_wait >= elapsed / 2;
         self.record_sample(bytes, elapsed, paired, carrier_limited, sink_limited);
-        // Only compare against a solo transfer after repeated evidence
-        // that one lane runs ahead. A full solo download can cost twice
-        // as much on balanced links. A balanced pair resets stale evidence.
         if paired && !sink_limited && bytes >= 512 * 1024 && !elapsed.is_zero() {
-            // Random loss can alternate which lane runs ahead. Only a consistent
-            // direction across downloads warrants the cost of a solo probe.
             let skewed = elapsed >= Duration::from_millis(300) && timing.skew.0.abs() >= 2;
+            // A long wait plus a sustained lead can justify the first solo
+            // measurement. Keep the three-transfer filter for weaker signals.
+            let persistent =
+                skewed && timing.read_wait >= elapsed / 2 && timing.skew.persistent_lead(bytes);
+            let ahead = if timing.skew.0 > 0 {
+                timing.primary.as_ref()
+            } else {
+                timing.companion.as_ref()
+            };
+            let early_probe = persistent
+                && (timing.skew.0 > 0 || ahead.is_some())
+                && self.single_rate.load(Relaxed) == 0;
+            if persistent {
+                if let Some(path) = ahead.and_then(Weak::upgrade) {
+                    *self.lead.lock().unwrap() = Some(Lead {
+                        balanced: path.balanced_pairs.load(Relaxed),
+                        path: Arc::downgrade(&path),
+                        observed: Instant::now(),
+                    });
+                }
+            } else if skewed {
+                // A weaker refresh still completes the stale hint's recheck.
+                // Keep any fresh observation from another concurrent transfer.
+                self.lead.lock().unwrap().take_if(|lead| lead.stale());
+            } else {
+                *self.lead.lock().unwrap() = None;
+                if bytes >= 2 << 20 && timing.skew.0.abs() < 2 {
+                    for path in [timing.primary, timing.companion].into_iter().flatten() {
+                        if let Some(path) = path.upgrade() {
+                            path.balanced_pairs.fetch_add(1, Relaxed);
+                        }
+                    }
+                }
+            }
             let _ = self.sustained_pairs.try_update(Relaxed, Relaxed, |n| {
                 Some(if !skewed {
                     0
+                } else if early_probe && n >= 0 && timing.skew.0 > 0 {
+                    3
+                } else if early_probe && n <= 0 && timing.skew.0 < 0 {
+                    -3
                 } else if timing.skew.0 > 0 {
                     (n.max(0) + 1).min(3)
                 } else {
@@ -316,6 +435,9 @@ impl History {
                 0
             })
         });
+        // A small sample clears the previous bulk weight for this direction.
+        self.last_bytes
+            .store(if application_limited { 0 } else { bytes }, Relaxed);
         let measurable = bytes >= 512 * 1024;
         let class = if measurable {
             2
@@ -889,7 +1011,7 @@ mod tests {
         }
         assert_eq!(history.prefer_pair(), Some(false));
         assert!(matches!(
-            Arc::new(History::default()).fast_wan(Some(&history)),
+            Arc::new(History::default()).fast_wan(Some(&history), &TcpPath::new(None)),
             FastWan::Probe(_)
         ));
         history.record_upload(
@@ -917,7 +1039,10 @@ mod tests {
         for depths in [[2, 1], [1, 2], [2, 2], [1, 1]] {
             let h = Arc::new(History::default());
             for _ in 0..3 {
-                assert!(matches!(h.fast_wan(None), FastWan::Pair));
+                assert!(matches!(
+                    h.fast_wan(None, &TcpPath::new(None)),
+                    FastWan::Pair
+                ));
                 let mut timing = DownloadTiming::default();
                 for i in 0..8 {
                     let offset = (i * run) as u64;
@@ -926,8 +1051,197 @@ mod tests {
                 }
                 h.record_download(512 * 1024, Duration::from_millis(500), true, timing);
             }
-            let pair = matches!(h.fast_wan(None), FastWan::Pair);
+            let pair = matches!(h.fast_wan(None, &TcpPath::new(None)), FastWan::Pair);
             assert_eq!(pair, depths[0] == depths[1]);
+        }
+    }
+
+    fn strong_pair(h: &History, path: &Arc<TcpPath>, companion: bool) {
+        h.record_download(
+            8 << 20,
+            Duration::from_secs(2),
+            true,
+            DownloadTiming {
+                read_wait: Duration::from_millis(1800),
+                skew: QueueSkew(if companion { -60 } else { 60 }),
+                primary: (!companion).then(|| Arc::downgrade(path)),
+                companion: companion.then(|| Arc::downgrade(path)),
+                ..Default::default()
+            },
+        );
+    }
+
+    #[test]
+    fn upload_probe_ignores_an_unrelated_download_leader() {
+        let download = Arc::new(History::default());
+        let upload = History::default();
+        let leader = TcpPath::new(None);
+        strong_pair(&download, &leader, true);
+        for _ in 0..3 {
+            record(&download, 1, Duration::from_millis(1), true);
+            upload.record_upload(
+                1 << 20,
+                Duration::from_millis(500),
+                true,
+                Duration::ZERO,
+                false,
+            );
+        }
+        assert_eq!(download.prefer_pair(), None);
+        assert_eq!(upload.prefer_pair(), Some(false));
+        assert!(download.lead.lock().unwrap().is_some());
+        assert!(matches!(
+            download.fast_wan(Some(&upload), &TcpPath::new(None)),
+            FastWan::Probe(_)
+        ));
+    }
+
+    #[test]
+    fn upload_heavy_exchange_compares_both_directions() {
+        let h = Arc::new(History::default());
+        let up = History::default();
+        let path = TcpPath::new(None);
+        for _ in 0..3 {
+            strong_pair(&h, &path, false);
+            up.record_upload(
+                32 << 20,
+                Duration::from_secs(2),
+                true,
+                Duration::ZERO,
+                false,
+            );
+        }
+        assert!(matches!(h.fast_wan(Some(&up), &path), FastWan::Probe(_)));
+        record(&h, 8 << 20, Duration::from_secs(1), false);
+        up.record_upload(
+            32 << 20,
+            Duration::from_secs(4),
+            false,
+            Duration::ZERO,
+            false,
+        );
+        assert!(matches!(h.fast_wan(Some(&up), &path), FastWan::Pair));
+        assert!(h.solo_path(Some(&up)).is_none());
+        up.record_upload(1, Duration::from_millis(1), false, Duration::ZERO, false);
+        assert!(matches!(h.fast_wan(Some(&up), &path), FastWan::Solo));
+    }
+
+    #[test]
+    fn unavailable_leader_defers_probe_without_consuming_it() {
+        let h = Arc::new(History::default());
+        let path = TcpPath::new(None);
+        strong_pair(&h, &path, true);
+        assert!(matches!(
+            h.fast_wan(None, &TcpPath::new(None)),
+            FastWan::Pair
+        ));
+        assert!(matches!(h.fast_wan(None, &path), FastWan::Probe(_)));
+    }
+
+    #[test]
+    fn weak_refresh_releases_expired_lead() {
+        let h = History::default();
+        let path = TcpPath::new(None);
+        strong_pair(&h, &path, false);
+        record(&h, 8 << 20, Duration::from_secs(1), false);
+        h.lead.lock().unwrap().as_mut().unwrap().observed -= Duration::from_secs(31);
+        assert_eq!(h.prefer_pair(), Some(true));
+        h.record_download(
+            1 << 20,
+            Duration::from_millis(500),
+            true,
+            DownloadTiming {
+                skew: QueueSkew(3),
+                ..Default::default()
+            },
+        );
+        assert_eq!(h.prefer_pair(), Some(false));
+    }
+
+    #[test]
+    fn companion_lead_selects_fast_path_and_rechecks_once_after_two_solos() {
+        let h = History::default();
+        let path = TcpPath::new(None);
+        strong_pair(&h, &path, true);
+        for _ in 0..2 {
+            assert!(Arc::ptr_eq(&h.solo_path(None).unwrap(), &path));
+            record(&h, 8 << 20, Duration::from_secs(1), false);
+        }
+        assert_eq!(h.prefer_pair(), Some(true));
+        strong_pair(&h, &path, true);
+        assert_eq!(h.prefer_pair(), Some(false));
+        drop(path);
+        assert_eq!(h.prefer_pair(), Some(true));
+    }
+
+    #[test]
+    fn balanced_pair_only_reopens_histories_on_the_same_carrier() {
+        let a = History::default();
+        let b = History::default();
+        let other = History::default();
+        let path = TcpPath::new(None);
+        let separate = TcpPath::new(None);
+        strong_pair(&a, &path, false);
+        strong_pair(&other, &separate, false);
+        b.record_download(
+            8 << 20,
+            Duration::from_millis(500),
+            true,
+            DownloadTiming {
+                primary: Some(Arc::downgrade(&path)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(a.prefer_pair(), Some(true));
+        assert_eq!(other.prefer_pair(), Some(false));
+        other.lead.lock().unwrap().as_mut().unwrap().observed -= Duration::from_secs(31);
+        assert_eq!(other.prefer_pair(), Some(true));
+    }
+
+    #[test]
+    fn early_solo_requires_a_persistent_primary_lead_and_carrier_wait() {
+        let elapsed = Duration::from_secs(1);
+        for (runs, lead, read_ms, write_ms, early) in [
+            (32, 12, 500, 250, true),
+            (32, 11, 500, 250, false),
+            (32, -15, 900, 0, false),
+            (32, 15, 499, 0, false),
+            (32, 15, 500, 251, false),
+            (30, 14, 900, 0, false),
+            (128, 12, 900, 0, false),
+        ] {
+            let h = Arc::new(History::default());
+            let mut timing = DownloadTiming {
+                read_wait: Duration::from_millis(read_ms),
+                write_wait: Duration::from_millis(write_ms),
+                ..Default::default()
+            };
+            for i in 0..runs {
+                let deep = (i % 2 == 0) == (lead > 0) && i / 2 <= i32::abs(lead) as usize;
+                timing.skew.sample_queue(
+                    (i * Cursor::RUN) as u64,
+                    if deep { 2 * Cursor::RUN } else { 0 },
+                );
+            }
+            h.record_download((runs * Cursor::RUN) as u64, elapsed, true, timing);
+            let trial = h.fast_wan(None, &TcpPath::new(None));
+            assert_eq!(matches!(trial, FastWan::Probe(_)), early, "lead={lead}");
+            assert!(matches!(
+                h.fast_wan(None, &TcpPath::new(None)),
+                FastWan::Pair
+            ));
+            if early {
+                h.record_download(2 << 20, elapsed / 2, false, DownloadTiming::default());
+                assert!(matches!(
+                    h.fast_wan(None, &TcpPath::new(None)),
+                    FastWan::Solo
+                ));
+                h.record_download(2 << 20, elapsed, true, DownloadTiming::default());
+                assert!(matches!(
+                    h.fast_wan(None, &TcpPath::new(None)),
+                    FastWan::Pair
+                ));
+            }
         }
     }
 
@@ -979,19 +1293,25 @@ mod tests {
         for _ in 0..3 {
             skewed_pair(&h);
         }
-        let FastWan::Probe(first) = h.fast_wan(None) else {
+        let FastWan::Probe(first) = h.fast_wan(None, &TcpPath::new(None)) else {
             panic!("expected a solo probe");
         };
         for _ in 0..3 {
-            assert!(matches!(h.fast_wan(None), FastWan::Pair));
+            assert!(matches!(
+                h.fast_wan(None, &TcpPath::new(None)),
+                FastWan::Pair
+            ));
         }
         drop(first);
-        let retry = h.fast_wan(None);
+        let retry = h.fast_wan(None, &TcpPath::new(None));
         assert!(matches!(retry, FastWan::Probe(_)));
         record(&h, 1 << 20, Duration::from_millis(100), false);
         drop(retry);
         for _ in 0..4 {
-            assert!(matches!(h.fast_wan(None), FastWan::Solo));
+            assert!(matches!(
+                h.fast_wan(None, &TcpPath::new(None)),
+                FastWan::Solo
+            ));
         }
     }
 
@@ -1008,13 +1328,35 @@ mod tests {
     }
 
     #[test]
+    fn idle_pair_after_small_calls_respects_measured_solo_advantage() {
+        let h = History::default();
+        for _ in 0..3 {
+            record(&h, 1, Duration::from_millis(1), true);
+        }
+        assert!(h.avoid_speculative_pair());
+        assert!(h.allow_idle_pair());
+        for _ in 0..3 {
+            skewed_pair(&h);
+        }
+        record(&h, 1 << 20, Duration::from_millis(100), false);
+        for _ in 0..3 {
+            record(&h, 1, Duration::from_millis(1), false);
+        }
+        assert!(h.avoid_speculative_pair());
+        assert!(!h.allow_idle_pair());
+    }
+
+    #[test]
     fn faster_pair_survives_a_marginal_solo_comparison() {
         let h = Arc::new(History::default());
         for _ in 0..3 {
             skewed_pair(&h);
         }
         record(&h, 1 << 20, Duration::from_millis(550), false);
-        assert!(matches!(h.fast_wan(None), FastWan::Pair));
+        assert!(matches!(
+            h.fast_wan(None, &TcpPath::new(None)),
+            FastWan::Pair
+        ));
     }
 
     #[test]
