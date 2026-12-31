@@ -63,6 +63,7 @@ jobs:
         env:
           WSSMUX_BIN: /usr/local/bin/wssmux
         run: |
+          sh fixtures/generate.sh
           python3 -B tests/wsmux.py
           python3 -B tests/wsmux_repeat.py
       - name: Install SBOM generator
