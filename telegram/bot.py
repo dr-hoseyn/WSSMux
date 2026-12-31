@@ -189,8 +189,13 @@ class Manager:
                     self.scan(True)
             return
         allowed = allowed and msg.get("from", {}).get("id") == self.me["id"] and msg.get("date", 0) > 0
-        self.api("answerCallbackQuery", callback_query_id=query["id"],
-                 text="در حال بررسی…" if allowed else "دسترسی ندارید")
+        # A slow scan can outlive Telegram's callback acknowledgement window.
+        # Access, message binding and confirmation expiry are enforced locally.
+        try:
+            self.api("answerCallbackQuery", callback_query_id=query["id"],
+                     text="در حال بررسی…" if allowed else "دسترسی ندارید")
+        except (OSError, RuntimeError, ValueError) as exc:
+            logging.warning("Callback acknowledgement failed: %s", type(exc).__name__)
         if not allowed:
             return
         data = query.get("data", "")

@@ -51,6 +51,15 @@ class BotTests(unittest.TestCase):
         self.click(data)
         self.run.assert_called_once_with(self.node, "restart")
 
+    def test_ack_timeout_preserves_authorization_and_confirmation(self):
+        data = self.confirm()
+        self.api.side_effect = [TimeoutError(), TimeoutError(), {}]
+        with self.assertLogs(level="WARNING"):
+            self.click(data, actor=12)
+            self.run.assert_not_called()
+            self.click(data)
+        self.run.assert_called_once_with(self.node, "restart")
+
     def test_cancel(self):
         data = self.confirm("stop")
         self.click(data.replace("yes:", "no:"))
