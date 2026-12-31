@@ -30,14 +30,14 @@ async def run(directory):
             writer.write(b"slow backend")
             await writer.drain()
         await asyncio.wait_for(lab.wait_for(
-            lambda: started.exists() and started.stat().st_size >= 16), 5)
+            lambda: started.exists() and started.stat().st_size >= 1), 5)
         stamp = status("client")["unix"]
         await asyncio.wait_for(lab.wait_for(
             lambda: status("client")["unix"] > stamp
             and status("client")["backend_dns_timeouts"] >= len(connections)), 8)
 
-        # All 16 system calls are still stalled, including after dial timeout.
-        # Fresh traffic must not create additional resolver threads.
+        # The single shared system call is still stalled, including after dial timeout.
+        # A new request can retry once the original budget has expired.
         _, writer = await asyncio.open_connection(lab.HOST, lab.USER)
         connections.append(writer)
         writer.write(b"another lookup")
@@ -52,8 +52,8 @@ async def run(directory):
         assert status("client")["state"] == "stopped"
         print("PASS client exited and published stopped status while DNS remained stalled",
               flush=True)
-        assert lookups == 16, lookups
-        print("PASS timed-out requests did not increase system resolver concurrency")
+        assert lookups == 2, lookups
+        print("PASS one shared lookup and one post-deadline retry")
     finally:
         for writer in connections:
             writer.close()

@@ -1973,6 +1973,21 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
         }
     }
 }
+#[test]
+fn expired_prelude_does_not_poll_ready_write() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let end = Instant::now() + Duration::from_secs(1);
+            let work = within_deadline(end, async { panic!("expired write was polled") });
+            tokio::time::advance(Duration::from_secs(2)).await;
+            assert!(work.await.is_err());
+        });
+}
+
 async fn forward(
     app: &App,
     pool: &Pool,
@@ -1981,7 +1996,8 @@ async fn forward(
     local: &AtomicUsize,
     accepted: Instant,
 ) -> Result<()> {
-    let deadline = Instant::now() + app.cfg.route_timeout;
+    // Time spent waiting for dispatch counts against the same user budget.
+    let deadline = accepted + app.cfg.route_timeout;
     let (assignment, stream, side, duplex, _solo_trial) = loop {
         // A short history is a hint, never a separate admission queue.
         let interactive = app.cfg.wan_fast
@@ -2019,7 +2035,7 @@ async fn forward(
                 }
             }
         };
-        let result = match either(tokio::time::timeout_at(deadline, acquire), abandoned).await {
+        let result = match either(within_deadline(deadline, acquire), abandoned).await {
             Side::First(r) => r,
             Side::Second(_) => {
                 app.metrics.queue_abandoned.fetch_add(1, Relaxed);
@@ -2064,7 +2080,7 @@ async fn forward(
         let opened = if compact {
             assignment.link.session.open_for_write()
         } else {
-            match tokio::time::timeout_at(deadline, assignment.link.session.open()).await {
+            match within_deadline(deadline, assignment.link.session.open()).await {
                 Ok(result) => result,
                 Err(elapsed) => {
                     app.metrics.data_timeout.fetch_add(1, Relaxed);
@@ -2117,8 +2133,8 @@ async fn forward(
                 .is_none_or(|h| {
                     if app.cfg.wan_fast
                         && pool.live_lanes.load(Relaxed) <= (app.cfg.sessions / 3).clamp(8, 12)
-                        && !(h.repeated_short()
-                            && upload_history.is_none_or(|u| u.repeated_short()))
+                        && !(h.avoid_speculative_pair()
+                            && upload_history.is_none_or(|u| u.avoid_speculative_pair()))
                     {
                         return match h.fast_wan(upload_history.map(Arc::as_ref)) {
                             stripe::FastWan::Pair => true,
@@ -2153,7 +2169,7 @@ async fn forward(
                 && side
                     .as_ref()
                     .is_some_and(|(other, _)| other.link.stripe_upload);
-            let (early, body) = tokio::time::timeout(app.cfg.prelude_timeout, async {
+            let (early, body) = within_deadline(Instant::now() + app.cfg.prelude_timeout, async {
                 if let Some((_, lane)) = &side {
                     return stripe::send_prelude(
                         app,
@@ -2647,9 +2663,10 @@ async fn listen(app: Arc<App>, pool: Arc<Pool>, listener: Listener, target: Opti
         if app.cfg.stripe_adaptive
             && let Connection::User(endpoint, _) = &mut connection
         {
-            endpoint.history = Some(histories.get(peer.ip()));
+            let generation = app.metrics.established.load(Relaxed);
+            endpoint.history = Some(histories.for_route(peer.ip(), generation, accepted));
             if app.cfg.opts.stripe_upload {
-                endpoint.upload_history = Some(uploads.get(peer.ip()));
+                endpoint.upload_history = Some(uploads.for_route(peer.ip(), generation, accepted));
             }
         }
         let (cfg, pool) = (app.clone(), pool.clone());
