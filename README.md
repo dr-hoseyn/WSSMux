@@ -2,6 +2,8 @@
 
 [Persian setup guide](docs/FA.md)
 
+[Optional personal Telegram controller](telegram/README.md) · Monitor existing Linux endpoints and manage systemd services from one private group, with an explicit owner ID and optional forum topic.
+
 Standalone reverse TCP over authenticated WebSocket and smux with TLS by default. [Optional WSMux without TLS](docs/WSMUX.md) requires a trusted or separately encrypted path. A single Rust executable runs either endpoint. One client owns each server control generation. There is no Go process, management daemon or runtime dependency on BackPack.
 
 **Validation build.** See the [recovery fixes and checks](docs/RECOVERY.md). Read [current performance and limitations](docs/PERFORMANCE.md) and [initial test evidence](docs/VALIDATION.md) before considering migration. This project is derived from [BackPack](https://github.com/dr-hoseyn/BackPack/tree/76fa9611fe4fedd8b5ce4f5575cb9008f9440ba9/experimental/wssmux) under [AGPLv3](LICENSE). See [audit](docs/AUDIT.md), [compatibility](docs/COMPATIBILITY.md), [failover](docs/FAILOVER.md) and [security](docs/SECURITY.md).

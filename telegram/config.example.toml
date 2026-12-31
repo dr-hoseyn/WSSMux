@@ -1,0 +1,17 @@
+# Replace both IDs. Leave zero only for the offline setup /ids step.
+group_id = 0
+owner_id = 0
+interval = 60
+# Optional forum topic. Omit to allow the whole group.
+# thread_id = 123
+
+[nodes.tehran]
+host = "ir.example.org"
+role = "server"
+port = 22
+control = true
+
+[nodes.berlin]
+host = "de.example.org"
+role = "client"
+control = false
