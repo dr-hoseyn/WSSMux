@@ -7,6 +7,11 @@ from scripts import wsmux_watch as watch
 
 
 class WatchTests(unittest.TestCase):
+    def test_stopped_without_carrier_changes(self):
+        row = dict(role="client", state="running", unix=10, carriers=0)
+        event = watch.event_for(row, dict(row, state="stopped"))
+        self.assertEqual(event["state"]["state"], "stopped")
+
     def test_carrier_loss_without_a_counter_change(self):
         old = dict(unix=100, role="client", carriers=1, recovering_carriers=0)
         new = dict(old, unix=101, carriers=0, recovering_carriers=1)

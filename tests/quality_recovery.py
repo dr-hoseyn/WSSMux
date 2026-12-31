@@ -36,20 +36,24 @@ async def check(binary):
                 route.cut()
                 await a.sleep(.25)
                 route.open = True
-                payload = os.urandom(256 * 1024)
-                w.write(payload)
-                await w.drain()
-                await a.wait_for(lab.expect_echo(r, payload), 15)
-                recovery = time.perf_counter() - start
-                w.write_eof()
-                if await r.read(1):
-                    raise AssertionError("duplicate data")
+
+                async def admission():
+                    await lab.ready("new admission after outage")
+                    return time.perf_counter() - start
+
+                async with a.TaskGroup() as group:
+                    probe = group.create_task(admission())
+                    payload = os.urandom(256 * 1024)
+                    w.write(payload)
+                    await w.drain()
+                    await a.wait_for(lab.expect_echo(r, payload), 15)
+                    recovery = time.perf_counter() - start
+                    w.write_eof()
+                    if await r.read(1):
+                        raise AssertionError("duplicate data")
+                new_user = probe.result()
             finally:
                 w.close()
-            # Existing streams may recover before the control connection
-            # accepts fresh users. Track these as two separate measurements.
-            await lab.ready("new admission after outage")
-            new_user = time.perf_counter() - start
             await lab.transfer(65536)
             reader, writer = await a.open_connection(lab.HOST, lab.SECOND)
             writer.write(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")

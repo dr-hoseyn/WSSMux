@@ -54,6 +54,11 @@ async def verify(primary, backup, deadline):
                     await proc.wait()
         await command("ready", False)
         await command("systemd-reload", True)
+        first = lab.status()["reload_ack"]
+        await command("systemd-reload", True)
+        second = lab.status()["reload_ack"]
+        if not second["accepted"] or first["id"] == second["id"]:
+            raise AssertionError("stale reload acknowledgment")
         await command("ready", True)
         await lab.wait_for(lambda: lab.status()["policy"]["interval"] == 1)
         await a.sleep(2.2)

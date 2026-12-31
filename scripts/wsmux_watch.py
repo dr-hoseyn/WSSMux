@@ -9,6 +9,7 @@ from pathlib import Path
 FIELDS = [
     "unix",
     "role",
+    "state",
     "connections",
     "carriers",
     "current_carriers",
@@ -88,10 +89,12 @@ def changes(previous, row):
 def event_for(previous, row):
     delta = changes(previous, row)
     event = {"unix": row["unix"], "role": row["role"], "changes": delta}
+    if delta.get("baseline") and "state" in row:
+        event["state"] = {"state": row["state"]}
     if not delta.get("baseline"):
         # This is the interval between observed status timestamps. It
         # includes observer stalls, publication delays and clock changes.
-        for key in ("carriers", "current_carriers", "recovering_carriers", "retiring_carriers"):
+        for key in ("state", "carriers", "current_carriers", "recovering_carriers", "retiring_carriers"):
             if key in previous and key in row and previous[key] != row[key]:
                 event.setdefault("state", {})[key] = row[key]
         gap = row["unix"] - previous["unix"]
@@ -131,6 +134,8 @@ def main():
     end = time.monotonic() + args.seconds
     previous = None
     old_pid = None
+    changed_at = time.monotonic()
+    stale = False
     while time.monotonic() < end:
         try:
             pid, row = sample(args.status)
@@ -143,6 +148,10 @@ def main():
                 previous = None
                 old_pid = pid
             if row != previous:
+                changed_at = time.monotonic()
+                if stale:
+                    previous = None
+                    stale = False
                 if args.events:
                     event = event_for(previous, row)
                     if event:
@@ -150,6 +159,10 @@ def main():
                 else:
                     print(json.dumps(row, separators=(",", ":")), flush=True)
                 previous = row
+            elif args.events and not stale and time.monotonic() - changed_at > 3:
+                stale = True
+                print(json.dumps({"unix": row["unix"], "role": row["role"],
+                                  "stale": True}), flush=True)
         time.sleep(1)
 
 

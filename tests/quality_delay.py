@@ -33,7 +33,7 @@ async def sample(binary, protocol, turn):
                 async def load():
                     for _ in range(3):
                         start = perf_counter()
-                        await a.gather(*(bulk() for _ in range(4)))
+                        await a.gather(*(bulk(i) for i in range(4)))
                         rates.append(32 * 2**20 * 8 / (perf_counter() - start) / 1e6)
 
                 async def ping():
