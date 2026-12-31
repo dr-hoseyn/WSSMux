@@ -33,6 +33,7 @@ pub(super) fn render(snapshot: &Value) -> String {
         u64::from(!snapshot["peer"].is_null()),
     );
     for field in [
+        "resource_remaining",
         "connections",
         "streams",
         "current_streams",
@@ -101,6 +102,10 @@ pub(super) fn render(snapshot: &Value) -> String {
         ("queue_abandoned", "queue_abandoned_total"),
         ("backend_failures", "backend_failures_total"),
         ("backend_timeouts", "backend_timeouts_total"),
+        ("backend_queue_timeouts", "backend_queue_timeouts_total"),
+        ("backend_pacing_timeouts", "backend_pacing_timeouts_total"),
+        ("backend_dns_timeouts", "backend_dns_timeouts_total"),
+        ("backend_connect_timeouts", "backend_connect_timeouts_total"),
         ("backend_refused", "backend_refused_total"),
         ("dns_failures", "dns_failures_total"),
         ("reload_ok", "reload_successes_total"),
@@ -319,9 +324,10 @@ fn cached_response_matches_metrics_length_and_contents() {
 fn metrics_are_numeric_and_exclude_sensitive_snapshot_fields() {
     let text = render(&json!({
         "role":"server", "unix":17, "peer":"127.0.0.1:99", "restart_id":"secret",
-        "sent":123, "connections":2, "rss_kib":4, "fd_open":null, "maintenance":true,
+        "backend_dns_timeouts":7, "sent":123, "connections":2, "rss_kib":4, "fd_open":null, "maintenance":true,
         "rejected_users":5, "capacity_rejected":3, "map_source_rejected":2
     }));
+    assert!(text.contains("wssmux_backend_dns_timeouts_total{role=\"server\"} 7\n"));
     assert!(text.contains("# TYPE wssmux_sent_bytes_total counter\n"));
     assert!(text.contains("wssmux_sent_bytes_total{role=\"server\"} 123\n"));
     assert!(text.contains("wssmux_resident_memory_bytes{role=\"server\"} 4096\n"));

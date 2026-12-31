@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import runpy
 import socket
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -17,6 +18,30 @@ from resource_load import probe, read_tag, receive, steady_probes
 
 
 class LabTests(unittest.IsolatedAsyncioTestCase):
+    def test_only_unsupported_manual_tuning_retries(self):
+        script = Path(__file__).resolve().with_name("lab.py")
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+            root = Path("fixtures/lab-pki")
+            root.mkdir(parents=True)
+            with patch("socket.socket"):
+                start = runpy.run_path(str(script))["start"]
+            cfg = root / "server.toml"
+            failed = subprocess.CompletedProcess([], 1, stderr="unknown field `manual_tuning`")
+            with patch("subprocess.run", side_effect=[failed, Mock()]) as check, \
+                    patch("subprocess.Popen") as launch:
+                start("server")
+                self.assertEqual(check.call_count, 2)
+                launch.assert_called_once()
+                self.assertNotIn("manual_tuning", cfg.read_text())
+            failed = subprocess.CompletedProcess([], 1, stderr="unknown field `other`")
+            with patch("subprocess.run", return_value=failed) as check, \
+                    patch("subprocess.Popen") as launch, patch("sys.stderr"):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    start("server")
+                check.assert_called_once()
+                launch.assert_not_called()
+                self.assertIn("manual_tuning = true", cfg.read_text())
+
     async def test_echo_requires_exact_data_and_eof(self):
         # Loading the lab writes a new token. Keep it away from active fixtures.
         script = Path(__file__).resolve().with_name("lab.py")

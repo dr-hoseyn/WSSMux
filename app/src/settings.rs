@@ -169,6 +169,29 @@ fn default_record_bytes(wan: bool, pacing: bool, cc: Option<&str>) -> usize {
     }
 }
 
+// The automatic WSMux profile can send two ready smux pushes in one
+// WebSocket record. Keep the previous limit for busy paths and manual tuning.
+fn clean_record_limit(plain: bool, manual: Option<bool>, normal: usize) -> usize {
+    if plain && manual != Some(true) {
+        crate::resume::SEND_CHUNK
+    } else {
+        normal
+    }
+}
+
+#[test]
+fn clean_bulk_only_changes_automatic_plain_carriers() {
+    for manual in [None, Some(false), Some(true)] {
+        for limit in [16384, 16400, 32768, 65504] {
+            assert_eq!(clean_record_limit(false, manual, limit), limit);
+            assert_eq!(
+                clean_record_limit(true, manual, limit),
+                if manual == Some(true) { limit } else { 65504 }
+            );
+        }
+    }
+}
+
 #[test]
 fn adaptive_bbr_batches_without_changing_other_wan_defaults() {
     assert_eq!(default_record_bytes(true, true, Some("bbr")), 65504);
@@ -851,6 +874,7 @@ pub struct Config {
     pub allowed: Option<Vec<String>>,
     pub frame: u16,
     pub resume_record_bytes: usize,
+    pub clean_record_bytes: usize,
     pub resume_read_timeout: u64,
     pub receive_total: u64,
     pub receive_total_auto: bool,
@@ -1033,6 +1057,7 @@ impl Config {
                 f.carrier_congestion.as_deref(),
             )
         });
+        let clean_record_bytes = clean_record_limit(plain, f.manual_tuning, resume_record_bytes);
         let resume_read_timeout = f
             .resume_read_timeout
             .unwrap_or(if f.lossy_wan == Some(true) {
@@ -1274,6 +1299,7 @@ impl Config {
             revoke_on_token_reload: f.revoke_on_token_reload.unwrap_or(true),
             allowed,
             resume_record_bytes,
+            clean_record_bytes,
             resume_read_timeout,
             frame: MuxConfig::frame_size(f.frame.unwrap_or(32768), true)?,
             receive_total: total,

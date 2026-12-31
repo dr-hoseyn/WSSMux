@@ -32,7 +32,7 @@ const STALL_AFTER: Duration = Duration::from_secs(4);
 pub(super) const WAN_READ_TIMEOUT: u64 = DATA_WRITE_TIMEOUT + PROBE_AFTER.as_secs();
 // Fit two smux pushes, both offset fields and a masked WebSocket
 // header in four 16 KiB TLS records. Still accept full-size peer records.
-const SEND_CHUNK: usize = CHUNK - 32;
+pub(super) const SEND_CHUNK: usize = CHUNK - 32;
 const HEADER: usize = 16;
 const INITIAL_RECORD: usize = 2048;
 const CONTROL_ROOM: usize = 125;
@@ -1852,12 +1852,47 @@ fn partial_window_watch_ignores_small_credits() {
     assert!(watch_delivery(65536, 65536));
 }
 
+// A delayed poll alone is a poor signal of socket pressure. Back off
+// after two slow writes or one sustained stall. Only fast bulk writes
+// restore confidence, even if small control frames keep making progress.
+#[derive(Default)]
+struct WritePressure(u8);
+impl WritePressure {
+    fn busy(&self) -> bool {
+        self.0 >= 2
+    }
+    fn observe(&mut self, elapsed: Duration) {
+        self.0 = if elapsed >= Duration::from_millis(20) {
+            4
+        } else if elapsed >= Duration::from_millis(2) {
+            (self.0 + 1).min(4)
+        } else {
+            self.0.saturating_sub(1)
+        };
+    }
+}
+#[test]
+fn local_pressure_filters_isolated_delays_and_recovers() {
+    let mut pressure = WritePressure::default();
+    pressure.observe(Duration::from_millis(3));
+    assert!(!pressure.busy());
+    pressure.observe(Duration::from_millis(4));
+    assert!(pressure.busy());
+    pressure.observe(Duration::from_millis(25));
+    for _ in 0..3 {
+        pressure.observe(Duration::ZERO);
+    }
+    assert!(!pressure.busy());
+}
+
 // Keep the configured ceiling on a clean path.
-fn plain_record(limit: usize, pressure: u8, queued: bool) -> usize {
+fn plain_record(limit: usize, clean_limit: usize, pressure: u8, queued: bool) -> usize {
     if queued && pressure >= 2 {
         limit.min(16384)
     } else if queued || pressure >= 2 {
         limit.min(32768)
+    } else if pressure == 0 {
+        clean_limit
     } else {
         limit
     }
@@ -1865,10 +1900,14 @@ fn plain_record(limit: usize, pressure: u8, queued: bool) -> usize {
 
 #[test]
 fn plain_pressure_keeps_clean_bulk_and_respects_smaller_limits() {
-    assert_eq!(plain_record(65504, 0, false), 65504);
-    assert_eq!(plain_record(65504, 0, true), 32768);
-    assert_eq!(plain_record(65504, 2, true), 16384);
-    assert_eq!(plain_record(8192, 2, true), 8192);
+    assert_eq!(plain_record(16400, SEND_CHUNK, 0, false), SEND_CHUNK);
+    assert_eq!(plain_record(16400, SEND_CHUNK, 1, false), 16400);
+    assert_eq!(plain_record(16400, SEND_CHUNK, 0, true), 16400);
+    assert_eq!(plain_record(16400, SEND_CHUNK, 2, true), 16384);
+    assert_eq!(plain_record(65504, 65504, 0, false), 65504);
+    assert_eq!(plain_record(65504, 65504, 0, true), 32768);
+    assert_eq!(plain_record(65504, 65504, 2, true), 16384);
+    assert_eq!(plain_record(8192, 8192, 2, true), 8192);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1889,6 +1928,7 @@ async fn send(
     let mut blocked: Option<(u64, Instant)> = None;
     let mut cursor = tx.base;
     let mut budget = WriteBudget::default();
+    let mut local_pressure = WritePressure::default();
     let mut paced_bytes = 0usize;
     let mut pace_start = None;
     let mut reported = progress.initial_rx;
@@ -1979,7 +2019,16 @@ async fn send(
                 app.cfg.resume_record_bytes
             };
             let record_bytes = if plain_wan {
-                plain_record(record_bytes, pressure, path.send_congested.load(Relaxed))
+                plain_record(
+                    record_bytes,
+                    if !local_pressure.busy() {
+                        app.cfg.clean_record_bytes
+                    } else {
+                        record_bytes
+                    },
+                    pressure,
+                    path.send_congested.load(Relaxed),
+                )
             } else {
                 record_bytes
             };
@@ -2016,6 +2065,9 @@ async fn send(
                 return Err("replay window stopped during write".into());
             }
             let elapsed = started.elapsed();
+            if plain_wan && (size >= 16384 || elapsed >= Duration::from_millis(2)) {
+                local_pressure.observe(elapsed);
+            }
             if plain_wan && size > HEADER && elapsed >= Duration::from_millis(750) {
                 path.note_stall();
                 app.metrics.note_delay("write", elapsed);
@@ -3587,6 +3639,35 @@ token_file={}"#,
         }
         assert_eq!(tx.bytes.len(), CHUNK);
     }
+    #[test]
+    fn clean_plain_batch_uses_one_record_and_can_resume_with_smaller_records() {
+        let mut tx = Replay::default();
+        let bytes: Vec<_> = (0..SEND_CHUNK).map(|n| n as u8).collect();
+        tx.append(&bytes).unwrap();
+        let mut header = [0; HEADER];
+        let clean = plain_record(16400, SEND_CHUNK, 0, false);
+        let first = tx.parts(0, 0, clean, &mut header).concat();
+        assert_eq!(&first[HEADER..], bytes.as_slice());
+        let mut cursor = 1000;
+        tx.accept(cursor).unwrap();
+        let mut tail = Vec::new();
+        let busy = plain_record(16400, SEND_CHUNK, 0, true);
+        while cursor < tx.end() {
+            let frame = tx.parts(cursor, 0, busy, &mut header).concat();
+            assert!((1..=16400).contains(&(frame.len() - HEADER)));
+            assert_eq!(&frame[..8], &cursor.to_be_bytes());
+            tail.extend_from_slice(&frame[HEADER..]);
+            cursor += (frame.len() - HEADER) as u64;
+        }
+        assert_eq!(&tail, &bytes[1000..]);
+        tx.accept(cursor).unwrap();
+        tx.append(b"x").unwrap();
+        assert_eq!(
+            &tx.parts(cursor, 0, clean, &mut header).concat()[HEADER..],
+            b"x"
+        );
+    }
+
     #[test]
     fn small_records_rearm_cold_replay_trimming_after_idle() {
         let mut tx = Replay::default();

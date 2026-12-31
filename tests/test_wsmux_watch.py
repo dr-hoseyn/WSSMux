@@ -1,12 +1,54 @@
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 from scripts import wsmux_watch as watch
 
 
 class WatchTests(unittest.TestCase):
+    def test_pid_reuse_starts_a_private_baseline(self):
+        for field in ("process_start_ticks", "status_instance"):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "status.json"
+                data = dict(protocol="wsmux", role="client", unix=10, pid=1, reconnects=0)
+                path.write_text(json.dumps(dict(data, **{field: 100})))
+                first = watch.sample(path)
+                path.write_text(json.dumps(dict(data, unix=11, **{field: 200})))
+                second = watch.sample(path)
+                output = io.StringIO()
+                now = 0
+
+                def advance(seconds):
+                    nonlocal now
+                    now += seconds
+
+                with (patch("sys.argv", ["watch", str(path), "--events", "--seconds", "2"]),
+                      patch.object(watch, "sample", side_effect=[first, second]),
+                      patch.object(watch.time, "sleep", advance),
+                      patch.object(watch.time, "monotonic", lambda: now),
+                      redirect_stdout(output)):
+                    watch.main()
+                self.assertEqual([json.loads(line) for line in output.getvalue().splitlines()],
+                                 [dict(unix=t, role="client", changes={"baseline": True})
+                                  for t in (10, 11)])
+                self.assertNotIn(field, second[1])
+
+    def test_stopped_without_carrier_changes(self):
+        row = dict(role="client", state="running", unix=10, carriers=0)
+        event = watch.event_for(row, dict(row, state="stopped"))
+        self.assertEqual(event["state"]["state"], "stopped")
+
+    def test_carrier_loss_without_a_counter_change(self):
+        old = dict(unix=100, role="client", carriers=1, recovering_carriers=0)
+        new = dict(old, unix=101, carriers=0, recovering_carriers=1)
+        self.assertEqual(watch.event_for(old, new)["state"],
+                         {"carriers": 0, "recovering_carriers": 1})
+        self.assertIsNone(watch.event_for(new, dict(new, unix=102)))
+
     def test_prepared_link_and_dial_counters(self):
         old = {
             "protocol": "wsmux",
@@ -22,8 +64,8 @@ class WatchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "status.json"
             path.write_text(json.dumps(old), encoding="utf-8")
-            pid, row = watch.sample(path)
-        self.assertEqual(pid, 42)
+            identity, row = watch.sample(path)
+        self.assertEqual(identity, (42, None, None))
         self.assertNotIn("token", row)
         self.assertNotIn("pid", row)
         after = dict(

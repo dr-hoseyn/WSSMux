@@ -610,9 +610,9 @@ impl App {
 }
 async fn run(app: Arc<App>) -> Result<()> {
     if cfg!(target_os = "linux") {
+        descriptors::sample(&app).await?;
         match either(descriptors::monitor(&app), pin!(run_role(app.clone()))).await {
-            Side::Second(result) => result,
-            Side::First(()) => unreachable!(),
+            Side::First(result) | Side::Second(result) => result,
         }
     } else {
         run_role(app).await
