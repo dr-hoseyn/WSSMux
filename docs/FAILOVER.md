@@ -45,11 +45,14 @@ while keeping that same read pending. A Pong cannot interrupt a WebSocket
 frame, so continued partial reads allow more time. With payload checks
 enabled an active Ping waits for the larger of four times TCP RTT
 and twice the measured Ping to Pong time, bounded between 140 and
-500 ms. Without measurements the wait starts at 140 ms. The allowance
+500 ms. Without measurements the wait normally starts at 140 ms.
+On a single hub it starts at 220 ms between requests or on a
+replacement carrying replay data. The allowance
 from earlier Pongs decays by a quarter per confirmed sample and resets
 on socket replacement. Idle Pings wait 500 ms.
 Missing confirmation triggers a health round. After a round with a silent
-carrier, further alerts coalesce for 500 ms.
+carrier, further alerts coalesce for 500 ms, or 1250 ms if verification
+of the only configured hub failed.
 The existing read deadline stays in force. The client can interrupt a normal round once to check the silent
 route with a shorter timeout based on recent handshake range and payload
 time, bounded by 500 ms and the configured probe timeout. For a silent
@@ -118,8 +121,12 @@ outdated silence episode. Idle draining carriers remain excluded.
 One active silent carrier on the preferred hub can recover before
 unrelated backup checks finish. This requires a fresh payload and dial
 within 210 ms and a result within 230 ms of starting the round. With
-only one configured hub, the limits extend to 420 and 440 ms when
+only one configured hub, the usual limits extend to 420 and 440 ms when
 the handshake takes between 1.5 and 4 times the payload round trip.
+Pushed samples use separate timing checks. A corroborating spare
+challenge can allow up to 500 ms combined and 520 ms for the round.
+See [single-hub repair](WSMUX.md#preparing-a-single-hub-repair)
+for the timing conditions and exceptions.
 This allows for both the challenge and upgrade without accepting an
 isolated payload stall. Reported send congestion blocks expedited
 repair. The TCP RTT must be unknown or at most 60 ms for multiple

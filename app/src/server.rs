@@ -919,7 +919,7 @@ impl Pool {
                 continue;
             }
             let delay = link.session.queue_delay_band();
-            if delay != 0 {
+            if delay != 0 || (self.plain_wan && self.adaptive_scheduler && link.path.impaired()) {
                 continue;
             }
             idle += 1;
@@ -946,7 +946,7 @@ impl Pool {
             } else {
                 0
             };
-            if self.plain_wan && self.adaptive_scheduler && (link.path.impaired() || risk >= 12) {
+            if self.plain_wan && self.adaptive_scheduler && risk >= 12 {
                 continue;
             }
             // Avoid committing a large transfer to a compromised second
@@ -3046,6 +3046,38 @@ mod tests {
                     assert_eq!(pool.paired.load(Relaxed), 0);
                     drop((primaries, peers));
                 }
+            });
+    }
+
+    #[test]
+    fn adaptive_stripe_keeps_the_last_healthy_idle_carrier() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (epoch, _requests) = wan_epoch();
+                let (mut first, _first_peer) = quiet_link(&epoch, false).await;
+                let (mut spare, _spare_peer) = quiet_link(&epoch, false).await;
+                let (mut partner, _partner_peer) = quiet_link(&epoch, false).await;
+                for entry in [&mut first, &mut spare, &mut partner] {
+                    Arc::get_mut(&mut entry.link).unwrap().stripe = true;
+                }
+                let pool = Pool {
+                    adaptive_scheduler: true,
+                    plain_wan: true,
+                    lossy_wan: true,
+                    ..Pool::default()
+                };
+                let spare_link = spare.link.clone();
+                let primary = {
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(epoch);
+                    state.entries.extend([first, spare, partner]);
+                    pool.assign(&mut state.entries[0])
+                };
+                spare_link.path.silent.store(true, Relaxed);
+                assert!(pool.companion(&primary.link, true).is_none());
+                spare_link.path.silent.store(false, Relaxed);
+                assert!(pool.companion(&primary.link, true).is_some());
             });
     }
 
