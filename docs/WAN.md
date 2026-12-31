@@ -313,6 +313,13 @@ be in flight per source history. Concurrent requests remain eligible for
 pairing. The low-occupancy policy keeps a pair when its measured rate
 matches or exceeds the solo rate. This affects new transfers only.
 
+On long TLS paths with adaptive scheduling, at least 12 carriers and
+striping, ordinary assignments rotate their starting slot by two. The
+first carrier's RTT must be at least 80 ms, using handshake duration if
+RTT is unavailable. Health and queue penalties still take priority. The
+last two slots remain reserved on ties for short requests. This may warm
+more socket buffers than repeatedly choosing the same pair.
+
 This can increase idle socket counts and memory use. Existing v1 peers
 may fail to connect. Set `manual_tuning = true` on upgraded peers to use
 legacy settings, custom limits or the examples below. Older binaries may

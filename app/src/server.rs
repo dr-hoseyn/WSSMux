@@ -277,6 +277,7 @@ enum Placement {
 enum LaneChoice<'a> {
     Interactive { plain_wan: bool },
     Any,
+    Spread,
     Original(&'a Carrier),
     Spare { original: &'a Carrier, idle: bool },
 }
@@ -284,7 +285,7 @@ enum LaneChoice<'a> {
 impl LaneChoice<'_> {
     fn allows(self, link: &Carrier, assigned: usize) -> bool {
         match self {
-            Self::Any | Self::Interactive { .. } => true,
+            Self::Any | Self::Spread | Self::Interactive { .. } => true,
             Self::Original(original) => std::ptr::eq(original, link),
             Self::Spare { original, idle } => {
                 !std::ptr::eq(original, link) && (!idle || assigned == 0)
@@ -710,8 +711,7 @@ type PlacementRank = (bool, u64, usize, usize);
 fn best_exact(ranks: impl Iterator<Item = (PlacementRank, usize)>) -> Option<usize> {
     let mut best = None;
     for (key, index) in ranks {
-        // Indices arrive in ascending order, so even a later perfect tie
-        // cannot improve the first healthy, idle, penalty-free result.
+        // The first perfect candidate wins, including in rotated scan order.
         if key == (false, 0, 0, 0) {
             return Some(index);
         }
@@ -720,6 +720,20 @@ fn best_exact(ranks: impl Iterator<Item = (PlacementRank, usize)>) -> Option<usi
         }
     }
     best.map(|(_, index)| index)
+}
+
+// Use a different pair of warm sockets on long paths. Keep the last two
+// slots available for interactive traffic and preserve health ranking.
+fn stripe_start(entries: &[Entry], turn: usize) -> usize {
+    if entries.len() < 12 || !entries[0].link.stripe {
+        return 0;
+    }
+    let first = &entries[0];
+    let rtt = first.link.path.rtt_us.load(Relaxed);
+    if (rtt == 0 && !first.slow_setup) || (rtt != 0 && rtt < 80_000) {
+        return 0;
+    }
+    turn.wrapping_sub(1).wrapping_mul(2) % (entries.len() - 2)
 }
 
 // Small pools benefit from an exact choice. In larger pools rotate four
@@ -824,7 +838,13 @@ fn candidate(
     } else {
         entries.len()
     };
-    let selected = best_exact((0..entries.len()).filter_map(|i| {
+    let start = if matches!(lanes, LaneChoice::Spread) {
+        stripe_start(entries, turn)
+    } else {
+        0
+    };
+    let order = (start..entries.len()).chain(0..start);
+    let selected = best_exact(order.filter_map(|i| {
         rank(i).map(|mut key| {
             if i >= split && !interactive {
                 key.1 = key.1.saturating_add(1);
@@ -903,6 +923,12 @@ impl Pool {
                 return None;
             }
         }
+        let rotate = self.lossy_wan && self.adaptive_scheduler && !self.plain_wan;
+        let start = if rotate {
+            stripe_start(&state.entries, state.turn)
+        } else {
+            0
+        };
         let mut idle = 0;
         let mut live = 0usize;
         let mut best = None;
@@ -989,8 +1015,14 @@ impl Pool {
             } else {
                 (reserved, quality)
             };
+            let distance = if start == 0 {
+                0
+            } else {
+                (i + state.entries.len() - start) % state.entries.len()
+            };
             let key = (
                 priority,
+                distance,
                 std::cmp::Reverse(u64::from(rate) + u64::from(upload)),
                 i,
             );
@@ -1015,7 +1047,7 @@ impl Pool {
         if idle < idle_required || self.paired.load(Relaxed) >= pair_limit {
             return None;
         }
-        let mut assignment = self.assign(&mut state.entries[best?.2]);
+        let mut assignment = self.assign(&mut state.entries[best?.3]);
         self.paired.fetch_add(1, Relaxed);
         assignment.budgeted_pair = true;
         Some(assignment)
@@ -1465,6 +1497,11 @@ impl Pool {
                 (Placement::Interactive, _, _) => LaneChoice::Interactive {
                     plain_wan: self.plain_wan,
                 },
+                (Placement::Ordinary, _, _)
+                    if self.lossy_wan && self.adaptive_scheduler && !self.plain_wan =>
+                {
+                    LaneChoice::Spread
+                }
                 _ => LaneChoice::Any,
             };
             let choice = if self.load_aware {
@@ -2977,6 +3014,53 @@ mod tests {
                     let index = candidate(&entries, &epoch, 4, 0, LaneChoice::Any, true).unwrap();
                     assert_eq!(index, expected);
                     assert!(entries[index].link.ready_to_stripe());
+                }
+            });
+    }
+
+    #[test]
+    fn long_setup_spreads_healthy_pairs_and_keeps_interactive_slots() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (epoch, _requests) = wan_epoch();
+                let pool = Pool {
+                    adaptive_scheduler: true,
+                    lossy_wan: true,
+                    ..Pool::default()
+                };
+                let mut entries = Vec::new();
+                let mut peers = Vec::new();
+                for _ in 0..12 {
+                    let (mut entry, peer) = quiet_link(&epoch, false).await;
+                    Arc::get_mut(&mut entry.link).unwrap().stripe = true;
+                    entries.push(entry);
+                    peers.push(peer);
+                }
+                assert_eq!(stripe_start(&entries, 2), 0);
+                for e in &mut entries {
+                    e.slow_setup = true;
+                }
+                entries[0].link.path.rtt_us.store(20_000, Relaxed);
+                assert_eq!(stripe_start(&entries, 2), 0);
+                entries[0].link.path.rtt_us.store(160_000, Relaxed);
+                let links: Vec<_> = entries.iter().map(|e| e.link.clone()).collect();
+                {
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(epoch.clone());
+                    state.entries = entries;
+                }
+                for (turn, expected) in [(1, 0), (2, 2), (5, 8), (6, 0)] {
+                    let primary = {
+                        let mut state = pool.state.lock().unwrap();
+                        state.turn = turn;
+                        let i =
+                            candidate(&state.entries, &epoch, 4, turn, LaneChoice::Spread, true);
+                        assert_eq!(i, Some(expected));
+                        pool.assign(&mut state.entries[expected])
+                    };
+                    let pair = pool.companion(&primary.link, true).unwrap();
+                    assert!(Arc::ptr_eq(&pair.link, &links[expected + 1]));
                 }
             });
     }
