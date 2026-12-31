@@ -816,9 +816,16 @@ fn candidate(
     };
     // At low occupancy an exact tie-break reuses a compact working set.
     // Rotating idle winners warms buffers on otherwise unused sessions.
+    // Only striped pools can spend the last spare on speculative lanes.
+    let reserve_last = adaptive
+        && !interactive
+        && entries.len() >= 12
+        && entries.last().is_some_and(|e| e.link.stripe);
     let probe = entries.len() >= 32 && epoch.assigned.load(Relaxed) >= entries.len();
     if probe {
-        let n = entries.len();
+        // The bounded scan must respect the same interactive reserve as
+        // the exact scan. Fall through if no healthy bulk lane is eligible.
+        let n = entries.len() - usize::from(reserve_last);
         let a = turn % n;
         let b = (a + 1 + (n / 2 + turn / n) % (n - 1)) % n;
         let offset = n / 4;
@@ -849,7 +856,14 @@ fn candidate(
     let selected = best_exact(order.filter_map(|i| {
         rank(i).map(|mut key| {
             if i >= split && !interactive {
-                key.1 = key.1.saturating_add(1);
+                // Keep one lane available even when a wave outlives the
+                // idle pool. Real pressure and capacity still win.
+                let reserve = if reserve_last && i + 1 == entries.len() {
+                    16
+                } else {
+                    1
+                };
+                key.1 = key.1.saturating_add(reserve);
             } else if interactive && i < split {
                 // Prefer a warm short-request lane over a bulk lane with a
                 // marginally better RTT. Real loss and queue costs still win.
@@ -939,7 +953,7 @@ impl Pool {
         {
             return None;
         }
-        if self.plain_wan && self.adaptive_scheduler {
+        if (self.plain_wan || self.lossy_wan) && self.adaptive_scheduler {
             if first.path.impaired() {
                 return None;
             }
@@ -2191,8 +2205,12 @@ async fn forward(
                 .is_none_or(|h| {
                     if app.cfg.wan_fast
                         && pool.live_lanes.load(Relaxed) <= (app.cfg.sessions / 3).clamp(8, 12)
-                        && !(h.avoid_speculative_pair()
-                            && upload_history.is_none_or(|u| u.avoid_speculative_pair()))
+                        && (!h.avoid_speculative_pair()
+                            || upload_history.is_some_and(|u| !u.avoid_speculative_pair())
+                            // An isolated request can use an idle companion
+                            // even after a streak of small responses.
+                            || (app.cfg.sessions >= 12 && pool.live_lanes.load(Relaxed) == 1
+                                && h.allow_idle_pair()))
                     {
                         return match h.fast_wan(upload_history.map(Arc::as_ref)) {
                             stripe::FastWan::Pair => true,
@@ -3274,6 +3292,50 @@ mod tests {
                 drop(primary);
                 assert_eq!(epoch.assigned.load(Relaxed), 0);
                 assert_eq!(pool.live_lanes.load(Relaxed), 0);
+            });
+    }
+
+    #[test]
+    fn tls_wan_does_not_spend_the_interactive_reserve_on_a_bulk_wave() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (epoch, _requests) = wan_epoch();
+                let pool = Pool {
+                    adaptive_scheduler: true,
+                    lossy_wan: true,
+                    ..Pool::default()
+                };
+                let mut entries = Vec::new();
+                let mut peers = Vec::new();
+                for _ in 0..12 {
+                    let (mut e, peer) = quiet_link(&epoch, false).await;
+                    Arc::get_mut(&mut e.link).unwrap().stripe = true;
+                    entries.push(e);
+                    peers.push(peer);
+                }
+                let active = {
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(epoch.clone());
+                    state.entries = entries;
+                    state.entries[..3]
+                        .iter_mut()
+                        .map(|e| pool.assign(e))
+                        .collect::<Vec<_>>()
+                };
+                assert!(pool.companion(&active[0].link, true).is_none());
+                let mut state = pool.state.lock().unwrap();
+                let _others = state.entries[3..11]
+                    .iter_mut()
+                    .map(|e| pool.assign(e))
+                    .collect::<Vec<_>>();
+                let pick = |per, lanes| candidate(&state.entries, &epoch, per, 1, lanes, true);
+                assert_ne!(pick(2, LaneChoice::Any), Some(11));
+                assert_eq!(pick(1, LaneChoice::Any), Some(11));
+                assert_eq!(
+                    pick(2, LaneChoice::Interactive { plain_wan: false }),
+                    Some(11)
+                );
             });
     }
 

@@ -27,6 +27,27 @@ struct Group {
     next: usize,
     ticket: u8,
     members: Vec<(u64, Member)>,
+    probes: Arc<Probes>,
+}
+
+// Only first-choice dials compete for a probe. A last-resort fallback
+// stays available even if another task is already trying that member.
+#[derive(Default)]
+struct Probes {
+    active: AtomicUsize,
+    changed: tokio::sync::Notify,
+}
+
+struct Probe {
+    probes: Arc<Probes>,
+    bit: usize,
+    retry: bool,
+}
+impl Drop for Probe {
+    fn drop(&mut self) {
+        self.probes.active.fetch_and(!self.bit, Relaxed);
+        self.probes.changed.notify_waiters();
+    }
 }
 #[derive(Clone, Copy)]
 enum Member {
@@ -36,6 +57,7 @@ enum Member {
 }
 // The order stays in the dial future across every fallback attempt.
 const _: () = assert!(MAX_BACKEND_MEMBERS <= u8::MAX as usize + 1);
+const _: () = assert!(MAX_BACKEND_MEMBERS <= usize::BITS as usize);
 impl Group {
     fn refresh(&self, remaining: &mut [u8], now: Instant) {
         // Other streams can discover both working and cooling members
@@ -87,6 +109,57 @@ impl Backends {
         group.ticket = ticket.wrapping_add(1);
         Some(ticket)
     }
+    // Reserve an unknown or recovering first choice under the group
+    // lock. A dropped dial releases its bit even if it never produced a result.
+    async fn primary(&self, key: &str, order: &mut [u8], budget: Deadline) -> Option<Probe> {
+        let probes = self.groups.lock().unwrap().get(key)?.probes.clone();
+        // If all cold candidates are being tested, allow one short wait
+        // for a result. Never consume the fallback budget on coordination.
+        let wait = (budget.remaining() / 8).min(Duration::from_millis(50));
+        for pass in 0..2 {
+            let changed = probes.changed.notified();
+            {
+                let groups = self.groups.lock().unwrap();
+                let group = groups.get(key)?;
+                if !Arc::ptr_eq(&probes, &group.probes) {
+                    return None;
+                }
+                let now = Instant::now();
+                let active = probes.active.load(Relaxed);
+                for pos in 0..order.len() {
+                    let index = usize::from(order[pos]);
+                    let state = group.members[index].1;
+                    if matches!(state, Member::RetryAt(t) if t > now) {
+                        continue;
+                    }
+                    let bit = 1usize << index;
+                    if matches!(state, Member::Connected) {
+                        order[..=pos].rotate_right(1);
+                        return None;
+                    }
+                    if active & bit == 0 {
+                        order[..=pos].rotate_right(1);
+                        probes.active.fetch_or(bit, Relaxed);
+                        return Some(Probe {
+                            probes: probes.clone(),
+                            bit,
+                            retry: matches!(state, Member::RetryAt(_))
+                                && group
+                                    .members
+                                    .iter()
+                                    .any(|m| matches!(m.1, Member::Connected)),
+                        });
+                    }
+                }
+                if active == 0 || pass == 1 {
+                    break;
+                }
+            }
+            let _ = timeout(wait, changed).await;
+        }
+        None
+    }
+
     fn record(&self, key: &str, index: usize, attempt: u64, ok: bool, remaining: &mut [u8]) {
         if let Some(group) = self.groups.lock().unwrap().get_mut(key) {
             let now = Instant::now();
@@ -229,6 +302,25 @@ impl Pacer {
         }
     }
 
+    // Let only one waiter per target join the global FIFO. Release the
+    // local turn before TCP connect so handshakes can still overlap.
+    async fn wait_target(
+        &self,
+        rate: u32,
+        budget: Deadline,
+        gate: Option<&tokio::sync::Mutex<()>>,
+    ) -> bool {
+        if rate != 0
+            && let Some(gate) = gate
+        {
+            let Ok(_turn) = budget.run(gate.lock()).await else {
+                return false;
+            };
+            return self.wait(rate, budget).await;
+        }
+        self.wait(rate, budget).await
+    }
+
     async fn wait(&self, rate: u32, budget: Deadline) -> bool {
         if rate == 0 {
             return !budget.remaining().is_zero();
@@ -366,6 +458,7 @@ pub(super) struct BackendDials {
 
 struct DialPlan {
     limit: Option<Semaphore>,
+    pace: Option<tokio::sync::Mutex<()>>,
     members: Box<[Destination]>,
 }
 
@@ -416,6 +509,7 @@ impl BackendDials {
                     .collect();
                 let plan = DialPlan {
                     limit: per_target.map(Semaphore::new),
+                    pace: per_target.map(|_| tokio::sync::Mutex::new(())),
                     members,
                 };
                 (target.clone(), plan)
@@ -482,11 +576,11 @@ async fn connect_target(
         .await?;
     match target.plan.members.as_ref() {
         [] => Err("empty backend list".into()),
-        [only] => dial_backend(only, stop, budget, app).await,
+        [only] => dial_backend(only, stop, budget, app, target.plan).await,
         entries => {
             app.backends
                 .connect(target.name, entries.len(), budget, |index, limit| {
-                    dial_backend(&entries[index], stop, limit, app)
+                    dial_backend(&entries[index], stop, limit, app, target.plan)
                 })
                 .await
         }
@@ -526,11 +620,15 @@ impl Backends {
         let ticket = self
             .order(key, order, budget)
             .ok_or(ops::Failure::BackendConnectNotStarted)?;
+        let mut probe = self.primary(key, order, budget).await;
         let mut failure = None;
         for pos in 0..count {
             let index = usize::from(order[pos]);
             let mut share = attempt(budget.remaining(), count - pos);
             if pos == 0 && count > 1 {
+                if probe.as_ref().is_some_and(|p| p.retry) {
+                    share = share.min(Duration::from_millis(500));
+                }
                 share = first_share(share, ticket);
             }
             if share.is_zero() {
@@ -559,6 +657,7 @@ impl Backends {
                     failure = Some(error);
                 }
             }
+            drop(probe.take());
         }
         Err(failure.unwrap_or_else(|| ops::Failure::BackendConnectNotStarted.into()))
     }
@@ -569,16 +668,29 @@ async fn dial_backend(
     stop: &Stop,
     budget: Deadline,
     app: &App,
+    plan: &DialPlan,
 ) -> Result<Tcp> {
     match entry {
-        Destination::Address(dst) => connect_address(*dst, stop, budget, app).await,
+        Destination::Address(dst) => {
+            connect_address(*dst, stop, budget, app, plan.pace.as_ref()).await
+        }
         // Share the configured name, never the DNS response.
-        Destination::Host(host) => Box::pin(dial_hostname(host, stop, budget, app)).await,
+        Destination::Host(host) => Box::pin(dial_hostname(host, stop, budget, app, plan)).await,
     }
 }
 
-async fn connect_address(dst: SocketAddr, stop: &Stop, limit: Deadline, app: &App) -> Result<Tcp> {
-    if !app.backend_pacer.wait(app.cfg.backend_rate, limit).await {
+async fn connect_address(
+    dst: SocketAddr,
+    stop: &Stop,
+    limit: Deadline,
+    app: &App,
+    gate: Option<&tokio::sync::Mutex<()>>,
+) -> Result<Tcp> {
+    if !app
+        .backend_pacer
+        .wait_target(app.cfg.backend_rate, limit, gate)
+        .await
+    {
         app.metrics.backend_pacing_timeouts.fetch_add(1, Relaxed);
         app.metrics.backend_timeouts.fetch_add(1, Relaxed);
         return Err(ops::Failure::BackendConnectNotStarted.into());
@@ -643,12 +755,18 @@ async fn resolve_backend(
     Err(ops::Failure::Timeout.into())
 }
 
-async fn dial_hostname(entry: &Arc<str>, stop: &Stop, budget: Deadline, app: &App) -> Result<Tcp> {
+async fn dial_hostname(
+    entry: &Arc<str>,
+    stop: &Stop,
+    budget: Deadline,
+    app: &App,
+    plan: &DialPlan,
+) -> Result<Tcp> {
     let lookup = app
         .resolver
         .lookup(entry.clone(), app.cfg.backend_parallel, budget);
     let (addrs, ipv4) = resolve_backend(lookup, budget, &app.metrics).await?;
-    let connect = |addr, limit| connect_address(addr, stop, limit, app);
+    let connect = |addr, limit| connect_address(addr, stop, limit, app, plan.pace.as_ref());
     let primary = dial_family(&addrs, ipv4, stop, budget, connect);
     if addrs.iter().all(|addr| addr.is_ipv4() == ipv4) {
         return primary.await;
@@ -2150,7 +2268,7 @@ mod tests {
                 let dst = listener.local_addr().unwrap();
                 let stop = app.halt.token();
                 let budget = Deadline::after(Duration::from_secs(10)).unwrap();
-                let mut dial = pin!(connect_address(dst, &stop, budget, &app));
+                let mut dial = pin!(connect_address(dst, &stop, budget, &app, None));
                 std::future::poll_fn(|cx| {
                     assert!(dial.as_mut().poll(cx).is_pending());
                     std::task::Poll::Ready(())
@@ -2176,7 +2294,11 @@ mod tests {
                         .unwrap(),
                     0
                 );
-                assert!(connect_address(dst, &stop, budget, &app).await.is_ok());
+                assert!(
+                    connect_address(dst, &stop, budget, &app, None)
+                        .await
+                        .is_ok()
+                );
             });
     }
 
@@ -2431,6 +2553,104 @@ mod tests {
             assert!(pacer.wait(1, budget).await);
             assert!(!pacer.wait(1, budget).await);
         });
+    }
+
+    #[test]
+    fn queued_target_cannot_fill_the_global_pacing_fifo() {
+        use super::*;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let p = Pacer::default();
+                let busy = tokio::sync::Mutex::new(());
+                let quiet = tokio::sync::Mutex::new(());
+                let budget = Deadline::after(Duration::from_secs(5)).unwrap();
+                for _ in 0..4 {
+                    assert!(p.wait_target(4, budget, Some(&busy)).await);
+                }
+                let start = Instant::now();
+                let mut first = pin!(p.wait_target(4, budget, Some(&busy)));
+                let mut second = pin!(p.wait_target(4, budget, Some(&busy)));
+                for waiter in [&mut first, &mut second] {
+                    assert!(matches!(
+                        either(waiter, std::future::ready(())).await,
+                        Side::Second(())
+                    ));
+                }
+                let quiet_slot = async {
+                    assert!(p.wait_target(4, budget, Some(&quiet)).await);
+                    start.elapsed()
+                };
+                let mut quiet_slot = pin!(quiet_slot);
+                assert!(matches!(
+                    either(&mut quiet_slot, std::future::ready(())).await,
+                    Side::Second(())
+                ));
+                assert!(first.await);
+                // Poll the second busy request before the quiet request.
+                // It must still queue behind the quiet target's first turn.
+                assert!(matches!(
+                    either(&mut second, std::future::ready(())).await,
+                    Side::Second(())
+                ));
+                let elapsed = quiet_slot.await;
+                assert!(elapsed >= Duration::from_millis(500));
+                assert!(elapsed < Duration::from_millis(730));
+                assert!(second.await);
+                assert!(start.elapsed() >= Duration::from_millis(750));
+            });
+    }
+
+    #[test]
+    fn recovering_member_has_one_probe_and_cancellation_releases_it() {
+        use super::*;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let pool = Backends::default();
+                let key = "slow|live";
+                order::<2>(&pool, key);
+                pool.observe(key, 0, false, &mut []);
+                pool.observe(key, 1, true, &mut []);
+                tokio::time::advance(Duration::from_secs(11)).await;
+                let budget = Deadline::after(Duration::from_secs(3)).unwrap();
+                let first = pool.primary(key, &mut [0, 1], budget).await.unwrap();
+                assert!(first.retry);
+                let mut competing = [0, 1];
+                assert!(pool.primary(key, &mut competing, budget).await.is_none());
+                assert_eq!(competing, [1, 0]);
+                drop(first);
+                assert!(pool.primary(key, &mut [0, 1], budget).await.unwrap().retry);
+            });
+    }
+
+    #[test]
+    fn cold_backend_probes_rotate_and_keep_last_resort_available() {
+        use super::*;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let pool = Backends::default();
+                let key = "a|b";
+                order::<2>(&pool, key);
+                let budget = Deadline::after(Duration::from_secs(1)).unwrap();
+                let _first = pool.primary(key, &mut [0, 1], budget).await.unwrap();
+                let mut competing = [0, 1];
+                let _second = pool.primary(key, &mut competing, budget).await.unwrap();
+                assert_eq!(competing, [1, 0]);
+                let start = Instant::now();
+                assert!(pool.primary(key, &mut [0, 1], budget).await.is_none());
+                assert!(start.elapsed() < Duration::from_millis(100));
+            });
     }
 
     #[test]

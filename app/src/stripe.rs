@@ -178,6 +178,11 @@ impl History {
         streak >= 3 || (streak == 2 && self.sizes.load(Relaxed) == 0b10_10_01_01)
     }
 
+    pub fn allow_idle_pair(&self) -> bool {
+        self.sustained_pairs.load(Relaxed).abs() < 3
+            || self.paired_rate.load(Relaxed) >= self.single_rate.load(Relaxed)
+    }
+
     pub fn repeated_short(&self) -> bool {
         self.short_streak.load(Relaxed) >= 3
     }
@@ -1230,6 +1235,25 @@ mod tests {
         assert_eq!(history.prefer_pair(), Some(false));
         record(&history, 1 << 20, Duration::from_millis(1100), false);
         assert_eq!(history.prefer_pair(), Some(true));
+    }
+
+    #[test]
+    fn idle_pair_after_small_calls_respects_measured_solo_advantage() {
+        let h = History::default();
+        for _ in 0..3 {
+            record(&h, 1, Duration::from_millis(1), true);
+        }
+        assert!(h.avoid_speculative_pair());
+        assert!(h.allow_idle_pair());
+        for _ in 0..3 {
+            skewed_pair(&h);
+        }
+        record(&h, 1 << 20, Duration::from_millis(100), false);
+        for _ in 0..3 {
+            record(&h, 1, Duration::from_millis(1), false);
+        }
+        assert!(h.avoid_speculative_pair());
+        assert!(!h.allow_idle_pair());
     }
 
     #[test]

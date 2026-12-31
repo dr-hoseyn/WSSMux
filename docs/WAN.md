@@ -372,10 +372,20 @@ rises to 32 with up to four spares, subject to the negotiated session cap.
 Recent loss is included in idle tie-breaking. An RTT-based replay limit
 also requires an unsent queue of at least 16 KiB in one of the two samples.
 
-Per listener and source, after three completed small transfers (at most
-32 KiB in each tracked direction), stop speculative second lanes. A larger
-transfer resets the short history for its direction. Existing bulk and slow
-trials still apply. The limit concerns only the speculative fast path.
+After three completed small transfers (at most 32 KiB in each tracked
+direction), the scheduler prioritizes interactive traffic. In fast WAN
+mode with a configured ceiling of at least 12 sessions, a lone request
+can still use a spare companion if the download history has no sustained
+solo advantage. The response size is unknown when the stream opens.
+This can spend a second slot on a small response. A larger transfer resets
+the short history for its direction. Existing bulk and slow trials still apply.
+
+Adaptive WAN pools limit speculative pairing to the first two concurrent
+users on healthy lanes, including TLS. In large striped pools, ordinary
+placements avoid the last lane more strongly than the penultimate lane.
+The reserve is a preference. It can yield when other paths are full or
+impaired. Protecting short requests can extend a busy download batch.
+
 In manual mode explicit settings take precedence. Keep lossy_wan = false on a pinned
 version 2 peer if the WAN preset is unwanted. Other relay changes are
 shared and do not require a separate flag.
