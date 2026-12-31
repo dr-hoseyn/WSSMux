@@ -147,6 +147,8 @@ case "$tag/$arch" in
   v0.7.1/x86_64) digest=50a0b2b1ad17a24aa5bc42383febf7dc05217f4f96672bbf4d8fcf394920e6a4 ;;
   v0.7.2/aarch64) digest=9fe176d3457b6143e43b8e15e78c4e42feac4b50f48ecef0bc861ceead0c6900 ;;
   v0.7.2/x86_64) digest=ff99fe27c30f821fd3bc1e736641edc3b21c27f2dfc3a93005a342d7a5f1760e ;;
+  v0.8.1/aarch64) digest=e97ecaf67066a7e577f0e155a418d6d81a692af7d16894fab481836d448e59bd ;;
+  v0.8.1/x86_64) digest=d229381f7e7fdec65d97966b59b0c700176f9abf1b2bb34d27094bb32140d5af ;;
   # Release pins
   v0.6.0/aarch64) digest=1aa551964dc1ae79611d10e401f5d7811959f451363ba0c454e11f3b693c6745 ;;
   v0.6.0/x86_64) digest=bc0e52fe36d8f13a0f56f6a52fbeba4cbf83e89a18d9fcae10fb0ad93f1a3b54 ;;
