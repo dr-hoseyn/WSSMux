@@ -18,6 +18,10 @@ on:
         description: Compare the coordinated WAN preset on both builds with eight warm carriers
         type: boolean
         default: false
+      wan9:
+        description: Compare default WAN 9 on both builds with 24 warm carriers
+        type: boolean
+        default: false
       require_identical:
         description: Require byte-identical releases for a timing control
         type: boolean
@@ -70,7 +74,7 @@ jobs:
           name: wan-pair
           path: pair/
   retest:
-    if: inputs.retest || inputs.stripe || inputs.wan_profile
+    if: inputs.retest || inputs.stripe || inputs.wan_profile || inputs.wan9
     needs: builds
     runs-on: ubuntu-latest
     timeout-minutes: 22
@@ -96,6 +100,7 @@ jobs:
       - env:
           FIRST_SEED: ${{ inputs.first_seed }}
           STRIPE_TEST: ${{ inputs.stripe }}
+          WAN9: ${{ inputs.wan9 }}
           WAN_PROFILE: ${{ inputs.wan_profile }}
         run: |
           chmod +x pair/*

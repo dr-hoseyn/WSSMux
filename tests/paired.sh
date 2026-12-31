@@ -5,7 +5,14 @@ count=${2:-1}
 if ((loss == 0)); then count=4; fi
 mode=${STRIPE_TEST:-false}
 profile=${WAN_PROFILE:-false}
-if [[ $mode == true && $profile == true ]]; then
+if [[ ${WAN9:-false} == true ]]; then
+    if [[ $profile == true ]]; then
+        echo "Select only one WAN profile" >&2
+        exit 2
+    fi
+    profile=wan9
+fi
+if [[ $mode == true && $profile != false ]]; then
     echo "Select either forced striping or the WAN preset" >&2
     exit 2
 fi
@@ -28,6 +35,9 @@ run() {
         if [[ $profile == true ]]; then
             pool=8
             wan=1
+        elif [[ $profile == wan9 ]]; then
+            pool=24
+            wan=wan9
         fi
         sudo WSSMUX_STRIPE="$stripe" WSSMUX_POOL="$pool" WSSMUX_WAN_PROFILE="$wan" bash tests/speed.sh \
             "../../pair/$tag" "$delay" "$loss" "$i" "$users" "$blocks" "$rounds"
@@ -55,7 +65,7 @@ for ((i=first; i<first+12; i++)); do
             run "$tag" "$i" 10 "$count" 64 4
         else
             rounds=3
-            if [[ $profile == true ]]; then rounds=6; fi
+            if [[ $profile != false ]]; then rounds=6; fi
             run "$tag" "$i" 80 "$count" 2 "$rounds" &
             pids+=("$!")
         fi

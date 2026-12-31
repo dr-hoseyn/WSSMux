@@ -33,15 +33,17 @@ async def main(binary, users, blocks, rounds):
     if not 1 <= blocks <= 255:
         raise ValueError("blocks must be between 1 and 255")
     lab.BIN = binary
-    profile = os.getenv("WSSMUX_WAN_PROFILE") == "1"
+    preset = os.getenv("WSSMUX_WAN_PROFILE")
+    wan9 = preset == "wan9"
+    profile = wan9 or preset == "1"
     dial = 10 if profile else 3
     async with await a.start_server(wan.serve, lab.HOST, lab.TARGET):
         server = lab.start("server", hub=wan.HUB, version="2", sessions=max(4, pool),
-                           lossy_wan=profile, dial=dial)
+                           lossy_wan=profile, dial=dial, manual_tuning=not wan9)
         try:
             await a.sleep(.2)
             client = lab.start("client", hub=wan.HUB, version="2", sessions=max(4, pool), pool=pool,
-                               lossy_wan=profile, dial=dial)
+                               lossy_wan=profile, dial=dial, manual_tuning=not wan9)
             try:
                 for _ in range(240 if profile else 120):
                     status = lab.ROOT / "server.json"
