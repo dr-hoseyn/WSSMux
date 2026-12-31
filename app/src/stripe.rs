@@ -40,7 +40,7 @@ pub(super) struct History {
     slow_trial: std::sync::atomic::AtomicBool,
     single_rate: std::sync::atomic::AtomicU32,
     paired_rate: std::sync::atomic::AtomicU32,
-    sustained_pairs: std::sync::atomic::AtomicU8,
+    sustained_pairs: std::sync::atomic::AtomicI8,
     comparisons: std::sync::atomic::AtomicU8,
 }
 
@@ -152,7 +152,7 @@ impl History {
     // and never obtains a single-lane reference. Count completed transfers,
     // not requests, so small exchanges cannot consume the comparison slot.
     pub fn prefer_pair(&self) -> Option<bool> {
-        if self.sustained_pairs.load(Relaxed) < 3 || self.repeated_short() {
+        if self.sustained_pairs.load(Relaxed).abs() < 3 || self.repeated_short() {
             return None;
         }
         let paired = u64::from(self.paired_rate.load(Relaxed));
@@ -245,12 +245,16 @@ impl History {
         // that one lane runs ahead. A full solo download can cost twice
         // as much on balanced links. A balanced pair resets stale evidence.
         if paired && !sink_limited && bytes >= 512 * 1024 && !elapsed.is_zero() {
+            // Random loss can alternate which lane runs ahead. Only a consistent
+            // direction across downloads warrants the cost of a solo probe.
             let skewed = elapsed >= Duration::from_millis(300) && timing.skew.0.abs() >= 2;
             let _ = self.sustained_pairs.try_update(Relaxed, Relaxed, |n| {
-                Some(if skewed {
-                    n.saturating_add(1).min(3)
-                } else {
+                Some(if !skewed {
                     0
+                } else if timing.skew.0 > 0 {
+                    (n.max(0) + 1).min(3)
+                } else {
+                    (n.min(0) - 1).max(-3)
                 })
             });
         }
@@ -879,6 +883,26 @@ mod tests {
             let pair = matches!(h.fast_wan(None), FastWan::Pair);
             assert_eq!(pair, depths[0] == depths[1]);
         }
+    }
+
+    #[test]
+    fn changing_lead_restarts_the_download_streak() {
+        let h = History::default();
+        for skew in [3, 3, -2, 3, -3, -3, -3] {
+            assert_eq!(h.prefer_pair(), None);
+            h.record_download(
+                1 << 20,
+                Duration::from_millis(500),
+                true,
+                DownloadTiming {
+                    skew: QueueSkew(skew),
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(h.prefer_pair(), Some(false));
+        skewed_pair(&h);
+        assert_eq!(h.prefer_pair(), None);
     }
 
     #[test]

@@ -307,8 +307,8 @@ At low occupancy both WSSMux and WSMux use transfer history to decide
 whether to try a second lane. After the first two 64 KiB runs, the receiver
 counts run starts with at least 128 KiB queued on each lane. A difference
 of two or more in either direction indicates possible imbalance. Three
-consecutive qualifying skewed pairs trigger a single-lane comparison if
-no solo sample exists. Only one such probe can be in flight per source
+consecutive qualifying transfers with the same lane ahead trigger a
+single-lane comparison if no solo sample exists. Only one such probe can be in flight per source
 history. Concurrent requests remain eligible for pairing. This affects
 new transfers only.
 
