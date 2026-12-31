@@ -87,6 +87,27 @@ class BotTests(unittest.TestCase):
             self.manager.scan()
             self.assertEqual(self.api.call_count, count)
 
+    def test_unrelated_alert_does_not_clear_undelivered_recovery(self):
+        self.manager.nodes["b"] = dict(self.node, host="second.example.org")
+        self.manager.health["a"] = (True, 2)
+        self.run.side_effect = lambda node, action: {
+            "result": "ok" if node is self.node else "failed"
+        }
+        self.api.side_effect = OSError("delivery failed")
+        with self.assertRaises(OSError):
+            self.manager.scan()
+        self.api.side_effect = None
+        self.run.side_effect = None
+        self.run.return_value = {"result": "failed"}
+        self.manager.scan()
+        self.assertIn("b", self.api.call_args.kwargs["text"])
+        self.run.side_effect = lambda node, action: {
+            "result": "ok" if node is self.node else "failed"
+        }
+        self.manager.scan()
+        self.assertEqual(self.api.call_count, 3)
+        self.assertIn("✅ a", self.api.call_args.kwargs["text"])
+
     def test_configuration(self):
         for invalid in [{"owner_id": True}, {"group_id": 0}, {"interval": 2},
                         {"nodes": {"a": dict(self.node, host="-oProxyCommand=bad")}}]:

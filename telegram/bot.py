@@ -152,6 +152,7 @@ class Manager:
             jobs = {name: pool.submit(self.run, node, "tunnel-ready")
                     for name, node in self.nodes.items()}
         lines = []
+        delivered = {}
         for name, job in jobs.items():
             state = job.result()["result"]
             label = {"ok": "🟢 آماده", "failed": "🔴 بررسی تونل ناموفق", "error": "⚪ ارتباط مدیریت ناموفق"}[state]
@@ -162,13 +163,14 @@ class Manager:
             count = 0 if state == "ok" else count + 1
             if alert and not count:
                 lines.append(f"✅ {name} دوباره آماده است.")
+                delivered[name] = (False, count)
             if not alert and count >= 2:
                 lines.append(f"{name}  {label}")
+                delivered[name] = (True, count)
             self.health[name] = (alert, count)
         if lines:
             self.send("\n".join(lines), [[("منو", "menu")]])
-            if not report:
-                self.health = {k: (n >= 2, n) for k, (_, n) in self.health.items()}
+            self.health.update(delivered)
 
     def handle(self, update):
         query = update.get("callback_query")
