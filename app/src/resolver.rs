@@ -164,18 +164,15 @@ impl Resolver {
             }
             // A stalled worker can keep a sender alive after several
             // replacements. Never depend on channel closure to retry.
-            let Ok(reply) = leader.run(result.recv()).await else {
-                // Coalesce nearly simultaneous timeouts in the same burst.
-                if budget.remaining() <= std::time::Duration::from_millis(20) {
-                    return budget
-                        .run(result.recv())
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .flatten()
-                        .unwrap_or(Err(Failure::Timeout));
-                }
-                continue;
+            let reply = match leader.run(result.recv()).await {
+                Ok(reply) => reply,
+                Err(_) if budget.remaining() > std::time::Duration::from_millis(20) => continue,
+                // Coalesce nearly simultaneous timeouts while the channel
+                // remains live. A cancelled owner must still allow a retry.
+                Err(_) => budget
+                    .run(result.recv())
+                    .await
+                    .map_err(|_| Failure::Timeout)?,
             };
             match reply {
                 Ok(Some(reply)) => return reply,
@@ -623,5 +620,51 @@ fn cancelled_replacement_wakes_joiners_while_old_worker_is_stalled() {
             );
             pending.try_recv().unwrap().finish(Ok(vec![]));
             assert!(later.await.is_ok());
+        });
+}
+
+#[test]
+fn short_remaining_budget_retries_on_channel_close_or_cancellation() {
+    use std::time::Duration;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            for cancel in [false, true] {
+                let resolver = Resolver::default();
+                let (queue, mut pending) = mpsc::channel(1);
+                resolver.queue.set(queue).unwrap();
+                let host: Arc<str> = "localhost:80".into();
+                let budget = |n| Deadline::after(Duration::from_millis(n)).unwrap();
+                let (job, _first) = Lookup::register(&resolver.flights, host.clone(), budget(100));
+                let mut later = std::pin::pin!(resolver.lookup(host, 1, budget(110)));
+                assert!(
+                    tokio::time::timeout(Duration::ZERO, &mut later)
+                        .await
+                        .is_err()
+                );
+                tokio::time::advance(Duration::from_millis(100)).await;
+                assert!(
+                    tokio::time::timeout(Duration::ZERO, &mut later)
+                        .await
+                        .is_err()
+                );
+                if cancel {
+                    drop(Pending(job));
+                } else {
+                    let job = job.unwrap();
+                    assert!(job.detach(true));
+                    drop(job);
+                }
+                assert!(
+                    tokio::time::timeout(Duration::ZERO, &mut later)
+                        .await
+                        .is_err()
+                );
+                pending.try_recv().unwrap().finish(Ok(vec![]));
+                assert!(later.await.is_ok());
+            }
         });
 }
