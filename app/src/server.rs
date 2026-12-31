@@ -2212,7 +2212,9 @@ async fn forward(
                             || (app.cfg.sessions >= 12 && pool.live_lanes.load(Relaxed) == 1
                                 && h.allow_idle_pair()))
                     {
-                        return match h.fast_wan(upload_history.map(Arc::as_ref)) {
+                        return match h
+                            .fast_wan(upload_history.map(Arc::as_ref), &assignment.link.path)
+                        {
                             stripe::FastWan::Pair => true,
                             stripe::FastWan::Solo => false,
                             stripe::FastWan::Probe(guard) => {
