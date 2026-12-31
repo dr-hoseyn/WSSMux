@@ -247,7 +247,7 @@ impl History {
         }
         // An idle reassignment can fail. Don't measure the fallback carrier
         // as the first solo reference for a different leading path.
-        if self
+        if source
             .lead
             .lock()
             .unwrap()
@@ -1069,6 +1069,31 @@ mod tests {
                 ..Default::default()
             },
         );
+    }
+
+    #[test]
+    fn upload_probe_ignores_an_unrelated_download_leader() {
+        let download = Arc::new(History::default());
+        let upload = History::default();
+        let leader = TcpPath::new(None);
+        strong_pair(&download, &leader, true);
+        for _ in 0..3 {
+            record(&download, 1, Duration::from_millis(1), true);
+            upload.record_upload(
+                1 << 20,
+                Duration::from_millis(500),
+                true,
+                Duration::ZERO,
+                false,
+            );
+        }
+        assert_eq!(download.prefer_pair(), None);
+        assert_eq!(upload.prefer_pair(), Some(false));
+        assert!(download.lead.lock().unwrap().is_some());
+        assert!(matches!(
+            download.fast_wan(Some(&upload), &TcpPath::new(None)),
+            FastWan::Probe(_)
+        ));
     }
 
     #[test]
