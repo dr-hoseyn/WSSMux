@@ -36,14 +36,26 @@ struct Lookup {
 }
 
 impl Lookup {
+    #[cfg(test)]
     fn register(
         flights: &Flights,
         host: Arc<str>,
         budget: Deadline,
     ) -> (Option<Self>, broadcast::Receiver<Answers>) {
+        let (job, rx, _) = Self::subscribe(flights, host, budget);
+        (job, rx)
+    }
+
+    fn subscribe(
+        flights: &Flights,
+        host: Arc<str>,
+        budget: Deadline,
+    ) -> (Option<Self>, broadcast::Receiver<Answers>, Deadline) {
         let mut active = flights.lock().unwrap();
-        if let Some(rx) = active.get(&host).and_then(|f| f.join()) {
-            return (None, rx);
+        if let Some(f) = active.get(&host)
+            && let Some(rx) = f.join()
+        {
+            return (None, rx, f.budget);
         }
         // The previous OS call can remain blocked beyond its owner's
         // deadline. Carry live subscribers onto the replacement channel
@@ -62,6 +74,7 @@ impl Lookup {
                 flight,
             }),
             rx,
+            budget,
         )
     }
 
@@ -86,6 +99,16 @@ impl Lookup {
     fn finish(self, result: Answers) {
         if self.detach(false) {
             let _ = self.flight.tx.send(result);
+        }
+    }
+}
+
+// Cancellation before enqueue must release the registration.
+struct Pending(Option<Lookup>);
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if let Some(job) = self.0.take() {
+            job.detach(false);
         }
     }
 }
@@ -124,30 +147,32 @@ impl Resolver {
             if budget.remaining().is_zero() {
                 return Err(Failure::Timeout);
             }
-            // Join active work even when the queue is full. Reserve capacity
-            // before publishing a new entry so cancellation cannot orphan it.
-            let existing = self
-                .flights
-                .lock()
-                .unwrap()
-                .get(&host)
-                .and_then(|f| f.join());
-            let mut result = match existing {
-                Some(rx) => rx,
-                None => {
-                    let permit = queue.reserve().await.map_err(|_| Failure::Dns)?;
-                    if budget.remaining().is_zero() {
-                        return Err(Failure::Timeout);
-                    }
-                    let (job, rx) = Lookup::register(&self.flights, host.clone(), budget);
-                    if let Some(job) = job {
-                        permit.send(job);
-                    }
-                    rx
+            // Publish before reserving capacity, so all overlapping waiters
+            // share the same job even when the worker queue is full.
+            let (job, mut result, leader) = Lookup::subscribe(&self.flights, host.clone(), budget);
+            if let Some(job) = job {
+                let mut pending = Pending(Some(job));
+                let permit = queue.reserve().await.map_err(|_| Failure::Dns)?;
+                if budget.remaining().is_zero() {
+                    return Err(Failure::Timeout);
                 }
+                permit.send(pending.0.take().unwrap());
+            }
+            // A stalled worker can keep a sender alive after several
+            // replacements. Never depend on channel closure to retry.
+            let Ok(reply) = leader.run(result.recv()).await else {
+                // Coalesce nearly simultaneous timeouts in the same burst.
+                if budget.remaining() <= std::time::Duration::from_millis(20) {
+                    return budget
+                        .run(result.recv())
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or(Err(Failure::Timeout));
+                }
+                continue;
             };
-            // resolve_backend bounds queueing and waiting by each caller's own deadline.
-            match result.recv().await {
+            match reply {
                 Ok(reply) => return reply,
                 // A queued job may expire before the worker starts. A later
                 // subscriber can still have time to enqueue a fresh lookup.
@@ -357,6 +382,7 @@ mod tests {
     #[test]
     fn cancelled_lookup_leaves_the_shared_queue_usable() {
         tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .build()
             .unwrap()
             .block_on(async {
@@ -406,6 +432,7 @@ mod tests {
     #[test]
     fn worker_returns_addresses_after_invalid_input() {
         tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .build()
             .unwrap()
             .block_on(async {
@@ -481,4 +508,80 @@ mod tests {
         assert_eq!(selected[7].port(), 7);
         assert!(select_addresses(std::iter::empty()).is_empty());
     }
+}
+
+#[test]
+fn stalled_then_expired_replacement_cannot_strand_joiners() {
+    use std::time::Duration;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let resolver = Resolver::default();
+            let (queue, mut pending) = mpsc::channel(2);
+            resolver.queue.set(queue).unwrap();
+            let host: Arc<str> = "localhost:80".into();
+            let budget = |n| Deadline::after(Duration::from_secs(n)).unwrap();
+            let (stalled, _first) = Lookup::register(&resolver.flights, host.clone(), budget(1));
+            let mut second = std::pin::pin!(resolver.lookup(host.clone(), 2, budget(3)));
+            let mut third = std::pin::pin!(resolver.lookup(host, 2, budget(6)));
+            for task in [&mut second, &mut third] {
+                assert!(tokio::time::timeout(Duration::ZERO, task).await.is_err());
+            }
+            tokio::time::advance(Duration::from_secs(2)).await;
+            for task in [&mut second, &mut third] {
+                assert!(tokio::time::timeout(Duration::ZERO, task).await.is_err());
+            }
+            let queued = pending.try_recv().unwrap();
+            tokio::time::advance(Duration::from_secs(2)).await;
+            assert!(queued.detach(true));
+            drop(queued);
+            assert!(
+                tokio::time::timeout(Duration::ZERO, &mut third)
+                    .await
+                    .is_err()
+            );
+            pending.try_recv().unwrap().finish(Ok(vec![]));
+            assert!(third.await.is_ok());
+            drop(stalled);
+        });
+}
+#[test]
+fn saturated_queue_shares_a_single_lookup() {
+    use std::time::Duration;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let resolver = Resolver::default();
+            let (queue, mut pending) = mpsc::channel(1);
+            let full = queue.clone().reserve_owned().await.unwrap();
+            resolver.queue.set(queue).unwrap();
+            let lookup = || {
+                resolver.lookup(
+                    "localhost:80".into(),
+                    64,
+                    Deadline::after(Duration::from_secs(5)).unwrap(),
+                )
+            };
+            let mut first = std::pin::pin!(lookup());
+            let mut second = std::pin::pin!(lookup());
+            for task in [&mut first, &mut second] {
+                assert!(tokio::time::timeout(Duration::ZERO, task).await.is_err());
+            }
+            drop(full);
+            assert!(
+                tokio::time::timeout(Duration::ZERO, &mut first)
+                    .await
+                    .is_err()
+            );
+            pending.try_recv().unwrap().finish(Ok(vec![]));
+            assert!(first.await.is_ok());
+            assert!(second.await.is_ok());
+            assert!(pending.try_recv().is_err());
+        });
 }
