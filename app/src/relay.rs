@@ -1011,6 +1011,41 @@ pub(super) struct BulkDownload<'a> {
 
 const BULK_IDLE: Duration = Duration::from_secs(4);
 
+// A long-lived stream must earn each renewal from recent payload.
+// Lifetime bytes are still used for transfer-rate history.
+#[derive(Default)]
+struct BulkWindow {
+    until: Option<Instant>,
+    bytes: usize,
+}
+
+impl BulkWindow {
+    fn record(&mut self, now: Instant, sent: usize) -> bool {
+        if self.until.is_none_or(|end| now >= end) {
+            self.until = Some(now + BULK_IDLE);
+            self.bytes = 0;
+        }
+        self.bytes = self.bytes.saturating_add(sent);
+        if self.bytes < 256 * 1024 {
+            return false;
+        }
+        self.until = None;
+        true
+    }
+}
+
+#[test]
+fn tiny_replies_cannot_renew_bulk_after_a_download() {
+    let mut window = BulkWindow::default();
+    let start = Instant::now();
+    assert!(window.record(start, 256 * 1024));
+    for sec in 1..=16 {
+        assert!(!window.record(start + Duration::from_secs(sec), 32 * 1024));
+    }
+    assert!(!window.record(start + Duration::from_secs(17), 128 * 1024));
+    assert!(window.record(start + Duration::from_secs(18), 128 * 1024));
+}
+
 impl<'a> BulkDownload<'a> {
     pub(super) fn mark(lanes: [Option<&'a AtomicUsize>; 2]) -> Self {
         for lane in lanes.into_iter().flatten() {
@@ -1484,6 +1519,7 @@ pub(super) async fn bridge(
     let receive = async {
         let mut download_bytes = 0u64;
         let mut bulk_guard = None;
+        let mut bulk_window = BulkWindow::default();
         let mut slow = SlowWriter::default();
         let pressure = || {
             [
@@ -1497,7 +1533,17 @@ pub(super) async fn bridge(
         let mut rx = stripe::Cursor::new(stream, extra_rx);
         loop {
             let next = {
+                // Sample the existing receive queue once per primary run.
+                // The callback holds the mux lock, so never query another
+                // stream here or allocate a separate timing buffer.
+                let sample = extra_rx.is_some()
+                    && endpoint.history.is_some()
+                    && download_bytes > 0
+                    && download_bytes.is_multiple_of(2 * stripe::Cursor::RUN as u64);
                 let read = rx.current().read_sized(|available| {
+                    if sample && available >= 2 * stripe::Cursor::RUN {
+                        timing.primary_leads = timing.primary_leads.saturating_add(1);
+                    }
                     let mut b = app.grants.for_read(rx.cap(available));
                     b.len = rx.cap(b.len);
                     b
@@ -1551,7 +1597,9 @@ pub(super) async fn bridge(
                         && n <= 2048
                         && let Some(path) = &endpoint.carrier_path
                     {
-                        let ticks = reply_ticks(path.rtt_us.load(Relaxed), start.elapsed());
+                        let elapsed = start.elapsed();
+                        app.metrics.note_delay("reply", elapsed);
+                        let ticks = reply_ticks(path.rtt_us.load(Relaxed), elapsed);
                         if ticks > 0 {
                             path.slow_reply_ticks.fetch_max(ticks, Relaxed);
                         }
@@ -1584,7 +1632,7 @@ pub(super) async fn bridge(
                 }
                 app.metrics.received.fetch_add(sent as u64, Relaxed);
                 off += sent;
-                if download_lanes[0].is_some() && download_bytes >= 256 * 1024 {
+                if download_lanes[0].is_some() && bulk_window.record(Instant::now(), sent) {
                     if let Some(mark) = &mut bulk_guard {
                         mark.expires = Instant::now() + BULK_IDLE;
                     } else {

@@ -759,7 +759,9 @@ fn candidate(
                 0
             };
             (
-                entries[i].slow_samples >= 3 || link.session.deprioritized(),
+                entries[i].slow_samples >= 3
+                    || link.session.deprioritized()
+                    || link.path.impaired(),
                 delay
                     .saturating_add(isolation)
                     .saturating_add(if interactive {
@@ -890,6 +892,9 @@ impl Pool {
             return None;
         }
         if self.plain_wan && self.adaptive_scheduler {
+            if first.path.impaired() {
+                return None;
+            }
             let pressure = first.path.loss_pressure.load(Relaxed) >= 2
                 || first.path.peer_penalty.load(Relaxed) > 0
                 || first.session.queue_delay_band() > 0;
@@ -914,7 +919,7 @@ impl Pool {
                 continue;
             }
             let delay = link.session.queue_delay_band();
-            if delay != 0 {
+            if delay != 0 || (self.plain_wan && self.adaptive_scheduler && link.path.impaired()) {
                 continue;
             }
             idle += 1;
@@ -941,6 +946,9 @@ impl Pool {
             } else {
                 0
             };
+            if self.plain_wan && self.adaptive_scheduler && risk >= 12 {
+                continue;
+            }
             // Avoid committing a large transfer to a compromised second
             // lane. A busy pool gets a single lane if no healthy pair fits.
             if self.plain_wan
@@ -973,8 +981,15 @@ impl Pool {
                 + link.path.adaptive_delay.load(Relaxed)
                 + u64::from(link.path.loss_pressure.load(Relaxed)) * 2;
             let reserved = usize::from(state.entries.len() >= 12 && i >= state.entries.len() - 2);
+            // Keep the interactive reserve on ties, but do not force
+            // striping over a lossy lane when a clean spare is available.
+            let priority = if self.plain_wan && self.adaptive_scheduler {
+                (0, quality.saturating_add(2 * reserved as u64))
+            } else {
+                (reserved, quality)
+            };
             let key = (
-                (reserved, quality),
+                priority,
                 std::cmp::Reverse(u64::from(rate) + u64::from(upload)),
                 i,
             );
@@ -1582,7 +1597,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
     let credentials = app.cfg.credentials();
     let mut authorization = credentials.authorization.token();
     let link = match &credentials.security {
-        Security::WsMux => ws::Link::wsmux(tcp),
+        Security::WsMux => ws::Link::wsmux(tcp).with_probe_push(),
         Security::Listen(tls) => {
             let tls = authorization
                 .until(pin!(tls.accept(tcp, &mut ctx)))
@@ -2049,11 +2064,20 @@ async fn forward(
                 .history
                 .as_ref()
                 .is_none_or(|h| {
-                    (app.cfg.wan_fast
+                    if app.cfg.wan_fast
                         && pool.live_lanes.load(Relaxed) <= (app.cfg.sessions / 3).clamp(8, 12)
                         && !(h.repeated_short()
-                            && upload_history.is_none_or(|u| u.repeated_short())))
-                        || first_trial.is_some()
+                            && upload_history.is_none_or(|u| u.repeated_short()))
+                    {
+                        if !pool.plain_wan {
+                            return true;
+                        }
+                        return h
+                            .prefer_pair()
+                            .or_else(|| upload_history.and_then(|u| u.prefer_pair()))
+                            .unwrap_or(true);
+                    }
+                    first_trial.is_some()
                         || slow_trial.is_some()
                         || h.expects_bulk(app.cfg.lossy_wan)
                         || upload_history.is_some_and(|up| up.expects_bulk(app.cfg.lossy_wan))
@@ -2901,6 +2925,80 @@ mod tests {
     }
 
     #[test]
+    fn silent_interactive_lane_is_last_choice_until_confirmed() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (epoch, _requests) = wan_epoch();
+                let (first, _a) = quiet_link(&epoch, false).await;
+                let (second, _b) = quiet_link(&epoch, false).await;
+                let entries = [first, second];
+                let select = || {
+                    candidate(
+                        &entries,
+                        &epoch,
+                        1,
+                        0,
+                        LaneChoice::Interactive { plain_wan: true },
+                        true,
+                    )
+                };
+                entries[0].link.path.rtt_us.store(4000, Relaxed);
+                assert_eq!(select(), Some(0));
+                entries[0].link.path.silent.store(true, Relaxed);
+                assert_eq!(select(), Some(1));
+                entries[1].link.assigned.store(1, Relaxed);
+                assert_eq!(select(), Some(0));
+                entries[1].link.assigned.store(0, Relaxed);
+                entries[0].link.path.silent.store(false, Relaxed);
+                assert_eq!(select(), Some(0));
+                for e in entries {
+                    e.link.session.shutdown().await.unwrap();
+                }
+            });
+    }
+
+    #[test]
+    fn plain_wan_prefers_a_clean_spare_over_retransmitting_partners() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (epoch, _requests) = wan_epoch();
+                let pool = Pool {
+                    plain_wan: true,
+                    adaptive_scheduler: true,
+                    lossy_wan: true,
+                    ..Pool::default()
+                };
+                let mut entries = Vec::new();
+                let mut peers = Vec::new();
+                for _ in 0..12 {
+                    let (mut entry, peer) = quiet_link(&epoch, false).await;
+                    Arc::get_mut(&mut entry.link).unwrap().stripe = true;
+                    entries.push(entry);
+                    peers.push(peer);
+                }
+                let primary = {
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(epoch);
+                    state.entries = entries;
+                    pool.assign(&mut state.entries[0])
+                };
+                for (retrans, expected) in [(0, 1), (1, 10), (0, 1)] {
+                    let target = {
+                        let state = pool.state.lock().unwrap();
+                        for entry in &state.entries[1..10] {
+                            entry.link.path.recent_retrans.store(retrans, Relaxed);
+                        }
+                        state.entries[expected].link.clone()
+                    };
+                    let pair = pool.companion(&primary.link, true).unwrap();
+                    assert!(Arc::ptr_eq(&target, &pair.link));
+                }
+            });
+    }
+
+    #[test]
     fn wan_adaptive_striping_uses_idle_carriers_but_preserves_one_spare() {
         runtime(RuntimeConfig::new(1, 8).unwrap())
             .unwrap()
@@ -2948,6 +3046,38 @@ mod tests {
                     assert_eq!(pool.paired.load(Relaxed), 0);
                     drop((primaries, peers));
                 }
+            });
+    }
+
+    #[test]
+    fn adaptive_stripe_keeps_the_last_healthy_idle_carrier() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (epoch, _requests) = wan_epoch();
+                let (mut first, _first_peer) = quiet_link(&epoch, false).await;
+                let (mut spare, _spare_peer) = quiet_link(&epoch, false).await;
+                let (mut partner, _partner_peer) = quiet_link(&epoch, false).await;
+                for entry in [&mut first, &mut spare, &mut partner] {
+                    Arc::get_mut(&mut entry.link).unwrap().stripe = true;
+                }
+                let pool = Pool {
+                    adaptive_scheduler: true,
+                    plain_wan: true,
+                    lossy_wan: true,
+                    ..Pool::default()
+                };
+                let spare_link = spare.link.clone();
+                let primary = {
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(epoch);
+                    state.entries.extend([first, spare, partner]);
+                    pool.assign(&mut state.entries[0])
+                };
+                spare_link.path.silent.store(true, Relaxed);
+                assert!(pool.companion(&primary.link, true).is_none());
+                spare_link.path.silent.store(false, Relaxed);
+                assert!(pool.companion(&primary.link, true).is_some());
             });
     }
 

@@ -233,6 +233,18 @@ pub struct Metrics {
     pub last_resume_ms: AtomicU64,
     pub max_resume_ms: AtomicU64,
     pub replay_stalls: AtomicU64,
+    pub slow_probe_recoveries: AtomicU64,
+    pub slow_ack_recoveries: AtomicU64,
+    pub slow_first_replies: AtomicU64,
+    pub slow_carrier_writes: AtomicU64,
+    last_delay: Mutex<Option<(&'static str, u64, u64)>>,
+    pub repair_verification_ms: AtomicU64,
+    pub repair_grace_ms: AtomicU64,
+    pub repair_cancelled: AtomicU64,
+    pub migration_queue_ms: AtomicU64,
+    pub migration_dial_ms: AtomicU64,
+    pub migration_queue_timeouts: AtomicU64,
+    pub migration_dial_timeouts: AtomicU64,
     pub resume_attempts: AtomicU64,
     pub upload_limited: AtomicU64,
     pub duplex_limited: AtomicU64,
@@ -308,7 +320,38 @@ pub(super) fn event_us() -> u128 {
         .as_micros()
 }
 
+#[test]
+fn delay_threshold_records_only_slow_events() {
+    let metrics = Metrics::default();
+    metrics.note_delay("ack", Duration::from_millis(749));
+    assert!(metrics.last_delay.lock().unwrap().is_none());
+    metrics.note_delay("write", Duration::from_millis(750));
+    assert_eq!(metrics.slow_carrier_writes.load(Relaxed), 1);
+    let (kind, ms, _) = metrics.last_delay.lock().unwrap().unwrap();
+    assert_eq!((kind, ms), ("write", 750));
+}
+
 impl Metrics {
+    // Record only slow events. No user address, target, request or payload.
+    pub fn note_delay(&self, kind: &'static str, elapsed: Duration) {
+        if elapsed < Duration::from_millis(750) {
+            return;
+        }
+        let count = match kind {
+            "probe" => &self.slow_probe_recoveries,
+            "ack" => &self.slow_ack_recoveries,
+            "write" => &self.slow_carrier_writes,
+            "reply" => &self.slow_first_replies,
+            _ => return,
+        };
+        count.fetch_add(1, Relaxed);
+        let mut last = self.last_delay.lock().unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        *last = Some((kind, elapsed.as_millis() as u64, now.as_millis() as u64));
+    }
+
     pub fn peer(&self, peer: Option<SocketAddr>, app: &App) {
         // A failed handoff can reach teardown after reporting control loss.
         let previous = std::mem::replace(&mut *self.peer.lock().unwrap(), peer);
@@ -466,10 +509,26 @@ impl Metrics {
         status["max_workers"] = json!(app.cfg.max_workers);
         status["standby_opened"] = json!(self.standby_opened.load(Relaxed));
         status["standby_taken"] = json!(self.standby_taken.load(Relaxed));
+        if details {
+            status["repair_verification_ms"] = self.repair_verification_ms.load(Relaxed).into();
+            status["repair_grace_ms"] = self.repair_grace_ms.load(Relaxed).into();
+            status["repair_cancelled"] = self.repair_cancelled.load(Relaxed).into();
+            status["slow_probe_recoveries"] = self.slow_probe_recoveries.load(Relaxed).into();
+            status["slow_ack_recoveries"] = self.slow_ack_recoveries.load(Relaxed).into();
+            status["slow_carrier_writes"] = self.slow_carrier_writes.load(Relaxed).into();
+            status["slow_first_replies"] = self.slow_first_replies.load(Relaxed).into();
+            if let Some((kind, ms, unix_ms)) = *self.last_delay.lock().unwrap() {
+                status["last_delay"] = json!({"kind":kind,"ms":ms,"unix_ms":unix_ms});
+            }
+        }
         let resources = json!({
           "recovering_carriers":recovering,
           "last_resume_ms":self.last_resume_ms.load(Relaxed),"max_resume_ms":self.max_resume_ms.load(Relaxed),
           "replay_stalls":self.replay_stalls.load(Relaxed),
+          "migration_queue_ms":self.migration_queue_ms.load(Relaxed),
+          "migration_dial_ms":self.migration_dial_ms.load(Relaxed),
+          "migration_queue_timeouts":self.migration_queue_timeouts.load(Relaxed),
+          "migration_dial_timeouts":self.migration_dial_timeouts.load(Relaxed),
           "resume_attempts":self.resume_attempts.load(Relaxed),
           "upload_limited":self.upload_limited.load(Relaxed),"duplex_limited":self.duplex_limited.load(Relaxed),
           "carrier_resumes":self.resumed.load(Relaxed),"resume_failures":self.resume_failed.load(Relaxed),
@@ -1199,7 +1258,13 @@ mod tests {
                         ..Attempts::default()
                     },
                 );
+                metrics.repair_cancelled.store(2, Relaxed);
+                metrics.repair_verification_ms.store(280, Relaxed);
+                metrics.repair_grace_ms.store(17, Relaxed);
                 let full = metrics.snapshot(&app, "running", true);
+                assert_eq!(full["repair_cancelled"], 2);
+                assert_eq!(full["repair_verification_ms"], 280);
+                assert_eq!(full["repair_grace_ms"], 17);
                 let mut compact = metrics.snapshot(&app, "running", false);
                 assert_eq!(full["attempts"]["127.0.0.1:8000"]["success"], 12);
                 assert_eq!(full["health"][0]["addr"], "127.0.0.1:8000");

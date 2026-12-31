@@ -146,6 +146,12 @@ impl Sample {
 
     // Estimate time to drain unsent bytes at the recent TCP ACK rate.
     // Avoid charging for data merely in flight on a high-BDP link.
+    // A stranded queue on a dead uplink also has a high penalty. Only
+    // defer fast repair while the same socket is still delivering data.
+    fn draining_queue(self, prev: Self) -> bool {
+        self.acked > prev.acked && self.penalty(prev) > 0
+    }
+
     fn penalty(self, prev: Self) -> u8 {
         if self.cookie != prev.cookie || self.unsent < 32768 || prev.unsent < 16384 {
             return 0;
@@ -680,10 +686,9 @@ mod linux {
     }
 
     async fn sample(app: Arc<App>, pool: Option<Arc<Pool>>) {
-        let manage = app.cfg.wan_fast
-            && app.cfg.adaptive_pacing
-            && app.cfg.adaptive_scheduler
-            && matches!(app.cfg.credentials().security, crate::Security::WsMux);
+        let fast_wsmux =
+            app.cfg.wan_fast && matches!(app.cfg.credentials().security, crate::Security::WsMux);
+        let manage = fast_wsmux && app.cfg.adaptive_pacing && app.cfg.adaptive_scheduler;
         let mut sweep = 0usize;
         let mut prior_busy = 0;
         let mut last_rx = app.metrics.received.load(Relaxed);
@@ -888,6 +893,12 @@ mod linux {
                         path.send_congested.store(local > 0, Relaxed);
                         path.peer_penalty.store(remote, Relaxed);
                     } else {
+                        if fast_wsmux {
+                            let draining = current
+                                .zip(prior)
+                                .is_some_and(|(s, (old, _, _))| s.draining_queue(old));
+                            path.send_congested.store(draining, Relaxed);
+                        }
                         // The reverse sender already has authenticated, bounded score
                         // hints. Feed adaptive pressure into the same score range.
                         let score = if owner.cfg.adaptive_scheduler {
@@ -962,7 +973,11 @@ fn slow_drain_requires_persistent_unsent_bytes_and_valid_ack_progress() {
         ..prev
     };
     assert_eq!(next.penalty(prev), 4);
+    assert!(!next.draining_queue(prev));
     next.acked += 65536;
+    assert!(next.draining_queue(prev));
+    assert!(!next.draining_queue(Sample { cookie: 2, ..prev }));
+    assert!(!next.draining_queue(Sample { unsent: 0, ..prev }));
     assert_eq!(next.penalty(prev), 2);
     next.acked += 65536;
     assert_eq!(next.penalty(prev), 1);

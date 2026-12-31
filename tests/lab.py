@@ -62,7 +62,7 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
           users_per_ip=None, users_per_map=None, backend_rate=None, instance=None, half=None,
           listen=None, map_sources=None, extra_maps=(), process_env=None, lossy_wan=False,
           proxy=False, extra_allow=(), adaptive_scheduler=False, adaptive_pacing=False,
-          metrics_bind=None):
+          metrics_bind=None, manual_tuning=True):
     binary = binary or BIN
     target = target or TARGET_ADDR
     cfg = ROOT / ((instance or role) + ".toml")
@@ -74,7 +74,7 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
     opts = dict(role=role, version=version, workers=workers, hub=hub, token_file=str(KEY), limit=limit,
                 per=per, sessions=sessions, dial=dial, status_file=str(status))
     # These scenarios specify carrier counts and protocol versions explicitly.
-    if binary == BIN:
+    if binary == BIN and manual_tuning:
         opts["manual_tuning"] = True
     if lossy_wan:
         opts["lossy_wan"] = True
@@ -194,6 +194,7 @@ class Route:
         self.upstream = {}
         self.silent = False
         self.upload_rate = 0
+        self.propagation = None
 
     async def accept(self, r, w):
         if not self.open:
@@ -204,6 +205,36 @@ class Route:
             rr, ww = await a.open_connection(HOST, HUB)
             self.upstream[w] = ww.get_extra_info("sockname")
             async def pipe(src, dst):
+                if self.propagation is not None:
+                    # Preserve TCP order even when several chunks are due in
+                    # the same timer tick. Delay propagation, not throughput.
+                    queue = a.Queue(maxsize=32)
+
+                    async def copy():
+                        while True:
+                            data = await src.read(65536)
+                            await queue.put((NOW() + self.propagation, data))
+                            if not data:
+                                return
+
+                    async def deliver():
+                        while True:
+                            due, data = await queue.get()
+                            await a.sleep(max(0, due - NOW()))
+                            if not data:
+                                return
+                            dst.write(data)
+                            await dst.drain()
+
+                    try:
+                        async with a.TaskGroup() as group:
+                            group.create_task(copy())
+                            group.create_task(deliver())
+                    except* ConnectionResetError:
+                        # A retired socket can reset while asyncio cancels
+                        # both delay tasks. End this pipe like a closed peer.
+                        pass
+                    return
                 while data := await src.read(4096 if self.upload_rate and src is r else 65536):
                     if self.upload_rate and src is r:
                         await a.sleep(len(data) / self.upload_rate)
@@ -239,7 +270,15 @@ async def wait_for(pred):
 
 
 def status():
-    return json.loads((ROOT/"client.json").read_text())
+    # Windows can deny a reader for an instant during atomic replacement.
+    # Retry only sharing errors and never return a cached snapshot.
+    for attempt in range(5):
+        try:
+            return json.loads((ROOT / "client.json").read_text())
+        except PermissionError:
+            if os.name != "nt" or attempt == 4:
+                raise
+            time.sleep(0.01)
 
 
 async def probe_rejections(original):

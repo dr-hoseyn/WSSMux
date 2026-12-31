@@ -39,6 +39,8 @@ pub(super) struct History {
     slow_trial: std::sync::atomic::AtomicBool,
     single_rate: std::sync::atomic::AtomicU32,
     paired_rate: std::sync::atomic::AtomicU32,
+    sustained_pairs: std::sync::atomic::AtomicU8,
+    comparisons: std::sync::atomic::AtomicU8,
 }
 
 #[derive(Default)]
@@ -46,6 +48,7 @@ pub(super) struct DownloadTiming {
     pub read_wait: Duration,
     pub write_wait: Duration,
     pub carrier_congested: bool,
+    pub primary_leads: u8,
 }
 
 const NANOS_PER_SECOND: u128 = Duration::from_secs(1).as_nanos();
@@ -90,6 +93,26 @@ impl History {
 
     pub fn repeated_short(&self) -> bool {
         self.short_streak.load(Relaxed) >= 3
+    }
+
+    // The low-occupancy WAN shortcut otherwise pairs every large transfer
+    // and never obtains a single-lane reference. Count completed transfers,
+    // not requests, so small exchanges cannot consume the comparison slot.
+    pub fn prefer_pair(&self) -> Option<bool> {
+        if self.sustained_pairs.load(Relaxed) < 3 || self.repeated_short() {
+            return None;
+        }
+        let paired = u64::from(self.paired_rate.load(Relaxed));
+        let single = u64::from(self.single_rate.load(Relaxed));
+        if single == 0 {
+            return Some(false);
+        }
+        let turn = self.comparisons.load(Relaxed);
+        if paired * 4 >= single * 5 {
+            Some(true)
+        } else {
+            Some(turn % 8 == 7)
+        }
     }
 
     pub fn expects_bulk(&self, lossy_wan: bool) -> bool {
@@ -142,6 +165,17 @@ impl History {
         // streak that pairs later uploads through the ordinary bulk rule.
         let application_limited = !carrier_limited && below_trial_rate(bytes, elapsed);
         self.record_sample(bytes, elapsed, paired, carrier_limited, application_limited);
+        // Uploads have no receiving queue here. Keep their sustained-transfer
+        // comparison independent of the download skew detector.
+        if paired
+            && !application_limited
+            && bytes >= 512 * 1024
+            && elapsed >= Duration::from_millis(300)
+        {
+            let _ = self
+                .sustained_pairs
+                .try_update(Relaxed, Relaxed, |n| (n < 3).then_some(n.saturating_add(1)));
+        }
     }
 
     pub fn record_download(
@@ -154,6 +188,19 @@ impl History {
         let sink_limited = timing.write_wait > elapsed / 4;
         let carrier_limited = timing.carrier_congested && timing.read_wait >= elapsed / 2;
         self.record_sample(bytes, elapsed, paired, carrier_limited, sink_limited);
+        // Only compare against a solo transfer after repeated evidence
+        // that lane zero runs ahead. A full solo download can cost twice
+        // as much on balanced links. A balanced pair resets stale evidence.
+        if paired && !sink_limited && bytes >= 512 * 1024 && !elapsed.is_zero() {
+            let skewed = elapsed >= Duration::from_millis(300) && timing.primary_leads >= 2;
+            let _ = self.sustained_pairs.try_update(Relaxed, Relaxed, |n| {
+                Some(if skewed {
+                    n.saturating_add(1).min(3)
+                } else {
+                    0
+                })
+            });
+        }
     }
 
     fn record_sample(
@@ -204,9 +251,23 @@ impl History {
             } else {
                 &self.single_rate
             };
+            // A previously fast primary may slow down while we are using
+            // it alone. Do not spend up to seven more transfers waiting
+            // for the periodic pair trial when both comparisons agree.
+            let paired_rate = self.paired_rate.load(Relaxed);
+            let reset_solo = |old: u32| {
+                !paired && rate <= old / 2 && u64::from(rate) * 5 <= u64::from(paired_rate) * 4
+            };
             let _ = sample.try_update(Relaxed, Relaxed, |v| {
-                Some(if v == 0 { rate } else { v.midpoint(rate) })
+                Some(if v == 0 || reset_solo(v) {
+                    rate
+                } else {
+                    v.midpoint(rate)
+                })
             });
+            if self.single_rate.load(Relaxed) != 0 {
+                self.comparisons.fetch_add(1, Relaxed);
+            }
         }
     }
 }
@@ -374,7 +435,7 @@ pub(super) struct Cursor<'a> {
 }
 
 impl<'a> Cursor<'a> {
-    const RUN: usize = 64 * 1024;
+    pub(super) const RUN: usize = 64 * 1024;
 
     pub fn new(first: &'a Stream, second: Option<&'a Stream>) -> Self {
         Self {
@@ -711,6 +772,91 @@ mod tests {
     }
 
     #[test]
+    fn upload_comparison_does_not_require_download_queue_samples() {
+        let history = History::default();
+        for _ in 0..3 {
+            assert_eq!(history.prefer_pair(), None);
+            history.record_upload(
+                1 << 20,
+                Duration::from_millis(500),
+                true,
+                Duration::ZERO,
+                false,
+            );
+        }
+        assert_eq!(history.prefer_pair(), Some(false));
+        history.record_upload(
+            1 << 20,
+            Duration::from_millis(900),
+            false,
+            Duration::ZERO,
+            false,
+        );
+        assert_eq!(history.prefer_pair(), Some(true));
+    }
+
+    #[test]
+    fn balanced_downloads_do_not_force_periodic_solo_transfers() {
+        let history = History::default();
+        for _ in 0..96 {
+            record(&history, 1 << 20, Duration::from_millis(500), true);
+            assert_eq!(history.prefer_pair(), None);
+        }
+    }
+
+    fn skewed_pair(h: &History) {
+        h.record_download(
+            1 << 20,
+            Duration::from_millis(500),
+            true,
+            DownloadTiming {
+                primary_leads: 3,
+                ..Default::default()
+            },
+        );
+    }
+
+    #[test]
+    fn collapsed_primary_rate_reopens_pair_on_next_request() {
+        let history = History::default();
+        for _ in 0..3 {
+            skewed_pair(&history);
+        }
+        record(&history, 1 << 20, Duration::from_millis(30), false);
+        assert_eq!(history.prefer_pair(), Some(false));
+        record(&history, 1 << 20, Duration::from_millis(1100), false);
+        assert_eq!(history.prefer_pair(), Some(true));
+    }
+
+    #[test]
+    fn fast_wan_compares_skewed_pairs_and_rechecks_after_recovery() {
+        for (solo_ms, wanted) in [(100, 4), (1000, 32)] {
+            let history = History::default();
+            for _ in 0..3 {
+                assert_eq!(history.prefer_pair(), None);
+                skewed_pair(&history);
+            }
+            assert_eq!(history.prefer_pair(), Some(false));
+            record(&history, 1 << 20, Duration::from_millis(solo_ms), false);
+            let mut pairs = 0;
+            for _ in 0..32 {
+                let paired = history.prefer_pair().unwrap();
+                pairs += usize::from(paired);
+                record(&history, 2048, Duration::from_millis(1), false);
+                assert_eq!(history.prefer_pair(), Some(paired));
+                if paired {
+                    skewed_pair(&history);
+                } else {
+                    record(&history, 1 << 20, Duration::from_millis(solo_ms), false);
+                }
+            }
+            assert_eq!(pairs, wanted);
+            record(&history, 1 << 20, Duration::from_millis(500), true);
+            assert_eq!(history.prefer_pair(), None);
+        }
+    }
+
+    #[test]
     fn first_trial_is_retried_only_after_a_failed_open() {
         let h = History::default();
         assert!(h.first_trial_pending());
@@ -770,6 +916,7 @@ mod tests {
                 read_wait: Duration::from_secs(6),
                 write_wait: Duration::from_secs(3),
                 carrier_congested: true,
+                ..Default::default()
             },
         ] {
             history.record_download(1 << 20, Duration::from_secs(10), false, timing);

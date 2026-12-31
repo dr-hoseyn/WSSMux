@@ -1782,6 +1782,23 @@ fn wan9_replaces_old_tuning_on_both_roles() {
 }
 
 #[test]
+fn wsmux_fleet_profile_overrides_legacy_counts_unless_manual() {
+    for role in ["client", "server"] {
+        for manual in [false, true] {
+            let mut file: File = toml::from_str(&format!(
+                "role='{role}'\nprotocol='wsmux'\nhub='127.0.0.1:1234'\ntoken_file='token'\nsessions=4\nmanual_tuning={manual}"
+            )).unwrap();
+            let client = role == "client";
+            file.pool = client.then_some(2);
+            file.apply_wan().unwrap();
+            assert_eq!(file.sessions, Some(if manual { 4 } else { 26 }));
+            assert_eq!(file.pool, client.then_some(if manual { 2 } else { 24 }));
+            assert_ne!(file.control_resume, Some(true));
+        }
+    }
+}
+
+#[test]
 fn manual_tuning_allows_legacy_peers() {
     let mut f: File = toml::from_str(
         "role='client'\nhub='127.0.0.1:1234'\ntoken_file='token'\nmanual_tuning=true\nversion='1'\npool=1",

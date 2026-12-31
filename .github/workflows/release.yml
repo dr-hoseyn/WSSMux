@@ -46,7 +46,7 @@ jobs:
         run: |
           mkdir package dist
           install -m 0755 "target/$ARCH-unknown-linux-musl/release/wssmux" package/wssmux
-          cp --parents LICENSE scripts/install.sh scripts/wssmux@.service configs/{client,server,wsmux-client,wsmux-server}.toml docs/{WSMUX,RESUME}.md package/
+          cp --parents LICENSE scripts/install.sh scripts/wssmux@.service scripts/wsmux_watch.py configs/{client,server,wsmux-client,wsmux-server}.toml docs/{WSMUX,RESUME,FAILOVER}.md package/
           archive="wssmux-linux-$ARCH.tar.gz"
           tar -czf "dist/$archive" -C package wssmux LICENSE scripts configs docs
           (cd dist && sha256sum "$archive" > "$archive.sha256" && sha256sum -c "$archive.sha256")
@@ -59,6 +59,12 @@ jobs:
           sudo test -f /etc/wssmux/client.toml
           sudo test -f /etc/wssmux/server.toml
           test "$GITHUB_REF_NAME" = "v$version"
+      - name: Check packaged WSMux on the native runner
+        env:
+          WSSMUX_BIN: /usr/local/bin/wssmux
+        run: |
+          python3 -B tests/wsmux.py
+          python3 -B tests/wsmux_repeat.py
       - name: Install SBOM generator
         uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:

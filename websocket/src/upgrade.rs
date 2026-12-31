@@ -23,10 +23,18 @@ pub struct Link {
 struct Handshake {
     secure: bool,
     wsmux: bool,
+    probe_push: bool,
     challenge: Option<[u8; 32]>,
     binding: Option<[u8; 32]>,
 }
 impl Link {
+    /// Opt in on both WSMux endpoints to send a negotiated probe payload
+    /// immediately after the upgrade. Other routes and TLS are unchanged.
+    pub fn with_probe_push(mut self) -> Self {
+        self.handshake.probe_push = self.handshake.wsmux;
+        self
+    }
+
     /// Prepare a WSMux candidate without registering a channel. Only the
     /// serialized winner sends an authenticated upgrade on this link.
     pub async fn prepare_challenge(&mut self, host: &str, ctx: &mut Scope) -> Result<()> {
@@ -258,6 +266,11 @@ pub struct Upgraded {
     pub carrier: Carrier,
 }
 impl Upgraded {
+    /// True only when both peers selected the immediate probe response.
+    pub fn probe_push(&self) -> bool {
+        matches!(&self.carrier, Carrier::Framed(s) if s.reader.probe_push)
+    }
+
     pub fn framed(self) -> Result<Socket> {
         match self.carrier {
             Carrier::Framed(c) => Ok(*c),
@@ -523,6 +536,7 @@ fn carrier(
     } else {
         let mut socket = Socket::open(rx, tail, tx, server, limits);
         socket.rejoin_offset = info.rejoin_offset;
+        socket.reader.probe_push = link.handshake.probe_push && info.probe_payload;
         #[cfg(target_os = "linux")]
         let socket = Socket {
             congestion: congestion.map(String::into_boxed_str),
@@ -560,7 +574,7 @@ fn validate_response(
     opts: Options,
     bound: Option<ServerProof<'_>>,
     extensions: bool,
-) -> Result<(Negotiated, bool)> {
+) -> Result<(Negotiated, bool, bool)> {
     let mut buf = [httparse::EMPTY_HEADER; 128];
     let mut resp = httparse::Response::new(&mut buf);
     if !resp.parse(data).map_err(|_| BAD)?.is_complete() || resp.version != Some(1) {
@@ -715,7 +729,8 @@ fn validate_response(
             return Err(Error::Admission);
         }
     }
-    Ok((info, raw))
+    let push = info.probe_payload && field(h, "X-WSMux-Probe-Push")? == Some("1");
+    Ok((info, raw, push))
 }
 
 /// The path is the final request target including any caller-selected tunnel suffix.
@@ -812,6 +827,9 @@ async fn connect_inner(
     }
     if purpose == Route::Probe && link.handshake.extensions() && opts.probe_payload {
         req.push_str("X-WSSMux-Probe-Bytes: 16384\r\n");
+        if link.handshake.probe_push {
+            req.push_str("X-WSMux-Probe-Push: 1\r\n");
+        }
     }
     if purpose == Route::Control && link.handshake.extensions() && opts.heartbeat_3s {
         req.push_str("X-Backpack-Control-Heartbeat: 3\r\n");
@@ -894,7 +912,7 @@ async fn connect_inner(
     if link.handshake.wsmux {
         response_opts.allow_raw = false;
     }
-    let (info, raw) = validate_response(
+    let (info, raw, push) = validate_response(
         &data[..end],
         &key,
         purpose,
@@ -909,6 +927,7 @@ async fn connect_inner(
         },
         link.handshake.extensions(),
     )?;
+    link.handshake.probe_push &= push;
     let mut ws = carrier(link, &data[end..], false, raw, opts, info)?;
     if info.admission {
         let Carrier::Framed(socket) = &mut ws.carrier else {
@@ -972,7 +991,7 @@ fn response(
     bytes: &[u8],
     token: &str,
     opts: Options,
-) -> Result<(String, Negotiated, bool)> {
+) -> Result<(String, Negotiated, bool, bool)> {
     token_ok(token)?;
     let mut storage = [httparse::EMPTY_HEADER; 128];
     let mut req = httparse::Request::new(&mut storage);
@@ -1028,6 +1047,7 @@ fn response(
         rejoin_offset: None,
     };
     let mut raw = false;
+    let mut push = false;
     if path == Route::Probe {
         res.push_str("X-Backpack-Probe: 1\r\n");
         info.probe_payload = ctx.extensions()
@@ -1035,6 +1055,10 @@ fn response(
             && field(h, "X-WSSMux-Probe-Bytes")? == Some("16384");
         if info.probe_payload {
             res.push_str("X-WSSMux-Probe-Bytes: 16384\r\n");
+            push = ctx.probe_push && field(h, "X-WSMux-Probe-Push")? == Some("1");
+            if push {
+                res.push_str("X-WSMux-Probe-Push: 1\r\n");
+            }
         }
     }
     if path == Route::Control
@@ -1187,7 +1211,7 @@ fn response(
         write!(res, "X-Backpack-Proof: {signed}\r\n").unwrap();
     }
     res.push_str("\r\n");
-    Ok((res, info, raw))
+    Ok((res, info, raw, push))
 }
 
 #[cfg(feature = "fuzzing")]
@@ -1217,7 +1241,7 @@ pub fn fuzz_upgrade(data: &[u8]) {
         ..Default::default()
     };
     if head.len() == data.len()
-        && let Ok((reply, info, raw)) = response(&handshake, head, "token", opts)
+        && let Ok((reply, info, raw, _)) = response(&handshake, head, "token", opts)
     {
         assert!(reply.starts_with("HTTP/1.1 101 "));
         assert!(reply.ends_with("\r\n\r\n"));
@@ -1226,7 +1250,7 @@ pub fn fuzz_upgrade(data: &[u8]) {
         assert!(!info.stripe || (info.stream_reset && info.version == Version::V2));
     }
     for route in [Route::Data, Route::Control, Route::Probe] {
-        if let Ok((info, raw)) =
+        if let Ok((info, raw, _)) =
             validate_response(head, "dGhlIHNhbXBsZSBub25jZQ==", route, opts, None, true)
         {
             assert!(info.route == route);
@@ -1264,7 +1288,7 @@ pub async fn accept_if(
     } else {
         response(&link.handshake, &data, token, opts)
     };
-    let (res, info, raw) = match decision {
+    let (res, info, raw, push) = match decision {
         Ok(v) => v,
         Err(e) => {
             let _ = send_head(
@@ -1286,6 +1310,7 @@ pub async fn accept_if(
         return Err(Error::Admission);
     }
     send_head(&mut link.tx, &res, ctx).await?;
+    link.handshake.probe_push = push;
     Ok(Pending(carrier(link, &[], true, raw, opts, info)?))
 }
 impl Pending {

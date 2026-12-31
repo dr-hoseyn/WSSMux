@@ -127,6 +127,14 @@ jobs:
           persist-credentials: false
       - run: cargo build --locked -p wssmux
       - run: cargo build --locked --manifest-path previous-wsmux/Cargo.toml -p wssmux
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 1fec43609b3f411df68c8e04769f9bb94626cf59
+          path: previous-080
+          persist-credentials: false
+      - run: cargo build --locked --manifest-path previous-080/Cargo.toml -p wssmux
+      - name: Check both WSMux upgrade orders with v0.8.0
+        run: WSSMUX_BIN=target/debug/wssmux python3 -B tests/wsmux_failover.py --previous previous-080/target/debug/wssmux
       - name: Test IPv6, remote WSMux and token migration
         run: |
           sudo unshare --mount --net --propagation private bash -euc '
@@ -181,6 +189,25 @@ jobs:
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B -u tests/generations.py previous/target/debug/wssmux
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B tests/tuning.py
       - run: WSSMUX_BIN=target/debug/wssmux python3 -B tests/wsmux.py
+      - run: WSSMUX_BIN=target/debug/wssmux python3 -B tests/wsmux_failover.py
+      - run: WSSMUX_BIN=target/debug/wssmux python3 -B tests/wsmux_failover.py --delay-ms 50
+      - run: WSSMUX_BIN=target/debug/wssmux python3 -B tests/wsmux_failover.py --downlink 0 --gap-ms 1950
+      - name: Check a WSMux downlink drop and a short pause after five quiet seconds
+        env:
+          WSSMUX_BIN: target/debug/wssmux
+        run: |
+          python3 -B tests/wsmux_failover.py --delay-ms 50 --gap-ms 5000
+          python3 -B tests/wsmux_failover.py --delay-ms 50 --gap-ms 5000 --brief-downlink
+      - run: WSSMUX_BIN=target/debug/wssmux python3 -B tests/wsmux_repeat.py
+      - name: Check balanced and uneven WSMux downloads
+        env:
+          WSSMUX_BIN: target/debug/wssmux
+          DOWNLOADS: '40'
+          CHECK_STRIPING: '1'
+        run: |
+          BALANCED=1 python3 -B tests/wsmux_mixed.py
+          BALANCED=0 python3 -B tests/wsmux_mixed.py
+          CHANGE_PATHS=1 DOWNLOADS=48 python3 -B tests/wsmux_mixed.py
       - run: bash tests/deployment.sh
       - name: Check memory admission with a relocated cgroup mount
         run: |
