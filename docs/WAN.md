@@ -314,7 +314,8 @@ pairing. The low-occupancy policy keeps a pair when its measured rate
 matches or exceeds the solo rate. This affects new transfers only.
 
 On long TLS paths with adaptive scheduling, at least 12 carriers and
-striping, ordinary assignments rotate their starting slot by two. The
+striping, consecutive non-overlapping ordinary assignments rotate
+their starting slot by two. Overlap resets the rotation. The
 first carrier's RTT must be at least 80 ms, using handshake duration if
 RTT is unavailable. Health and queue penalties still take priority. The
 last two slots remain reserved on ties for short requests. This may warm

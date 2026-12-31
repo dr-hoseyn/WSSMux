@@ -277,7 +277,7 @@ enum Placement {
 enum LaneChoice<'a> {
     Interactive { plain_wan: bool },
     Any,
-    Spread,
+    Spread(usize),
     Original(&'a Carrier),
     Spare { original: &'a Carrier, idle: bool },
 }
@@ -285,7 +285,7 @@ enum LaneChoice<'a> {
 impl LaneChoice<'_> {
     fn allows(self, link: &Carrier, assigned: usize) -> bool {
         match self {
-            Self::Any | Self::Spread | Self::Interactive { .. } => true,
+            Self::Any | Self::Spread(_) | Self::Interactive { .. } => true,
             Self::Original(original) => std::ptr::eq(original, link),
             Self::Spare { original, idle } => {
                 !std::ptr::eq(original, link) && (!idle || assigned == 0)
@@ -301,6 +301,7 @@ struct State {
     demand: Demand,
     warm_retry: Option<Instant>,
     turn: usize,
+    serial_turn: usize,
     recovery: Option<(ws::Ticket, mpsc::Sender<ControlReplacement>)>,
     waiters: BTreeMap<u64, WaitTurn>,
     cold: Option<ColdBurst>,
@@ -838,8 +839,8 @@ fn candidate(
     } else {
         entries.len()
     };
-    let start = if matches!(lanes, LaneChoice::Spread) {
-        stripe_start(entries, turn)
+    let start = if let LaneChoice::Spread(serial) = lanes {
+        stripe_start(entries, serial)
     } else {
         0
     };
@@ -923,9 +924,8 @@ impl Pool {
                 return None;
             }
         }
-        let rotate = self.lossy_wan && self.adaptive_scheduler && !self.plain_wan;
-        let start = if rotate {
-            stripe_start(&state.entries, state.turn)
+        let start = if occupied == 1 && state.serial_turn > 1 {
+            stripe_start(&state.entries, state.serial_turn)
         } else {
             0
         };
@@ -1369,6 +1369,7 @@ impl Pool {
             demand,
             warm_retry,
             turn,
+            serial_turn,
             cold,
             waiters,
             ..
@@ -1498,9 +1499,13 @@ impl Pool {
                     plain_wan: self.plain_wan,
                 },
                 (Placement::Ordinary, _, _)
-                    if self.lossy_wan && self.adaptive_scheduler && !self.plain_wan =>
+                    if self.lossy_wan
+                        && self.adaptive_scheduler
+                        && !self.plain_wan
+                        && active == 0
+                        && waiters.is_empty() =>
                 {
-                    LaneChoice::Spread
+                    LaneChoice::Spread(serial_turn.saturating_add(1))
                 }
                 _ => LaneChoice::Any,
             };
@@ -1539,6 +1544,12 @@ impl Pool {
                 best
             };
             if let Some((load, entry)) = choice {
+                // Do not rotate a whole burst onto cold queues. One overlap
+                // restores ordinary ranking until sequential traffic resumes.
+                *serial_turn = match lanes {
+                    LaneChoice::Spread(serial) => serial,
+                    _ => 0,
+                };
                 if matches!(lanes, LaneChoice::Original(_)) {
                     return Ok(Some(self.assign(entry)));
                 }
@@ -1754,6 +1765,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                     .ok_or("control owner recovered")?;
                 state.recovery = ticket.map(|id| (id, handoff));
                 state.demand = Demand::default();
+                state.serial_turn = 0;
                 state.warm_retry = None;
                 state.cold = None;
                 // Serialize reports with replacement so a retiring control
@@ -3025,6 +3037,7 @@ mod tests {
             .block_on(async {
                 let (epoch, _requests) = wan_epoch();
                 let pool = Pool {
+                    load_aware: true,
                     adaptive_scheduler: true,
                     lossy_wan: true,
                     ..Pool::default()
@@ -3050,18 +3063,19 @@ mod tests {
                     state.current = Some(epoch.clone());
                     state.entries = entries;
                 }
-                for (turn, expected) in [(1, 0), (2, 2), (5, 8), (6, 0)] {
-                    let primary = {
-                        let mut state = pool.state.lock().unwrap();
-                        state.turn = turn;
-                        let i =
-                            candidate(&state.entries, &epoch, 4, turn, LaneChoice::Spread, true);
-                        assert_eq!(i, Some(expected));
-                        pool.assign(&mut state.entries[expected])
-                    };
+                for expected in [0, 2, 4, 6, 8, 0] {
+                    let primary = pool.acquire(4, 8).await.unwrap();
+                    assert!(Arc::ptr_eq(&primary.link, &links[expected]));
                     let pair = pool.companion(&primary.link, true).unwrap();
                     assert!(Arc::ptr_eq(&pair.link, &links[expected + 1]));
                 }
+                let first = pool.acquire(4, 8).await.unwrap();
+                let concurrent = pool.acquire(4, 8).await.unwrap();
+                assert!(Arc::ptr_eq(&concurrent.link, &links[0]));
+                assert_eq!(pool.state.lock().unwrap().serial_turn, 0);
+                drop((first, concurrent));
+                let next = pool.acquire(4, 8).await.unwrap();
+                assert!(Arc::ptr_eq(&next.link, &links[0]));
             });
     }
 
