@@ -70,6 +70,14 @@ pub(super) struct History {
     paired_rate: std::sync::atomic::AtomicU32,
     sustained_pairs: std::sync::atomic::AtomicI8,
     comparisons: std::sync::atomic::AtomicU8,
+    last_bytes: std::sync::atomic::AtomicU64,
+    lead: Mutex<Option<Lead>>,
+}
+
+struct Lead {
+    path: Weak<TcpPath>,
+    balanced: u64,
+    observed: Instant,
 }
 
 pub(super) struct SoloTrial(Arc<History>);
@@ -92,18 +100,20 @@ pub(super) struct DownloadTiming {
     pub write_wait: Duration,
     pub carrier_congested: bool,
     pub skew: QueueSkew,
+    pub primary: Option<Weak<TcpPath>>,
+    pub companion: Option<Weak<TcpPath>>,
 }
 
 #[derive(Default)]
 pub(super) struct QueueSkew(i64);
 
 impl QueueSkew {
-    // A solo trial keeps the primary. Only accelerate it when that lane
+    // Accelerate a solo trial only when one lane
     // ran ahead at most boundaries, even after subtracting the other lane.
-    fn persistent_primary_lead(&self, bytes: u64) -> bool {
+    fn persistent_lead(&self, bytes: u64) -> bool {
         let cycles = bytes.div_ceil(2 * Cursor::RUN as u64);
         // Exclude the startup cycle, which sample_queue skips.
-        bytes >= 2 << 20 && self.0 >= ((cycles - 1) * 3).div_ceil(4) as i64
+        bytes >= 2 << 20 && self.0.abs() >= ((cycles - 1) * 3).div_ceil(4) as i64
     }
 
     pub fn sample_queue(&mut self, offset: u64, available: usize) {
@@ -172,7 +182,54 @@ impl History {
         self.short_streak.load(Relaxed) >= 3
     }
 
+    // A different source may already have shown that this carrier can
+    // sustain a balanced pair again. Share no per-user rates or identity.
+    fn stale_lead(&self) -> bool {
+        self.lead.lock().unwrap().as_ref().is_some_and(|lead| {
+            lead.observed.elapsed() >= Duration::from_secs(30)
+                || lead
+                    .path
+                    .upgrade()
+                    .is_none_or(|path| path.balanced_pairs.load(Relaxed) != lead.balanced)
+        })
+    }
+
+    pub fn solo_path(&self, upload: Option<&Self>) -> Option<Arc<TcpPath>> {
+        if self.prefer_pair() != Some(false) || upload.is_some_and(|up| self.upload_needs_pair(up))
+        {
+            return None;
+        }
+        self.lead.lock().unwrap().as_ref()?.path.upgrade()
+    }
+
+    fn upload_needs_pair(&self, up: &Self) -> bool {
+        let download = self.last_bytes.load(Relaxed);
+        let upload = up.last_bytes.load(Relaxed);
+        if upload < 512 * 1024 || download < 512 * 1024 {
+            return false;
+        }
+        // Both directions share a lane decision. Estimate completion
+        // time for a request followed by its response, using integer ns.
+        let cost = |d: u32, u: u32| {
+            u128::from(download) * NANOS_PER_SECOND / u128::from(d)
+                + u128::from(upload) * NANOS_PER_SECOND / u128::from(u)
+        };
+        let (ds, us) = (self.single_rate.load(Relaxed), up.single_rate.load(Relaxed));
+        let (dp, up_rate) = (self.paired_rate.load(Relaxed), up.paired_rate.load(Relaxed));
+        if dp == 0 || up_rate == 0 {
+            return false;
+        }
+        if ds == 0 || us == 0 {
+            // Defer early probing to the ordinary upload trial for large requests.
+            return upload >= download.saturating_mul(2) && up.prefer_pair().is_none();
+        }
+        cost(dp, up_rate) < cost(ds, us)
+    }
+
     pub fn fast_wan(self: &Arc<Self>, upload: Option<&Self>) -> FastWan {
+        if upload.is_some_and(|up| self.upload_needs_pair(up)) {
+            return FastWan::Pair;
+        }
         let choice = self
             .prefer_pair()
             .map(|pair| (self.as_ref(), pair))
@@ -201,6 +258,9 @@ impl History {
         }
         let paired = u64::from(self.paired_rate.load(Relaxed));
         let single = u64::from(self.single_rate.load(Relaxed));
+        if self.stale_lead() {
+            return Some(true);
+        }
         if single == 0 {
             return Some(false);
         }
@@ -210,7 +270,9 @@ impl History {
         if paired >= single {
             Some(true)
         } else {
-            Some(turn % 8 == 7)
+            // Give a newly observed, persistent skew one early recheck.
+            // Preserve the normal cadence for upload and weaker signals.
+            Some(turn % 8 == 7 || (turn == 2 && self.lead.lock().unwrap().is_some()))
         }
     }
 
@@ -291,14 +353,41 @@ impl History {
             let skewed = elapsed >= Duration::from_millis(300) && timing.skew.0.abs() >= 2;
             // A long wait plus a sustained lead can justify the first solo
             // measurement. Keep the three-transfer filter for weaker signals.
-            let early_probe = timing.read_wait >= elapsed / 2
-                && timing.skew.persistent_primary_lead(bytes)
+            let persistent =
+                skewed && timing.read_wait >= elapsed / 2 && timing.skew.persistent_lead(bytes);
+            let ahead = if timing.skew.0 > 0 {
+                timing.primary.as_ref()
+            } else {
+                timing.companion.as_ref()
+            };
+            let early_probe = persistent
+                && (timing.skew.0 > 0 || ahead.is_some())
                 && self.single_rate.load(Relaxed) == 0;
+            if persistent {
+                if let Some(path) = ahead.and_then(Weak::upgrade) {
+                    *self.lead.lock().unwrap() = Some(Lead {
+                        balanced: path.balanced_pairs.load(Relaxed),
+                        path: Arc::downgrade(&path),
+                        observed: Instant::now(),
+                    });
+                }
+            } else if !skewed {
+                *self.lead.lock().unwrap() = None;
+                if bytes >= 2 << 20 && timing.skew.0.abs() < 2 {
+                    for path in [timing.primary, timing.companion].into_iter().flatten() {
+                        if let Some(path) = path.upgrade() {
+                            path.balanced_pairs.fetch_add(1, Relaxed);
+                        }
+                    }
+                }
+            }
             let _ = self.sustained_pairs.try_update(Relaxed, Relaxed, |n| {
                 Some(if !skewed {
                     0
-                } else if early_probe && n >= 0 {
+                } else if early_probe && n >= 0 && timing.skew.0 > 0 {
                     3
+                } else if early_probe && n <= 0 && timing.skew.0 < 0 {
+                    -3
                 } else if timing.skew.0 > 0 {
                     (n.max(0) + 1).min(3)
                 } else {
@@ -326,6 +415,9 @@ impl History {
                 0
             })
         });
+        // A small sample clears the previous bulk weight for this direction.
+        self.last_bytes
+            .store(if application_limited { 0 } else { bytes }, Relaxed);
         let measurable = bytes >= 512 * 1024;
         let class = if measurable {
             2
@@ -939,6 +1031,91 @@ mod tests {
             let pair = matches!(h.fast_wan(None), FastWan::Pair);
             assert_eq!(pair, depths[0] == depths[1]);
         }
+    }
+
+    fn strong_pair(h: &History, path: &Arc<TcpPath>, companion: bool) {
+        h.record_download(
+            8 << 20,
+            Duration::from_secs(2),
+            true,
+            DownloadTiming {
+                read_wait: Duration::from_millis(1800),
+                skew: QueueSkew(if companion { -60 } else { 60 }),
+                primary: (!companion).then(|| Arc::downgrade(path)),
+                companion: companion.then(|| Arc::downgrade(path)),
+                ..Default::default()
+            },
+        );
+    }
+
+    #[test]
+    fn upload_heavy_exchange_compares_both_directions() {
+        let h = Arc::new(History::default());
+        let up = History::default();
+        let path = TcpPath::new(None);
+        for _ in 0..3 {
+            strong_pair(&h, &path, false);
+            up.record_upload(
+                32 << 20,
+                Duration::from_secs(2),
+                true,
+                Duration::ZERO,
+                false,
+            );
+        }
+        assert!(matches!(h.fast_wan(Some(&up)), FastWan::Probe(_)));
+        record(&h, 8 << 20, Duration::from_secs(1), false);
+        up.record_upload(
+            32 << 20,
+            Duration::from_secs(4),
+            false,
+            Duration::ZERO,
+            false,
+        );
+        assert!(matches!(h.fast_wan(Some(&up)), FastWan::Pair));
+        assert!(h.solo_path(Some(&up)).is_none());
+        up.record_upload(1, Duration::from_millis(1), false, Duration::ZERO, false);
+        assert!(matches!(h.fast_wan(Some(&up)), FastWan::Solo));
+    }
+
+    #[test]
+    fn companion_lead_selects_fast_path_and_rechecks_once_after_two_solos() {
+        let h = History::default();
+        let path = TcpPath::new(None);
+        strong_pair(&h, &path, true);
+        for _ in 0..2 {
+            assert!(Arc::ptr_eq(&h.solo_path(None).unwrap(), &path));
+            record(&h, 8 << 20, Duration::from_secs(1), false);
+        }
+        assert_eq!(h.prefer_pair(), Some(true));
+        strong_pair(&h, &path, true);
+        assert_eq!(h.prefer_pair(), Some(false));
+        drop(path);
+        assert_eq!(h.prefer_pair(), Some(true));
+    }
+
+    #[test]
+    fn balanced_pair_only_reopens_histories_on_the_same_carrier() {
+        let a = History::default();
+        let b = History::default();
+        let other = History::default();
+        let path = TcpPath::new(None);
+        let separate = TcpPath::new(None);
+        strong_pair(&a, &path, false);
+        strong_pair(&other, &separate, false);
+        b.record_download(
+            8 << 20,
+            Duration::from_millis(500),
+            true,
+            DownloadTiming {
+                primary: Some(Arc::downgrade(&path)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(a.prefer_pair(), Some(true));
+        assert_eq!(other.prefer_pair(), Some(false));
+        other.lead.lock().unwrap().as_mut().unwrap().observed -= Duration::from_secs(31);
+        assert_eq!(other.prefer_pair(), Some(true));
     }
 
     #[test]

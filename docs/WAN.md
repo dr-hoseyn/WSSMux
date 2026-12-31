@@ -439,7 +439,7 @@ to confirm recovery.
 
 ## WSMux progress and latency diagnostics
 
-With WAN fast mode and adaptive pacing, WSMux checks cumulative ACK
+With WAN fast mode and adaptive pacing, WSMux and WSSMux check cumulative ACK
 progress when the outstanding payload reaches 512 KiB or fills a smaller
 replay window. This also covers a pending frame write and an application
 that has stopped supplying new data.
@@ -454,6 +454,15 @@ early rejoins against a slow reader. Check `replay_stalls` alongside
 `carrier_resumes`, `resume_failures` and per-route traffic. This guard
 does not diagnose idle streams, smaller pending transfers or slow but
 continuously advancing acknowledgments.
+
+In this mode a TLS receiver can also detect a silent bulk transfer.
+After at least 512 KiB of new payload on the current attachment and a
+record of at least 8 KiB, two seconds without read progress trigger a
+Ping. If the session still has active streams, another two seconds of
+silence can start recovery. The same read stays pending during the probe.
+Control replies disarm the bulk check. Idle sessions retain the ordinary
+read timeout. Slow or severely delayed links can still trigger unnecessary
+recovery. Upgrade both ends to cover both traffic directions.
 
 With adaptive scheduling and pacing on Linux, a single busy WSMux
 download sender with little reverse traffic can trim its existing window

@@ -882,6 +882,31 @@ impl Pool {
             .as_ref()
             .is_some_and(|v| Arc::ptr_eq(v, epoch))
     }
+    // Move an existing reservation before opening a stream. Never reserve
+    // an extra slot, cross generations, or displace another user.
+    fn prefer_idle(&self, assignment: &mut Assignment<'_>, path: &Arc<TcpPath>) {
+        if Arc::ptr_eq(&assignment.link.path, path) || path.impaired() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        let Some(entry) = state.entries.iter_mut().find(|entry| {
+            Arc::ptr_eq(&entry.link.path, path)
+                && entry.link.ready_for(&assignment.link.epoch)
+                && entry.link.ready_to_stripe()
+                && entry.slow_samples < 3
+                && entry.link.assigned.load(Relaxed) == 0
+        }) else {
+            return;
+        };
+        entry.idle_since = None;
+        entry.link.assigned.fetch_add(1, Relaxed);
+        let previous = std::mem::replace(&mut assignment.link, entry.link.clone());
+        if previous.assigned.fetch_sub(1, Relaxed) == 1 {
+            previous.idle.notify_one();
+        }
+        self.changed.notify_waiters();
+    }
+
     fn companion(&self, first: &Carrier, adaptive: bool) -> Option<Assignment<'_>> {
         if !first.ready_to_stripe() {
             return None;
@@ -2098,6 +2123,17 @@ async fn forward(
         if history_epoch.is_some_and(|old| old != pool.route_epoch.load(Relaxed)) {
             history_epoch = refresh(&mut endpoint);
         }
+        let mut assignment = assignment;
+        if app.cfg.wan_fast
+            && !interactive
+            && pool.live_lanes.load(Relaxed) <= (app.cfg.sessions / 3).clamp(8, 12)
+            && let Some(path) = endpoint
+                .history
+                .as_ref()
+                .and_then(|h| h.solo_path(endpoint.upload_history.as_deref()))
+        {
+            pool.prefer_idle(&mut assignment, &path);
+        }
         let compact = assignment.link.session.supports_hints();
         let opened = if compact {
             assignment.link.session.open_for_write()
@@ -2211,6 +2247,9 @@ async fn forward(
             endpoint.early_bytes = early;
             if adaptive {
                 endpoint.carrier_path = Some(assignment.link.path.clone());
+                endpoint.companion_path = side
+                    .as_ref()
+                    .map(|(other, _)| Arc::downgrade(&other.link.path));
             }
             if duplex {
                 endpoint.upload_prefix = body;
@@ -3196,6 +3235,45 @@ mod tests {
                     assert_eq!(pool.paired.load(Relaxed), 0);
                     drop((primaries, peers));
                 }
+            });
+    }
+
+    #[test]
+    fn moving_solo_reservation_requires_a_healthy_idle_lane_and_preserves_counts() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (epoch, _requests) = wan_epoch();
+                let (first, _a) = quiet_link(&epoch, false).await;
+                let (mut fast, _b) = quiet_link(&epoch, false).await;
+                Arc::get_mut(&mut fast.link).unwrap().stripe = true;
+                let path = fast.link.path.clone();
+                let original = first.link.clone();
+                let pool = Pool::default();
+                let (mut primary, busy) = {
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(epoch.clone());
+                    state.entries.extend([first, fast]);
+                    (
+                        pool.assign(&mut state.entries[0]),
+                        pool.assign(&mut state.entries[1]),
+                    )
+                };
+                pool.prefer_idle(&mut primary, &path);
+                assert!(Arc::ptr_eq(&primary.link, &original));
+                drop(busy);
+                path.silent.store(true, Relaxed);
+                pool.prefer_idle(&mut primary, &path);
+                assert!(Arc::ptr_eq(&primary.link, &original));
+                path.silent.store(false, Relaxed);
+                pool.prefer_idle(&mut primary, &path);
+                assert!(Arc::ptr_eq(&primary.link.path, &path));
+                assert_eq!(original.assigned.load(Relaxed), 0);
+                assert_eq!(primary.link.assigned.load(Relaxed), 1);
+                assert_eq!(pool.live_lanes.load(Relaxed), 1);
+                drop(primary);
+                assert_eq!(epoch.assigned.load(Relaxed), 0);
+                assert_eq!(pool.live_lanes.load(Relaxed), 0);
             });
     }
 

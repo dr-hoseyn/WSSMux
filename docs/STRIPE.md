@@ -5,7 +5,7 @@ paths with random loss. A download can use two independent TCP congestion
 windows. A missing packet on one carrier can still delay in-order delivery.
 Target selection and proxy headers stay on the primary stream. WAN 9 also negotiates paired uploads.
 
-With fast WAN adaptive pairing, a persistent backlog on the primary lane
+With fast WAN adaptive pairing, a persistent backlog on either lane
 can trigger a [single-lane comparison](WSMUX.md#fast-wan-lane-selection)
 on the next download. Both peers still alternate 64 KiB runs throughout
 each paired transfer.

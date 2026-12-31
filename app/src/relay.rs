@@ -969,6 +969,7 @@ pub(super) struct Endpoint {
     pub(super) early_bytes: usize,
     pub(super) history: Option<Arc<stripe::History>>,
     pub(super) carrier_path: Option<Arc<TcpPath>>,
+    pub(super) companion_path: Option<Weak<TcpPath>>,
 }
 impl Endpoint {
     pub(super) fn new(tcp: Tcp, managed: bool) -> Self {
@@ -988,6 +989,7 @@ impl Endpoint {
             incomplete: managed,
             history: None,
             carrier_path: None,
+            companion_path: None,
             upload_prefix: 0,
             upload_history: None,
             early_bytes: 0,
@@ -1569,6 +1571,8 @@ pub(super) async fn bridge(
                 endpoint.incomplete = false;
                 if let Some(history) = &endpoint.history {
                     timing.carrier_congested = saw_congestion;
+                    timing.primary = endpoint.carrier_path.as_ref().map(Arc::downgrade);
+                    timing.companion = endpoint.companion_path.clone();
                     history.record_download(
                         download_bytes,
                         first_byte.map_or(Duration::ZERO, |t: Instant| t.elapsed()),
