@@ -38,6 +38,7 @@ run() {
         elif [[ $profile == wan9 ]]; then
             pool=24
             wan=wan9
+            if [[ ${SERIAL_TRIALS:-false} == true ]]; then wan=wan9-serial; fi
         fi
         sudo WSSMUX_STRIPE="$stripe" WSSMUX_POOL="$pool" WSSMUX_WAN_PROFILE="$wan" bash tests/speed.sh \
             "../../pair/$tag" "$delay" "$loss" "$i" "$users" "$blocks" "$rounds"
@@ -66,8 +67,12 @@ for ((i=first; i<first+12; i++)); do
         else
             rounds=3
             if [[ $profile != false ]]; then rounds=6; fi
-            run "$tag" "$i" 80 "$count" 2 "$rounds" &
-            pids+=("$!")
+            if [[ ${SERIAL_TRIALS:-false} == true ]]; then
+                run "$tag" "$i" 80 "$count" 2 "$rounds"
+            else
+                run "$tag" "$i" 80 "$count" 2 "$rounds" &
+                pids+=("$!")
+            fi
         fi
     done
 done

@@ -25,6 +25,17 @@ async def batch(users, blocks):
                           mbps=mbps, latency_ms=latencies)), flush=True)
 
 
+async def snapshot_pairs(path, expected):
+    # Wait outside the stopwatch for the completed batch to reach status.
+    # A snapshot taken while opening a stream may predate its stripe prelude.
+    for _ in range(100):
+        state = json.loads(path.read_text())
+        if state["assignment_count"] == expected and state["streams"] == 0:
+            return state["striped"]
+        await a.sleep(.05)
+    raise RuntimeError(f"no completed snapshot for {expected} transfers")
+
+
 async def main(binary, users, blocks, rounds):
     pool = int(os.getenv("WSSMUX_POOL", "1"))
     if min(users, rounds, pool) < 1:
@@ -34,7 +45,8 @@ async def main(binary, users, blocks, rounds):
         raise ValueError("blocks must be between 1 and 255")
     lab.BIN = binary
     preset = os.getenv("WSSMUX_WAN_PROFILE")
-    wan9 = preset == "wan9"
+    serial = preset == "wan9-serial"
+    wan9 = serial or preset == "wan9"
     profile = wan9 or preset == "1"
     dial = 10 if profile else 3
     async with await a.start_server(wan.serve, lab.HOST, lab.TARGET):
@@ -54,9 +66,17 @@ async def main(binary, users, blocks, rounds):
                     raise RuntimeError("no initial carrier")
                 await batch(users, 1)
                 await a.sleep(1.5)
-                for _ in range(rounds):
+                if serial:
+                    previous = await snapshot_pairs(status, users)
+                for index in range(rounds):
                     print("carriers", json.loads(status.read_text())["carriers"], flush=True)
                     await batch(users, blocks)
+                    if serial:
+                        current = await snapshot_pairs(status, (index + 2) * users)
+                        if not 0 <= current - previous <= users:
+                            raise RuntimeError("inconsistent stripe counters")
+                        print("batch_pairs", current - previous, flush=True)
+                        previous = current
                 if profile:
                     # The policy is adaptive; zero pairings are a valid result.
                     await a.sleep(1.1)

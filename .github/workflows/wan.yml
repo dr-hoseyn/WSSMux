@@ -22,6 +22,10 @@ on:
         description: Compare default WAN 9 on both builds with 24 warm carriers
         type: boolean
         default: false
+      wan9_serial:
+        description: Run 24 isolated WAN 9 pairs at 1% loss with one user
+        type: boolean
+        default: false
       require_identical:
         description: Require byte-identical releases for a timing control
         type: boolean
@@ -110,6 +114,39 @@ jobs:
         if: always()
         with:
           name: trials-${{ matrix.loss }}-${{ matrix.users }}
+          path: trials/*.log
+
+  isolated:
+    if: inputs.wan9_serial
+    needs: builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        offset: [0, 12]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wan-pair
+          path: pair
+      - env:
+          SEED: ${{ inputs.first_seed }}
+          OFFSET: ${{ matrix.offset }}
+          WAN9: "true"
+          SERIAL_TRIALS: "true"
+        run: |
+          [[ "$SEED" =~ ^[1-9][0-9]{0,7}$ ]] || exit 2
+          chmod +x pair/*
+          sh fixtures/generate.sh
+          FIRST_SEED=$((SEED + OFFSET)) bash tests/paired.sh 1 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: isolated-${{ matrix.offset }}
           path: trials/*.log
 
   scheduler:
