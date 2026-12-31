@@ -1932,7 +1932,7 @@ async fn forward(
     accepted: Instant,
 ) -> Result<()> {
     let deadline = Instant::now() + app.cfg.route_timeout;
-    let (assignment, stream, side, duplex) = loop {
+    let (assignment, stream, side, duplex, _solo_trial) = loop {
         // A short history is a hint, never a separate admission queue.
         let interactive = app.cfg.wan_fast
             && endpoint
@@ -2046,6 +2046,7 @@ async fn forward(
             }
             app.metrics.assignment_count.fetch_add(1, Relaxed);
             // Once the prelude starts, never replay a target or user bytes.
+            let mut solo_trial = None;
             let adaptive = endpoint.history.is_some();
             let first_trial = endpoint
                 .history
@@ -2069,7 +2070,14 @@ async fn forward(
                         && !(h.repeated_short()
                             && upload_history.is_none_or(|u| u.repeated_short()))
                     {
-                        return h.fast_wan_pair(upload_history.map(Arc::as_ref));
+                        return match h.fast_wan(upload_history.map(Arc::as_ref)) {
+                            stripe::FastWan::Pair => true,
+                            stripe::FastWan::Solo => false,
+                            stripe::FastWan::Probe(guard) => {
+                                solo_trial = Some(guard);
+                                false
+                            }
+                        };
                     }
                     first_trial.is_some()
                         || slow_trial.is_some()
@@ -2119,7 +2127,7 @@ async fn forward(
             if duplex {
                 endpoint.upload_prefix = body;
             }
-            break (assignment, st, side, duplex);
+            break (assignment, st, side, duplex, solo_trial);
         }
         drop(assignment);
         if Instant::now() >= deadline {

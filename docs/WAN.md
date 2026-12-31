@@ -308,7 +308,9 @@ whether to try a second lane. After the first two 64 KiB runs, the receiver
 counts run starts with at least 128 KiB queued on each lane. A difference
 of two or more in either direction indicates possible imbalance. Three
 consecutive qualifying skewed pairs trigger a single-lane comparison if
-no solo sample exists. This affects new transfers only.
+no solo sample exists. Only one such probe can be in flight per source
+history. Concurrent requests remain eligible for pairing. This affects
+new transfers only.
 
 This can increase idle socket counts and memory use. Existing v1 peers
 may fail to connect. Set `manual_tuning = true` on upgraded peers to use

@@ -31,6 +31,7 @@ impl Histories {
 
 #[derive(Default)]
 pub(super) struct History {
+    probing_solo: std::sync::atomic::AtomicBool,
     short_streak: std::sync::atomic::AtomicU8,
     recent: std::sync::atomic::AtomicU8,
     recent_wan: std::sync::atomic::AtomicU8,
@@ -41,6 +42,20 @@ pub(super) struct History {
     paired_rate: std::sync::atomic::AtomicU32,
     sustained_pairs: std::sync::atomic::AtomicU8,
     comparisons: std::sync::atomic::AtomicU8,
+}
+
+pub(super) struct SoloTrial(Arc<History>);
+
+impl Drop for SoloTrial {
+    fn drop(&mut self) {
+        self.0.probing_solo.store(false, Relaxed);
+    }
+}
+
+pub(super) enum FastWan {
+    Pair,
+    Solo,
+    Probe(SoloTrial),
 }
 
 #[derive(Default)]
@@ -113,10 +128,24 @@ impl History {
         self.short_streak.load(Relaxed) >= 3
     }
 
-    pub fn fast_wan_pair(&self, upload: Option<&Self>) -> bool {
-        self.prefer_pair()
-            .or_else(|| upload.and_then(Self::prefer_pair))
-            .unwrap_or(true)
+    pub fn fast_wan(self: &Arc<Self>, upload: Option<&Self>) -> FastWan {
+        let choice = self
+            .prefer_pair()
+            .map(|pair| (self.as_ref(), pair))
+            .or_else(|| upload.and_then(|h| h.prefer_pair().map(|pair| (h, pair))));
+        let Some((source, false)) = choice else {
+            return FastWan::Pair;
+        };
+        if source.single_rate.load(Relaxed) != 0 {
+            return FastWan::Solo;
+        }
+        // One missing reference must not turn a whole burst into solo trials.
+        // Share the reservation across directions and release it on cancellation.
+        if self.probing_solo.swap(true, Relaxed) {
+            FastWan::Pair
+        } else {
+            FastWan::Probe(SoloTrial(self.clone()))
+        }
     }
 
     // The low-occupancy WAN shortcut otherwise pairs every large transfer
@@ -809,7 +838,10 @@ mod tests {
             );
         }
         assert_eq!(history.prefer_pair(), Some(false));
-        assert!(!History::default().fast_wan_pair(Some(&history)));
+        assert!(matches!(
+            Arc::new(History::default()).fast_wan(Some(&history)),
+            FastWan::Probe(_)
+        ));
         history.record_upload(
             1 << 20,
             Duration::from_millis(900),
@@ -833,9 +865,9 @@ mod tests {
     fn fast_wan_samples_both_lanes_and_ignores_shared_backlog() {
         let run = Cursor::RUN;
         for depths in [[2, 1], [1, 2], [2, 2], [1, 1]] {
-            let h = History::default();
+            let h = Arc::new(History::default());
             for _ in 0..3 {
-                assert!(h.fast_wan_pair(None));
+                assert!(matches!(h.fast_wan(None), FastWan::Pair));
                 let mut timing = DownloadTiming::default();
                 for i in 0..8 {
                     let offset = (i * run) as u64;
@@ -844,7 +876,8 @@ mod tests {
                 }
                 h.record_download(512 * 1024, Duration::from_millis(500), true, timing);
             }
-            assert_eq!(h.fast_wan_pair(None), depths[0] == depths[1]);
+            let pair = matches!(h.fast_wan(None), FastWan::Pair);
+            assert_eq!(pair, depths[0] == depths[1]);
         }
     }
 
@@ -868,6 +901,28 @@ mod tests {
                 ..Default::default()
             },
         );
+    }
+
+    #[test]
+    fn one_solo_probe_per_burst_and_retry_after_cancellation() {
+        let h = Arc::new(History::default());
+        for _ in 0..3 {
+            skewed_pair(&h);
+        }
+        let FastWan::Probe(first) = h.fast_wan(None) else {
+            panic!("expected a solo probe");
+        };
+        for _ in 0..3 {
+            assert!(matches!(h.fast_wan(None), FastWan::Pair));
+        }
+        drop(first);
+        let retry = h.fast_wan(None);
+        assert!(matches!(retry, FastWan::Probe(_)));
+        record(&h, 1 << 20, Duration::from_millis(100), false);
+        drop(retry);
+        for _ in 0..4 {
+            assert!(matches!(h.fast_wan(None), FastWan::Solo));
+        }
     }
 
     #[test]
