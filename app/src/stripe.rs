@@ -161,7 +161,9 @@ impl History {
             return Some(false);
         }
         let turn = self.comparisons.load(Relaxed);
-        if paired * 4 >= single * 5 {
+        // A solo comparison is already paid for. Do not keep the slower
+        // lane alone just because the measured pair gain is below 25%.
+        if paired >= single {
             Some(true)
         } else {
             Some(turn % 8 == 7)
@@ -959,6 +961,16 @@ mod tests {
         assert_eq!(history.prefer_pair(), Some(false));
         record(&history, 1 << 20, Duration::from_millis(1100), false);
         assert_eq!(history.prefer_pair(), Some(true));
+    }
+
+    #[test]
+    fn faster_pair_survives_a_marginal_solo_comparison() {
+        let h = Arc::new(History::default());
+        for _ in 0..3 {
+            skewed_pair(&h);
+        }
+        record(&h, 1 << 20, Duration::from_millis(550), false);
+        assert!(matches!(h.fast_wan(None), FastWan::Pair));
     }
 
     #[test]

@@ -308,9 +308,10 @@ whether to try a second lane. After the first two 64 KiB runs, the receiver
 counts run starts with at least 128 KiB queued on each lane. A difference
 of two or more in either direction indicates possible imbalance. Three
 consecutive qualifying transfers with the same lane ahead trigger a
-single-lane comparison if no solo sample exists. Only one such probe can be in flight per source
-history. Concurrent requests remain eligible for pairing. This affects
-new transfers only.
+single-lane comparison if no solo sample exists. Only one such probe can
+be in flight per source history. Concurrent requests remain eligible for
+pairing. The low-occupancy policy keeps a pair when its measured rate
+matches or exceeds the solo rate. This affects new transfers only.
 
 This can increase idle socket counts and memory use. Existing v1 peers
 may fail to connect. Set `manual_tuning = true` on upgraded peers to use

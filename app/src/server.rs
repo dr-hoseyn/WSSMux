@@ -788,7 +788,8 @@ fn candidate(
                     + if adaptive && assigned == 0 {
                         usize::from(
                             link.path.adaptive_delay.load(Relaxed) != 0
-                                || link.path.loss_pressure.load(Relaxed) >= 2,
+                                || link.path.loss_pressure.load(Relaxed) >= 2
+                                || (link.stripe && link.path.penalty.load(Relaxed) != 0),
                         )
                     } else {
                         link.path.penalty.load(Relaxed)
@@ -919,7 +920,7 @@ impl Pool {
                 continue;
             }
             let delay = link.session.queue_delay_band();
-            if delay != 0 || (self.plain_wan && self.adaptive_scheduler && link.path.impaired()) {
+            if delay != 0 || (self.adaptive_scheduler && link.path.impaired()) {
                 continue;
             }
             idle += 1;
@@ -2956,6 +2957,26 @@ mod tests {
                 assert_eq!(select(), Some(0));
                 for e in entries {
                     e.link.session.shutdown().await.unwrap();
+                }
+            });
+    }
+
+    #[test]
+    fn adaptive_idle_tie_prefers_a_stripe_ready_primary() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (epoch, _requests) = wan_epoch();
+                let (mut first, _peer_a) = quiet_link(&epoch, false).await;
+                let (mut second, _peer_b) = quiet_link(&epoch, false).await;
+                Arc::get_mut(&mut first.link).unwrap().stripe = true;
+                Arc::get_mut(&mut second.link).unwrap().stripe = true;
+                let entries = [first, second];
+                for (penalty, expected) in [(0, 0), (1, 1), (0, 0)] {
+                    entries[0].link.path.penalty.store(penalty, Relaxed);
+                    let index = candidate(&entries, &epoch, 4, 0, LaneChoice::Any, true).unwrap();
+                    assert_eq!(index, expected);
+                    assert!(entries[index].link.ready_to_stripe());
                 }
             });
     }
