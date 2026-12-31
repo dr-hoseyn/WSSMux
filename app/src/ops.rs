@@ -105,7 +105,7 @@ fn check_snapshot_process(v: &Value) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) enum Failure {
     MissingCertificate,
     PinMismatch,
@@ -301,7 +301,7 @@ pub struct Metrics {
     pub switches: AtomicU64,
     pub health: Mutex<Value>,
     peer: Mutex<Option<SocketAddr>>,
-    established: AtomicU64,
+    pub(super) established: AtomicU64,
 }
 fn count_congestion(counts: &mut std::collections::BTreeMap<Box<str>, usize>, name: Option<&str>) {
     let name = name.unwrap_or("unknown");
@@ -482,6 +482,7 @@ impl Metrics {
         if let Some(instance) = self.status_instance.get() {
             status["status_instance"] = json!(instance);
         }
+        status["clean_record_bytes"] = json!(app.cfg.clean_record_bytes);
         status["map_source_rejected"] = json!(map_source_rejected);
         #[cfg(target_os = "linux")]
         if let Some(ticks) = process.start {

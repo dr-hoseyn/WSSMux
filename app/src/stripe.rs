@@ -9,20 +9,46 @@ use tokio::time::{Instant, timeout_at};
 #[derive(Default)]
 pub(super) struct Histories(std::collections::VecDeque<(std::net::IpAddr, Arc<History>)>);
 impl Histories {
-    pub fn get(&mut self, ip: std::net::IpAddr) -> Arc<History> {
+    #[cfg(test)]
+    fn get(&mut self, ip: std::net::IpAddr) -> Arc<History> {
+        self.for_route(ip, 0, Instant::now())
+    }
+
+    pub fn for_route(
+        &mut self,
+        ip: std::net::IpAddr,
+        generation: u64,
+        now: Instant,
+    ) -> Arc<History> {
+        // Rotate the whole record, so an old relay can only update its old Arc.
+        let fresh = |h: &History| {
+            h.route.is_some_and(|(epoch, created)| {
+                epoch == generation
+                    && now.saturating_duration_since(created) < Duration::from_secs(300)
+            })
+        };
+        let new_history = || {
+            Arc::new(History {
+                route: Some((generation, now)),
+                ..History::default()
+            })
+        };
+
         // The last source is already in its final LRU position.
         if let Some((key, history)) = self.0.back()
             && *key == ip
+            && fresh(history)
         {
             return history.clone();
         }
         let history = if let Some(index) = self.0.iter().rposition(|(key, _)| *key == ip) {
-            self.0.remove(index).unwrap().1
+            let old = self.0.remove(index).unwrap().1;
+            if fresh(&old) { old } else { new_history() }
         } else {
             if self.0.len() >= 256 {
                 self.0.pop_front();
             }
-            Arc::new(History::default())
+            new_history()
         };
         self.0.push_back((ip, history.clone()));
         history
@@ -31,6 +57,8 @@ impl Histories {
 
 #[derive(Default)]
 pub(super) struct History {
+    route: Option<(u64, Instant)>,
+    sizes: std::sync::atomic::AtomicU8,
     probing_solo: std::sync::atomic::AtomicBool,
     short_streak: std::sync::atomic::AtomicU8,
     recent: std::sync::atomic::AtomicU8,
@@ -122,6 +150,13 @@ impl History {
         if before <= 32 * 1024 && after > 32 * 1024 {
             self.short_streak.store(0, Relaxed);
         }
+    }
+
+    // Two small and two bulk completions among the last four suggest
+    // mixed workloads behind a shared address, not a reliable prediction.
+    pub fn mixed(&self) -> bool {
+        let sizes = self.sizes.load(Relaxed);
+        (sizes & 0x55).count_ones() == 2 && (sizes & 0xaa).count_ones() == 2
     }
 
     pub fn repeated_short(&self) -> bool {
@@ -281,6 +316,14 @@ impl History {
             })
         });
         let measurable = bytes >= 512 * 1024;
+        let class = if measurable {
+            2
+        } else {
+            u8::from(bytes <= 32 * 1024)
+        };
+        let _ = self
+            .sizes
+            .try_update(Relaxed, Relaxed, |v| Some((v << 2) | class));
         let slow = carrier_limited
             && !application_limited
             && measurable
@@ -1118,6 +1161,27 @@ mod tests {
         }
         assert!(history.expects_bulk(false));
     }
+    #[test]
+    fn mixed_source_and_stale_route_hints_are_isolated() {
+        let mut cache = Histories::default();
+        let now = Instant::now();
+        let ip = [10, 0, 0, 1].into();
+        let first = cache.for_route(ip, 1, now);
+        for n in [128, 1 << 20, 64, 1 << 20] {
+            record(&first, n, Duration::from_secs(1), false);
+        }
+        assert!(first.mixed());
+        let second = cache.for_route(ip, 2, now);
+        assert!(!second.mixed());
+        assert!(!Arc::ptr_eq(&first, &second));
+        let third = cache.for_route(ip, 2, now + Duration::from_secs(300));
+        assert!(!Arc::ptr_eq(&second, &third));
+        for _ in 0..3 {
+            record(&first, 1 << 20, Duration::from_secs(1), false);
+        }
+        assert!(!first.mixed());
+    }
+
     #[test]
     fn isolate_sources_and_bound_history() {
         let mut cache = Histories::default();

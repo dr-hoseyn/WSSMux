@@ -11,6 +11,7 @@ FIELDS = [
     "role",
     "connections",
     "carriers",
+    "current_carriers",
     "recovering_carriers",
     "retiring_carriers",
     "reconnects",
@@ -90,12 +91,15 @@ def event_for(previous, row):
     if not delta.get("baseline"):
         # This is the interval between observed status timestamps. It
         # includes observer stalls, publication delays and clock changes.
+        for key in ("carriers", "current_carriers", "recovering_carriers", "retiring_carriers"):
+            if key in previous and key in row and previous[key] != row[key]:
+                event.setdefault("state", {})[key] = row[key]
         gap = row["unix"] - previous["unix"]
         if gap > 3:
             event["sample_gap_s"] = gap
         if "last_delay" in row and row["last_delay"] != previous.get("last_delay"):
             event["last_delay"] = row["last_delay"]
-    return event if delta or "sample_gap_s" in event or "last_delay" in event else None
+    return event if delta or "state" in event or "sample_gap_s" in event or "last_delay" in event else None
 
 
 def sample(path):
@@ -119,7 +123,7 @@ def main():
     parser.add_argument("status", type=Path)
     parser.add_argument("--seconds", type=int, default=900)
     parser.add_argument(
-        "--events", action="store_true", help="show baseline and counter increases only"
+        "--events", action="store_true", help="show baseline, carrier state, delays, gaps and counter increases"
     )
     args = parser.parse_args()
     if args.seconds <= 0:

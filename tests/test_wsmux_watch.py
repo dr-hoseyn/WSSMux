@@ -7,6 +7,13 @@ from scripts import wsmux_watch as watch
 
 
 class WatchTests(unittest.TestCase):
+    def test_carrier_loss_without_a_counter_change(self):
+        old = dict(unix=100, role="client", carriers=1, recovering_carriers=0)
+        new = dict(old, unix=101, carriers=0, recovering_carriers=1)
+        self.assertEqual(watch.event_for(old, new)["state"],
+                         {"carriers": 0, "recovering_carriers": 1})
+        self.assertIsNone(watch.event_for(new, dict(new, unix=102)))
+
     def test_prepared_link_and_dial_counters(self):
         old = {
             "protocol": "wsmux",

@@ -37,6 +37,7 @@ pub fn open_count() -> Option<usize> {
 #[derive(Default)]
 pub struct Resources {
     credits: AtomicU64,
+    depleted: tokio::sync::Notify,
     memory_limit: AtomicU64,
     available: AtomicU64,
     rejected_fd: AtomicU64,
@@ -64,7 +65,13 @@ impl Resources {
             .credits
             .try_update(Relaxed, Relaxed, |v| v.checked_sub(2))
         {
-            Ok(_) => true,
+            Ok(before) => {
+                // Signal only the transition to empty, not each subsequent rejection.
+                if before < 4 {
+                    self.depleted.notify_one();
+                }
+                true
+            }
             Err(reason) => {
                 let counter = if reason == 1 {
                     &self.rejected_memory
@@ -202,11 +209,78 @@ pub fn set_pressure(app: &App, next: bool) {
     }
 }
 
-pub async fn monitor(app: &App) {
+pub async fn sample(app: &Arc<App>) -> Result<()> {
+    let owner = app.clone();
+    tokio::task::spawn_blocking(move || refresh(&owner)).await?;
+    Ok(())
+}
+
+pub async fn monitor(app: &Arc<App>) -> Result<()> {
     loop {
-        refresh(app);
-        sleep(Duration::from_millis(250)).await;
+        // Serialize samples and coalesce bursts. Keep a minimum gap even
+        // when each sample is consumed as soon as it is published.
+        let start = tokio::time::Instant::now();
+        if timeout(
+            Duration::from_millis(250),
+            app.resources.depleted.notified(),
+        )
+        .await
+        .is_ok()
+        {
+            tokio::time::sleep_until(start + Duration::from_millis(50)).await;
+        }
+        sample(app).await?;
     }
+}
+
+#[test]
+fn depleted_budget_refreshes_before_the_regular_tick() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (app, _first, _second) = resume::tests::wsmux_pair("resource-monitor").await;
+            tokio::time::pause();
+            app.resources.credits.store(2, Relaxed);
+            assert!(app.resources.take());
+            let mut monitor = pin!(monitor(&app));
+            assert!(
+                timeout(Duration::from_millis(45), &mut monitor)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(app.resources.credits.load(Relaxed), 0);
+            assert!(
+                timeout(Duration::from_millis(150), &mut monitor)
+                    .await
+                    .is_err()
+            );
+            assert!(app.resources.credits.load(Relaxed) > 0);
+        });
+}
+
+#[test]
+fn depletion_signals_once_per_refill() {
+    let r = Resources::default();
+    r.credits.store(5, Relaxed);
+    assert!(r.take());
+    assert!(r.take());
+    assert!(!r.take());
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            timeout(Duration::from_secs(1), r.depleted.notified())
+                .await
+                .unwrap();
+            assert!(
+                timeout(Duration::ZERO, r.depleted.notified())
+                    .await
+                    .is_err()
+            );
+        });
 }
 
 impl Budget {
