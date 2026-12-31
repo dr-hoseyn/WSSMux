@@ -29,9 +29,11 @@ async def sample(binary):
             w.close()
         return samples
     finally:
-        if client is not None:
-            await lab.stop(client)
-        await lab.stop(server)
+        try:
+            if client is not None:
+                await lab.stop(client)
+        finally:
+            await lab.stop(server)
 
 
 async def main():

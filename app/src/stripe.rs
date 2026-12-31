@@ -152,11 +152,12 @@ impl History {
         }
     }
 
-    // Two small and two bulk completions among the last four suggest
-    // mixed workloads behind a shared address, not a reliable prediction.
-    pub fn mixed(&self) -> bool {
-        let sizes = self.sizes.load(Relaxed);
-        (sizes & 0x55).count_ones() == 2 && (sizes & 0xaa).count_ones() == 2
+    // Alternating small requests and downloads still benefit from a pair.
+    // Suppress an extra lane early only after two large transfers followed
+    // by two consecutive short ones, unless new bulk progress broke the streak.
+    pub fn avoid_speculative_pair(&self) -> bool {
+        let streak = self.short_streak.load(Relaxed);
+        streak >= 3 || (streak == 2 && self.sizes.load(Relaxed) == 0b10_10_01_01)
     }
 
     pub fn repeated_short(&self) -> bool {
@@ -1170,16 +1171,23 @@ mod tests {
         for n in [128, 1 << 20, 64, 1 << 20] {
             record(&first, n, Duration::from_secs(1), false);
         }
-        assert!(first.mixed());
+        assert!(!first.avoid_speculative_pair());
+        record(&first, 1 << 20, Duration::from_secs(1), false);
+        record(&first, 128, Duration::from_secs(1), false);
+        assert!(!first.avoid_speculative_pair());
+        record(&first, 64, Duration::from_secs(1), false);
+        assert!(first.avoid_speculative_pair());
         let second = cache.for_route(ip, 2, now);
-        assert!(!second.mixed());
+        assert!(!second.avoid_speculative_pair());
+        first.note_progress(0, 32769);
+        assert!(!first.avoid_speculative_pair());
         assert!(!Arc::ptr_eq(&first, &second));
         let third = cache.for_route(ip, 2, now + Duration::from_secs(300));
         assert!(!Arc::ptr_eq(&second, &third));
         for _ in 0..3 {
             record(&first, 1 << 20, Duration::from_secs(1), false);
         }
-        assert!(!first.mixed());
+        assert!(!first.avoid_speculative_pair());
     }
 
     #[test]

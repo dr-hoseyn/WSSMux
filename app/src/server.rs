@@ -2132,11 +2132,9 @@ async fn forward(
                 .as_ref()
                 .is_none_or(|h| {
                     if app.cfg.wan_fast
-                        && !h.mixed()
-                        && !upload_history.is_some_and(|u| u.mixed())
                         && pool.live_lanes.load(Relaxed) <= (app.cfg.sessions / 3).clamp(8, 12)
-                        && !(h.repeated_short()
-                            && upload_history.is_none_or(|u| u.repeated_short()))
+                        && !(h.avoid_speculative_pair()
+                            && upload_history.is_none_or(|u| u.avoid_speculative_pair()))
                     {
                         return match h.fast_wan(upload_history.map(Arc::as_ref)) {
                             stripe::FastWan::Pair => true,

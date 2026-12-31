@@ -75,9 +75,11 @@ async def run(binary, protocol, repeat):
               mbps=statistics.median(rates), rates=rates, p50_ms=statistics.median(timings),
               p99_ms=sorted(timings)[989], restart_s=recovered, burst_ok=128)), flush=True)
     finally:
-        for proc in (client, server):
-            if proc is not None:
-                await lab.stop(proc)
+        try:
+            if client is not None:
+                await lab.stop(client)
+        finally:
+            await lab.stop(server)
 
 
 async def main():

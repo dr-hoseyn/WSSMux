@@ -45,7 +45,14 @@ impl Lookup {
         if let Some(rx) = active.get(&host).and_then(|f| f.join()) {
             return (None, rx);
         }
-        let (tx, rx) = broadcast::channel(1);
+        // The previous OS call can remain blocked beyond its owner's
+        // deadline. Carry live subscribers onto the replacement channel
+        // without starting extra OS calls for a burst of near-simultaneous
+        // timeouts. Each subscriber still has its own outer deadline.
+        let (tx, rx) = match active.get(&host) {
+            Some(old) if old.tx.receiver_count() != 0 => (old.tx.clone(), old.tx.subscribe()),
+            _ => broadcast::channel(1),
+        };
         let flight = Arc::new(Flight { budget, tx });
         active.insert(host.clone(), flight.clone());
         (
@@ -66,18 +73,20 @@ impl Lookup {
         {
             return false;
         }
-        if active
+        let current = active
             .get(&self.host)
-            .is_some_and(|v| Arc::ptr_eq(v, &self.flight))
-        {
+            .is_some_and(|v| Arc::ptr_eq(v, &self.flight));
+        if current {
             active.remove(&self.host);
         }
-        true
+        // Skip obsolete queued jobs. Only the current owner may publish.
+        only_if_idle || current
     }
 
     fn finish(self, result: Answers) {
-        self.detach(false);
-        let _ = self.flight.tx.send(result);
+        if self.detach(false) {
+            let _ = self.flight.tx.send(result);
+        }
     }
 }
 
@@ -243,6 +252,42 @@ fn late_subscriber_retries_when_queued_leader_expires() {
             pending.try_recv().unwrap().finish(Ok(vec![expected]));
             let reply = later.await;
             assert_eq!(reply.unwrap(), [expected]);
+        });
+}
+
+#[test]
+fn late_subscribers_receive_the_replacement_even_if_the_os_call_stalls() {
+    use std::time::Duration;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            for stale_finishes_first in [false, true] {
+                let flights = Flights::default();
+                let host: Arc<str> = "localhost:80".into();
+                let budget = || Deadline::after(Duration::from_secs(3)).unwrap();
+                let (mut stalled, first) = Lookup::register(&flights, host.clone(), budget());
+                tokio::time::advance(Duration::from_secs(2)).await;
+                let (joined, mut late) = Lookup::register(&flights, host.clone(), budget());
+                assert!(joined.is_none());
+                tokio::time::advance(Duration::from_millis(1100)).await;
+                drop(first);
+                let (next, mut fresh) = Lookup::register(&flights, host, budget());
+                if stale_finishes_first {
+                    stalled.take().unwrap().finish(Err(Failure::Dns));
+                }
+                let expected = SocketAddr::from(([127, 0, 0, 1], 80));
+                next.unwrap().finish(Ok(vec![expected]));
+                assert_eq!(late.try_recv().unwrap().unwrap(), [expected]);
+                assert_eq!(fresh.try_recv().unwrap().unwrap(), [expected]);
+                if let Some(old) = stalled {
+                    old.finish(Err(Failure::Dns));
+                }
+                assert!(flights.lock().unwrap().is_empty());
+                assert!(late.try_recv().is_err());
+            }
         });
 }
 
