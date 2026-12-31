@@ -3,12 +3,9 @@
 use super::*;
 use std::{
     collections::{HashMap, VecDeque},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
 };
-use tokio::{
-    sync::{Notify, watch},
-    time::Instant,
-};
+use tokio::{sync::Notify, time::Instant};
 use wssmux_smux::{Inbound, Outbound, Port};
 
 const GRACE: Duration = Duration::from_secs(30);
@@ -379,58 +376,170 @@ async fn redial(
 
 // Keep driving the old socket while the candidate proves it can resume
 // this exact ticket. Offsets must be exchanged *after* the old I/O stops.
+struct MigrationSlots<'a> {
+    expedited: bool,
+    _all: tokio::sync::SemaphorePermit<'a>,
+    _idle: Option<tokio::sync::SemaphorePermit<'a>>,
+}
+
+// State::run polls active() before migrate() on the same task. Every
+// Pong/ACK that clears silence therefore also polls this guard. No extra
+// timer or stored wakeup is needed. Only cancel waits before the upgrade.
+async fn while_current<F: Future>(
+    path: &TcpPath,
+    repair_epoch: Option<u64>,
+    wait: F,
+) -> Option<F::Output> {
+    let mut wait = pin!(wait);
+    poll_fn(|cx| {
+        if repair_epoch.is_some_and(|epoch| {
+            !path.silent.load(std::sync::atomic::Ordering::Acquire)
+                || path.silence_epoch.load(Relaxed) != epoch
+        }) {
+            return Poll::Ready(None);
+        }
+        wait.as_mut().poll(cx).map(Some)
+    })
+    .await
+}
+
 async fn migrate<'a>(
     app: &'a App,
     info: ws::Negotiated,
     route: Option<&AtomicUsize>,
     path: &TcpPath,
-) -> (Replacement, tokio::sync::SemaphorePermit<'a>) {
+) -> (Replacement, MigrationSlots<'a>) {
     let Some(route) = route.filter(|_| {
         app.cfg.health
-            && app.cfg.hubs.len() > 1
+            && (app.cfg.hubs.len() > 1 || (app.cfg.wan_fast && app.cfg.opts.probe_payload))
             && matches!(app.cfg.credentials().security, Security::WsMux)
     }) else {
         return std::future::pending().await;
     };
     loop {
         path.migrate.notified().await;
-        let target = app.metrics.preferred.load(Relaxed);
-        if target == route.load(Relaxed) {
+        // Keep the intended destination with the signal. A preference
+        // change cannot turn an ordinary migration into an unverified repair.
+        let Some(MigrationRequest {
+            prepared,
+            target,
+            idle,
+            repair_epoch,
+            timing,
+        }) = path.migration.lock().unwrap().take()
+        else {
+            continue;
+        };
+        if (target == route.load(Relaxed)) != repair_epoch.is_some()
+            || app.metrics.preferred.load(Relaxed) != target
+        {
             continue;
         }
+        if repair_epoch.is_some() {
+            // Keep reading the original socket through the grace and queue.
+            // The verification round already lets the original socket
+            // recover. Do not add a second full wait after the handshake.
+            let after = *path.repair_after.lock().unwrap();
+            let started = Instant::now();
+            let grace = guarded_grace(timing, after, started);
+            if let Some(t) = timing {
+                app.metrics.repair_verification_ms.fetch_add(
+                    started.saturating_duration_since(t.started).as_millis() as u64,
+                    Relaxed,
+                );
+            }
+            if !grace.is_zero() {
+                let current = while_current(path, repair_epoch, sleep(grace)).await;
+                app.metrics
+                    .repair_grace_ms
+                    .fetch_add(started.elapsed().as_millis() as u64, Relaxed);
+                if current.is_none() {
+                    app.metrics.repair_cancelled.fetch_add(1, Relaxed);
+                    continue;
+                }
+            }
+        }
+        // Never wait for the second challenge or hold its handshake
+        // permit while queuing for the actual migration.
+        let prepared = prepared.and_then(|pair| pair.take_ready(app));
         let seconds = app.cfg.dial.min(3);
-        let prepare = async {
-            let slot = app.migrations.acquire().await.ok()?;
-            // Queue inside the existing preparation deadline instead of
-            // losing the migration signal during a reconnect burst.
-            let _permit = app.handshakes.acquire().await.ok()?;
-            if app.metrics.preferred.load(Relaxed) != target || app.in_maintenance() {
-                return None;
-            }
-            let mut opts = app.cfg.opts;
-            opts.rejoin = info.ticket;
-            opts.rejoin_offset = None;
-            opts.version = Some(info.version);
-            let mut stage = "tcp";
-            let (up, endpoints, _) = client::dial_peer(
-                app,
-                "/tunnel/resume",
-                scope(app.halt.token(), seconds),
-                app.cfg.hubs[target],
-                opts,
-                &client::UpgradeGate::default(),
-                &mut stage,
-            )
-            .await
-            .ok()?;
-            if !up.info.rejoining || up.info.ticket != info.ticket {
-                return None;
-            }
-            Some(((up.framed().ok()?, endpoints), slot))
+        // A queued warm lane must not sit ahead of all occupied lanes.
+        let acquire = async {
+            let warm = if idle {
+                Some(app.idle_migrations.acquire().await.ok()?)
+            } else {
+                None
+            };
+            let slots = MigrationSlots {
+                expedited: timing.is_some_and(|t| t.expedited),
+                _all: app.migrations.acquire().await.ok()?,
+                _idle: warm,
+            };
+            Some((slots, app.handshakes.acquire().await.ok()?))
         };
-        if let Ok(Some(next)) = timeout(Duration::from_secs(seconds), Box::pin(prepare)).await {
+        let budget = Duration::from_secs(seconds);
+        let started = Instant::now();
+        let permits = while_current(
+            path,
+            repair_epoch,
+            within_deadline(started + budget, acquire),
+        )
+        .await;
+        app.metrics
+            .migration_queue_ms
+            .fetch_add(started.elapsed().as_millis() as u64, Relaxed);
+        let Some(permits) = permits else {
+            app.metrics.repair_cancelled.fetch_add(1, Relaxed);
+            continue;
+        };
+        let Ok(Some((slots, _permit))) = permits else {
+            app.metrics.migration_queue_timeouts.fetch_add(1, Relaxed);
+            continue;
+        };
+        if app.metrics.preferred.load(Relaxed) != target || app.in_maintenance() {
+            continue;
+        }
+        if slots.expedited
+            && !path
+                .fast_repairs
+                .lock()
+                .unwrap()
+                .reserve(TcpPath::clock_ms())
+        {
+            continue;
+        }
+        let mut opts = app.cfg.opts;
+        opts.rejoin = info.ticket;
+        opts.rejoin_offset = None;
+        opts.version = Some(info.version);
+        let mut stage = "tcp";
+        let gate = client::UpgradeGate::for_repair(prepared);
+        let started = Instant::now();
+        let dial = client::dial_peer(
+            app,
+            "/tunnel/resume",
+            scope(app.halt.token(), seconds),
+            app.cfg.hubs[target],
+            opts,
+            &gate,
+            &mut stage,
+        );
+        let result = within_deadline(started + budget, Box::pin(dial)).await;
+        app.metrics
+            .migration_dial_ms
+            .fetch_add(started.elapsed().as_millis() as u64, Relaxed);
+        let Ok(Ok((up, endpoints, _))) = result else {
+            if started.elapsed() >= budget {
+                app.metrics.migration_dial_timeouts.fetch_add(1, Relaxed);
+            }
+            continue;
+        };
+        if !up.info.rejoining || up.info.ticket != info.ticket {
+            continue;
+        }
+        if let Ok(socket) = up.framed() {
             route.store(target, Relaxed);
-            return next;
+            return ((socket, endpoints), slots);
         }
     }
 }
@@ -446,7 +555,7 @@ impl State {
     ) -> Result<()> {
         // Hold the migration slot until the replacement exchanges offsets.
         // A standby stalling after upgrade cannot take the whole pool at once.
-        let mut migration = None;
+        let mut migration: Option<MigrationSlots<'_>> = None;
         let grace = recovery_budget(app);
         let mut replacement = None;
         let mut deadline = None;
@@ -476,7 +585,7 @@ impl State {
                 ),
             )
             .await?;
-            drop(migration.take());
+            let expedited = migration.take().is_some_and(|slot| slot.expedited);
             if matches!(exchange, Some(Ok(None))) {
                 // Explicit retirement applies to the whole logical session.
                 return Ok(());
@@ -518,7 +627,7 @@ impl State {
                 let recovering = self.port.recovering.clone();
                 let path = self.path.clone();
                 let drive = until_replaced(
-                    self.active(app, &mut reader, &mut writer),
+                    self.active(app, &mut reader, &mut writer, expedited),
                     replacements,
                     route.is_none(),
                     &mut incoming,
@@ -608,26 +717,30 @@ impl State {
         app: &App,
         reader: &mut ws::Reader,
         writer: &mut ws::Writer,
+        expedited: bool,
     ) -> Result<Vec<u8>> {
-        let (progress, changed) = watch::channel((self.tx.base, self.rx));
+        let progress = Progress::new(self.tx.base, self.rx);
         let heartbeats = Heartbeats::default();
         let read = receive(
             app,
             reader,
             &mut self.port.inbound,
             &mut self.rx,
-            progress,
+            &progress,
             &heartbeats,
+            &self.path,
         );
+        let confirmation = expedited.then(|| (self.tx.end(), TcpPath::clock_ms()));
         let write = send(
             app,
             writer,
             &mut self.port.outbound,
             &mut self.tx,
             self.limit,
-            changed,
+            &progress,
             &heartbeats,
             &self.path,
+            confirmation,
         );
         match either(pin!(read), pin!(write)).await {
             Side::First(r) => r,
@@ -699,31 +812,55 @@ async fn sync_attachment(
     }
 }
 
-// The peer's acknowledgement is independent of our local delivery.
-// Keep the advertised receive offset pinned until the mux owns the record.
-fn publish_ack(progress: &watch::Sender<(u64, u64)>, ack: u64) -> Result<()> {
-    // The receive loop is the only publisher. Repeated credits need no
-    // exclusive watch lock while the opposite direction is busy.
-    let previous = progress.borrow().0;
-    if ack < previous {
-        return Err("invalid record offset".into());
+// Both halves are polled by one task, reader first (State::active).
+// The reader is the only publisher. Atomics allow the enclosing task to
+// move between workers, without taking a watch lock on every record.
+struct Progress {
+    ack: AtomicU64,
+    received: AtomicU64,
+    // Only the position sent during attachment is known to the peer
+    // before the writer runs. The reader can already have committed data.
+    initial_rx: u64,
+}
+
+impl Progress {
+    fn new(ack: u64, rx: u64) -> Self {
+        Self {
+            ack: AtomicU64::new(ack),
+            received: AtomicU64::new(rx),
+            initial_rx: rx,
+        }
     }
-    if ack == previous {
-        return Ok(());
+
+    // Credit for the reverse direction is independent of local delivery.
+    fn publish_ack(&self, ack: u64) -> Result<bool> {
+        let previous = self.ack.load(Relaxed);
+        if ack < previous {
+            return Err("invalid record offset".into());
+        }
+        if ack != previous {
+            self.ack.store(ack, Relaxed);
+        }
+        Ok(ack != previous)
     }
-    progress.send_modify(|old| old.0 = ack);
-    Ok(())
+
+    fn needs_write(&self, ack: u64, reported: u64) -> bool {
+        self.ack.load(Relaxed) != ack || self.received.load(Relaxed) - reported >= CREDIT_STEP
+    }
 }
 
 #[derive(Default)]
 struct PendingHeartbeats {
-    ping: bool,
+    ping: Option<u32>,
     pong: Option<Vec<u8>>,
     pulse: bool,
 }
 
 #[derive(Default)]
 struct Heartbeats {
+    // Published by this socket's writer. A Ping queued behind bulk data
+    // on a slow link cannot use the short between-request deadline.
+    sent: std::sync::atomic::AtomicU64,
     pending: Mutex<PendingHeartbeats>,
     // Let the data writer skip the lock when no control frames are pending.
     ready: AtomicBool,
@@ -791,35 +928,724 @@ impl RecordIdle {
     }
 }
 
+// Incoming bytes alone cannot prove that the peer receives our replies.
+// Keep one deadline across records. Only a Pong or new cumulative credit
+// can postpone it. Idle carriers retain the normal one-second interval.
+const ACTIVE_PROBE: Duration = Duration::from_millis(90);
+// A scroll or range request can arrive just after the previous payload
+// was acknowledged. A failed downlink hides that next request entirely.
+const BURST_GAP: Duration = Duration::from_millis(160);
+// Do not jump straight from a burst to a full second of silence.
+const SETTLE_GAP: Duration = Duration::from_millis(350);
+const SETTLE_WINDOW: Duration = Duration::from_secs(2);
+const OPEN_GRACE: Duration = Duration::from_secs(6);
+const BURST_WINDOW: Duration = Duration::from_secs(2);
+const ACTIVE_WAIT: Duration = Duration::from_millis(140);
+const PONG_WAIT: Duration = Duration::from_millis(500);
+
+// Include time queued behind application data, which also delays the
+// next Pong. Preserve the observed budget across ACKs, but never across
+// physical sockets. Decay spikes as quicker Pongs arrive.
+#[derive(Default)]
+struct PongBudget(Duration);
+
+fn repair_grace(timing: Option<RepairTiming>) -> Duration {
+    let Some(t) = timing else {
+        return Duration::from_millis(750);
+    };
+    remaining_grace(t.expedited, t.started.elapsed())
+}
+
+// An early probe must not shorten the original Pong window or count
+// the overlap as post-timeout grace. Even a much faster replacement
+// route must give the existing carrier time to deliver a late Pong.
+fn guarded_grace(timing: Option<RepairTiming>, after: Option<Instant>, now: Instant) -> Duration {
+    let Some(after) = after else {
+        return repair_grace(timing);
+    };
+    let start = timing.map_or(now, |t| t.started).max(after);
+    start.saturating_duration_since(now)
+        + remaining_grace(
+            timing.is_some_and(|t| t.expedited),
+            now.saturating_duration_since(start),
+        )
+}
+
+#[test]
+fn speculative_probe_keeps_the_original_repair_floor() {
+    let ms = Duration::from_millis;
+    let started = Instant::now();
+    let after = Some(started + ms(200));
+    let timing = Some(RepairTiming {
+        started,
+        expedited: true,
+    });
+    assert_eq!(guarded_grace(timing, after, started + ms(50)), ms(245));
+    assert_eq!(guarded_grace(timing, after, started + ms(240)), ms(55));
+    assert_eq!(
+        guarded_grace(timing, after, started + ms(310)),
+        Duration::ZERO
+    );
+    assert_eq!(guarded_grace(None, after, started + ms(50)), ms(900));
+}
+
+fn remaining_grace(expedited: bool, verified_for: Duration) -> Duration {
+    if expedited {
+        return Duration::from_millis(95).saturating_sub(verified_for);
+    }
+    // Count at most 500 ms of verified silence toward the normal grace.
+    // Always give a slow but healthy path time after the probe completes.
+    Duration::from_millis(750)
+        .saturating_sub(verified_for)
+        .max(Duration::from_millis(250))
+}
+
+#[test]
+fn normal_repair_credits_only_bounded_verified_silence() {
+    let ms = Duration::from_millis;
+    assert_eq!(repair_grace(None), ms(750));
+    assert_eq!(remaining_grace(false, ms(180)), ms(570));
+    assert_eq!(remaining_grace(false, ms(800)), ms(250));
+    assert_eq!(remaining_grace(true, ms(15)), ms(80));
+    assert_eq!(remaining_grace(true, ms(105)), Duration::ZERO);
+}
+
+impl PongBudget {
+    fn observe(&mut self, elapsed: Duration) {
+        self.0 = elapsed.saturating_mul(2).min(PONG_WAIT).max(self.0 * 3 / 4);
+    }
+
+    // The user starts the next gap after receiving the reply. Our
+    // clock starts earlier, on receipt of the request. Allow up to two
+    // round trips for the reply and in-flight frames at the boundary.
+    fn burst_window(&self, tcp_us: u32) -> Duration {
+        let allowance = Duration::from_micros(2 * u64::from(tcp_us)).max(self.0);
+        BURST_WINDOW + allowance.min(2 * BURST_GAP)
+    }
+
+    // Two RTTs are enough to start *verification* on a stable WAN
+    // socket. Queued Pongs and the local scheduling floor still win.
+    fn verify_in(&self, tcp_us: u32) -> Duration {
+        Duration::from_micros(2 * u64::from(tcp_us))
+            .max(self.0)
+            .clamp(ACTIVE_WAIT, PONG_WAIT)
+    }
+
+    fn verification_overlap(&self, wait: Duration, tcp_us: u32, settling: bool) -> Duration {
+        let overlap = wait.saturating_sub(self.verify_in(tcp_us));
+        if settling {
+            // The spare expires after 1 s. Leave the normal 750 ms grace
+            // plus 50 ms for scheduling when a fast probe does not qualify.
+            overlap.min(Duration::from_millis(200))
+        } else {
+            overlap
+        }
+    }
+
+    // A new socket can lack both a kernel sample and any completed Pong.
+    // Give inter-request checks and a replacement carrying replay data
+    // extra time until the first RTT on this socket is known.
+    fn initial_wait(&self, tcp_us: u32) -> Duration {
+        if tcp_us == 0 && self.0.is_zero() {
+            Duration::from_millis(220)
+        } else {
+            self.wait(tcp_us)
+        }
+    }
+
+    fn wait(&self, tcp_us: u32) -> Duration {
+        Duration::from_micros(4 * u64::from(tcp_us))
+            .max(self.0)
+            .clamp(ACTIVE_WAIT, PONG_WAIT)
+    }
+}
+
+#[test]
+fn settling_overlap_leaves_time_for_normal_grace_before_spare_expiry() {
+    let ms = Duration::from_millis;
+    let mut budget = PongBudget::default();
+    budget.observe(ms(100));
+    let overlap = budget.verification_overlap(PONG_WAIT, 0, true);
+    assert_eq!(overlap, ms(200));
+    assert_eq!(overlap + remaining_grace(false, Duration::ZERO), ms(950));
+    assert_eq!(
+        budget.verification_overlap(PONG_WAIT, 125_000, false),
+        ms(250)
+    );
+    budget.observe(ms(210));
+    assert_eq!(budget.verification_overlap(PONG_WAIT, 0, true), ms(80));
+    budget.observe(ms(300));
+    assert_eq!(
+        budget.verification_overlap(PONG_WAIT, 0, true),
+        Duration::ZERO
+    );
+}
+
+#[test]
+fn active_ping_budget_tracks_slow_pongs_without_permanent_penalty() {
+    let mut budget = PongBudget::default();
+    assert_eq!(budget.wait(0), ACTIVE_WAIT);
+    assert_eq!(budget.initial_wait(0), Duration::from_millis(220));
+    assert_eq!(budget.initial_wait(10000), ACTIVE_WAIT);
+    assert_eq!(budget.verify_in(0), ACTIVE_WAIT);
+    assert_eq!(budget.verify_in(100000), Duration::from_millis(200));
+    budget.observe(Duration::from_millis(175));
+    assert_eq!(budget.wait(0), Duration::from_millis(350));
+    assert_eq!(budget.wait(100000), Duration::from_millis(400));
+    assert_eq!(budget.verify_in(100000), Duration::from_millis(350));
+    budget.observe(Duration::from_secs(8));
+    assert_eq!(budget.wait(0), PONG_WAIT);
+    for _ in 0..5 {
+        budget.observe(Duration::from_millis(10));
+    }
+    assert_eq!(budget.wait(0), ACTIVE_WAIT);
+    assert_eq!(budget.initial_wait(0), ACTIVE_WAIT);
+}
+
+struct UplinkProbe {
+    due: Instant,
+    idle_due: Instant,
+    active: bool,
+    burst_due: bool,
+    settling: bool,
+    settle_until: Instant,
+    single: bool,
+    recent_until: Instant,
+}
+
+impl UplinkProbe {
+    fn new(now: Instant, single: bool) -> Self {
+        Self {
+            due: now + Duration::from_secs(1),
+            idle_due: now + Duration::from_secs(1),
+            active: false,
+            burst_due: false,
+            settling: false,
+            settle_until: now,
+            single,
+            recent_until: now,
+        }
+    }
+
+    fn monitoring(&self) -> bool {
+        // A check scheduled inside the window may fire just after it.
+        // Keep its active wait, but never renew the window on a Pong.
+        self.active || self.burst_due || self.settling
+    }
+
+    // The short timer covers gaps between requests. A bulk response
+    // awaiting credit is still in flight. Restore the ordinary deadline
+    // relative to the last progress, once, without postponing active checks.
+    fn defer_bulk(&mut self, now: Instant, sent: u64, ack: u64) -> bool {
+        if self.active || !self.monitoring() || sent.saturating_sub(ack) < CREDIT_STEP / 2 {
+            return false;
+        }
+        self.recent_until = now;
+        self.settle_until = now;
+        self.due = self.idle_due;
+        self.burst_due = false;
+        self.settling = false;
+        true
+    }
+
+    // A user can still be reading the previous response when the
+    // two-second transition ends. Only extend an existing transition,
+    // one second at a time. Keep the cutoff anchored to real payload.
+    fn extend_for_stream(&mut self, now: Instant, open: impl FnOnce() -> bool) {
+        if !self.settling || self.active || self.settle_until > now + SETTLE_GAP * 2 {
+            return;
+        }
+        let cap = self.recent_until + SETTLE_WINDOW + OPEN_GRACE;
+        let next = (now + Duration::from_secs(1)).min(cap);
+        if self.settle_until < next && open() {
+            self.settle_until = next;
+        }
+    }
+
+    fn reset_deadline(&mut self, now: Instant) {
+        self.active = false;
+        self.idle_due = now + Duration::from_secs(1);
+        self.burst_due = now < self.recent_until;
+        self.settling = !self.burst_due && now < self.settle_until;
+        self.due = now
+            + if self.burst_due {
+                BURST_GAP
+            } else if self.settling {
+                SETTLE_GAP
+            } else {
+                Duration::from_secs(1)
+            };
+    }
+
+    // A Pong only proves delivery up to the Ping. Keep the next check
+    // scheduled for traffic received while that Ping was in flight.
+    fn replied(&mut self, now: Instant) {
+        if !self.active {
+            // reset_deadline at Ping issuance already scheduled the next
+            // check. Count the RTT once and never send catch-up Pings.
+            let scheduled = self.settling.then_some(self.due);
+            self.reset_deadline(now);
+            if self.settling
+                && let Some(next) = scheduled
+            {
+                self.due = next.max(now + BURST_GAP);
+            }
+        }
+    }
+
+    fn record(&mut self, now: Instant, advanced: bool, payload: usize, burst: Option<Duration>) {
+        if advanced {
+            self.reset_deadline(now);
+        }
+        // Exclude small mux controls such as keepalive NOPs.
+        if payload >= 128 {
+            if let Some(window) = burst {
+                self.recent_until = now + window;
+                if self.single {
+                    self.settle_until = self.recent_until + SETTLE_WINDOW;
+                }
+            }
+            self.active = true;
+            self.due = self.due.min(now + ACTIVE_PROBE);
+        }
+    }
+}
+
+#[derive(Default)]
+struct PingId(u32);
+
+impl PingId {
+    fn issue(&mut self, numbered: bool) -> u32 {
+        if !numbered {
+            return 0;
+        }
+        self.0 = self.0.wrapping_add(1).max(1);
+        self.0
+    }
+
+    fn matches(&self, data: &[u8]) -> bool {
+        self.0 != 0 && data == self.0.to_be_bytes()
+    }
+}
+
+#[test]
+fn old_pong_does_not_confirm_another_ping_or_postpone_new_payload() {
+    let now = Instant::now();
+    let mut ids = PingId::default();
+    let first = ids.issue(true).to_be_bytes();
+    let second = ids.issue(true).to_be_bytes();
+    assert!(!ids.matches(&first));
+    assert!(!ids.matches(&[]));
+    assert!(ids.matches(&second));
+    assert_eq!(PingId(u32::MAX).issue(true), 1);
+    let mut probe = UplinkProbe::new(now, false);
+    probe.record(
+        now + Duration::from_millis(10),
+        false,
+        2048,
+        Some(BURST_WINDOW),
+    );
+    probe.replied(now + Duration::from_millis(180));
+    assert!(probe.active);
+    assert_eq!(probe.due, now + Duration::from_millis(10) + ACTIVE_PROBE);
+    let mut idle = UplinkProbe::new(now, false);
+    idle.replied(now + Duration::from_millis(350));
+    assert_eq!(idle.due, now + Duration::from_millis(1350));
+}
+
+#[test]
+fn reverse_traffic_cannot_starve_uplink_checks() {
+    let now = Instant::now();
+    let mut probe = UplinkProbe::new(now, false);
+    probe.record(now, false, 8, Some(BURST_WINDOW));
+    assert_eq!(probe.due, now + Duration::from_secs(1));
+    for n in 0..10 {
+        probe.record(
+            now + Duration::from_millis(n * 80),
+            false,
+            2048,
+            Some(BURST_WINDOW),
+        );
+        assert_eq!(probe.due, now + ACTIVE_PROBE);
+    }
+    probe.record(
+        now + Duration::from_millis(800),
+        true,
+        0,
+        Some(BURST_WINDOW),
+    );
+    assert_eq!(probe.due, now + Duration::from_millis(800) + BURST_GAP);
+}
+
+#[test]
+fn pending_bulk_restores_only_the_original_idle_deadline() {
+    let now = Instant::now();
+    let mut p = UplinkProbe::new(now, false);
+    p.record(now, false, 2048, Some(BURST_WINDOW));
+    assert!(!p.defer_bulk(p.due, CREDIT_STEP, 0));
+    let ack = now + Duration::from_millis(100);
+    p.record(ack, true, 0, Some(BURST_WINDOW));
+    assert!(p.defer_bulk(p.due, CREDIT_STEP, 0));
+    assert_eq!(p.due, ack + Duration::from_secs(1));
+    assert!(!p.defer_bulk(p.due, CREDIT_STEP, 0));
+    p.record(ack + BURST_GAP, false, 2048, Some(BURST_WINDOW));
+    assert_eq!(p.due, ack + BURST_GAP + ACTIVE_PROBE);
+}
+
+#[test]
+fn reply_allowance_is_bounded_and_only_payload_can_renew_it() {
+    let ms = Duration::from_millis;
+    let mut budget = PongBudget::default();
+    assert_eq!(budget.burst_window(0), BURST_WINDOW);
+    assert_eq!(budget.burst_window(100_000), BURST_WINDOW + ms(200));
+    budget.observe(ms(110));
+    assert_eq!(budget.burst_window(0), BURST_WINDOW + ms(220));
+    assert_eq!(budget.burst_window(u32::MAX), BURST_WINDOW + ms(320));
+    let start = Instant::now();
+    let mut p = UplinkProbe::new(start, false);
+    p.record(start, false, 2048, Some(budget.burst_window(0)));
+    let late = start + BURST_WINDOW + ms(100);
+    p.record(late, true, 12, Some(budget.burst_window(u32::MAX)));
+    assert_eq!(p.due, late + BURST_GAP);
+    assert!(p.monitoring());
+    let replied = p.due + ms(100);
+    p.replied(replied);
+    assert!(!p.monitoring());
+    assert_eq!(p.due, replied + Duration::from_secs(1));
+}
+
+#[test]
+fn single_hub_steps_back_to_idle_without_renewing_on_controls() {
+    let start = Instant::now();
+    let mut p = UplinkProbe::new(start, true);
+    let end = start + BURST_WINDOW;
+    p.record(start, false, 2048, Some(BURST_WINDOW));
+    p.record(end, true, 0, Some(BURST_WINDOW));
+    assert!(p.monitoring() && p.settling);
+    assert_eq!(p.due, end + SETTLE_GAP);
+    let issued = p.due;
+    p.reset_deadline(issued);
+    p.replied(issued);
+    assert_eq!(p.due, end + 2 * SETTLE_GAP);
+    let idle = end + SETTLE_WINDOW;
+    p.record(idle, true, 8, Some(BURST_WINDOW));
+    assert!(!p.monitoring());
+    assert_eq!(p.due, idle + Duration::from_secs(1));
+    p.record(idle, false, 2048, Some(BURST_WINDOW));
+    assert_eq!(p.due, idle + ACTIVE_PROBE);
+}
+
+#[test]
+fn settling_cadence_counts_pong_time_without_catch_up_or_shortening_bulk_idle() {
+    let ms = Duration::from_millis;
+    let start = Instant::now();
+    let issued = start + BURST_WINDOW;
+    for (latency, interval) in [(100, 350), (190, 350), (320, 480)] {
+        let mut p = UplinkProbe::new(start, true);
+        p.record(start, false, 2048, Some(BURST_WINDOW));
+        p.reset_deadline(issued);
+        let reply = issued + ms(latency);
+        p.replied(reply);
+        assert_eq!(p.due, issued + ms(interval));
+        assert!(p.defer_bulk(p.due, CREDIT_STEP, 0));
+        assert_eq!(p.due, reply + Duration::from_secs(1));
+    }
+}
+
+#[test]
+fn open_stream_checks_have_a_hard_payload_cutoff_and_stop_on_close() {
+    let start = Instant::now();
+    let end = start + BURST_WINDOW + SETTLE_WINDOW;
+    for close in [end, end + Duration::from_secs(2), end + OPEN_GRACE] {
+        let mut p = UplinkProbe::new(start, true);
+        p.record(start, false, 2048, Some(BURST_WINDOW));
+        p.reset_deadline(start + BURST_WINDOW);
+        while p.settling {
+            let issued = p.due;
+            p.extend_for_stream(issued, || issued < close && close != end);
+            p.reset_deadline(issued);
+            p.replied(issued + Duration::from_millis(100));
+            assert!(p.settle_until <= end + OPEN_GRACE);
+        }
+        assert!(p.settle_until >= close);
+        assert!(p.settle_until <= close + Duration::from_secs(1));
+        if close == end {
+            assert_eq!(p.settle_until, end);
+        }
+        p.extend_for_stream(p.due, || panic!("idle path checked for streams"));
+        assert!(!p.monitoring());
+    }
+}
+
+#[test]
+fn settling_still_defers_queued_bulk_and_ignores_unmonitored_controls() {
+    let start = Instant::now();
+    let mut p = UplinkProbe::new(start, true);
+    p.record(start, false, 2048, None);
+    p.reset_deadline(start);
+    assert!(!p.monitoring());
+    p.record(start, false, 2048, Some(BURST_WINDOW));
+    let ack = start + BURST_WINDOW;
+    p.record(ack, true, 0, Some(BURST_WINDOW));
+    assert!(p.defer_bulk(p.due, CREDIT_STEP, 0));
+    assert_eq!(p.due, ack + Duration::from_secs(1));
+    assert!(!p.monitoring());
+    p.replied(p.due);
+    assert!(!p.monitoring());
+}
+
+#[test]
+fn last_burst_check_covers_a_failure_just_before_expiry() {
+    let start = Instant::now();
+    let end = start + BURST_WINDOW;
+    for remaining in [1, 50, 159, 160] {
+        let mut p = UplinkProbe::new(start, false);
+        p.record(start, false, 2048, Some(BURST_WINDOW));
+        let last = end - Duration::from_millis(remaining);
+        p.reset_deadline(last);
+        assert_eq!(p.due, last + BURST_GAP);
+        assert!(p.monitoring());
+        let issued = p.due;
+        p.reset_deadline(issued);
+        let reply = issued + Duration::from_millis(20);
+        p.replied(reply);
+        assert!(!p.monitoring());
+        assert_eq!(p.due, reply + Duration::from_secs(1));
+    }
+}
+
+#[test]
+fn last_burst_check_still_defers_queued_bulk() {
+    let start = Instant::now();
+    let mut p = UplinkProbe::new(start, false);
+    p.record(start, false, 2048, Some(BURST_WINDOW));
+    let ack = start + BURST_WINDOW - Duration::from_millis(50);
+    p.record(ack, true, 0, Some(BURST_WINDOW));
+    assert!(p.defer_bulk(p.due, CREDIT_STEP, 0));
+    assert_eq!(p.due, ack + Duration::from_secs(1));
+    assert!(!p.defer_bulk(p.due, CREDIT_STEP, 0));
+    assert!(!p.monitoring());
+}
+
+#[test]
+fn burst_checks_end_without_fresh_payload() {
+    let now = Instant::now();
+    let mut p = UplinkProbe::new(now, false);
+    p.record(now, false, 2048, None);
+    p.reset_deadline(now);
+    assert_eq!(p.due, now + Duration::from_secs(1));
+    p.record(now, false, 127, Some(BURST_WINDOW));
+    assert!(!p.monitoring());
+    p.record(now, false, 2048, Some(BURST_WINDOW));
+    let issued = p.due;
+    p.reset_deadline(issued);
+    let reply = issued + Duration::from_millis(20);
+    p.replied(reply);
+    assert_eq!(p.due, reply + BURST_GAP);
+    assert!(p.monitoring());
+    assert!(!p.defer_bulk(p.due, 2048, 0));
+    assert!(!p.defer_bulk(p.due, CREDIT_STEP, CREDIT_STEP));
+    p.record(reply, true, 12, Some(BURST_WINDOW));
+    assert_eq!(p.due, reply + BURST_GAP);
+    let end = now + BURST_WINDOW;
+    p.replied(end);
+    assert!(!p.monitoring());
+    assert_eq!(p.due, end + Duration::from_secs(1));
+    p.record(end, true, 128, Some(BURST_WINDOW));
+    assert_eq!(p.due, end + ACTIVE_PROBE);
+    assert!(p.monitoring());
+}
+
+// Include the time spent waiting for the carrier writer to flush the Ping.
+// This is a local round-trip observation, not a TCP RTT estimate.
+fn confirm_probe(
+    deadline: &mut Option<Instant>,
+    path: &TcpPath,
+    app: &App,
+    monitored: bool,
+    wait: Duration,
+) {
+    if let Some(end) = deadline.take() {
+        path.silent.store(false, Relaxed);
+        if monitored {
+            app.metrics.note_delay("probe", (end - wait).elapsed());
+        }
+    }
+}
+
 async fn receive(
     app: &App,
     reader: &mut ws::Reader,
     output: &mut Inbound,
     rx: &mut u64,
-    progress: watch::Sender<(u64, u64)>,
+    progress: &Progress,
     heartbeats: &Heartbeats,
+    path: &TcpPath,
 ) -> Result<Vec<u8>> {
+    let plain_wan = app.cfg.wan_fast && matches!(app.cfg.credentials().security, Security::WsMux);
+    let check_path =
+        plain_wan && app.cfg.health && (app.cfg.hubs.len() > 1 || app.cfg.opts.probe_payload);
+    // With health off, the server still ranks carriers for new streams.
+    // A client Ping proves only the client-to-server direction.
+    let server_check =
+        plain_wan && app.cfg.role == "server" && !check_path && app.cfg.adaptive_scheduler;
+    let numbered = server_check || check_path;
+    let mut server_due = server_check.then(|| Instant::now() + PROBE_AFTER);
+    let burst = app.cfg.opts.probe_payload;
+    let single_burst = burst && app.cfg.hubs.len() == 1;
+    let mut uplink = check_path.then(|| UplinkProbe::new(Instant::now(), single_burst));
     let mut buf = vec![0; INITIAL_RECORD + CONTROL_ROOM].into_boxed_slice();
     let mut idle = RecordIdle::default();
+    let mut pong_due = None;
+    let mut pong_wait = PONG_WAIT;
+    let mut verify_early = Duration::ZERO;
+    let replacement = check_path && app.cfg.hubs.len() == 1 && path.socket.lock().unwrap().1 != 0;
+    let mut pong_budget = PongBudget::default();
+    let mut ping_id = PingId::default();
     loop {
         let mut n = 0;
         let mut ctx = scope(app.halt.token(), app.cfg.resume_read_timeout);
         loop {
-            let part = if n == 0 {
+            let part = if n == 0 || check_path {
                 // Keep polling the same read after probing. Dropping a partial
                 // WebSocket header here would desynchronize the stream.
-                let mut read = pin!(reader.receive(&mut buf, &mut ctx));
-                match tokio::time::timeout(PROBE_AFTER, &mut read).await {
-                    Ok(result) => result?,
-                    Err(_) => {
-                        idle.probe();
-                        heartbeats.request(|pending| pending.ping = true);
-                        read.await?
+                let mut read = pin!(reader.receive(&mut buf[n..], &mut ctx));
+                // A Ping from the peer proves only the downlink. Keep the
+                // original Pong deadline across unrelated inbound frames.
+                loop {
+                    if !server_check && path.silent.load(Relaxed) {
+                        break read.await?;
                     }
+                    let due = if n > 0 {
+                        // A Pong cannot interrupt a WebSocket frame. Allow
+                        // progress on a slow frame, but probe if it freezes.
+                        let gap = Instant::now() + ACTIVE_PROBE;
+                        pong_due.map_or(gap, |end: Instant| end.max(gap))
+                    } else if let Some(next) = server_due {
+                        pong_due.unwrap_or(next)
+                    } else {
+                        pong_due.map(|end| end - verify_early).unwrap_or_else(|| {
+                            uplink
+                                .as_ref()
+                                .map_or_else(|| Instant::now() + PROBE_AFTER, |p| p.due)
+                        })
+                    };
+                    // A ready read wins Tokio's timeout even after expiry.
+                    // Enforce the deadline on a continuously readable socket.
+                    if (!numbered || Instant::now() < due)
+                        && let Ok(result) = tokio::time::timeout_at(due, &mut read).await
+                    {
+                        break result?;
+                    }
+                    if server_check && pong_due.is_some() {
+                        // Scheduling hint only. Keep existing streams alive
+                        // and retry on the ordinary idle interval. A late
+                        // matching Pong still clears the hint before retry.
+                        path.silent.store(true, Relaxed);
+                        pong_due = None;
+                        continue;
+                    }
+                    if let Some(end) = pong_due {
+                        *path.repair_after.lock().unwrap() =
+                            (!verify_early.is_zero()).then_some(end);
+                        path.silence_epoch.fetch_add(1, Relaxed);
+                        path.silent
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        if check_path {
+                            app.probe_now.notify_one();
+                        }
+                        break read.await?;
+                    }
+                    let now = Instant::now();
+                    if n == 0
+                        && uplink.as_mut().is_some_and(|p| {
+                            p.defer_bulk(
+                                now,
+                                heartbeats.sent.load(Relaxed),
+                                progress.ack.load(Relaxed),
+                            )
+                        })
+                    {
+                        continue;
+                    }
+                    let recent = uplink.as_ref().is_some_and(UplinkProbe::monitoring);
+                    // Extra burst checks do not count as one-second idle ticks.
+                    if !recent {
+                        idle.probe();
+                    }
+                    let id = ping_id.issue(numbered);
+                    heartbeats.request(|pending| pending.ping = Some(id));
+                    if !plain_wan {
+                        break read.await?;
+                    }
+                    verify_early = Duration::ZERO;
+                    pong_wait = if check_path && app.cfg.opts.probe_payload && (n > 0 || recent) {
+                        let tcp_us = path.rtt_us.load(Relaxed);
+                        // After a burst, overlap verification only. Preserve the
+                        // idle Pong deadline and the full migration grace.
+                        let settling = uplink.as_ref().is_some_and(|p| p.settling && !p.active);
+                        let wait = if settling {
+                            PONG_WAIT
+                        } else if replacement
+                            || (n == 0
+                                && app.cfg.hubs.len() == 1
+                                && uplink.as_ref().is_some_and(|p| !p.active))
+                        {
+                            pong_budget.initial_wait(tcp_us)
+                        } else {
+                            pong_budget.wait(tcp_us)
+                        };
+                        if n == 0
+                            && app.cfg.hubs.len() == 1
+                            && ((40_000..=140_000).contains(&tcp_us)
+                                || (settling && tcp_us == 0 && !pong_budget.0.is_zero()))
+                            && !path.send_congested.load(Relaxed)
+                            && heartbeats
+                                .sent
+                                .load(Relaxed)
+                                .saturating_sub(progress.ack.load(Relaxed))
+                                < CREDIT_STEP / 2
+                        {
+                            verify_early = pong_budget.verification_overlap(wait, tcp_us, settling);
+                        }
+                        wait
+                    } else {
+                        PONG_WAIT
+                    };
+                    let issued = Instant::now();
+                    if server_check {
+                        server_due = Some(issued + PROBE_AFTER);
+                    }
+                    if let Some(probe) = &mut uplink {
+                        probe.extend_for_stream(issued, || {
+                            path.session
+                                .get()
+                                .and_then(Weak::upgrade)
+                                .is_some_and(|s| s.status().active > 0)
+                        });
+                        probe.reset_deadline(issued);
+                    }
+                    pong_due = Some(issued + pong_wait);
                 }
             } else {
                 reader.receive(&mut buf[n..], &mut ctx).await?
             };
+            let matched = part.kind == Kind::Pong && ping_id.matches(&buf[n..n + part.len]);
+            if server_check && matched && (pong_due.is_some() || path.silent.load(Relaxed)) {
+                path.silent.store(false, Relaxed);
+                server_due = Some(Instant::now() + PROBE_AFTER);
+            }
+            if let Some(end) = pong_due
+                && (!numbered || matched)
+            {
+                if check_path {
+                    pong_budget.observe((end - pong_wait).elapsed());
+                    if let Some(probe) = &mut uplink {
+                        probe.replied(Instant::now());
+                    }
+                }
+                confirm_probe(&mut pong_due, path, app, check_path, pong_wait);
+            }
             match part.kind {
                 Kind::Ping => {
                     heartbeats.reply_to(&buf[n..n + part.len]);
@@ -857,12 +1683,36 @@ async fn receive(
         if offset != *rx {
             return Err("invalid record offset".into());
         }
+        // A cumulative ACK advance also demonstrates a working uplink.
+        let advanced = progress.publish_ack(ack)?;
+        if numbered || pong_due.is_some() {
+            if server_check && advanced {
+                path.silent.store(false, Relaxed);
+                server_due = Some(Instant::now() + PROBE_AFTER);
+            }
+            if let Some(probe) = &mut uplink {
+                probe.record(
+                    Instant::now(),
+                    advanced,
+                    n - HEADER,
+                    burst.then(|| {
+                        if single_burst && n - HEADER >= 128 {
+                            pong_budget.burst_window(path.rtt_us.load(Relaxed))
+                        } else {
+                            BURST_WINDOW
+                        }
+                    }),
+                );
+            }
+            if pong_due.is_some() && advanced {
+                confirm_probe(&mut pong_due, path, app, check_path, pong_wait);
+            }
+        }
         // No cancellation point between queue insertion and offset commit.
         if n > HEADER {
             let next = rx
                 .checked_add((n - HEADER) as u64)
                 .ok_or("receive overflow")?;
-            publish_ack(&progress, ack)?;
             let mut commit = pin!(output.commit(&mut buf, HEADER..n));
             loop {
                 if let Ok(result) = timeout(PROBE_AFTER, &mut commit).await {
@@ -874,9 +1724,7 @@ async fn receive(
                 heartbeats.request(|pending| pending.pulse = true);
             }
             *rx = next;
-            progress.send_replace((ack, next));
-        } else {
-            publish_ack(&progress, ack)?;
+            progress.received.store(next, Relaxed);
         }
         idle.completed(&mut buf, n);
     }
@@ -928,7 +1776,7 @@ fn watch_delivery(outstanding: u64, limit: usize) -> bool {
 // deadline still bounds the total time if progress continues.
 async fn watch_write<T>(
     write: impl std::future::Future<Output = T>,
-    changed: &watch::Receiver<(u64, u64)>,
+    progress: &Progress,
     mut offset: u64,
     mut since: Instant,
     cursor: u64,
@@ -938,7 +1786,7 @@ async fn watch_write<T>(
         if let Ok(result) = tokio::time::timeout_at(since + STALL_AFTER, &mut write).await {
             return Ok(result);
         }
-        let latest = changed.borrow().0;
+        let latest = progress.ack.load(Relaxed);
         if latest == offset {
             return Err(offset);
         }
@@ -961,15 +1809,15 @@ fn blocked_write_rearms_after_partial_credit() {
         .unwrap()
         .block_on(async {
             tokio::time::pause();
-            let (progress, changed) = watch::channel((0, 0));
+            let progress = Progress::new(0, 0);
             let start = Instant::now();
             let write = async {
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                progress.send((1024, 0)).unwrap();
+                progress.publish_ack(1024).unwrap();
                 tokio::time::sleep(Duration::from_secs(11)).await;
             };
             // The ACK leaves less than the initial watch threshold.
-            let result = watch_write(write, &changed, 0, start, 512 << 10).await;
+            let result = watch_write(write, &progress, 0, start, 512 << 10).await;
             assert_eq!(result, Err(1024));
             assert!(start.elapsed() >= STALL_AFTER * 2);
             assert!(start.elapsed() < Duration::from_secs(13));
@@ -984,14 +1832,14 @@ fn progress_below_threshold_keeps_the_same_write_alive() {
         .unwrap()
         .block_on(async {
             tokio::time::pause();
-            let (progress, changed) = watch::channel((0, 0));
+            let progress = Progress::new(0, 0);
             let write = async {
-                progress.send((100 << 10, 0)).unwrap();
+                progress.publish_ack(100 << 10).unwrap();
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 42
             };
             assert_eq!(
-                watch_write(write, &changed, 0, Instant::now(), 600 << 10).await,
+                watch_write(write, &progress, 0, Instant::now(), 600 << 10).await,
                 Ok(42)
             );
         });
@@ -1030,9 +1878,10 @@ async fn send(
     input: &mut Outbound,
     tx: &mut Replay,
     limit: usize,
-    mut changed: watch::Receiver<(u64, u64)>,
+    progress: &Progress,
     heartbeats: &Heartbeats,
     path: &TcpPath,
+    mut confirmation: Option<(u64, u64)>,
 ) -> Result<std::convert::Infallible> {
     let plain_wan = app.cfg.wan_fast
         && app.cfg.adaptive_pacing
@@ -1042,12 +1891,13 @@ async fn send(
     let mut budget = WriteBudget::default();
     let mut paced_bytes = 0usize;
     let mut pace_start = None;
-    let mut reported = changed.borrow().1;
+    let mut reported = progress.initial_rx;
     let mut pulse = false;
     let mut last_bulk = Some(Instant::now());
     let mut header = [0; HEADER];
     loop {
-        let (ack, received) = *changed.borrow_and_update();
+        let ack = progress.ack.load(Relaxed);
+        let received = progress.received.load(Relaxed);
         // Limit new reads only. A reduced hint must never truncate the
         // replay queue or block transmission of a pending replay.
         let limit = match path.window_hint.load(Relaxed) {
@@ -1057,14 +1907,33 @@ async fn send(
         if ack > cursor {
             return Err("ack beyond write".into());
         }
-        tx.accept(ack)?;
+        if ack != tx.base {
+            tx.accept(ack)?;
+        }
+        // Do this only once, after validation. Replayed data, Pongs and
+        // offset negotiation alone cannot shorten a failed dial's cooldown.
+        if let Some((tail, attached_ms)) = confirmation
+            && ack > tail
+        {
+            path.fast_repairs.lock().unwrap().confirmed(attached_ms);
+            confirmation = None;
+        }
+        if let Some((offset, since)) = blocked
+            && ack > offset
+        {
+            let elapsed = since.elapsed();
+            if elapsed >= Duration::from_millis(750) {
+                path.note_stall();
+                app.metrics.note_delay("ack", elapsed);
+            }
+        }
         // Even a partially filled replay window can stop progressing while
         // control frames still arrive. Ignore small delayed credits.
         if plain_wan && watch_delivery(cursor - ack, limit) && tx.last_stall != Some(ack) {
             let (offset, since) = *blocked.get_or_insert_with(|| (ack, Instant::now()));
             if offset != ack {
                 blocked = Some((ack, Instant::now()));
-            } else if since.elapsed() >= STALL_AFTER && tx.mark_stall(changed.borrow().0) {
+            } else if since.elapsed() >= STALL_AFTER && tx.mark_stall(progress.ack.load(Relaxed)) {
                 app.metrics.replay_stalls.fetch_add(1, Relaxed);
                 return Err("replay window stopped advancing".into());
             }
@@ -1077,9 +1946,12 @@ async fn send(
                 .send(Kind::Pong, true, &data, &mut scope(app.halt.token(), 5))
                 .await?;
         }
-        if pending.ping {
+        if let Some(id) = pending.ping {
+            // Unmonitored sockets keep their original empty Ping.
+            let bytes = id.to_be_bytes();
+            let payload = if id == 0 { &[][..] } else { &bytes[..] };
             writer
-                .send(Kind::Ping, true, &[], &mut scope(app.halt.token(), 5))
+                .send(Kind::Ping, true, payload, &mut scope(app.halt.token(), 5))
                 .await?;
         }
         pulse |= pending.pulse;
@@ -1122,7 +1994,7 @@ async fn send(
             let stalled = {
                 let write = writer.send_parts(parts, &mut context);
                 if let Some((offset, since)) = blocked {
-                    match watch_write(write, &changed, offset, since, cursor).await {
+                    match watch_write(write, progress, offset, since, cursor).await {
                         Ok(result) => {
                             result?;
                             None
@@ -1144,7 +2016,14 @@ async fn send(
                 return Err("replay window stopped during write".into());
             }
             let elapsed = started.elapsed();
+            if plain_wan && size > HEADER && elapsed >= Duration::from_millis(750) {
+                path.note_stall();
+                app.metrics.note_delay("write", elapsed);
+            }
             cursor += (size - HEADER) as u64;
+            if app.cfg.health && app.cfg.opts.probe_payload && size > HEADER {
+                heartbeats.sent.store(cursor, Relaxed);
+            }
             reported = received;
             if cursor == tx.end() {
                 input.complete()?;
@@ -1199,10 +2078,20 @@ async fn send(
             input.notified().await;
             false
         };
-        match either(either(heartbeats.wake.notified(), next), changed.changed()).await {
+        // A read that publishes progress is followed by a poll of this
+        // writer in the same task. No separate wakeup is needed. Small
+        // credits can ride the next payload, heartbeat or full step.
+        let credit = poll_fn(|_| {
+            if progress.needs_write(ack, reported) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        });
+        match either(either(heartbeats.wake.notified(), next), credit).await {
             Side::First(Side::First(())) => {}
             Side::First(Side::Second(due)) => pulse = due,
-            Side::Second(r) => r?,
+            Side::Second(()) => {}
         }
     }
 }
@@ -1219,6 +2108,63 @@ pub(super) mod tests {
     fn partially_filled_window_rejoins_without_new_application_writes() {
         stationary_credit(512 << 10, 4 << 20, "stalled-partial-window");
     }
+    #[test]
+    fn queued_first_record_returns_credit_before_more_input() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (app, up, peer) = wsmux_pair("initial-credit").await;
+                let cfg = wssmux_smux::Config::new(up.info.version, false);
+                let (_reader, mut writer) = up.framed().unwrap().split();
+                let (mut reader, _writer) = peer.framed().unwrap().split();
+                let mut attached = None;
+                let _session = Session::start_managed(Role::Client, cfg, true, false, |port| {
+                    attached = Some(port);
+                    std::future::pending()
+                })
+                .unwrap();
+                let mut port = attached.unwrap();
+                let mut tx = Replay::default();
+                // active() polls the reader first. A full credit step can
+                // already be committed when the writer first runs.
+                let initial = 123_u64;
+                let progress = Progress::new(0, initial);
+                progress.received.store(initial + CREDIT_STEP, Relaxed);
+                let heartbeats = Heartbeats::default();
+                let path = TcpPath::default();
+                let write = send(
+                    &app,
+                    &mut writer,
+                    &mut port.outbound,
+                    &mut tx,
+                    CHUNK,
+                    &progress,
+                    &heartbeats,
+                    &path,
+                    None,
+                );
+                let read = async {
+                    let mut ctx = scope(app.halt.token(), 3);
+                    let mut buf = [0; HEADER + CONTROL_ROOM];
+                    let mut n = 0;
+                    loop {
+                        let part = reader.receive(&mut buf[n..], &mut ctx).await.unwrap();
+                        assert_eq!(part.kind, Kind::Binary);
+                        n += part.len;
+                        if part.message_end {
+                            break;
+                        }
+                    }
+                    assert_eq!(n, HEADER);
+                    assert_eq!(&buf[8..HEADER], &(initial + CREDIT_STEP).to_be_bytes());
+                };
+                let result = timeout(Duration::from_secs(1), either(pin!(read), pin!(write)))
+                    .await
+                    .expect("first credit was never sent");
+                assert!(matches!(result, Side::First(())));
+            });
+    }
+
     fn stationary_credit(size: usize, limit: usize, name: &str) {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1247,10 +2193,11 @@ pub(super) mod tests {
                 let mut port = attached.unwrap();
                 let mut tx = Replay::default();
                 tx.append(&vec![7; size]).unwrap();
-                let (_progress, changed) = watch::channel((0, 0));
+                let progress = Progress::new(0, 0);
                 let heartbeats = Heartbeats::default();
                 let path = TcpPath::default();
-                tokio::time::pause();
+                // The socket uses real OS readiness. A paused Tokio clock can
+                // jump past the watchdog before the peer drains its buffer.
                 let start = Instant::now();
                 let err = timeout(Duration::from_secs(8), async {
                     let write = send(
@@ -1259,9 +2206,10 @@ pub(super) mod tests {
                         &mut port.outbound,
                         &mut tx,
                         limit,
-                        changed,
+                        &progress,
                         &heartbeats,
                         &path,
+                        None,
                     );
                     match either(pin!(write), pin!(drain)).await {
                         Side::First(r) => r,
@@ -1296,17 +2244,25 @@ pub(super) mod tests {
     fn blocked_writer_coalesces_pulses_and_keeps_latest_pong_payload() {
         let heartbeats = Heartbeats::default();
         for i in 0..32 {
-            heartbeats.request(|pending| pending.ping = true);
+            heartbeats.request(|pending| pending.ping = Some(u32::from(i)));
             heartbeats.request(|pending| pending.pulse = true);
             heartbeats.reply_to(&[i]);
         }
         let pending = heartbeats.take();
-        assert!(pending.ping && pending.pulse);
+        assert_eq!(pending.ping, Some(31));
+        assert!(pending.pulse);
         assert_eq!(pending.pong.as_deref(), Some([31].as_slice()));
         let empty = heartbeats.take();
-        assert!(!empty.ping && !empty.pulse && empty.pong.is_none());
+        assert!(empty.ping.is_none() && !empty.pulse && empty.pong.is_none());
     }
     pub(crate) async fn wsmux_pair(label: &str) -> (Arc<App>, ws::Upgraded, ws::Upgraded) {
+        test_pair(label, false).await
+    }
+
+    pub(crate) async fn test_pair(
+        label: &str,
+        push: bool,
+    ) -> (Arc<App>, ws::Upgraded, ws::Upgraded) {
         let token = std::env::temp_dir().join(format!("wssmux-{label}-{}", std::process::id()));
         let mut file = std::fs::OpenOptions::new();
         file.write(true).create_new(true);
@@ -1346,11 +2302,15 @@ token_file={}"#,
             .unwrap();
         let other = listener.accept(&mut ctx).await.unwrap();
         let mut peer_ctx = scope(app.halt.token(), 5);
+        let link = move |tcp| {
+            let link = ws::Link::wsmux(tcp);
+            if push { link.with_probe_push() } else { link }
+        };
         let peer = tokio::spawn(async move {
             ws::connect(
-                ws::Link::wsmux(tcp),
+                link(tcp),
                 "test.local",
-                "/tunnel/sync",
+                if push { "/probe" } else { "/tunnel/sync" },
                 secret,
                 opts,
                 &mut peer_ctx,
@@ -1358,13 +2318,14 @@ token_file={}"#,
             .await
             .unwrap()
         });
-        let up = ws::accept(ws::Link::wsmux(other), secret, opts, &mut ctx)
+        let up = ws::accept(link(other), secret, opts, &mut ctx)
             .await
             .unwrap()
             .admit(true, &mut ctx)
             .await
             .unwrap();
-        assert!(up.info.ticket.is_some());
+        assert_eq!(up.info.ticket.is_some(), !push);
+        assert_eq!(up.probe_push(), push);
         (app, up, peer.await.unwrap())
     }
 
@@ -1403,6 +2364,130 @@ token_file={}"#,
             idle.completed(&mut buf, HEADER + 8);
             assert_eq!(buf.len(), INITIAL_RECORD + CONTROL_ROOM);
         }
+    }
+
+    #[test]
+    fn stale_grace_and_queued_handshake_release_the_migration_driver() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (mut app, up, _peer) = wsmux_pair("stale-grace").await;
+                let cfg = &mut Arc::get_mut(&mut app).unwrap().cfg;
+                cfg.health = true;
+                cfg.opts.probe_payload = true;
+                let _busy = app.handshakes.acquire_many(8).await.unwrap();
+                let path = TcpPath::default();
+                let route = AtomicUsize::new(0);
+                let mut driver = pin!(migrate(&app, up.info, Some(&route), &path));
+                let mut poll = || {
+                    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                    assert!(driver.as_mut().poll(&mut cx).is_pending());
+                };
+                let request = |epoch, expedited: bool| {
+                    path.silence_epoch.store(epoch, Relaxed);
+                    path.silent.store(true, Relaxed);
+                    path.request_migration(MigrationRequest {
+                        target: 0,
+                        idle: false,
+                        repair_epoch: Some(epoch),
+                        prepared: None,
+                        timing: expedited.then(|| RepairTiming {
+                            started: Instant::now() - Duration::from_millis(200),
+                            expedited: true,
+                        }),
+                    });
+                };
+                // Verify a fresh episode while an untimed repair is still
+                // in its normal grace period.
+                request(1, false);
+                poll();
+                assert_eq!(app.migrations.available_permits(), 6);
+                request(2, true);
+                poll();
+                assert_eq!(app.migrations.available_permits(), 5);
+                assert!(path.migration.lock().unwrap().is_none());
+
+                // A late matching Pong also cancels a queued permit wait.
+                let mut due = Some(Instant::now() + PONG_WAIT);
+                confirm_probe(&mut due, &path, &app, true, PONG_WAIT);
+                poll();
+                assert_eq!(app.migrations.available_permits(), 6);
+                assert_eq!(app.metrics.migration_queue_timeouts.load(Relaxed), 0);
+                assert_eq!(app.metrics.repair_cancelled.load(Relaxed), 2);
+                assert!(path.fast_repairs.lock().unwrap().available(0));
+            });
+    }
+
+    #[test]
+    fn server_peer_pings_do_not_hide_a_stalled_downlink() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (app, up, peer) = wsmux_pair("server-direction").await;
+                assert!(!app.cfg.health && app.cfg.wan_fast);
+                let path = TcpPath::new(None);
+                let session = app
+                    .start(up, Role::Client, &Generation::new(), None, path.clone())
+                    .unwrap();
+                let (mut reader, mut writer) = peer.framed().unwrap().split();
+                sync(app.halt.token(), &mut reader, &mut writer, 0)
+                    .await
+                    .unwrap();
+                // The reverse path works. Keep sending Pings faster than the
+                // idle timer and withhold the reply to the server's own Ping.
+                let mut ctx = scope(app.halt.token(), 8);
+                let mut buf = [0; 256];
+                let mut challenge = Vec::new();
+                timeout(Duration::from_secs(4), async {
+                    while !path.impaired() {
+                        writer
+                            .send(Kind::Ping, true, b"peer", &mut ctx)
+                            .await
+                            .unwrap();
+                        loop {
+                            let part = reader.receive(&mut buf, &mut ctx).await.unwrap();
+                            if part.kind == Kind::Ping {
+                                challenge = buf[..part.len].to_vec();
+                            }
+                            if part.kind == Kind::Pong {
+                                break;
+                            }
+                        }
+                        sleep(Duration::from_millis(80)).await;
+                    }
+                })
+                .await
+                .expect("ongoing peer Pings hid the failed direction");
+                assert_eq!(challenge.len(), 4);
+                writer
+                    .send(Kind::Pong, true, b"late", &mut ctx)
+                    .await
+                    .unwrap();
+                writer
+                    .send(Kind::Ping, true, b"sync", &mut ctx)
+                    .await
+                    .unwrap();
+                loop {
+                    let part = reader.receive(&mut buf, &mut ctx).await.unwrap();
+                    if part.kind == Kind::Pong && &buf[..part.len] == b"sync" {
+                        break;
+                    }
+                }
+                assert!(path.impaired());
+                writer
+                    .send(Kind::Pong, true, &challenge, &mut ctx)
+                    .await
+                    .unwrap();
+                timeout(Duration::from_secs(1), async {
+                    while path.impaired() {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(!session.recovering());
+                session.shutdown().await.unwrap();
+            });
     }
 
     #[test]
@@ -2455,14 +3540,18 @@ token_file={}"#,
 
     #[test]
     fn blocked_delivery_releases_reverse_credit_without_advancing_rx() {
-        let (progress, mut changed) = watch::channel((0, 100));
-        publish_ack(&progress, 500).unwrap();
-        assert_eq!(*changed.borrow_and_update(), (500, 100));
-        publish_ack(&progress, 500).unwrap();
-        assert!(!changed.has_changed().unwrap());
-        assert!(publish_ack(&progress, 499).is_err());
-        assert!(!changed.has_changed().unwrap());
-        assert_eq!(*changed.borrow(), (500, 100));
+        let progress = Progress::new(0, 100);
+        assert!(progress.publish_ack(500).unwrap());
+        assert!(progress.needs_write(0, 100));
+        assert!(!progress.publish_ack(500).unwrap());
+        assert!(!progress.needs_write(500, 100));
+        assert!(progress.publish_ack(499).is_err());
+        assert_eq!(progress.ack.load(Relaxed), 500);
+        assert_eq!(progress.received.load(Relaxed), 100);
+        progress.received.store(99 + CREDIT_STEP, Relaxed);
+        assert!(!progress.needs_write(500, 100));
+        progress.received.store(100 + CREDIT_STEP, Relaxed);
+        assert!(progress.needs_write(500, 100));
         let tx = Replay {
             base: 500,
             ..Default::default()

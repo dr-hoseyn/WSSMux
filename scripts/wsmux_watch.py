@@ -1,0 +1,153 @@
+"""Sample a WSMux status file locally. Only aggregate counters reach stdout."""
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+FIELDS = [
+    "unix",
+    "role",
+    "connections",
+    "carriers",
+    "recovering_carriers",
+    "retiring_carriers",
+    "reconnects",
+    "switches",
+    "data_fallbacks",
+    "carrier_resumes",
+    "resume_attempts",
+    "resume_failures",
+    "replay_stalls",
+    "slow_probe_recoveries",
+    "slow_ack_recoveries",
+    "slow_carrier_writes",
+    "slow_first_replies",
+    "control_timeout",
+    "data_timeout",
+    "queue_full",
+    "standby_opened",
+    "standby_taken",
+    "repair_verification_ms",
+    "repair_grace_ms",
+    "repair_cancelled",
+    "migration_queue_ms",
+    "migration_dial_ms",
+    "migration_queue_timeouts",
+    "migration_dial_timeouts",
+    "assignment_us_max",
+    "backend_us_max",
+    "sent",
+    "received",
+]
+
+
+COUNTERS = [
+    "reconnects",
+    "switches",
+    "data_fallbacks",
+    "carrier_resumes",
+    "resume_attempts",
+    "resume_failures",
+    "replay_stalls",
+    "slow_probe_recoveries",
+    "slow_ack_recoveries",
+    "slow_carrier_writes",
+    "slow_first_replies",
+    "control_timeout",
+    "data_timeout",
+    "queue_full",
+    "standby_opened",
+    "standby_taken",
+    "repair_verification_ms",
+    "repair_grace_ms",
+    "repair_cancelled",
+    "migration_queue_ms",
+    "migration_dial_ms",
+    "migration_queue_timeouts",
+    "migration_dial_timeouts",
+]
+
+
+def changes(previous, row):
+    # A reset or service restart starts a new baseline, never a negative rate.
+    if previous is None:
+        return {"baseline": True}
+    keys = [k for k in COUNTERS if k in previous and k in row]
+    if (
+        previous.get("role") != row.get("role")
+        or row["unix"] < previous["unix"]
+        or any(row[k] < previous[k] for k in keys)
+    ):
+        return {"baseline": True}
+    return {k: row[k] - previous[k] for k in keys if row[k] > previous[k]}
+
+
+def event_for(previous, row):
+    delta = changes(previous, row)
+    event = {"unix": row["unix"], "role": row["role"], "changes": delta}
+    if not delta.get("baseline"):
+        # This is the interval between observed status timestamps. It
+        # includes observer stalls, publication delays and clock changes.
+        gap = row["unix"] - previous["unix"]
+        if gap > 3:
+            event["sample_gap_s"] = gap
+        if "last_delay" in row and row["last_delay"] != previous.get("last_delay"):
+            event["last_delay"] = row["last_delay"]
+    return event if delta or "sample_gap_s" in event or "last_delay" in event else None
+
+
+def sample(path):
+    status = json.loads(path.read_bytes())
+    if not isinstance(status, dict) or status.get("protocol") != "wsmux":
+        raise ValueError("expected WSMux status")
+    if not isinstance(status.get("unix"), int) or status.get("role") not in (
+        "client",
+        "server",
+    ):
+        raise ValueError("invalid timestamp or role")
+    result = {k: status[k] for k in FIELDS if k in status}
+    delay = status.get("last_delay")
+    if delay:
+        result["last_delay"] = {k: delay[k] for k in ("kind", "ms", "unix_ms")}
+    return status.get("pid"), result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("status", type=Path)
+    parser.add_argument("--seconds", type=int, default=900)
+    parser.add_argument(
+        "--events", action="store_true", help="show baseline and counter increases only"
+    )
+    args = parser.parse_args()
+    if args.seconds <= 0:
+        parser.error("--seconds must be positive")
+    end = time.monotonic() + args.seconds
+    previous = None
+    old_pid = None
+    while time.monotonic() < end:
+        try:
+            pid, row = sample(args.status)
+        except (OSError, ValueError, KeyError) as error:
+            if previous is None:
+                parser.error(str(error))
+            print(type(error).__name__, file=sys.stderr)
+        else:
+            if pid != old_pid:
+                previous = None
+                old_pid = pid
+            if row != previous:
+                if args.events:
+                    event = event_for(previous, row)
+                    if event:
+                        print(json.dumps(event, separators=(",", ":")), flush=True)
+                else:
+                    print(json.dumps(row, separators=(",", ":")), flush=True)
+                previous = row
+        time.sleep(1)
+
+
+if __name__ == "__main__":
+    main()

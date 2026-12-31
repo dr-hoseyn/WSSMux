@@ -229,8 +229,78 @@ impl Generation {
 }
 
 type Endpoints = Option<(std::net::SocketAddr, std::net::SocketAddr)>;
+struct MigrationRequest {
+    prepared: Option<health::RepairPair>,
+    target: usize,
+    idle: bool,
+    repair_epoch: Option<u64>,
+    timing: Option<RepairTiming>,
+}
+
+#[derive(Clone, Copy)]
+struct RepairTiming {
+    started: tokio::time::Instant,
+    expedited: bool,
+}
+
+// One budget per logical carrier. A dial reserves the full cooldown until
+// the replacement acknowledges bytes beyond its original replay tail.
+#[derive(Default)]
+struct RepairBudget {
+    next_ms: u64,
+    expires_ms: [u64; 3],
+}
+
+impl RepairBudget {
+    fn available(&self, now: u64) -> bool {
+        now >= self.next_ms && now >= self.expires_ms[0]
+    }
+
+    fn reserve(&mut self, now: u64) -> bool {
+        if !self.available(now) {
+            return false;
+        }
+        self.next_ms = now.saturating_add(10_000);
+        self.expires_ms.rotate_left(1);
+        self.expires_ms[2] = self.next_ms;
+        true
+    }
+
+    fn confirmed(&mut self, attached_ms: u64) {
+        self.next_ms = self.next_ms.min(attached_ms.saturating_add(1250));
+    }
+}
+
+#[test]
+fn failed_repairs_keep_cooldown_and_successes_have_a_rolling_limit() {
+    let mut budget = RepairBudget::default();
+    assert!(budget.reserve(0));
+    assert!(!budget.reserve(9999));
+    assert!(budget.reserve(10_000));
+    budget.confirmed(10_050);
+    assert!(!budget.reserve(11_299));
+    assert!(budget.reserve(11_300));
+    budget.confirmed(11_350);
+    assert!(budget.reserve(12_600));
+    budget.confirmed(12_650);
+    assert!(!budget.reserve(13_900));
+    assert!(budget.reserve(20_000));
+    assert!(!budget.reserve(29_999));
+}
+
 #[derive(Default)]
 struct TcpPath {
+    // Query the local stream count without taking the pool lock. Never
+    // keep a retired session alive through its own resume driver.
+    session: std::sync::OnceLock<Weak<Session>>,
+    silent: std::sync::atomic::AtomicBool,
+    silence_epoch: std::sync::atomic::AtomicU64,
+    prepared_epoch: std::sync::atomic::AtomicU64,
+    // Single-hub verification may overlap the remaining Pong budget.
+    repair_after: Mutex<Option<tokio::time::Instant>>,
+    fast_repairs: Mutex<RepairBudget>,
+    migration: Mutex<Option<MigrationRequest>>,
+    avoid_until_ms: std::sync::atomic::AtomicU64,
     migrate: tokio::sync::Notify,
     congestion: Mutex<Option<Box<str>>>,
     socket: Mutex<(Endpoints, u64)>,
@@ -247,6 +317,43 @@ struct TcpPath {
 }
 
 impl TcpPath {
+    // A health timer can fire again before the first migration completes.
+    // Avoid a second speculative TCP link for the same stalled socket.
+    fn claim_preflight(&self, epoch: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.prepared_epoch.swap(epoch, Relaxed) != epoch
+    }
+
+    fn request_migration(&self, request: MigrationRequest) {
+        *self.migration.lock().unwrap() = Some(request);
+        // Each path has one migration driver. Keep one wakeup while it
+        // is in grace or waiting for a permit, just like the request slot.
+        self.migrate.notify_one();
+    }
+
+    fn clock_ms() -> u64 {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis() as u64
+    }
+
+    // Keep an impaired physical socket as a last resort for new streams.
+    // Existing streams continue without an extra handshake or replay.
+    fn note_stall(&self) {
+        self.avoid_until_ms.fetch_max(
+            Self::clock_ms() + 3000,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    fn impaired(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let until = self.avoid_until_ms.load(Relaxed);
+        self.silent.load(Relaxed) || (until != 0 && Self::clock_ms() < until)
+    }
+
     fn new(pair: Endpoints) -> Arc<Self> {
         Arc::new(Self {
             socket: Mutex::new((pair, 0)),
@@ -257,6 +364,11 @@ impl TcpPath {
     fn replace(&self, pair: Endpoints) {
         let mut current = self.socket.lock().unwrap();
         current.0 = pair;
+        *self.migration.lock().unwrap() = None;
+        self.avoid_until_ms
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.silent
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         current.1 = current.1.wrapping_add(1);
         self.recent_retrans
             .store(0, std::sync::atomic::Ordering::Relaxed);
@@ -277,6 +389,59 @@ impl TcpPath {
         self.peer_penalty
             .store(0, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+#[test]
+fn migration_requested_between_waits_wakes_the_driver_once() {
+    use std::task::{Context, Waker};
+    let path = TcpPath::default();
+    let request = |target| MigrationRequest {
+        target,
+        prepared: None,
+        idle: false,
+        repair_epoch: Some(1),
+        timing: None,
+    };
+    // The sole driver is still waiting for a previous grace period.
+    path.request_migration(request(1));
+    path.request_migration(request(2));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        std::pin::pin!(path.migrate.notified())
+            .poll(&mut cx)
+            .is_ready()
+    );
+    assert_eq!(path.migration.lock().unwrap().take().unwrap().target, 2);
+    assert!(
+        std::pin::pin!(path.migrate.notified())
+            .poll(&mut cx)
+            .is_pending()
+    );
+
+    // A socket replacement invalidates pending work even if a notification
+    // remains. The driver skips an empty slot and waits for a new request.
+    path.request_migration(request(3));
+    path.replace(None);
+    assert!(path.migration.lock().unwrap().is_none());
+}
+
+#[test]
+fn one_preflight_per_silence_across_health_rounds() {
+    let path = TcpPath::default();
+    assert!(path.claim_preflight(1));
+    assert!(!path.claim_preflight(1));
+    assert!(path.claim_preflight(2));
+    assert!(!path.claim_preflight(2));
+}
+
+#[test]
+fn short_stall_penalty_belongs_to_the_physical_socket() {
+    let path = TcpPath::default();
+    assert!(!path.impaired());
+    path.note_stall();
+    assert!(path.impaired());
+    path.replace(None);
+    assert!(!path.impaired());
 }
 
 struct Tracked {
@@ -314,6 +479,8 @@ struct App {
     standby: Mutex<Option<client::Standby>>,
     carriers: Semaphore,
     migrations: Semaphore,
+    idle_migrations: Semaphore,
+    probe_now: tokio::sync::Notify,
     handshakes: Semaphore,
     fresh_handshakes: Semaphore,
     backend_dials: relay::BackendDials,
@@ -344,7 +511,10 @@ impl App {
             resume_retry: Mutex::default(),
             standby: Mutex::default(),
             carriers: Semaphore::new(carrier_limit(cfg.sessions)),
-            migrations: Semaphore::new(4),
+            // Reserve two handshake permits for redials and fresh work.
+            migrations: Semaphore::new(6),
+            idle_migrations: Semaphore::new(2),
+            probe_now: Default::default(),
             handshakes: Semaphore::new(8),
             // Keep one of the eight handshake permits available for recovery.
             fresh_handshakes: Semaphore::new(7),
@@ -424,6 +594,9 @@ impl App {
         } else {
             Session::start_with_load_tracking(up, role, cfg, track)?
         });
+        if route.is_some() && self.cfg.health && self.cfg.opts.probe_payload {
+            let _ = path.session.set(Arc::downgrade(&s));
+        }
         let mut all = self.sessions.lock().unwrap();
         all.retain(|v| v.session.strong_count() > 0);
         all.push(Tracked {

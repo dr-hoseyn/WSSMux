@@ -412,6 +412,48 @@ async fn prepare<'a>(
     Ok((link, host, endpoints, elapsed))
 }
 
+// Race two public OPTIONS challenges on one hub. Only the winner
+// performs the probe upgrade. Neither candidate sends a resume ticket
+// until the migration driver has independently verified the repair.
+pub(super) async fn prepare_repair(
+    app: &App,
+    extra: bool,
+    seconds: u64,
+) -> Option<(Box<Standby>, Duration)> {
+    if extra && (app.in_maintenance() || *app.pressure.borrow()) {
+        return None;
+    }
+    // Only the staggered connection uses additional handshake capacity.
+    let _permits = if extra {
+        Some((
+            app.fresh_handshakes.try_acquire().ok()?,
+            app.handshakes.try_acquire().ok()?,
+        ))
+    } else {
+        None
+    };
+    let credentials = app.cfg.credentials();
+    let hub = app.cfg.hubs[0];
+    let started = tokio::time::Instant::now();
+    let mut ctx = scope(app.halt.token(), if extra { 1 } else { seconds });
+    let mut stage = "tcp";
+    let (mut link, host, endpoints, _) = prepare(app, hub, &credentials, &mut ctx, &mut stage)
+        .await
+        .ok()?;
+    link.prepare_challenge(&host, &mut ctx).await.ok()?;
+    Some((
+        Box::new(Standby {
+            link,
+            host: host.into_owned(),
+            endpoints,
+            credentials: Arc::downgrade(&credentials),
+            hub,
+            started,
+        }),
+        started.elapsed(),
+    ))
+}
+
 pub(super) async fn dial_peer(
     app: &App,
     path: &str,
@@ -424,17 +466,33 @@ pub(super) async fn dial_peer(
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let credentials = app.cfg.credentials();
-    let spare = if path == "/tunnel/resume" && opts.rejoin.is_some() {
-        app.standby
+    let spare = if path == "/probe" && gate.probe_start.is_some() {
+        let candidate = gate
+            .prepared
             .lock()
             .unwrap()
             .take()
+            .ok_or("missing probe challenge")?;
+        if !candidate.valid(hub, &credentials) {
+            return Err("expired probe challenge".into());
+        }
+        Some(*candidate)
+    } else if path == "/tunnel/resume" && opts.rejoin.is_some() {
+        gate.prepared
+            .lock()
+            .unwrap()
+            .take()
+            .map(|s| *s)
+            .filter(|s| s.started.elapsed() < Duration::from_secs(1))
+            .or_else(|| app.standby.lock().unwrap().take())
             .filter(|s| s.valid(hub, &credentials))
     } else {
         None
     };
     let (mut link, host, endpoints, _connected) = if let Some(s) = spare {
-        app.metrics.standby_taken.fetch_add(1, Relaxed);
+        if path == "/tunnel/resume" {
+            app.metrics.standby_taken.fetch_add(1, Relaxed);
+        }
         (s.link, Cow::Owned(s.host), s.endpoints, Duration::ZERO)
     } else {
         prepare(app, hub, &credentials, &mut ctx, stage).await?
@@ -442,9 +500,13 @@ pub(super) async fn dial_peer(
     #[cfg(feature = "diagnostics")]
     let secured = started.elapsed();
     // A TCP-only standby cannot displace an operational primary.
-    if gate.fast_pair {
+    if gate.fast_pair || gate.probe_start.is_some() {
         *stage = "challenge";
         link.prepare_challenge(&host, &mut ctx).await?;
+    }
+    if let Some(clock) = &gate.probe_start {
+        link = link.with_probe_push();
+        let _ = clock.set(tokio::time::Instant::now());
     }
     // Only one contender may register a control or data channel at a time.
     *stage = "upgrade_queue";
@@ -488,6 +550,8 @@ pub(super) async fn dial_peer(
 // cooldown. A failed route does not count if a backup succeeds.
 #[derive(Default)]
 pub(super) struct UpgradeGate {
+    probe_start: Option<std::sync::OnceLock<tokio::time::Instant>>,
+    prepared: Mutex<Option<Box<Standby>>>,
     serial: tokio::sync::Mutex<()>,
     deadline: Option<tokio::time::Instant>,
     waiting: tokio::sync::Notify,
@@ -495,6 +559,25 @@ pub(super) struct UpgradeGate {
 }
 
 impl UpgradeGate {
+    pub(super) fn for_probe(challenge: Option<Box<Standby>>) -> Self {
+        Self {
+            probe_start: challenge.is_some().then(Default::default),
+            prepared: Mutex::new(challenge),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn probe_sent(&self) -> Option<tokio::time::Instant> {
+        self.probe_start.as_ref()?.get().copied()
+    }
+
+    pub(super) fn for_repair(prepared: Option<Box<Standby>>) -> Self {
+        Self {
+            prepared: Mutex::new(prepared),
+            ..Default::default()
+        }
+    }
+
     async fn enter(&self) -> tokio::sync::MutexGuard<'_, ()> {
         if let Ok(guard) = self.serial.try_lock() {
             return guard;

@@ -28,11 +28,52 @@ peer stays connected. Check `route_load` for current carriers and streams
 per address. `preferred` alone does not confirm that data has moved.
 
 The best reachable candidate must also win the normal preference policy.
-An occupied WSMux carrier can start preparing a replacement after one
-failed probe or payload timeout once a usable alternative is preferred.
+For multi-hub WSMux, a failed check on a previously reachable path gets
+one confirmation after 75 ms before publication. A successful confirmation
+replaces the failed observation. With fast WAN health monitoring, an
+idle WSMux client requests a Ping after one second. Receiving a record
+with at least 128 payload bytes brings the next check forward to within
+90 ms. Monitored sockets put a four-byte sequence number in each Ping.
+Only a matching Pong or advancing replay credit confirms progress. A
+matching Pong cannot defer a check triggered by data received after
+its Ping. The counter restarts on a new socket and peers echo the
+payload using the existing WebSocket control frame format. A stream
+of incoming requests can continue even while the reply direction fails.
+
+If a frame stops mid-read for 90 ms, the client can also request a Ping
+while keeping that same read pending. A Pong cannot interrupt a WebSocket
+frame, so continued partial reads allow more time. With payload checks
+enabled an active Ping waits for the larger of four times TCP RTT
+and twice the measured Ping to Pong time, bounded between 140 and
+500 ms. Without measurements the wait starts at 140 ms. The allowance
+from earlier Pongs decays by a quarter per confirmed sample and resets
+on socket replacement. Idle Pings wait 500 ms.
+Missing confirmation triggers a health round. After a round with a silent
+carrier, further alerts coalesce for 500 ms.
+The existing read deadline stays in force. The client can interrupt a normal round once to check the silent
+route with a shorter timeout based on recent handshake range and payload
+time, bounded by 500 ms and the configured probe timeout. For a silent
+route the confirmation gets at least 1500 ms, capped by probe_timeout.
+If the sampled carrier has
+started receiving again at that point, the same pending confirmation
+may use its full configured timeout. A slow or missing Pong alone never
+disconnects the stream.
+
+One old latency spike does not count as consecutive evidence. For multi-hub
+WSMux, after a newer faster measurement the client excludes a single peak
+of at least 200 ms and at least three times every other successful handshake
+from the reported mean and jitter. Loss accounting and the raw five-sample
+history remain intact. A challenger triggers a fresh payload comparison
+on the next round when payload probing is enabled. Emergency checks
+triggered by a silent current route reset its performance streak when
+the check succeeds. Several quick checks during a brief delay cannot
+substitute for scheduled performance comparisons.
+
+After a confirmed failure, occupied carriers and silent warm carriers can
+prepare a replacement as soon as a usable alternative is preferred.
 A draining generation remains eligible only while its carrier has live
 streams. A migration does not reopen admission or change the generation's
-absolute drain deadline. Idle carriers in the current generation and
+absolute drain deadline. Other idle carriers in the current generation and
 slower paths still require two consecutive rounds.
 Qualifying signs include a mean handshake latency at least 40 ms and 25%
 above the candidate, a 40 percentage point probe failure gap, or at least
@@ -48,9 +89,9 @@ unless the latest health round disqualified it and has a usable alternative.
 A path can still carry traffic during detection. The client does not
 force a return to a recovered primary of similar quality.
 
-At most four migrations can prepare or synchronize at a time. Preparation
-waits for a shared handshake permit within its existing budget of up
-to three seconds, including the dial. After switching from an unusable
+At most six migrations can prepare or synchronize at a time. At most
+two can originate from idle carriers. Waiting for permits and dialing
+each have a separate budget of min(dial, 3 seconds). After switching from an unusable
 WSMux address to a usable one, the client schedules the next health round
 after 500 ms. Without another failure switch the configured interval
 resumes. The original socket continues carrying traffic during preparation.
@@ -58,6 +99,51 @@ The existing ticket and offset exchange preserve the logical carrier.
 If the new socket fails after admission, normal recovery applies.
 All addresses must reach the same server process. WSSMux over TLS and
 legacy carriers without resume tickets retain their previous behavior.
+
+### Repairing one carrier on the preferred hub
+
+With fast WSMux, health checks and payload probes enabled,
+a missed Pong prompts a fresh probe to the same address. An incoming
+Ping from the server does not confirm the client uplink. A Pong or
+advancing replay acknowledgement does. Existing sockets stay open
+while the probe verifies a new connection can return the test payload.
+Only silent carriers are eligible for repair. Normally the client waits
+750 ms and checks again after queueing. For the active carrier that was
+already silent when verification started on the preferred hub, the
+client credits up to 500 ms of that round against the wait. This requires
+a fresh payload on the same hub and no reported send congestion. Ordinary
+repair still waits at least 250 ms after verification and rejects an
+outdated silence episode. Idle draining carriers remain excluded.
+
+One active silent carrier on the preferred hub can recover before
+unrelated backup checks finish. This requires a fresh payload and dial
+within 210 ms and a result within 230 ms of starting the round. With
+only one configured hub, the limits extend to 420 and 440 ms when
+the handshake takes between 1.5 and 4 times the payload round trip.
+This allows for both the challenge and upgrade without accepting an
+isolated payload stall. Reported send congestion blocks expedited
+repair. The TCP RTT must be unknown or at most 60 ms for multiple
+hubs and 140 ms for a single hub.
+The client gives the old socket at least 95 ms from the start of the round
+to recover, overlapping this wait with verification. It checks the silence
+episode again after waiting for permits. An expedited dial starts a
+ten-second cooldown on that logical carrier. If the replacement exchanges
+offsets and the peer acknowledges bytes beyond the original replay tail,
+the cooldown can end 1.25 seconds after attachment. A failed dial,
+offset exchange alone, Pong, or replay alone cannot shorten it. Each
+logical carrier allows at most three expedited attempts in any rolling
+ten-second window. Ordinary recovery remains available throughout.
+A temporary pause longer than the grace can therefore cause a same-hub
+resume. The backend stream stays open. No sub-second bound applies to
+network delays, admission queues, full route outages or failed probes.
+
+If the peer cannot confirm payload transfer, ordinary recovery timers
+continue to apply. The same repair works with or without backup addresses.
+If the preferred address still passes a fresh payload check, the client
+can replace just the stalled socket on that address. Healthy carriers
+remain on their existing sockets. Each request records its intended
+destination and whether it is a same-address repair. A preference change
+while waiting for permits invalidates requests for the former destination.
 
 ## Detection and validation
 

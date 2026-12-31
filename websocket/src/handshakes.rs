@@ -39,7 +39,7 @@ fn server_auth_and_header_ambiguity() {
             )
         }
         let good = format!("{SAMPLE}Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n");
-        let (head, _, raw) = response(
+        let (head, _, raw, _) = response(
             &link.handshake,
             good.as_bytes(),
             "token",
@@ -338,7 +338,7 @@ fn credit_preference_preserves_legacy_offers_and_pins() {
                 data_heartbeat_4s: true,
                 ..Default::default()
             };
-            let (_, info, _) = response(&link.handshake, req.as_bytes(), "token", opts).unwrap();
+            let (_, info, _, _) = response(&link.handshake, req.as_bytes(), "token", opts).unwrap();
             assert_eq!(info.version, want);
         }
     })
@@ -389,6 +389,52 @@ fn wsmux_negotiates_resume_only_on_data() {
                     Route::Control => assert!(info.heartbeat_3s),
                     Route::Probe => assert!(info.probe_payload),
                 }
+            }
+        }
+    })
+}
+
+#[test]
+fn immediate_probe_requires_an_offer_and_acceptance() {
+    run(async {
+        let g = Supervisor::new(cfg());
+        for (client, server, payload, path) in [
+            (true, true, true, "/probe"),
+            (true, false, true, "/probe"),
+            (false, true, true, "/probe"),
+            (false, false, true, "/probe"),
+            (true, true, false, "/probe"),
+            (true, true, true, "/channel"),
+            (true, true, true, "/tunnel/test"),
+        ] {
+            let mut s = scope(&g, 5000);
+            let mut t = scope(&g, 5000);
+            let (a, b) = pair(&mut s).await;
+            let opts = Options {
+                probe_payload: payload,
+                ..Default::default()
+            };
+            let link = |tcp, push| {
+                let l = Link::wsmux(tcp);
+                if push { l.with_probe_push() } else { l }
+            };
+            let remote = tokio::spawn(async move {
+                accept(link(b, server), "shared", opts, &mut t)
+                    .await
+                    .unwrap()
+                    .admit(true, &mut t)
+                    .await
+                    .unwrap()
+            });
+            let up = connect(link(a, client), "ws.test", path, "shared", opts, &mut s)
+                .await
+                .unwrap();
+            for side in [up, remote.await.unwrap()] {
+                assert_eq!(side.info.probe_payload, path == "/probe" && payload);
+                assert_eq!(
+                    side.probe_push(),
+                    path == "/probe" && payload && client && server
+                );
             }
         }
     })
@@ -451,7 +497,8 @@ fn wsmux_does_not_send_token_or_accept_an_unsigned_upgrade() {
             ws_challenge(&mut link, None, &mut t).await.unwrap();
             let (data, _) = head(&mut link.rx, &mut t).await.unwrap();
             assert!(!data.windows(secret.len()).any(|w| w == secret.as_bytes()));
-            let (res, _, _) = response(&link.handshake, &data, secret, Options::default()).unwrap();
+            let (res, _, _, _) =
+                response(&link.handshake, &data, secret, Options::default()).unwrap();
             let modified = String::from_utf8(data.to_vec())
                 .unwrap()
                 .replace("\r\n\r\n", "\r\nX-WSSMux-Resume: 1\r\n\r\n");

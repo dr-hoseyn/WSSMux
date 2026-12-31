@@ -192,6 +192,7 @@ struct Inflight {
     offset: u64,
 }
 pub struct Reader {
+    probe_push: bool,
     input: Input,
     server: bool,
     limits: Limits,
@@ -576,6 +577,7 @@ impl Socket {
             congestion: None,
             rejoin_offset: None,
             reader: Reader {
+                probe_push: false,
                 input: Input::new(rx, tail, limits),
                 server,
                 limits,
