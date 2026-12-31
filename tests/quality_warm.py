@@ -31,7 +31,7 @@ async def compare():
                 for i in orders[k % len(orders)]:
                     lab.USER = ports[i][1]
                     start = perf_counter()
-                    await a.gather(*(bulk() for _ in range(4)))
+                    await a.gather(*(bulk(i) for i in range(4)))
                     rate = 32 * 2**20 * 8 / (perf_counter() - start) / 1e6
                     if k >= 4:
                         data[sys.argv[1+i]].append(rate)

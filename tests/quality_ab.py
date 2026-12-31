@@ -9,20 +9,23 @@ import time
 import lab
 
 clock = time.perf_counter
-block = os.urandom(64 * 1024)
+# Build outside the timed section. Both identity and contents differ
+# across simultaneous streams and every position in each stream.
+payloads = tuple(tuple(bytes((stream, seq)) + os.urandom(65534)
+                       for seq in range(128)) for stream in range(4))
 
 
-async def bulk():
+async def bulk(stream=0):
     r, w = await a.open_connection(lab.HOST, lab.USER)
 
     async def sender():
-        for _ in range(128):
+        for block in payloads[stream]:
             w.write(block)
             await w.drain()
         w.write_eof()
 
     async def receiver():
-        for _ in range(128):
+        for block in payloads[stream]:
             await lab.expect_echo(r, block)
         if await r.read(1):
             raise AssertionError("unexpected payload")
@@ -58,7 +61,7 @@ async def run(binary, protocol, repeat):
         rates = []
         for _ in range(12 if os.getenv("QUALITY_BULK_ONLY") else 5):
             t = clock()
-            await a.gather(*(bulk() for _ in range(4)))
+            await a.gather(*(bulk(i) for i in range(4)))
             rates.append(32 * 2**20 * 8 / (clock() - t) / 1e6)
         for _ in range(2):
             await a.gather(*(lab.transfer(4096) for _ in range(64)))
