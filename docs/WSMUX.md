@@ -265,20 +265,29 @@ The penalty clears on socket replacement. A single slow reply does not
 trigger a migration. Compare changes in these counters with reconnects,
 switches and carrier resumes before attributing a pause to failover.
 
-At low occupancy, fast WAN WSMux keeps balanced downloads on two lanes.
-It checks the single-lane rate after three qualifying paired downloads
-where the primary repeatedly builds a backlog. Each must transfer at
-least 512 KiB over at least 300 ms, with at least two observations of
-128 KiB queued on the primary at run boundaries. Slow local writes are
-excluded. A balanced large pair clears the streak. Uploads use a separate
-history of sustained transfers because the receiving queue is remote.
+### Fast WAN lane selection
 
-When the measured paired rate is at least 25% higher, the scheduler
-keeps pairing. Otherwise it retries a pair about once per eight measured
-transfers. If a single transfer drops to half its prior rate or less and
-the pair was at least 25% faster than the new rate, the latest sample
-replaces the old single-lane estimate immediately. Concurrent requests can share a decision. Each listener keeps
-separate histories per source IP.
+At low occupancy, fast WAN mode in WSMux and WSSMux normally checks
+single-lane performance after three paired downloads with the same lane
+consistently ahead. Each sample needs at least 512 KiB and 300 ms.
+At 64 KiB run boundaries the receiver counts queues of at least 128 KiB
+on each lane, skipping the first run on each. A difference of at least
+two counts indicates a lead. Balanced large pairs reset the streak.
+
+A download of at least 2 MiB can trigger the first solo probe immediately
+after completion. The primary's net lead must cover at least 75% of its
+sampled boundaries, with no opposing streak. The receiver must spend at
+least half the transfer waiting for data and at most a quarter waiting
+on local writes. Only one concurrent request gets the probe. The current
+download keeps its original lane order. Uploads use a separate history.
+
+At low occupancy the scheduler keeps pairing when the measured paired
+rate matches or beats the solo rate. Otherwise it retries a pair about
+once per eight measured transfers. If a single transfer drops to half
+its prior rate or less and the pair was at least 25% faster than the
+new rate, the latest sample replaces the old single-lane estimate
+immediately. Concurrent requests can share a decision. Each listener
+keeps separate histories per source IP.
 
 In adaptive WSMux a clean spare can outrank a second carrier with recent
 retransmissions. The minimum idle count still applies. The download

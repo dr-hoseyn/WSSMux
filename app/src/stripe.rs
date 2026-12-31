@@ -98,6 +98,14 @@ pub(super) struct DownloadTiming {
 pub(super) struct QueueSkew(i64);
 
 impl QueueSkew {
+    // A solo trial keeps the primary. Only accelerate it when that lane
+    // ran ahead at most boundaries, even after subtracting the other lane.
+    fn persistent_primary_lead(&self, bytes: u64) -> bool {
+        let cycles = bytes.div_ceil(2 * Cursor::RUN as u64);
+        // Exclude the startup cycle, which sample_queue skips.
+        bytes >= 2 << 20 && self.0 >= ((cycles - 1) * 3).div_ceil(4) as i64
+    }
+
     pub fn sample_queue(&mut self, offset: u64, available: usize) {
         // Skip startup on both lanes. Count a deep queue only once per run.
         // Equal backlogs cancel, even if both lanes are consistently full.
@@ -279,16 +287,18 @@ impl History {
         let sink_limited = timing.write_wait > elapsed / 4;
         let carrier_limited = timing.carrier_congested && timing.read_wait >= elapsed / 2;
         self.record_sample(bytes, elapsed, paired, carrier_limited, sink_limited);
-        // Only compare against a solo transfer after repeated evidence
-        // that one lane runs ahead. A full solo download can cost twice
-        // as much on balanced links. A balanced pair resets stale evidence.
         if paired && !sink_limited && bytes >= 512 * 1024 && !elapsed.is_zero() {
-            // Random loss can alternate which lane runs ahead. Only a consistent
-            // direction across downloads warrants the cost of a solo probe.
             let skewed = elapsed >= Duration::from_millis(300) && timing.skew.0.abs() >= 2;
+            // A long wait plus a sustained lead can justify the first solo
+            // measurement. Keep the three-transfer filter for weaker signals.
+            let early_probe = timing.read_wait >= elapsed / 2
+                && timing.skew.persistent_primary_lead(bytes)
+                && self.single_rate.load(Relaxed) == 0;
             let _ = self.sustained_pairs.try_update(Relaxed, Relaxed, |n| {
                 Some(if !skewed {
                     0
+                } else if early_probe && n >= 0 {
+                    3
                 } else if timing.skew.0 > 0 {
                     (n.max(0) + 1).min(3)
                 } else {
@@ -928,6 +938,44 @@ mod tests {
             }
             let pair = matches!(h.fast_wan(None), FastWan::Pair);
             assert_eq!(pair, depths[0] == depths[1]);
+        }
+    }
+
+    #[test]
+    fn early_solo_requires_a_persistent_primary_lead_and_carrier_wait() {
+        let elapsed = Duration::from_secs(1);
+        for (runs, lead, read_ms, write_ms, early) in [
+            (32, 12, 500, 250, true),
+            (32, 11, 500, 250, false),
+            (32, -15, 900, 0, false),
+            (32, 15, 499, 0, false),
+            (32, 15, 500, 251, false),
+            (30, 14, 900, 0, false),
+            (128, 12, 900, 0, false),
+        ] {
+            let h = Arc::new(History::default());
+            let mut timing = DownloadTiming {
+                read_wait: Duration::from_millis(read_ms),
+                write_wait: Duration::from_millis(write_ms),
+                ..Default::default()
+            };
+            for i in 0..runs {
+                let deep = (i % 2 == 0) == (lead > 0) && i / 2 <= i32::abs(lead) as usize;
+                timing.skew.sample_queue(
+                    (i * Cursor::RUN) as u64,
+                    if deep { 2 * Cursor::RUN } else { 0 },
+                );
+            }
+            h.record_download((runs * Cursor::RUN) as u64, elapsed, true, timing);
+            let trial = h.fast_wan(None);
+            assert_eq!(matches!(trial, FastWan::Probe(_)), early, "lead={lead}");
+            assert!(matches!(h.fast_wan(None), FastWan::Pair));
+            if early {
+                h.record_download(2 << 20, elapsed / 2, false, DownloadTiming::default());
+                assert!(matches!(h.fast_wan(None), FastWan::Solo));
+                h.record_download(2 << 20, elapsed, true, DownloadTiming::default());
+                assert!(matches!(h.fast_wan(None), FastWan::Pair));
+            }
         }
     }
 
