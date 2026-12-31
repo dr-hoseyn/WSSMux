@@ -1533,16 +1533,10 @@ pub(super) async fn bridge(
         let mut rx = stripe::Cursor::new(stream, extra_rx);
         loop {
             let next = {
-                // Sample the existing receive queue once per primary run.
-                // The callback holds the mux lock, so never query another
-                // stream here or allocate a separate timing buffer.
-                let sample = extra_rx.is_some()
-                    && endpoint.history.is_some()
-                    && download_bytes > 0
-                    && download_bytes.is_multiple_of(2 * stripe::Cursor::RUN as u64);
+                // The callback holds the mux lock. Sample only the current queue.
                 let read = rx.current().read_sized(|available| {
-                    if sample && available >= 2 * stripe::Cursor::RUN {
-                        timing.primary_leads = timing.primary_leads.saturating_add(1);
+                    if extra_rx.is_some() && endpoint.history.is_some() {
+                        timing.sample_queue(download_bytes, available);
                     }
                     let mut b = app.grants.for_read(rx.cap(available));
                     b.len = rx.cap(b.len);

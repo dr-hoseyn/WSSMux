@@ -48,7 +48,18 @@ pub(super) struct DownloadTiming {
     pub read_wait: Duration,
     pub write_wait: Duration,
     pub carrier_congested: bool,
-    pub primary_leads: u8,
+    queue_skew: i64,
+}
+
+impl DownloadTiming {
+    pub fn sample_queue(&mut self, offset: u64, available: usize) {
+        // Skip startup on both lanes. Count a deep queue only once per run.
+        // Equal backlogs cancel, even if both lanes are consistently full.
+        let run = Cursor::RUN as u64;
+        if offset >= 2 * run && offset.is_multiple_of(run) && available >= 2 * Cursor::RUN {
+            self.queue_skew += if offset.is_multiple_of(2 * run) { 1 } else { -1 };
+        }
+    }
 }
 
 const NANOS_PER_SECOND: u128 = Duration::from_secs(1).as_nanos();
@@ -93,6 +104,12 @@ impl History {
 
     pub fn repeated_short(&self) -> bool {
         self.short_streak.load(Relaxed) >= 3
+    }
+
+    pub fn fast_wan_pair(&self, upload: Option<&Self>) -> bool {
+        self.prefer_pair()
+            .or_else(|| upload.and_then(Self::prefer_pair))
+            .unwrap_or(true)
     }
 
     // The low-occupancy WAN shortcut otherwise pairs every large transfer
@@ -189,10 +206,10 @@ impl History {
         let carrier_limited = timing.carrier_congested && timing.read_wait >= elapsed / 2;
         self.record_sample(bytes, elapsed, paired, carrier_limited, sink_limited);
         // Only compare against a solo transfer after repeated evidence
-        // that lane zero runs ahead. A full solo download can cost twice
+        // that one lane runs ahead. A full solo download can cost twice
         // as much on balanced links. A balanced pair resets stale evidence.
         if paired && !sink_limited && bytes >= 512 * 1024 && !elapsed.is_zero() {
-            let skewed = elapsed >= Duration::from_millis(300) && timing.primary_leads >= 2;
+            let skewed = elapsed >= Duration::from_millis(300) && timing.queue_skew.abs() >= 2;
             let _ = self.sustained_pairs.try_update(Relaxed, Relaxed, |n| {
                 Some(if skewed {
                     n.saturating_add(1).min(3)
@@ -785,6 +802,7 @@ mod tests {
             );
         }
         assert_eq!(history.prefer_pair(), Some(false));
+        assert!(!History::default().fast_wan_pair(Some(&history)));
         history.record_upload(
             1 << 20,
             Duration::from_millis(900),
@@ -804,13 +822,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fast_wan_samples_both_lanes_and_ignores_shared_backlog() {
+        let run = Cursor::RUN;
+        for depths in [[2, 1], [1, 2], [2, 2], [1, 1]] {
+            let h = History::default();
+            for _ in 0..3 {
+                assert!(h.fast_wan_pair(None));
+                let mut timing = DownloadTiming::default();
+                for i in 0..8 {
+                    let offset = (i * run) as u64;
+                    timing.sample_queue(offset, depths[i % 2] * run);
+                    timing.sample_queue(offset + 1, 2 * run);
+                }
+                h.record_download(512 * 1024, Duration::from_millis(500), true, timing);
+            }
+            assert_eq!(h.fast_wan_pair(None), depths[0] == depths[1]);
+        }
+    }
+
+    #[test]
+    fn fast_wan_ignores_startup_and_partial_reads() {
+        let mut timing = DownloadTiming::default();
+        let run = Cursor::RUN;
+        for offset in [0, run, 2 * run + 1, 2 * run + 2] {
+            timing.sample_queue(offset as u64, 2 * run);
+            assert_eq!(timing.queue_skew, 0);
+        }
+    }
+
     fn skewed_pair(h: &History) {
         h.record_download(
             1 << 20,
             Duration::from_millis(500),
             true,
             DownloadTiming {
-                primary_leads: 3,
+                queue_skew: 3,
                 ..Default::default()
             },
         );

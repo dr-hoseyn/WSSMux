@@ -2069,13 +2069,7 @@ async fn forward(
                         && !(h.repeated_short()
                             && upload_history.is_none_or(|u| u.repeated_short()))
                     {
-                        if !pool.plain_wan {
-                            return true;
-                        }
-                        return h
-                            .prefer_pair()
-                            .or_else(|| upload_history.and_then(|u| u.prefer_pair()))
-                            .unwrap_or(true);
+                        return h.fast_wan_pair(upload_history.map(Arc::as_ref));
                     }
                     first_trial.is_some()
                         || slow_trial.is_some()
