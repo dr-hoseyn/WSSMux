@@ -723,8 +723,8 @@ fn best_exact(ranks: impl Iterator<Item = (PlacementRank, usize)>) -> Option<usi
     best.map(|(_, index)| index)
 }
 
-// Use a different pair of warm sockets on long paths. Keep the last two
-// slots available for interactive traffic and preserve health ranking.
+// Shift one slot per sequential user so equal healthy pairs share a
+// warm lane. Leave the last two slots for interactive traffic on ties.
 fn stripe_start(entries: &[Entry], turn: usize) -> usize {
     if entries.len() < 12 || !entries[0].link.stripe {
         return 0;
@@ -734,7 +734,7 @@ fn stripe_start(entries: &[Entry], turn: usize) -> usize {
     if (rtt == 0 && !first.slow_setup) || (rtt != 0 && rtt < 80_000) {
         return 0;
     }
-    turn.wrapping_sub(1).wrapping_mul(2) % (entries.len() - 2)
+    turn.saturating_sub(1) % (entries.len() - 2)
 }
 
 // Small pools benefit from an exact choice. In larger pools rotate four
@@ -3063,11 +3063,11 @@ mod tests {
                     state.current = Some(epoch.clone());
                     state.entries = entries;
                 }
-                for expected in [0, 2, 4, 6, 8, 0] {
+                for expected in (0..10).chain([0]) {
                     let primary = pool.acquire(4, 8).await.unwrap();
                     assert!(Arc::ptr_eq(&primary.link, &links[expected]));
                     let pair = pool.companion(&primary.link, true).unwrap();
-                    assert!(Arc::ptr_eq(&pair.link, &links[expected + 1]));
+                    assert!(Arc::ptr_eq(&pair.link, &links[(expected + 1) % 10]));
                 }
                 let first = pool.acquire(4, 8).await.unwrap();
                 let concurrent = pool.acquire(4, 8).await.unwrap();

@@ -315,7 +315,8 @@ matches or exceeds the solo rate. This affects new transfers only.
 
 On long TLS paths with adaptive scheduling, at least 12 carriers and
 striping, consecutive non-overlapping ordinary assignments rotate
-their starting slot by two. Overlap resets the rotation. The
+their starting slot by one. This keeps one previously used lane when
+both paths remain equally eligible. Overlap resets the rotation. The
 first carrier's RTT must be at least 80 ms, using handshake duration if
 RTT is unavailable. Health and queue penalties still take priority. The
 last two slots remain reserved on ties for short requests. This may warm
