@@ -7,6 +7,7 @@ import os
 import secrets
 import statistics
 import subprocess
+import sys
 import socket
 from contextlib import ExitStack
 import time
@@ -140,8 +141,23 @@ def start(role, legacy=False, hub=f"{HOST}:{HUB}", backups=(), health=False, wor
         opts["health"] = health
     if legacy:
         return subprocess.Popen([BASE, role], env={**os.environ, **env})
-    cfg.write_text("".join(f"{k} = {json.dumps(v)}\n" for k, v in opts.items()))
-    subprocess.run([binary, "check", "--config", cfg], check=True)
+
+    def write_config():
+        cfg.write_text("".join(f"{k} = {json.dumps(v)}\n" for k, v in opts.items()))
+
+    write_config()
+    check = [binary, "check", "--config", cfg]
+    result = subprocess.run(check, stderr=subprocess.PIPE, text=True)
+    # Older comparison builds already use the explicit tuning settings.
+    # Retry only when the parser specifically rejects the opt-out key.
+    if (result.returncode and "manual_tuning" in opts
+            and "unknown field `manual_tuning`" in result.stderr):
+        del opts["manual_tuning"]
+        write_config()
+        subprocess.run(check, check=True)
+    else:
+        sys.stderr.write(result.stderr)
+        result.check_returncode()
     return subprocess.Popen([binary, role, "--config", cfg], env=process_env)
 
 

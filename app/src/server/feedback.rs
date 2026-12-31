@@ -2,6 +2,7 @@
 #[derive(Default, Clone, Copy)]
 struct Sample {
     baseline_rate: u64,
+    #[cfg(target_os = "linux")]
     delivered: u64,
     cookie: u64,
     acked: u64,
