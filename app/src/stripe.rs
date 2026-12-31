@@ -48,16 +48,23 @@ pub(super) struct DownloadTiming {
     pub read_wait: Duration,
     pub write_wait: Duration,
     pub carrier_congested: bool,
-    queue_skew: i64,
+    pub skew: QueueSkew,
 }
 
-impl DownloadTiming {
+#[derive(Default)]
+pub(super) struct QueueSkew(i64);
+
+impl QueueSkew {
     pub fn sample_queue(&mut self, offset: u64, available: usize) {
         // Skip startup on both lanes. Count a deep queue only once per run.
         // Equal backlogs cancel, even if both lanes are consistently full.
         let run = Cursor::RUN as u64;
         if offset >= 2 * run && offset.is_multiple_of(run) && available >= 2 * Cursor::RUN {
-            self.queue_skew += if offset.is_multiple_of(2 * run) { 1 } else { -1 };
+            self.0 += if offset.is_multiple_of(2 * run) {
+                1
+            } else {
+                -1
+            };
         }
     }
 }
@@ -209,7 +216,7 @@ impl History {
         // that one lane runs ahead. A full solo download can cost twice
         // as much on balanced links. A balanced pair resets stale evidence.
         if paired && !sink_limited && bytes >= 512 * 1024 && !elapsed.is_zero() {
-            let skewed = elapsed >= Duration::from_millis(300) && timing.queue_skew.abs() >= 2;
+            let skewed = elapsed >= Duration::from_millis(300) && timing.skew.0.abs() >= 2;
             let _ = self.sustained_pairs.try_update(Relaxed, Relaxed, |n| {
                 Some(if skewed {
                     n.saturating_add(1).min(3)
@@ -832,8 +839,8 @@ mod tests {
                 let mut timing = DownloadTiming::default();
                 for i in 0..8 {
                     let offset = (i * run) as u64;
-                    timing.sample_queue(offset, depths[i % 2] * run);
-                    timing.sample_queue(offset + 1, 2 * run);
+                    timing.skew.sample_queue(offset, depths[i % 2] * run);
+                    timing.skew.sample_queue(offset + 1, 2 * run);
                 }
                 h.record_download(512 * 1024, Duration::from_millis(500), true, timing);
             }
@@ -846,8 +853,8 @@ mod tests {
         let mut timing = DownloadTiming::default();
         let run = Cursor::RUN;
         for offset in [0, run, 2 * run + 1, 2 * run + 2] {
-            timing.sample_queue(offset as u64, 2 * run);
-            assert_eq!(timing.queue_skew, 0);
+            timing.skew.sample_queue(offset as u64, 2 * run);
+            assert_eq!(timing.skew.0, 0);
         }
     }
 
@@ -857,7 +864,7 @@ mod tests {
             Duration::from_millis(500),
             true,
             DownloadTiming {
-                queue_skew: 3,
+                skew: QueueSkew(3),
                 ..Default::default()
             },
         );

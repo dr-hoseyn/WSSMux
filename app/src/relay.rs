@@ -1536,7 +1536,7 @@ pub(super) async fn bridge(
                 // The callback holds the mux lock. Sample only the current queue.
                 let read = rx.current().read_sized(|available| {
                     if extra_rx.is_some() && endpoint.history.is_some() {
-                        timing.sample_queue(download_bytes, available);
+                        timing.skew.sample_queue(download_bytes, available);
                     }
                     let mut b = app.grants.for_read(rx.cap(available));
                     b.len = rx.cap(b.len);
