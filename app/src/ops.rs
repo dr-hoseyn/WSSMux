@@ -805,6 +805,16 @@ fn publish(app: &App, state: &str, metrics: Option<&prometheus::Cache>) -> Resul
     if metrics.is_none() && app.cfg.status_file.is_none() {
         return Ok(());
     }
+    // The initial Linux resource sample may still be running. A running
+    // server snapshot must include admission data for the bound listeners.
+    let state = if state == "running"
+        && app.cfg.role == "server"
+        && app.metrics.server_readiness.get().is_none()
+    {
+        "starting"
+    } else {
+        state
+    };
     let snapshot = app
         .metrics
         .snapshot(app, state, app.cfg.status_file.is_some());

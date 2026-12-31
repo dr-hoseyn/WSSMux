@@ -9,7 +9,7 @@ Use it only on a trusted network or inside an independently encrypted tunnel.
 The automatic WAN profile can send up to 65,504 already queued bytes in a
 single record. It never waits for more data to fill a record. A loss signal
 or a backed-up sender restores the existing pacing and record limits.
-Without TCP feedback, a fast bulk write enables batching and a write of at least 2 ms restores the normal ceiling.
+Local write timing also works without TCP feedback. Two writes of at least 2 ms without a fast bulk write between them, or one stall of at least 20 ms, restore the normal ceiling. Fast bulk writes gradually re-enable batching.
 The `clean_record_bytes` status field reports the ceiling before pressure
 adjustments. Manual tuning retains its configured limit. The on-wire
 format, stripe boundaries, replay credit and TLS behavior are unchanged.

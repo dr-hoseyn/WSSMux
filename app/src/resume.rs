@@ -1852,6 +1852,39 @@ fn partial_window_watch_ignores_small_credits() {
     assert!(watch_delivery(65536, 65536));
 }
 
+// A delayed poll alone is a poor signal of socket pressure. Back off
+// after two slow writes or one sustained stall. Only fast bulk writes
+// restore confidence, even if small control frames keep making progress.
+#[derive(Default)]
+struct WritePressure(u8);
+impl WritePressure {
+    fn busy(&self) -> bool {
+        self.0 >= 2
+    }
+    fn observe(&mut self, elapsed: Duration) {
+        self.0 = if elapsed >= Duration::from_millis(20) {
+            4
+        } else if elapsed >= Duration::from_millis(2) {
+            (self.0 + 1).min(4)
+        } else {
+            self.0.saturating_sub(1)
+        };
+    }
+}
+#[test]
+fn local_pressure_filters_isolated_delays_and_recovers() {
+    let mut pressure = WritePressure::default();
+    pressure.observe(Duration::from_millis(3));
+    assert!(!pressure.busy());
+    pressure.observe(Duration::from_millis(4));
+    assert!(pressure.busy());
+    pressure.observe(Duration::from_millis(25));
+    for _ in 0..3 {
+        pressure.observe(Duration::ZERO);
+    }
+    assert!(!pressure.busy());
+}
+
 // Keep the configured ceiling on a clean path.
 fn plain_record(limit: usize, clean_limit: usize, pressure: u8, queued: bool) -> usize {
     if queued && pressure >= 2 {
@@ -1895,9 +1928,7 @@ async fn send(
     let mut blocked: Option<(u64, Instant)> = None;
     let mut cursor = tx.base;
     let mut budget = WriteBudget::default();
-    // Without socket telemetry, start conservatively. A fast bulk write
-    // permits batching, while a blocked write restores short turns.
-    let mut fast_write = false;
+    let mut local_pressure = WritePressure::default();
     let mut paced_bytes = 0usize;
     let mut pace_start = None;
     let mut reported = progress.initial_rx;
@@ -1990,7 +2021,7 @@ async fn send(
             let record_bytes = if plain_wan {
                 plain_record(
                     record_bytes,
-                    if fast_write || path.tcp_feedback.load(Relaxed) {
+                    if !local_pressure.busy() {
                         app.cfg.clean_record_bytes
                     } else {
                         record_bytes
@@ -2034,8 +2065,8 @@ async fn send(
                 return Err("replay window stopped during write".into());
             }
             let elapsed = started.elapsed();
-            if plain_wan && size >= 16384 {
-                fast_write = elapsed < Duration::from_millis(2);
+            if plain_wan && (size >= 16384 || elapsed >= Duration::from_millis(2)) {
+                local_pressure.observe(elapsed);
             }
             if plain_wan && size > HEADER && elapsed >= Duration::from_millis(750) {
                 path.note_stall();

@@ -17,11 +17,11 @@ type Flights = Arc<Mutex<std::collections::HashMap<Arc<str>, Arc<Flight>>>>;
 #[derive(Debug)]
 struct Flight {
     budget: Deadline,
-    tx: broadcast::Sender<Answers>,
+    tx: broadcast::Sender<Option<Answers>>,
 }
 
 impl Flight {
-    fn join(&self) -> Option<broadcast::Receiver<Answers>> {
+    fn join(&self) -> Option<broadcast::Receiver<Option<Answers>>> {
         (!self.budget.remaining().is_zero()).then(|| self.tx.subscribe())
     }
 }
@@ -41,7 +41,7 @@ impl Lookup {
         flights: &Flights,
         host: Arc<str>,
         budget: Deadline,
-    ) -> (Option<Self>, broadcast::Receiver<Answers>) {
+    ) -> (Option<Self>, broadcast::Receiver<Option<Answers>>) {
         let (job, rx, _) = Self::subscribe(flights, host, budget);
         (job, rx)
     }
@@ -50,7 +50,7 @@ impl Lookup {
         flights: &Flights,
         host: Arc<str>,
         budget: Deadline,
-    ) -> (Option<Self>, broadcast::Receiver<Answers>, Deadline) {
+    ) -> (Option<Self>, broadcast::Receiver<Option<Answers>>, Deadline) {
         let mut active = flights.lock().unwrap();
         if let Some(f) = active.get(&host)
             && let Some(rx) = f.join()
@@ -98,7 +98,7 @@ impl Lookup {
 
     fn finish(self, result: Answers) {
         if self.detach(false) {
-            let _ = self.flight.tx.send(result);
+            let _ = self.flight.tx.send(Some(result));
         }
     }
 }
@@ -107,8 +107,12 @@ impl Lookup {
 struct Pending(Option<Lookup>);
 impl Drop for Pending {
     fn drop(&mut self) {
-        if let Some(job) = self.0.take() {
-            job.detach(false);
+        if let Some(job) = self.0.take()
+            && job.detach(false)
+        {
+            // A superseded OS lookup can keep this channel open indefinitely.
+            // Explicitly release subscribers when the queue owner is cancelled.
+            let _ = job.flight.tx.send(None);
         }
     }
 }
@@ -168,12 +172,14 @@ impl Resolver {
                         .await
                         .ok()
                         .and_then(Result::ok)
+                        .flatten()
                         .unwrap_or(Err(Failure::Timeout));
                 }
                 continue;
             };
             match reply {
-                Ok(reply) => return reply,
+                Ok(Some(reply)) => return reply,
+                Ok(None) => continue,
                 // A queued job may expire before the worker starts. A later
                 // subscriber can still have time to enqueue a fresh lookup.
                 Err(broadcast::error::RecvError::Closed) => continue,
@@ -230,7 +236,7 @@ fn worker_skips_expired_jobs_with_a_live_receiver() {
             assert!(result.blocking_recv().is_err());
         } else {
             assert_eq!(
-                result.blocking_recv().unwrap().unwrap(),
+                result.blocking_recv().unwrap().unwrap().unwrap(),
                 ["127.0.0.1:80".parse::<SocketAddr>().unwrap()]
             );
         }
@@ -305,8 +311,8 @@ fn late_subscribers_receive_the_replacement_even_if_the_os_call_stalls() {
                 }
                 let expected = SocketAddr::from(([127, 0, 0, 1], 80));
                 next.unwrap().finish(Ok(vec![expected]));
-                assert_eq!(late.try_recv().unwrap().unwrap(), [expected]);
-                assert_eq!(fresh.try_recv().unwrap().unwrap(), [expected]);
+                assert_eq!(late.try_recv().unwrap().unwrap().unwrap(), [expected]);
+                assert_eq!(fresh.try_recv().unwrap().unwrap().unwrap(), [expected]);
                 if let Some(old) = stalled {
                     old.finish(Err(Failure::Dns));
                 }
@@ -327,7 +333,7 @@ fn shared_lookup_outlives_one_waiter_and_never_caches() {
     drop(first);
     job.unwrap()
         .finish(Ok(vec!["127.0.0.1:80".parse().unwrap()]));
-    assert_eq!(second.try_recv().unwrap().unwrap().len(), 1);
+    assert_eq!(second.try_recv().unwrap().unwrap().unwrap().len(), 1);
     assert!(Lookup::register(&flights, host, budget).0.is_some());
 }
 
@@ -583,5 +589,39 @@ fn saturated_queue_shares_a_single_lookup() {
             assert!(first.await.is_ok());
             assert!(second.await.is_ok());
             assert!(pending.try_recv().is_err());
+        });
+}
+
+#[test]
+fn cancelled_replacement_wakes_joiners_while_old_worker_is_stalled() {
+    use std::time::Duration;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let resolver = Resolver::default();
+            let (queue, mut pending) = mpsc::channel(1);
+            let full = queue.clone().reserve_owned().await.unwrap();
+            resolver.queue.set(queue).unwrap();
+            let host: Arc<str> = "localhost:80".into();
+            let budget = |n| Deadline::after(Duration::from_secs(n)).unwrap();
+            let (_stalled, _rx) = Lookup::register(&resolver.flights, host.clone(), budget(1));
+            tokio::time::advance(Duration::from_secs(2)).await;
+            let mut owner = Box::pin(resolver.lookup(host.clone(), 2, budget(10)));
+            let mut later = Box::pin(resolver.lookup(host, 2, budget(3)));
+            for task in [&mut owner, &mut later] {
+                assert!(tokio::time::timeout(Duration::ZERO, task).await.is_err());
+            }
+            drop(owner);
+            drop(full);
+            assert!(
+                tokio::time::timeout(Duration::ZERO, &mut later)
+                    .await
+                    .is_err()
+            );
+            pending.try_recv().unwrap().finish(Ok(vec![]));
+            assert!(later.await.is_ok());
         });
 }
