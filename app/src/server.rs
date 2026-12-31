@@ -277,6 +277,7 @@ enum Placement {
 enum LaneChoice<'a> {
     Interactive { plain_wan: bool },
     Any,
+    Spread(usize),
     Original(&'a Carrier),
     Spare { original: &'a Carrier, idle: bool },
 }
@@ -284,7 +285,7 @@ enum LaneChoice<'a> {
 impl LaneChoice<'_> {
     fn allows(self, link: &Carrier, assigned: usize) -> bool {
         match self {
-            Self::Any | Self::Interactive { .. } => true,
+            Self::Any | Self::Spread(_) | Self::Interactive { .. } => true,
             Self::Original(original) => std::ptr::eq(original, link),
             Self::Spare { original, idle } => {
                 !std::ptr::eq(original, link) && (!idle || assigned == 0)
@@ -300,6 +301,7 @@ struct State {
     demand: Demand,
     warm_retry: Option<Instant>,
     turn: usize,
+    serial_turn: usize,
     recovery: Option<(ws::Ticket, mpsc::Sender<ControlReplacement>)>,
     waiters: BTreeMap<u64, WaitTurn>,
     cold: Option<ColdBurst>,
@@ -710,8 +712,7 @@ type PlacementRank = (bool, u64, usize, usize);
 fn best_exact(ranks: impl Iterator<Item = (PlacementRank, usize)>) -> Option<usize> {
     let mut best = None;
     for (key, index) in ranks {
-        // Indices arrive in ascending order, so even a later perfect tie
-        // cannot improve the first healthy, idle, penalty-free result.
+        // The first perfect candidate wins, including in rotated scan order.
         if key == (false, 0, 0, 0) {
             return Some(index);
         }
@@ -720,6 +721,20 @@ fn best_exact(ranks: impl Iterator<Item = (PlacementRank, usize)>) -> Option<usi
         }
     }
     best.map(|(_, index)| index)
+}
+
+// Shift one slot per sequential user so equal healthy pairs share a
+// warm lane. Leave the last two slots for interactive traffic on ties.
+fn stripe_start(entries: &[Entry], turn: usize) -> usize {
+    if entries.len() < 12 || !entries[0].link.stripe {
+        return 0;
+    }
+    let first = &entries[0];
+    let rtt = first.link.path.rtt_us.load(Relaxed);
+    if (rtt == 0 && !first.slow_setup) || (rtt != 0 && rtt < 80_000) {
+        return 0;
+    }
+    turn.saturating_sub(1) % (entries.len() - 2)
 }
 
 // Small pools benefit from an exact choice. In larger pools rotate four
@@ -788,7 +803,8 @@ fn candidate(
                     + if adaptive && assigned == 0 {
                         usize::from(
                             link.path.adaptive_delay.load(Relaxed) != 0
-                                || link.path.loss_pressure.load(Relaxed) >= 2,
+                                || link.path.loss_pressure.load(Relaxed) >= 2
+                                || (link.stripe && link.path.penalty.load(Relaxed) != 0),
                         )
                     } else {
                         link.path.penalty.load(Relaxed)
@@ -823,7 +839,13 @@ fn candidate(
     } else {
         entries.len()
     };
-    let selected = best_exact((0..entries.len()).filter_map(|i| {
+    let start = if let LaneChoice::Spread(serial) = lanes {
+        stripe_start(entries, serial)
+    } else {
+        0
+    };
+    let order = (start..entries.len()).chain(0..start);
+    let selected = best_exact(order.filter_map(|i| {
         rank(i).map(|mut key| {
             if i >= split && !interactive {
                 key.1 = key.1.saturating_add(1);
@@ -902,6 +924,11 @@ impl Pool {
                 return None;
             }
         }
+        let start = if occupied == 1 && state.serial_turn > 1 {
+            stripe_start(&state.entries, state.serial_turn)
+        } else {
+            0
+        };
         let mut idle = 0;
         let mut live = 0usize;
         let mut best = None;
@@ -919,7 +946,7 @@ impl Pool {
                 continue;
             }
             let delay = link.session.queue_delay_band();
-            if delay != 0 || (self.plain_wan && self.adaptive_scheduler && link.path.impaired()) {
+            if delay != 0 || (self.adaptive_scheduler && link.path.impaired()) {
                 continue;
             }
             idle += 1;
@@ -988,8 +1015,14 @@ impl Pool {
             } else {
                 (reserved, quality)
             };
+            let distance = if start == 0 {
+                0
+            } else {
+                (i + state.entries.len() - start) % state.entries.len()
+            };
             let key = (
                 priority,
+                distance,
                 std::cmp::Reverse(u64::from(rate) + u64::from(upload)),
                 i,
             );
@@ -1014,7 +1047,7 @@ impl Pool {
         if idle < idle_required || self.paired.load(Relaxed) >= pair_limit {
             return None;
         }
-        let mut assignment = self.assign(&mut state.entries[best?.2]);
+        let mut assignment = self.assign(&mut state.entries[best?.3]);
         self.paired.fetch_add(1, Relaxed);
         assignment.budgeted_pair = true;
         Some(assignment)
@@ -1336,6 +1369,7 @@ impl Pool {
             demand,
             warm_retry,
             turn,
+            serial_turn,
             cold,
             waiters,
             ..
@@ -1464,6 +1498,15 @@ impl Pool {
                 (Placement::Interactive, _, _) => LaneChoice::Interactive {
                     plain_wan: self.plain_wan,
                 },
+                (Placement::Ordinary, _, _)
+                    if self.lossy_wan
+                        && self.adaptive_scheduler
+                        && !self.plain_wan
+                        && active == 0
+                        && waiters.is_empty() =>
+                {
+                    LaneChoice::Spread(serial_turn.saturating_add(1))
+                }
                 _ => LaneChoice::Any,
             };
             let choice = if self.load_aware {
@@ -1501,6 +1544,12 @@ impl Pool {
                 best
             };
             if let Some((load, entry)) = choice {
+                // Do not rotate a whole burst onto cold queues. One overlap
+                // restores ordinary ranking until sequential traffic resumes.
+                *serial_turn = match lanes {
+                    LaneChoice::Spread(serial) => serial,
+                    _ => 0,
+                };
                 if matches!(lanes, LaneChoice::Original(_)) {
                     return Ok(Some(self.assign(entry)));
                 }
@@ -1716,6 +1765,7 @@ async fn incoming(app: &Arc<App>, pool: &Pool, tcp: Tcp, handshake: Admission) -
                     .ok_or("control owner recovered")?;
                 state.recovery = ticket.map(|id| (id, handoff));
                 state.demand = Demand::default();
+                state.serial_turn = 0;
                 state.warm_retry = None;
                 state.cold = None;
                 // Serialize reports with replacement so a retiring control
@@ -1932,7 +1982,7 @@ async fn forward(
     accepted: Instant,
 ) -> Result<()> {
     let deadline = Instant::now() + app.cfg.route_timeout;
-    let (assignment, stream, side, duplex) = loop {
+    let (assignment, stream, side, duplex, _solo_trial) = loop {
         // A short history is a hint, never a separate admission queue.
         let interactive = app.cfg.wan_fast
             && endpoint
@@ -2046,6 +2096,7 @@ async fn forward(
             }
             app.metrics.assignment_count.fetch_add(1, Relaxed);
             // Once the prelude starts, never replay a target or user bytes.
+            let mut solo_trial = None;
             let adaptive = endpoint.history.is_some();
             let first_trial = endpoint
                 .history
@@ -2069,13 +2120,14 @@ async fn forward(
                         && !(h.repeated_short()
                             && upload_history.is_none_or(|u| u.repeated_short()))
                     {
-                        if !pool.plain_wan {
-                            return true;
-                        }
-                        return h
-                            .prefer_pair()
-                            .or_else(|| upload_history.and_then(|u| u.prefer_pair()))
-                            .unwrap_or(true);
+                        return match h.fast_wan(upload_history.map(Arc::as_ref)) {
+                            stripe::FastWan::Pair => true,
+                            stripe::FastWan::Solo => false,
+                            stripe::FastWan::Probe(guard) => {
+                                solo_trial = Some(guard);
+                                false
+                            }
+                        };
                     }
                     first_trial.is_some()
                         || slow_trial.is_some()
@@ -2125,7 +2177,7 @@ async fn forward(
             if duplex {
                 endpoint.upload_prefix = body;
             }
-            break (assignment, st, side, duplex);
+            break (assignment, st, side, duplex, solo_trial);
         }
         drop(assignment);
         if Instant::now() >= deadline {
@@ -2955,6 +3007,75 @@ mod tests {
                 for e in entries {
                     e.link.session.shutdown().await.unwrap();
                 }
+            });
+    }
+
+    #[test]
+    fn adaptive_idle_tie_prefers_a_stripe_ready_primary() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (epoch, _requests) = wan_epoch();
+                let (mut first, _peer_a) = quiet_link(&epoch, false).await;
+                let (mut second, _peer_b) = quiet_link(&epoch, false).await;
+                Arc::get_mut(&mut first.link).unwrap().stripe = true;
+                Arc::get_mut(&mut second.link).unwrap().stripe = true;
+                let entries = [first, second];
+                for (penalty, expected) in [(0, 0), (1, 1), (0, 0)] {
+                    entries[0].link.path.penalty.store(penalty, Relaxed);
+                    let index = candidate(&entries, &epoch, 4, 0, LaneChoice::Any, true).unwrap();
+                    assert_eq!(index, expected);
+                    assert!(entries[index].link.ready_to_stripe());
+                }
+            });
+    }
+
+    #[test]
+    fn long_setup_spreads_healthy_pairs_and_keeps_interactive_slots() {
+        runtime(RuntimeConfig::new(1, 8).unwrap())
+            .unwrap()
+            .block_on(async {
+                let (epoch, _requests) = wan_epoch();
+                let pool = Pool {
+                    load_aware: true,
+                    adaptive_scheduler: true,
+                    lossy_wan: true,
+                    ..Pool::default()
+                };
+                let mut entries = Vec::new();
+                let mut peers = Vec::new();
+                for _ in 0..12 {
+                    let (mut entry, peer) = quiet_link(&epoch, false).await;
+                    Arc::get_mut(&mut entry.link).unwrap().stripe = true;
+                    entries.push(entry);
+                    peers.push(peer);
+                }
+                assert_eq!(stripe_start(&entries, 2), 0);
+                for e in &mut entries {
+                    e.slow_setup = true;
+                }
+                entries[0].link.path.rtt_us.store(20_000, Relaxed);
+                assert_eq!(stripe_start(&entries, 2), 0);
+                entries[0].link.path.rtt_us.store(160_000, Relaxed);
+                let links: Vec<_> = entries.iter().map(|e| e.link.clone()).collect();
+                {
+                    let mut state = pool.state.lock().unwrap();
+                    state.current = Some(epoch.clone());
+                    state.entries = entries;
+                }
+                for expected in (0..10).chain([0]) {
+                    let primary = pool.acquire(4, 8).await.unwrap();
+                    assert!(Arc::ptr_eq(&primary.link, &links[expected]));
+                    let pair = pool.companion(&primary.link, true).unwrap();
+                    assert!(Arc::ptr_eq(&pair.link, &links[(expected + 1) % 10]));
+                }
+                let first = pool.acquire(4, 8).await.unwrap();
+                let concurrent = pool.acquire(4, 8).await.unwrap();
+                assert!(Arc::ptr_eq(&concurrent.link, &links[0]));
+                assert_eq!(pool.state.lock().unwrap().serial_turn, 0);
+                drop((first, concurrent));
+                let next = pool.acquire(4, 8).await.unwrap();
+                assert!(Arc::ptr_eq(&next.link, &links[0]));
             });
     }
 

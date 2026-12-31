@@ -31,6 +31,7 @@ impl Histories {
 
 #[derive(Default)]
 pub(super) struct History {
+    probing_solo: std::sync::atomic::AtomicBool,
     short_streak: std::sync::atomic::AtomicU8,
     recent: std::sync::atomic::AtomicU8,
     recent_wan: std::sync::atomic::AtomicU8,
@@ -39,8 +40,22 @@ pub(super) struct History {
     slow_trial: std::sync::atomic::AtomicBool,
     single_rate: std::sync::atomic::AtomicU32,
     paired_rate: std::sync::atomic::AtomicU32,
-    sustained_pairs: std::sync::atomic::AtomicU8,
+    sustained_pairs: std::sync::atomic::AtomicI8,
     comparisons: std::sync::atomic::AtomicU8,
+}
+
+pub(super) struct SoloTrial(Arc<History>);
+
+impl Drop for SoloTrial {
+    fn drop(&mut self) {
+        self.0.probing_solo.store(false, Relaxed);
+    }
+}
+
+pub(super) enum FastWan {
+    Pair,
+    Solo,
+    Probe(SoloTrial),
 }
 
 #[derive(Default)]
@@ -48,7 +63,25 @@ pub(super) struct DownloadTiming {
     pub read_wait: Duration,
     pub write_wait: Duration,
     pub carrier_congested: bool,
-    pub primary_leads: u8,
+    pub skew: QueueSkew,
+}
+
+#[derive(Default)]
+pub(super) struct QueueSkew(i64);
+
+impl QueueSkew {
+    pub fn sample_queue(&mut self, offset: u64, available: usize) {
+        // Skip startup on both lanes. Count a deep queue only once per run.
+        // Equal backlogs cancel, even if both lanes are consistently full.
+        let run = Cursor::RUN as u64;
+        if offset >= 2 * run && offset.is_multiple_of(run) && available >= 2 * Cursor::RUN {
+            self.0 += if offset.is_multiple_of(2 * run) {
+                1
+            } else {
+                -1
+            };
+        }
+    }
 }
 
 const NANOS_PER_SECOND: u128 = Duration::from_secs(1).as_nanos();
@@ -95,11 +128,31 @@ impl History {
         self.short_streak.load(Relaxed) >= 3
     }
 
+    pub fn fast_wan(self: &Arc<Self>, upload: Option<&Self>) -> FastWan {
+        let choice = self
+            .prefer_pair()
+            .map(|pair| (self.as_ref(), pair))
+            .or_else(|| upload.and_then(|h| h.prefer_pair().map(|pair| (h, pair))));
+        let Some((source, false)) = choice else {
+            return FastWan::Pair;
+        };
+        if source.single_rate.load(Relaxed) != 0 {
+            return FastWan::Solo;
+        }
+        // One missing reference must not turn a whole burst into solo trials.
+        // Share the reservation across directions and release it on cancellation.
+        if self.probing_solo.swap(true, Relaxed) {
+            FastWan::Pair
+        } else {
+            FastWan::Probe(SoloTrial(self.clone()))
+        }
+    }
+
     // The low-occupancy WAN shortcut otherwise pairs every large transfer
     // and never obtains a single-lane reference. Count completed transfers,
     // not requests, so small exchanges cannot consume the comparison slot.
     pub fn prefer_pair(&self) -> Option<bool> {
-        if self.sustained_pairs.load(Relaxed) < 3 || self.repeated_short() {
+        if self.sustained_pairs.load(Relaxed).abs() < 3 || self.repeated_short() {
             return None;
         }
         let paired = u64::from(self.paired_rate.load(Relaxed));
@@ -108,7 +161,9 @@ impl History {
             return Some(false);
         }
         let turn = self.comparisons.load(Relaxed);
-        if paired * 4 >= single * 5 {
+        // A solo comparison is already paid for. Do not keep the slower
+        // lane alone just because the measured pair gain is below 25%.
+        if paired >= single {
             Some(true)
         } else {
             Some(turn % 8 == 7)
@@ -189,15 +244,19 @@ impl History {
         let carrier_limited = timing.carrier_congested && timing.read_wait >= elapsed / 2;
         self.record_sample(bytes, elapsed, paired, carrier_limited, sink_limited);
         // Only compare against a solo transfer after repeated evidence
-        // that lane zero runs ahead. A full solo download can cost twice
+        // that one lane runs ahead. A full solo download can cost twice
         // as much on balanced links. A balanced pair resets stale evidence.
         if paired && !sink_limited && bytes >= 512 * 1024 && !elapsed.is_zero() {
-            let skewed = elapsed >= Duration::from_millis(300) && timing.primary_leads >= 2;
+            // Random loss can alternate which lane runs ahead. Only a consistent
+            // direction across downloads warrants the cost of a solo probe.
+            let skewed = elapsed >= Duration::from_millis(300) && timing.skew.0.abs() >= 2;
             let _ = self.sustained_pairs.try_update(Relaxed, Relaxed, |n| {
-                Some(if skewed {
-                    n.saturating_add(1).min(3)
-                } else {
+                Some(if !skewed {
                     0
+                } else if timing.skew.0 > 0 {
+                    (n.max(0) + 1).min(3)
+                } else {
+                    (n.min(0) - 1).max(-3)
                 })
             });
         }
@@ -785,6 +844,10 @@ mod tests {
             );
         }
         assert_eq!(history.prefer_pair(), Some(false));
+        assert!(matches!(
+            Arc::new(History::default()).fast_wan(Some(&history)),
+            FastWan::Probe(_)
+        ));
         history.record_upload(
             1 << 20,
             Duration::from_millis(900),
@@ -804,16 +867,88 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fast_wan_samples_both_lanes_and_ignores_shared_backlog() {
+        let run = Cursor::RUN;
+        for depths in [[2, 1], [1, 2], [2, 2], [1, 1]] {
+            let h = Arc::new(History::default());
+            for _ in 0..3 {
+                assert!(matches!(h.fast_wan(None), FastWan::Pair));
+                let mut timing = DownloadTiming::default();
+                for i in 0..8 {
+                    let offset = (i * run) as u64;
+                    timing.skew.sample_queue(offset, depths[i % 2] * run);
+                    timing.skew.sample_queue(offset + 1, 2 * run);
+                }
+                h.record_download(512 * 1024, Duration::from_millis(500), true, timing);
+            }
+            let pair = matches!(h.fast_wan(None), FastWan::Pair);
+            assert_eq!(pair, depths[0] == depths[1]);
+        }
+    }
+
+    #[test]
+    fn changing_lead_restarts_the_download_streak() {
+        let h = History::default();
+        for skew in [3, 3, -2, 3, -3, -3, -3] {
+            assert_eq!(h.prefer_pair(), None);
+            h.record_download(
+                1 << 20,
+                Duration::from_millis(500),
+                true,
+                DownloadTiming {
+                    skew: QueueSkew(skew),
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(h.prefer_pair(), Some(false));
+        skewed_pair(&h);
+        assert_eq!(h.prefer_pair(), None);
+    }
+
+    #[test]
+    fn fast_wan_ignores_startup_and_partial_reads() {
+        let mut timing = DownloadTiming::default();
+        let run = Cursor::RUN;
+        for offset in [0, run, 2 * run + 1, 2 * run + 2] {
+            timing.skew.sample_queue(offset as u64, 2 * run);
+            assert_eq!(timing.skew.0, 0);
+        }
+    }
+
     fn skewed_pair(h: &History) {
         h.record_download(
             1 << 20,
             Duration::from_millis(500),
             true,
             DownloadTiming {
-                primary_leads: 3,
+                skew: QueueSkew(3),
                 ..Default::default()
             },
         );
+    }
+
+    #[test]
+    fn one_solo_probe_per_burst_and_retry_after_cancellation() {
+        let h = Arc::new(History::default());
+        for _ in 0..3 {
+            skewed_pair(&h);
+        }
+        let FastWan::Probe(first) = h.fast_wan(None) else {
+            panic!("expected a solo probe");
+        };
+        for _ in 0..3 {
+            assert!(matches!(h.fast_wan(None), FastWan::Pair));
+        }
+        drop(first);
+        let retry = h.fast_wan(None);
+        assert!(matches!(retry, FastWan::Probe(_)));
+        record(&h, 1 << 20, Duration::from_millis(100), false);
+        drop(retry);
+        for _ in 0..4 {
+            assert!(matches!(h.fast_wan(None), FastWan::Solo));
+        }
     }
 
     #[test]
@@ -826,6 +961,16 @@ mod tests {
         assert_eq!(history.prefer_pair(), Some(false));
         record(&history, 1 << 20, Duration::from_millis(1100), false);
         assert_eq!(history.prefer_pair(), Some(true));
+    }
+
+    #[test]
+    fn faster_pair_survives_a_marginal_solo_comparison() {
+        let h = Arc::new(History::default());
+        for _ in 0..3 {
+            skewed_pair(&h);
+        }
+        record(&h, 1 << 20, Duration::from_millis(550), false);
+        assert!(matches!(h.fast_wan(None), FastWan::Pair));
     }
 
     #[test]

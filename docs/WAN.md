@@ -303,6 +303,25 @@ BBR is probed on a local socket. If unavailable, the automatic socket policy
 is used. The replay limit is 65,504 bytes with BBR or 16,400 otherwise.
 The read timeout is seven seconds. No host congestion setting is changed.
 
+At low occupancy both WSSMux and WSMux use transfer history to decide
+whether to try a second lane. After the first two 64 KiB runs, the receiver
+counts run starts with at least 128 KiB queued on each lane. A difference
+of two or more in either direction indicates possible imbalance. Three
+consecutive qualifying transfers with the same lane ahead trigger a
+single-lane comparison if no solo sample exists. Only one such probe can
+be in flight per source history. Concurrent requests remain eligible for
+pairing. The low-occupancy policy keeps a pair when its measured rate
+matches or exceeds the solo rate. This affects new transfers only.
+
+On long TLS paths with adaptive scheduling, at least 12 carriers and
+striping, consecutive non-overlapping ordinary assignments rotate
+their starting slot by one. This keeps one previously used lane when
+both paths remain equally eligible. Overlap resets the rotation. The
+first carrier's RTT must be at least 80 ms, using handshake duration if
+RTT is unavailable. Health and queue penalties still take priority. The
+last two slots remain reserved on ties for short requests. This may warm
+more socket buffers than repeatedly choosing the same pair.
+
 This can increase idle socket counts and memory use. Existing v1 peers
 may fail to connect. Set `manual_tuning = true` on upgraded peers to use
 legacy settings, custom limits or the examples below. Older binaries may
